@@ -68,6 +68,26 @@ func TestNativeHTTP1BuildRequest(t *testing.T) {
 		}
 	})
 
+	t.Run("body shorter than content length", func(t *testing.T) {
+		req := nativeHTTP1BuildRequestFromString(t, "POST /submit HTTP/1.1\r\nHost: example.com\r\nContent-Length: 5\r\n\r\nhel")
+		body, err := io.ReadAll(req.Body)
+		if !errors.Is(err, io.ErrUnexpectedEOF) {
+			t.Fatalf("ReadAll body=%q err=%v want io.ErrUnexpectedEOF", string(body), err)
+		}
+	})
+
+	t.Run("chunked body cut before chunk terminator", func(t *testing.T) {
+		for _, raw := range []string{
+			"POST /chunk HTTP/1.1\r\nHost: example.com\r\nTransfer-Encoding: chunked\r\n\r\n5\r\nhello",
+			"POST /chunk HTTP/1.1\r\nHost: example.com\r\nTransfer-Encoding: chunked\r\n\r\n5\r\nhello\r",
+		} {
+			req := nativeHTTP1BuildRequestFromString(t, raw)
+			if _, err := io.ReadAll(req.Body); !errors.Is(err, io.ErrUnexpectedEOF) {
+				t.Fatalf("ReadAll err=%v want io.ErrUnexpectedEOF for %q", err, raw)
+			}
+		}
+	})
+
 	t.Run("host moves from header to request host", func(t *testing.T) {
 		for _, raw := range []string{
 			"GET /x HTTP/1.1\r\nHost: example.com:8080\r\nX-Custom: ok\r\n\r\n",

@@ -115,7 +115,7 @@ func nativeHTTP1BuildRequest(br *bufio.Reader, maxHeaderBytes int, maxHeaderCoun
 		body = io.NopCloser(&nativeHTTP1ChunkedReader{br: br, trailer: make(http.Header)})
 		contentLength = -1
 	} else if hasContentLength && contentLength > 0 {
-		body = io.NopCloser(&io.LimitedReader{R: br, N: contentLength})
+		body = io.NopCloser(&nativeHTTP1ContentLengthReader{br: br, remaining: contentLength})
 	}
 	delete(header, "Host")
 	req := &http.Request{
@@ -261,6 +261,29 @@ func nativeHTTP1TrimCRLFLineBytes(line []byte) ([]byte, error) {
 	return line[:len(line)-len(nativeHTTP1CRLFBytes)], nil
 }
 
+// nativeHTTP1ContentLengthReader reads a body framed by Content-Length. The
+// peer closing before the declared length is io.ErrUnexpectedEOF, not the end
+// of the body, as for nativeHTTP1ChunkedReader and net/http.
+type nativeHTTP1ContentLengthReader struct {
+	br        *bufio.Reader
+	remaining int64
+}
+
+func (r *nativeHTTP1ContentLengthReader) Read(p []byte) (int, error) {
+	if r == nil || r.br == nil || r.remaining <= 0 {
+		return 0, io.EOF
+	}
+	if int64(len(p)) > r.remaining {
+		p = p[:r.remaining]
+	}
+	n, err := r.br.Read(p)
+	r.remaining -= int64(n)
+	if err == io.EOF && r.remaining > 0 {
+		err = io.ErrUnexpectedEOF
+	}
+	return n, err
+}
+
 type nativeHTTP1ChunkedReader struct {
 	br             *bufio.Reader
 	trailer        http.Header
@@ -348,10 +371,16 @@ func (r *nativeHTTP1ChunkedReader) readChunkSize() (int64, error) {
 func nativeHTTP1ReadExactCRLF(r *bufio.Reader) error {
 	cr, err := r.ReadByte()
 	if err != nil {
+		if err == io.EOF {
+			err = io.ErrUnexpectedEOF
+		}
 		return err
 	}
 	lf, err := r.ReadByte()
 	if err != nil {
+		if err == io.EOF {
+			err = io.ErrUnexpectedEOF
+		}
 		return err
 	}
 	if cr != '\r' || lf != '\n' {

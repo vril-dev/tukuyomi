@@ -988,7 +988,7 @@ func nativeHTTP1ResponseBody(t *nativeHTTP1Transport, resp *http.Response, pc *n
 	}
 	if resp.ContentLength >= 0 {
 		return &nativeHTTP1Body{
-			reader:           &io.LimitedReader{R: pc.br, N: resp.ContentLength},
+			reader:           &nativeHTTP1ContentLengthReader{br: pc.br, remaining: resp.ContentLength},
 			transport:        t,
 			pc:               pc,
 			stopContextWatch: stopContextWatch,

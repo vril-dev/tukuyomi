@@ -560,6 +560,10 @@ func TestNativeHTTP1MalformedUpstream(t *testing.T) {
 		{"header block", "HTTP/1.1 200 OK\r\nContent-Length: 2"},
 		{"chunk size", "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n"},
 		{"chunk body", "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n4\r\nab"},
+		{"chunk terminator", "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n2\r\nab"},
+		{"chunk terminator after CR", "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n2\r\nab\r"},
+		{"content length body", "HTTP/1.1 200 OK\r\nContent-Length: 5\r\n\r\nab"},
+		{"content length body, none sent", "HTTP/1.1 200 OK\r\nContent-Length: 5\r\n\r\n"},
 		{"trailer block", "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n0\r\nX-T: done"},
 	}
 	for _, tc := range premature {

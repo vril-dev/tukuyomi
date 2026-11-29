@@ -334,6 +334,10 @@ upstream failure 時の応答は次の 3 通りです。
 - `error_redirect_url` 設定時: `GET` / `HEAD` を redirect、その他は
   plain text `503`
 
+buffer する upstream の response（`max_response_buffer_bytes` が `0` より
+大きい）で、宣言した `Content-Length` より body が短い、または chunked body
+が終わりまで届かないものは failure として扱う。
+
 routing model:
 
 - `routes[]` は `priority` 昇順で **first-match**

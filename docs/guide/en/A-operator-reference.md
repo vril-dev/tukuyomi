@@ -361,6 +361,10 @@ Three patterns for the response on upstream failure:
 - `error_redirect_url` set: redirect `GET` / `HEAD`, plain-text `503`
   for everything else.
 
+A buffered upstream response (`max_response_buffer_bytes` above `0`)
+whose body ends before its declared `Content-Length`, or before the end
+of a chunked body, is an upstream failure.
+
 Routing model:
 
 - `routes[]` is **first-match in ascending `priority` order**.

@@ -183,6 +183,11 @@ upstream の failure 時に何を返すかは、route の `error_html_file` と
 - `error_redirect_url` 設定時: `GET` / `HEAD` を redirect、その他は
   plain text の `503`
 
+宣言した `Content-Length` より body が短い、または chunked body が終わり
+まで届かない upstream の response も、response を buffer する構成
+（`max_response_buffer_bytes` が `0` より大きい）では failure として扱い、
+上のとおりに返します。
+
 ## 5.3　Backends 画面 ── runtime での backend 操作
 
 `Backends` 画面は、direct upstream backend object を一覧する画面であると

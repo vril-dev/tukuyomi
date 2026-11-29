@@ -385,7 +385,10 @@ func (t *nativeHTTP1Transport) idleConnExpiredLocked(pc *nativeHTTP1PooledConn) 
 	if pc.br != nil && pc.br.Buffered() > 0 {
 		return true
 	}
-	return t.idleWait > 0 && !pc.idleAt.IsZero() && time.Since(pc.idleAt) > t.idleWait
+	if t.idleWait > 0 && !pc.idleAt.IsZero() && time.Since(pc.idleAt) > t.idleWait {
+		return true
+	}
+	return nativeHTTP1IdleConnClosedByPeer(pc.conn)
 }
 
 func (t *nativeHTTP1Transport) reserveConnOrWait(ctx context.Context, key nativeHTTP1ConnKey) (chan struct{}, bool, error) {
@@ -1099,4 +1102,45 @@ func (b *nativeHTTP1UpgradeBody) Close() error {
 		}
 	})
 	return nil
+}
+
+// nativeHTTP1IdleConnClosedByPeer reports whether the upstream closed, reset
+// or wrote to an idle pooled connection since it was released. It peeks one
+// byte without blocking and without consuming it (the idiom of
+// go-sql-driver/mysql connCheck). A deadline in the past does not work: the
+// runtime fails the read before it asks the socket. Nothing may read an idle
+// pooled connection: the raw read would wait for that reader while the caller
+// holds the pool lock.
+func nativeHTTP1IdleConnClosedByPeer(conn net.Conn) bool {
+	for {
+		inner, ok := conn.(interface{ NetConn() net.Conn })
+		if !ok {
+			break
+		}
+		conn = inner.NetConn()
+	}
+	sc, ok := conn.(syscall.Conn)
+	if !ok {
+		return false
+	}
+	raw, err := sc.SyscallConn()
+	if err != nil {
+		return true
+	}
+	closed := false
+	if err := raw.Read(func(fd uintptr) bool {
+		var buf [1]byte
+		n, _, rerr := syscall.Recvfrom(int(fd), buf[:], syscall.MSG_PEEK)
+		switch {
+		case n == 0 && rerr == nil, n > 0:
+			closed = true
+		case rerr == syscall.EAGAIN || rerr == syscall.EWOULDBLOCK:
+		default:
+			closed = true
+		}
+		return true
+	}); err != nil {
+		return true
+	}
+	return closed
 }

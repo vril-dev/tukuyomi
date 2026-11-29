@@ -154,3 +154,4 @@ Status API fields:
 - Retry, passive health, and active health checks follow the same transport mode as the selected live target
 - Header-based and body-matching health checks follow that same transport mode as well
 - `upstream_keepalive_sec` controls the TCP keepalive interval used for HTTP/1.1, HTTPS, and h2c upstream dials; confirm the active value in `/status` after reload
+- Before an idle pooled HTTP/1 upstream connection is reused, tukuyomi checks that the upstream has not closed it, so a request after an idle gap opens a new connection instead of failing. A connection that the upstream closes between that check and the request, or one that a NAT or firewall drops silently, can still fail: keep `idle_conn_timeout` (default 90 seconds) shorter than the upstream's keep-alive timeout, and keep TCP keepalive on

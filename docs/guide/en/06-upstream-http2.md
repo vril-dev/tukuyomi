@@ -222,6 +222,13 @@ defaults:
 - `upstream_keepalive_sec` controls TCP keepalive for HTTP/1.1 / HTTPS
   / h2c upstream dials. Confirm the effective value via `/status`
   after a reload.
+- Before an idle pooled HTTP/1 upstream connection is reused, tukuyomi
+  checks that the upstream has not closed it, so a request after an
+  idle gap opens a new connection instead of failing. A connection the
+  upstream closes between that check and the request, or one a NAT or
+  firewall drops silently, can still fail: keep `idle_conn_timeout`
+  (default 90 seconds) shorter than the upstream's keep-alive timeout,
+  and keep TCP keepalive on.
 
 ## 6.5 Bridge to the next chapter
 

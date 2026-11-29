@@ -156,3 +156,4 @@ Status API の主な項目:
 - retry、passive health、active health check は、実際に選ばれた接続先と同じ transport mode に追従する
 - ヘッダー指定 / body 条件付き health check も、同じ transport mode に追従する
 - `upstream_keepalive_sec` で HTTP/1.1 / HTTPS / h2c upstream への TCP keepalive 間隔を制御できます。reload 後の実効値は `/status` で確認してください
+- アイドル状態の HTTP/1 の upstream 接続を再利用する前に、upstream がその接続を閉じていないかを確かめます。アイドルの後のリクエストは、失敗せずに新しい接続を開きます。確かめてからリクエストを送るまでの間に upstream が閉じた接続や、NAT やファイアウォールが黙って切った接続は、なお失敗することがあります。`idle_conn_timeout`（既定 90 秒）は upstream の keep-alive のタイムアウトより短くし、TCP keepalive は有効のままにしてください

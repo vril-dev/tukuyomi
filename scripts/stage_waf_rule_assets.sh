@@ -15,7 +15,10 @@ cat >> "${STAGE_ROOT}/rules/crs/crs-setup.conf" <<'EOF'
 
 # tukuyomi uses REST-style UI and control-plane APIs. Keep CRS method
 # enforcement enabled, but include the verbs used by those APIs.
-SecAction "id:1090100,phase:1,pass,t:none,nolog,setvar:'tx.allowed_methods=GET HEAD POST OPTIONS PUT PATCH DELETE'"
+# Each verb is wrapped in pipes. CRS v4.31.0 and later require this form (a
+# plain space-separated list makes rule 911100 match every request); earlier
+# CRS versions accept it as well.
+SecAction "id:1090100,phase:1,pass,t:none,nolog,setvar:'tx.allowed_methods=|GET| |HEAD| |POST| |OPTIONS| |PUT| |PATCH| |DELETE|'"
 EOF
 
 if [[ -n "${WAF_RULE_SEED_CRS_SETUP_OVERRIDE:-}" ]]; then

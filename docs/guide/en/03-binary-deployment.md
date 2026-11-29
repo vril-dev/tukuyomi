@@ -229,6 +229,10 @@ Chapter 12 covers scheduled-task deployment patterns.
   is granted only to the service group.
 - Env files are kept root-owned with mode `0640` on the assumption
   that they contain secrets.
+- The SQLite DB file (`storage.db_path`) and its `-wal` / `-shm` /
+  `-journal` files are owned by the runtime user with mode `0600`. The
+  runtime sets this mode on every start and refuses to start when it
+  cannot. Run backups and other DB reads as the runtime user.
 - When an env or config file already exists, `make install` **does not
   overwrite it by default**.
 

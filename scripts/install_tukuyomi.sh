@@ -667,6 +667,7 @@ admin_user_count_for_config() {
   driver="$(read_storage_field "${config_rel}" db_driver | tr '[:upper:]' '[:lower:]')"
   [[ "${driver}" == "sqlite" ]] || return 2
   db_path="$(read_storage_field "${config_rel}" db_path)"
+  db_path="${db_path%%\?*}"
   [[ -n "${db_path}" ]] || return 2
   if [[ "${db_path}" == /* ]]; then
     db_file="${db_path}"
@@ -678,14 +679,17 @@ admin_user_count_for_config() {
 import sqlite3
 import sys
 
-conn = sqlite3.connect(sys.argv[1])
 try:
+    conn = sqlite3.connect(sys.argv[1])
     cur = conn.execute("SELECT COUNT(*) FROM admin_users")
     print(cur.fetchone()[0])
 except sqlite3.Error:
     sys.exit(2)
 finally:
-    conn.close()
+    try:
+        conn.close()
+    except Exception:
+        pass
 PY
 }
 
@@ -742,6 +746,7 @@ sqlite_db_exists_before_migrate() {
   driver="$(read_storage_field "${config_rel}" db_driver | tr '[:upper:]' '[:lower:]')"
   [[ "${driver}" == "sqlite" ]] || return 2
   db_path="$(read_storage_field "${config_rel}" db_path)"
+  db_path="${db_path%%\?*}"
   [[ -n "${db_path}" ]] || return 1
   if [[ "${db_path}" == /* ]]; then
     db_file="${db_path}"

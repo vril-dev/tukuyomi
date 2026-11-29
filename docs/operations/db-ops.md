@@ -100,6 +100,17 @@ Default SQLite path:
 
 - `db/tukuyomi.db`
 
+`db_path` is a file path. Driver options can follow a `?`, for example
+`db/tukuyomi.db?_pragma=busy_timeout(10000)` (the default busy timeout is
+5000 ms). `:memory:`, `file:` URIs, a path with an empty file part, and the
+`vfs` option are rejected at startup.
+
+The SQLite DB file and its `-wal` / `-shm` / `-journal` files are owner-only
+(`0600`). tukuyomi creates the DB file with this mode and sets existing files to
+`0600` on every start. If it cannot (for example, the file belongs to another
+user or the filesystem refuses `chmod`), the start fails. Run backups,
+monitoring and other DB reads as the runtime user.
+
 DSN requirements:
 
 - `mysql`: `db_dsn` is required.
@@ -291,7 +302,9 @@ If DB is missing or corrupted:
 
 1. Stop stack (`docker compose down`).
 2. Restore the DB from backup, or move the broken DB file aside only when the
-   configured files are a known-good seed/export.
+   configured files are a known-good seed/export. Keep a restored file owned by
+   the runtime user: the next start sets it to `0600` and fails if another user
+   owns it.
 3. Start stack (`docker compose up -d coraza`) so schema bootstrap and initial
    seeding run.
 4. Start the service; new WAF/access events are written directly to

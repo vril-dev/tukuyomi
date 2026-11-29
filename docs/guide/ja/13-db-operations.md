@@ -115,6 +115,18 @@ DB 接続 bootstrap は `data/conf/config.json` の `storage` block で設定し
 
 default の SQLite path は `db/tukuyomi.db` です。
 
+`db_path` には file path を指定します。`?` の後に driver の option を続け
+られます（例: `db/tukuyomi.db?_pragma=busy_timeout(10000)`。busy timeout
+の既定は 5000 ms）。`:memory:`、`file:` で始まる URI、file 部分が空の
+path、`vfs` option は起動時に拒否します。
+
+SQLite の DB file と、その `-wal` / `-shm` / `-journal` file は、所有者
+だけが読み書きできる `0600` です。tukuyomi は DB file をこの mode で作成し、
+既存の file も起動のたびに `0600` にします。他の user が所有している、
+file system が `chmod` を受け付けないなどの理由で変更できない場合は、起動に
+失敗します。backup や監視など DB を読む作業は、runtime user として実行
+してください。
+
 DSN 要件:
 
 - `mysql`: `db_dsn` が必須
@@ -331,6 +343,8 @@ DB が missing / corrupted の場合:
 1. **stack を止める**（`docker compose down`）。
 2. **DB backup から復元** する。壊れた DB file を退避して再 seed するのは、
    設定 file が **known-good な seed / export** の場合だけに限ること。
+   復元した file の所有者は runtime user のままにすること（次の起動で
+   `0600` にするため、他の user の所有だと起動に失敗する）。
 3. **stack を起動** する（`docker compose up -d coraza`）。schema bootstrap
    と initial seed が走る。
 4. service を起動する。新しい WAF / access event は `waf_events` に直接

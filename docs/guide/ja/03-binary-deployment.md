@@ -216,6 +216,10 @@ scheduled tasks の配備 pattern については第12章で改めて扱いま�
 - role の config file は root 所有・`0640` で配置されます。service group には
   読み取りだけを渡します。
 - env file は secret を含める前提で、root 所有・`0640` のまま保持します。
+- SQLite の DB file（`storage.db_path`）と、その `-wal` / `-shm` /
+  `-journal` file は、runtime user の所有・`0600` です。runtime は起動の
+  たびにこの mode にし、できなければ起動しません。backup などで DB を読む
+  ときは runtime user として実行します。
 - 既存の env file / config file がある場合、`make install` は **既定では上書き
   しません**。
 

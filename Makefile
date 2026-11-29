@@ -328,6 +328,7 @@ install-smoke: build
 	test -d "$$tmp/opt/tukuyomi/data/run"; \
 	test -f "$$tmp/opt/tukuyomi/db/tukuyomi.db"; \
 	python3 -c 'import sqlite3, sys; db=sqlite3.connect(sys.argv[1]); assert db.execute("SELECT COUNT(*) FROM admin_users").fetchone()[0] == 1' "$$tmp/opt/tukuyomi/db/tukuyomi.db"; \
+	python3 -c 'import os, sys; assert os.stat(sys.argv[1]).st_mode & 0o077 == 0' "$$tmp/opt/tukuyomi/db/tukuyomi.db"; \
 	python3 -c 'import json, sys; assert json.load(open(sys.argv[1], encoding="utf-8"))["runtime"]["process_model"] == "supervised"' "$$tmp/opt/tukuyomi/conf/config.json"; \
 	python3 -c 'import json, sys; path=sys.argv[1]; obj=json.load(open(path, encoding="utf-8")); obj.setdefault("runtime", {})["process_model"]="single"; storage=obj.setdefault("storage", {}); storage["db_retention_days"]=storage.pop("hot_log_retention_days"); json.dump(obj, open(path, "w", encoding="utf-8"), indent=2)' "$$tmp/opt/tukuyomi/conf/config.json"; \
 	TARGET=linux-systemd \

@@ -13,6 +13,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"syscall"
 	"testing"
 	"time"
 
@@ -1393,4 +1394,341 @@ func callLogsRead(t *testing.T, path string) readResp {
 
 func itoa64(v int64) string {
 	return fmt.Sprintf("%d", v)
+}
+
+// sqliteModeSnapshot returns the permission bits of the database file and its
+// -wal / -shm companions; a missing file is reported as 0.
+func sqliteModeSnapshot(t *testing.T, dbPath string) map[string]os.FileMode {
+	t.Helper()
+	out := map[string]os.FileMode{}
+	for _, suffix := range []string{"", "-wal", "-shm"} {
+		info, err := os.Lstat(dbPath + suffix)
+		if os.IsNotExist(err) {
+			out[suffix] = 0
+			continue
+		}
+		if err != nil {
+			t.Fatalf("lstat %s: %v", dbPath+suffix, err)
+		}
+		out[suffix] = info.Mode().Perm()
+	}
+	return out
+}
+
+func requireSQLiteOwnerOnly(t *testing.T, dbPath string) {
+	t.Helper()
+	for suffix, mode := range sqliteModeSnapshot(t, dbPath) {
+		if suffix != "" && mode == 0 {
+			t.Fatalf("%s%s does not exist while the store is open", filepath.Base(dbPath), suffix)
+		}
+		if mode != 0o600 {
+			t.Fatalf("%s%s mode=%04o want=0600", filepath.Base(dbPath), suffix, mode)
+		}
+	}
+}
+
+func requireFileMode(t *testing.T, path string, want os.FileMode) {
+	t.Helper()
+	info, err := os.Stat(path)
+	if err != nil {
+		t.Fatalf("stat %s: %v", filepath.Base(path), err)
+	}
+	if got := info.Mode().Perm(); got != want {
+		t.Fatalf("%s mode=%04o want=%04o", filepath.Base(path), got, want)
+	}
+}
+
+func setTestUmask(t *testing.T, mask int) {
+	t.Helper()
+	old := syscall.Umask(mask)
+	t.Cleanup(func() { syscall.Umask(old) })
+}
+
+func TestSQLiteStoreCreatesOwnerOnlyFiles(t *testing.T) {
+	for _, mask := range []int{0o022, 0o000} {
+		t.Run(fmt.Sprintf("umask_%04o", mask), func(t *testing.T) {
+			setTestUmask(t, mask)
+			dir := filepath.Join(t.TempDir(), "db")
+			dbPath := filepath.Join(dir, "tukuyomi.db")
+			if err := InitLogsStatsStoreWithBackend("db", "sqlite", dbPath, "", 30); err != nil {
+				t.Fatalf("init sqlite store: %v", err)
+			}
+			t.Cleanup(func() { _ = InitLogsStatsStore(false, "", 0) })
+			store := getLogsStatsStore()
+			if err := store.UpsertConfigBlob(cacheConfigBlobKey, []byte("ALLOW prefix=/a methods=GET ttl=1\n"), "", time.Unix(1700000000, 0).UTC()); err != nil {
+				t.Fatalf("upsert config blob: %v", err)
+			}
+			requireSQLiteOwnerOnly(t, dbPath)
+			info, err := os.Stat(dir)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if info.Mode().Perm() != 0o755 {
+				t.Fatalf("db dir mode=%04o want=0755 (unchanged)", info.Mode().Perm())
+			}
+		})
+	}
+}
+
+func TestSQLiteMigrateCreatesOwnerOnlyFile(t *testing.T) {
+	setTestUmask(t, 0o022)
+	dbPath := filepath.Join(t.TempDir(), "db", "tukuyomi.db")
+	if err := MigrateLogsStatsStoreWithBackend("db", "sqlite", dbPath, ""); err != nil {
+		t.Fatalf("migrate sqlite store: %v", err)
+	}
+	if got := sqliteModeSnapshot(t, dbPath)[""]; got != 0o600 {
+		t.Fatalf("db mode=%04o want=0600", got)
+	}
+}
+
+func TestSQLiteStoreTightensExistingFiles(t *testing.T) {
+	setTestUmask(t, 0o022)
+	dir := t.TempDir()
+	dbPath := filepath.Join(dir, "tukuyomi.db")
+	dirInfo, err := os.Stat(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	dirMode := dirInfo.Mode().Perm()
+	if err := InitLogsStatsStoreWithBackend("db", "sqlite", dbPath, "", 30); err != nil {
+		t.Fatalf("init sqlite store: %v", err)
+	}
+	raw := []byte("ALLOW prefix=/keep methods=GET ttl=1\n")
+	if err := getLogsStatsStore().UpsertConfigBlob(cacheConfigBlobKey, raw, "", time.Unix(1700000000, 0).UTC()); err != nil {
+		t.Fatalf("upsert config blob: %v", err)
+	}
+	if err := InitLogsStatsStore(false, "", 0); err != nil {
+		t.Fatal(err)
+	}
+
+	// The state an older version leaves after a crash: the files it created
+	// as 0644 (0664 for the main file under a group-friendly umask). The
+	// companions must not be empty: SQLite deletes an empty -wal and creates
+	// it again with the mode of the main file, which would hide a missing chmod.
+	for suffix, mode := range map[string]os.FileMode{"": 0o664, "-wal": 0o644, "-shm": 0o644} {
+		if suffix != "" {
+			if err := os.WriteFile(dbPath+suffix, bytes.Repeat([]byte{0xAB}, 64), 0o600); err != nil {
+				t.Fatal(err)
+			}
+		}
+		if err := os.Chmod(dbPath+suffix, mode); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	if err := InitLogsStatsStoreWithBackend("db", "sqlite", dbPath, "", 30); err != nil {
+		t.Fatalf("init on existing files: %v", err)
+	}
+	t.Cleanup(func() { _ = InitLogsStatsStore(false, "", 0) })
+	requireSQLiteOwnerOnly(t, dbPath)
+	got, _, found, err := getLogsStatsStore().GetConfigBlob(cacheConfigBlobKey)
+	if err != nil || !found || string(got) != string(raw) {
+		t.Fatalf("data after narrowing: found=%v err=%v got=%q", found, err, got)
+	}
+	if info, err := os.Stat(dir); err != nil || info.Mode().Perm() != dirMode {
+		t.Fatalf("existing dir mode changed: want=%04o got=%v err=%v", dirMode, info, err)
+	}
+}
+
+func TestSecureSQLiteDBFilesRejectsUnsafeTargets(t *testing.T) {
+	setTestUmask(t, 0o022)
+	dir := t.TempDir()
+
+	if err := secureSQLiteDBFiles(dir); err == nil {
+		t.Fatal("a directory must be rejected")
+	}
+	fifo := filepath.Join(dir, "pipe.db")
+	if err := syscall.Mkfifo(fifo, 0o666); err != nil {
+		t.Fatal(err)
+	}
+	fifoBefore, err := os.Stat(fifo)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := secureSQLiteDBFiles(fifo); err == nil {
+		t.Fatal("a named pipe must be rejected")
+	}
+	if info, err := os.Stat(fifo); err != nil || info.Mode() != fifoBefore.Mode() {
+		t.Fatalf("named pipe mode must stay untouched: before=%v after=%v err=%v", fifoBefore.Mode(), info, err)
+	}
+
+	db := filepath.Join(dir, "a.db")
+	victim := filepath.Join(dir, "victim.txt")
+	if err := os.WriteFile(victim, []byte("v"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(victim, db+"-shm"); err != nil {
+		t.Fatal(err)
+	}
+	if err := secureSQLiteDBFiles(db); err == nil {
+		t.Fatal("a symlinked -shm must be rejected")
+	}
+	requireFileMode(t, victim, 0o644)
+
+	wal := filepath.Join(dir, "b.db")
+	if err := os.Mkdir(wal+"-wal", 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := secureSQLiteDBFiles(wal); err == nil {
+		t.Fatal("a directory in place of -wal must be rejected")
+	}
+
+	dangling := filepath.Join(dir, "c.db")
+	missing := filepath.Join(dir, "target.db")
+	if err := os.Symlink(missing, dangling); err != nil {
+		t.Fatal(err)
+	}
+	if err := secureSQLiteDBFiles(dangling); err == nil {
+		t.Fatal("a dangling symlink must be rejected")
+	}
+	if _, err := os.Lstat(missing); !os.IsNotExist(err) {
+		t.Fatalf("the symlink target must not be created: %v", err)
+	}
+}
+
+func TestSecureSQLiteDBFilesNarrowsCompanions(t *testing.T) {
+	setTestUmask(t, 0o022)
+	dir := t.TempDir()
+	p := filepath.Join(dir, "x.db")
+	for _, suffix := range []string{"", "-wal", "-shm", "-journal"} {
+		if err := os.WriteFile(p+suffix, nil, 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := secureSQLiteDBFiles(p); err != nil {
+		t.Fatalf("secure: %v", err)
+	}
+	for _, suffix := range []string{"", "-wal", "-shm", "-journal"} {
+		requireFileMode(t, p+suffix, 0o600)
+	}
+	// missing companions are not an error and are not created
+	q := filepath.Join(dir, "y.db")
+	if err := secureSQLiteDBFiles(q); err != nil {
+		t.Fatalf("secure fresh: %v", err)
+	}
+	for _, suffix := range []string{"-wal", "-shm", "-journal"} {
+		if _, err := os.Lstat(q + suffix); !os.IsNotExist(err) {
+			t.Fatalf("%s must not be created: %v", suffix, err)
+		}
+	}
+}
+
+// SQLite places -wal / -shm next to the file a symlink points to, so those are
+// the companions that must be narrowed, not files next to the symlink.
+func TestSecureSQLiteDBFilesNarrowsSymlinkTarget(t *testing.T) {
+	dir := t.TempDir()
+	realDir := filepath.Join(dir, "real")
+	linkDir := filepath.Join(dir, "link")
+	for _, d := range []string{realDir, linkDir} {
+		if err := os.Mkdir(d, 0o755); err != nil {
+			t.Fatal(err)
+		}
+	}
+	target := filepath.Join(realDir, "real.db")
+	for _, suffix := range []string{"", "-wal", "-shm"} {
+		if err := os.WriteFile(target+suffix, nil, 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+	link := filepath.Join(linkDir, "link.db")
+	if err := os.Symlink(target, link); err != nil {
+		t.Fatal(err)
+	}
+	if err := secureSQLiteDBFiles(link); err != nil {
+		t.Fatalf("secure through symlink: %v", err)
+	}
+	for _, suffix := range []string{"", "-wal", "-shm"} {
+		requireFileMode(t, target+suffix, 0o600)
+	}
+	if _, err := os.Lstat(link + "-wal"); !os.IsNotExist(err) {
+		t.Fatalf("nothing may be created next to the symlink: %v", err)
+	}
+}
+
+func TestSecureSQLiteDBFilesReportsCreateFailure(t *testing.T) {
+	if os.Geteuid() == 0 {
+		t.Skip("root ignores file permissions")
+	}
+	dir := filepath.Join(t.TempDir(), "ro")
+	if err := os.Mkdir(dir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Chmod(dir, 0o555); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = os.Chmod(dir, 0o755) })
+	p := filepath.Join(dir, "tukuyomi.db")
+	if err := InitLogsStatsStoreWithBackend("db", "sqlite", p, "", 30); err == nil {
+		t.Fatal("a database file the process cannot create must stop the start")
+	} else if !strings.Contains(err.Error(), "secure db file") {
+		t.Fatalf("unexpected error: %v", err)
+	}
+	if getLogsStatsStore() != nil {
+		t.Fatal("store must stay nil after a failed start")
+	}
+}
+
+// The owner gets exactly 0600, so a database file left read-only by the owner
+// opens again instead of failing in SQLite.
+func TestSecureSQLiteDBFilesSetsOwnerReadWrite(t *testing.T) {
+	p := filepath.Join(t.TempDir(), "ro.db")
+	if err := os.WriteFile(p, nil, 0o400); err != nil {
+		t.Fatal(err)
+	}
+	if err := secureSQLiteDBFiles(p); err != nil {
+		t.Fatalf("secure: %v", err)
+	}
+	requireFileMode(t, p, 0o600)
+}
+
+func TestSQLiteStoreSecuresFileWhenPathHasDriverOptions(t *testing.T) {
+	setTestUmask(t, 0o022)
+	dir := t.TempDir()
+	dbPath := filepath.Join(dir, "x.db")
+	if err := InitLogsStatsStoreWithBackend("db", "sqlite", dbPath+"?_pragma=busy_timeout(1234)", "", 30); err != nil {
+		t.Fatalf("init sqlite store: %v", err)
+	}
+	t.Cleanup(func() { _ = InitLogsStatsStore(false, "", 0) })
+	// Canary for the driver rule the file part follows: the suffix is stripped
+	// from a plain path and still reaches the driver.
+	var timeout int
+	if err := getLogsStatsStore().db.QueryRow(`PRAGMA busy_timeout`).Scan(&timeout); err != nil || timeout != 1234 {
+		t.Fatalf("busy_timeout=%d err=%v want=1234", timeout, err)
+	}
+	requireSQLiteOwnerOnly(t, dbPath)
+	if size, err := getLogsStatsStore().estimateDBSizeBytes(); err != nil || size <= 0 {
+		t.Fatalf("db size estimate=%d err=%v want>0", size, err)
+	}
+	entries, err := os.ReadDir(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, e := range entries {
+		if strings.Contains(e.Name(), "?") {
+			t.Fatalf("stray file %q", e.Name())
+		}
+	}
+}
+
+func TestSQLiteStoreRejectsNonFilePaths(t *testing.T) {
+	t.Chdir(t.TempDir())
+	for _, p := range []string{
+		":memory:",
+		"file::memory:?cache=shared",
+		"file:" + filepath.Join(t.TempDir(), "u.db"),
+		"?_pragma=busy_timeout(1234)",
+		filepath.Join("sub", "v.db") + "?vfs=unix-dotfile",
+		filepath.Join("sub", "w.db") + "?_pragma=busy_timeout(1234)&vfs=",
+		filepath.Join("sub", "q.db") + "?%zz",
+	} {
+		if err := InitLogsStatsStoreWithBackend("db", "sqlite", p, "", 30); err == nil {
+			t.Errorf("db_path %q must be rejected", p)
+		}
+		if getLogsStatsStore() != nil {
+			t.Errorf("store must stay nil after rejecting %q", p)
+		}
+	}
+	if entries, err := os.ReadDir("."); err != nil || len(entries) != 0 {
+		t.Fatalf("rejected paths must leave nothing behind: %v %v", entries, err)
+	}
 }

@@ -11,6 +11,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"net/url"
 	"os"
 	"path/filepath"
 	"strconv"
@@ -278,13 +279,90 @@ func mysqlDSNWithMultiStatements(dbDSN string) (string, error) {
 	return cfg.FormatDSN(), nil
 }
 
+// SQLiteDBFilePart returns the file name the SQLite driver opens for a db_path.
+// The driver strips a "?options" suffix from a plain path; file: URIs and
+// :memory: cannot be located on disk, so they are rejected. The vfs option is
+// rejected because another VFS may keep files this process does not narrow.
+func SQLiteDBFilePart(p string) (string, error) {
+	file, query, _ := strings.Cut(p, "?")
+	if file == "" || file == ":memory:" || strings.HasPrefix(file, "file:") {
+		return "", fmt.Errorf("sqlite db path must be a file path: %q", p)
+	}
+	options, err := url.ParseQuery(query)
+	if err != nil {
+		return "", fmt.Errorf("parse sqlite db path options: %w", err)
+	}
+	if _, ok := options["vfs"]; ok {
+		return "", fmt.Errorf("sqlite db path option vfs is not supported: %q", p)
+	}
+	return file, nil
+}
+
+// secureSQLiteDBFiles makes the database file and its -wal / -shm / -journal
+// companions owner-only. The driver creates a missing database file as 0644 and
+// SQLite gives the companions the mode of the database file, so a missing
+// database file is created here first. Existing files are narrowed with chmod
+// and never opened: closing a descriptor drops every POSIX lock the process
+// holds on the file, including SQLite's. SQLite places the companions next to
+// the file a symlink points to, so they are looked up there. Only regular
+// files are touched: chmod follows symlinks.
+func secureSQLiteDBFiles(path string) error {
+	if _, err := os.Stat(path); os.IsNotExist(err) {
+		f, err := os.OpenFile(path, os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0o600)
+		if err == nil {
+			err = f.Close()
+		}
+		if err != nil && !errors.Is(err, os.ErrExist) {
+			return err
+		}
+	}
+	info, err := os.Stat(path)
+	if err != nil {
+		return err
+	}
+	if !info.Mode().IsRegular() {
+		return fmt.Errorf("%s is not a regular file", path)
+	}
+	if err := os.Chmod(path, 0o600); err != nil {
+		return err
+	}
+	resolved, err := filepath.EvalSymlinks(path)
+	if err != nil {
+		return err
+	}
+	for _, suffix := range []string{"-wal", "-shm", "-journal"} {
+		companion := resolved + suffix
+		info, err := os.Lstat(companion)
+		if os.IsNotExist(err) {
+			continue
+		}
+		if err != nil {
+			return err
+		}
+		if !info.Mode().IsRegular() {
+			return fmt.Errorf("%s is not a regular file", companion)
+		}
+		if err := os.Chmod(companion, 0o600); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
 func openWAFEventStoreSQLite(dbPath string, retentionDays int) (*wafEventStore, error) {
 	p := strings.TrimSpace(dbPath)
 	if p == "" {
 		return nil, fmt.Errorf("db path is empty")
 	}
-	if err := os.MkdirAll(filepath.Dir(p), 0o755); err != nil {
+	dbFile, err := SQLiteDBFilePart(p)
+	if err != nil {
+		return nil, err
+	}
+	if err := os.MkdirAll(filepath.Dir(dbFile), 0o755); err != nil {
 		return nil, fmt.Errorf("mkdir db dir: %w", err)
+	}
+	if err := secureSQLiteDBFiles(dbFile); err != nil {
+		return nil, fmt.Errorf("secure db file: %w", err)
 	}
 
 	gormDB, db, err := openGORMDatabase(logStatsDBDriverSQLite, p, "")
@@ -328,7 +406,7 @@ func openWAFEventStoreSQLite(dbPath string, retentionDays int) (*wafEventStore, 
 		gormDB:        gormDB,
 		db:            db,
 		dbDriver:      logStatsDBDriverSQLite,
-		dbPath:        p,
+		dbPath:        dbFile,
 		retentionDays: retentionDays,
 	}, nil
 }

@@ -22,6 +22,12 @@ data/scheduled-tasks/*
 !data/scheduled-tasks/README.md
 examples/*/data/logs
 examples/*/data/rules/crs
+server/internal/center/center_ui_dist/*
+!server/internal/center/center_ui_dist/.gitignore
+!server/internal/center/center_ui_dist/placeholder.html
+server/internal/handler/admin_ui_dist/*
+!server/internal/handler/admin_ui_dist/.gitignore
+!server/internal/handler/admin_ui_dist/placeholder.html
 testenv/release-binary/runtime
 web/tukuyomi-admin/node_modules
 web/tukuyomi-center/node_modules

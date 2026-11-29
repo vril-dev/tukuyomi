@@ -228,9 +228,17 @@ migrate_preserved_config() {
   local mode="$2"
   local process_model="$3"
   local tmp
+  local current
   local changed
   tmp="$(mktemp)"
-  if ! changed="$(python3 - "$dst" "$tmp" "$process_model" <<'PY'
+  current="$(mktemp)"
+  # A preserved config can already be root:<group> 0640, which the invoking
+  # user may not read.
+  if ! run_as_install_user cat "${dst}" > "${current}"; then
+    rm -f "${tmp}" "${current}"
+    return 1
+  fi
+  if ! changed="$(python3 - "$current" "$tmp" "$process_model" <<'PY'
 import json
 import sys
 
@@ -270,17 +278,17 @@ with open(dst, "w", encoding="utf-8") as fh:
 print(", ".join(changes))
 PY
   )"; then
-    rm -f "${tmp}"
+    rm -f "${tmp}" "${current}"
     return 1
   fi
   if [[ -n "${changed}" ]]; then
     log "update existing config ${changed}"
     run_priv install -m "${mode}" "${tmp}" "${dst}" || {
-      rm -f "${tmp}"
+      rm -f "${tmp}" "${current}"
       return 1
     }
   fi
-  rm -f "${tmp}"
+  rm -f "${tmp}" "${current}"
 }
 
 install_config_preserve() {
@@ -582,8 +590,8 @@ set_runtime_permissions() {
   if [[ -d "${RUNTIME_DIR}/scripts" ]]; then
     run_priv chown -R root:root "${RUNTIME_DIR}/scripts"
   fi
-  run_priv chown root:"${INSTALL_GROUP}" "${RUNTIME_DIR}/conf"
-  run_priv chmod 750 "${RUNTIME_DIR}/conf"
+  # The file checks run as the invoking user, so they come before conf/
+  # is closed to users outside the service group.
   for conf_file in "${config_files[@]}"; do
     [[ -e "${conf_file}" ]] || continue
     if [[ -L "${conf_file}" ]]; then
@@ -593,11 +601,33 @@ set_runtime_permissions() {
     run_priv chown root:"${INSTALL_GROUP}" "${conf_file}"
     run_priv chmod 640 "${conf_file}"
   done
+  run_priv chown root:"${INSTALL_GROUP}" "${RUNTIME_DIR}/conf"
+  run_priv chmod 750 "${RUNTIME_DIR}/conf"
   local writable_paths=("${RUNTIME_DIR}/db" "${RUNTIME_DIR}/audit" "${RUNTIME_DIR}/data")
   if [[ -d "${RUNTIME_DIR}/cache" ]]; then
     writable_paths+=("${RUNTIME_DIR}/cache")
   fi
   run_priv chown -R "${INSTALL_USER}:${INSTALL_GROUP}" "${writable_paths[@]}"
+}
+
+# Reads installed runtime files as the service account: the config files are
+# root:<group> 0640 under a closed conf/, and the SQLite DB is owner-only, so
+# an invoking user outside the service group cannot read them.
+run_as_install_user() {
+  if ! use_service_account || is_enabled "${INSTALL_DRY_RUN}"; then
+    "$@"
+    return
+  fi
+  if [[ "${EUID}" -eq 0 && -x /sbin/runuser ]]; then
+    /sbin/runuser -u "${INSTALL_USER}" -- "$@"
+    return
+  fi
+  if command -v runuser >/dev/null 2>&1 && [[ "${EUID}" -eq 0 ]]; then
+    runuser -u "${INSTALL_USER}" -- "$@"
+    return
+  fi
+  command -v sudo >/dev/null 2>&1 || die "sudo is required to read runtime files as ${INSTALL_USER}"
+  sudo -H -u "${INSTALL_USER}" -- "$@"
 }
 
 assert_runtime_accessible() {
@@ -674,8 +704,8 @@ admin_user_count_for_config() {
   else
     db_file="${RUNTIME_DIR}/${db_path}"
   fi
-  [[ -f "${db_file}" ]] || return 2
-  python3 - "${db_file}" <<'PY'
+  run_as_install_user test -f "${db_file}" || return 2
+  run_as_install_user python3 - "${db_file}" <<'PY'
 import sqlite3
 import sys
 
@@ -728,7 +758,7 @@ bootstrap_admin_owner_for_config() {
 read_storage_field() {
   local config_rel="$1"
   local field="$2"
-  python3 - "$RUNTIME_DIR/${config_rel}" "$field" <<'PY'
+  run_as_install_user python3 - "$RUNTIME_DIR/${config_rel}" "$field" <<'PY'
 import json
 import sys
 
@@ -753,7 +783,7 @@ sqlite_db_exists_before_migrate() {
   else
     db_file="${RUNTIME_DIR}/${db_path}"
   fi
-  [[ -f "${db_file}" ]]
+  run_as_install_user test -f "${db_file}"
 }
 
 should_seed_db() {

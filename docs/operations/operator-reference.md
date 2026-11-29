@@ -336,7 +336,7 @@ Upstream failure response behavior:
 - If `error_html_file` is set, HTML-capable clients receive that page and other clients receive plain text `503`.
 - If `error_redirect_url` is set, `GET` / `HEAD` requests are redirected there and other methods receive plain text `503`.
 
-An upstream response whose body ends before its declared `Content-Length`, or before the end of a chunked body, is an upstream failure when the response is buffered (`max_response_buffer_bytes` above `0`), and is answered as above.
+An upstream response whose body ends before its declared `Content-Length`, or before the end of a chunked body, is an upstream failure when the response is buffered (`max_response_buffer_bytes` above `0`), and is answered as above. When the response is streamed, the client already has the status, so tukuyomi aborts the response instead: HTTP/1 closes the connection before the end of the body, and HTTP/2 and HTTP/3 reset the stream. A response aborted this way, or one the client disconnects from, is not stored in the response cache.
 
 Routing model:
 

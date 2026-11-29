@@ -186,7 +186,11 @@ upstream の failure 時に何を返すかは、route の `error_html_file` と
 宣言した `Content-Length` より body が短い、または chunked body が終わり
 まで届かない upstream の response も、response を buffer する構成
 （`max_response_buffer_bytes` が `0` より大きい）では failure として扱い、
-上のとおりに返します。
+上のとおりに返します。buffer しない構成では、client へ status を送った後
+なので、response を途中で打ち切ります。HTTP/1 では body の終わりを送らずに
+connection を閉じ、HTTP/2 と HTTP/3 では stream を reset します。こうして
+打ち切った response と、client が途中で切断した response は、response cache
+に保存しません。
 
 ## 5.3　Backends 画面 ── runtime での backend 操作
 

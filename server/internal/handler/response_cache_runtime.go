@@ -651,7 +651,14 @@ func ServeProxyWithCacheHTTP(w http.ResponseWriter, r *http.Request) {
 		tmpPath:        tmpPath,
 	}
 	cw.Header().Set(proxyResponseCacheHeader, "MISS")
+	ctx, state := withNewProxyRequestContextState(r.Context())
+	r = r.WithContext(ctx)
 	ServeProxy(cw, r)
+	if state.ResponseAborted {
+		_ = cw.closeTemp()
+		store.DiscardTemp(tmpPath)
+		return
+	}
 
 	headerSnapshot := cw.Header().Clone()
 	statusCode := cw.Status()

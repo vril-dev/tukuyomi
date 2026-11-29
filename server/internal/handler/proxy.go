@@ -69,6 +69,10 @@ type proxyRequestContextState struct {
 	ResponseStatus         int
 	ResponseWritten        bool
 	ResponseBytes          int64
+	// ResponseAborted is set when the response body could not be completed
+	// after the status was written. The server then aborts the response
+	// instead of finishing it, and the response cache does not store it.
+	ResponseAborted bool
 }
 
 type proxyRequestBodyCounter struct {
@@ -250,6 +254,32 @@ func proxyContextResponseBytes(ctx context.Context) int64 {
 		return state.ResponseBytes
 	}
 	return 0
+}
+
+func markProxyResponseAborted(ctx context.Context) {
+	if state, ok := proxyRequestContextStateFromContext(ctx); ok {
+		state.ResponseAborted = true
+	}
+}
+
+func proxyContextResponseAborted(ctx context.Context) bool {
+	state, ok := proxyRequestContextStateFromContext(ctx)
+	return ok && state.ResponseAborted
+}
+
+// WithProxyResponseAbort serves next with a per-request proxy state and
+// panics with http.ErrAbortHandler after next returns when the proxy could
+// not complete the response body, so that an HTTP/2 or HTTP/3 server resets
+// the stream instead of ending it as a complete response. The panic is
+// raised outside the handlers, which recover their own panics.
+func WithProxyResponseAbort(next http.Handler) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		ctx, state := withNewProxyRequestContextState(r.Context())
+		next.ServeHTTP(w, r.WithContext(ctx))
+		if state.ResponseAborted {
+			panic(http.ErrAbortHandler)
+		}
+	})
 }
 
 var errProxyResponseObserverUnsupported = errors.New("response capability is not supported")

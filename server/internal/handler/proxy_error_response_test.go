@@ -2,6 +2,7 @@ package handler
 
 import (
 	"bufio"
+	"crypto/tls"
 	"io"
 	"net"
 	"net/http"
@@ -15,6 +16,7 @@ import (
 	"time"
 
 	"github.com/gin-gonic/gin"
+	"golang.org/x/net/http2"
 
 	"tukuyomi/internal/config"
 )
@@ -344,6 +346,98 @@ func TestProxyRejectsShortClientRequestBody(t *testing.T) {
 					t.Fatalf("upstream received %d complete requests for a body the client never finished", got)
 				}
 			})
+		}
+	}
+}
+
+// shortBodyStreamCases are upstream responses cut before their declared end.
+var shortBodyStreamCases = []struct{ name, wire string }{
+	{"content length", "HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nContent-Length: 1000\r\n\r\n" + strings.Repeat("A", 100)},
+	{"chunk cut before its CRLF", "HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nTransfer-Encoding: chunked\r\n\r\n5\r\nhello"},
+	{"chunk cut inside its data", "HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nTransfer-Encoding: chunked\r\n\r\n64\r\n" + strings.Repeat("A", 30)},
+}
+
+// Without buffering the status is already sent when the upstream body ends
+// early, so the response must end with an error for the client instead of a
+// final chunk that makes it look complete.
+func TestProxyStreamedResponseAbortsShortUpstreamBodyOverHTTP1(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+	for _, tc := range shortBodyStreamCases {
+		t.Run(tc.name, func(t *testing.T) {
+			initProxyRuntimeForShortBodyTest(t, shortBodyProxyConfig(startShortBodyUpstreamForTest(t, tc.wire), `"max_response_buffer_bytes": 0`))
+			r := gin.New()
+			r.NoRoute(ProxyHandler)
+			srv, addr := nativeHTTP1StartConfiguredTestServer(t, &nativeHTTP1Server{Handler: r})
+			defer srv.Close()
+
+			conn, err := net.Dial("tcp", addr)
+			if err != nil {
+				t.Fatalf("Dial: %v", err)
+			}
+			defer conn.Close()
+			_ = conn.SetDeadline(time.Now().Add(5 * time.Second))
+			if _, err := io.WriteString(conn, "GET /short HTTP/1.1\r\nHost: example.com\r\n\r\n"); err != nil {
+				t.Fatalf("write request: %v", err)
+			}
+			resp, err := http.ReadResponse(bufio.NewReader(conn), nil)
+			if err != nil {
+				t.Fatalf("ReadResponse: %v", err)
+			}
+			body, err := io.ReadAll(resp.Body)
+			if err == nil {
+				t.Fatalf("read a complete %d byte body for a cut upstream response", len(body))
+			}
+		})
+	}
+}
+
+func TestProxyStreamedResponseAbortsShortUpstreamBodyOverHTTP2(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+	cert := nativeHTTP1TestCertificate(t)
+	for _, tc := range shortBodyStreamCases {
+		t.Run(tc.name, func(t *testing.T) {
+			initProxyRuntimeForShortBodyTest(t, shortBodyProxyConfig(startShortBodyUpstreamForTest(t, tc.wire), `"max_response_buffer_bytes": 0`))
+			r := gin.New()
+			r.NoRoute(ProxyHandler)
+			srv, addr := nativeHTTP1StartConfiguredTLSHTTP2Server(t, &nativeHTTP1Server{Handler: r}, &tls.Config{Certificates: []tls.Certificate{cert}})
+			defer srv.Close()
+
+			tr := &http2.Transport{TLSClientConfig: &tls.Config{InsecureSkipVerify: true}}
+			defer tr.CloseIdleConnections()
+			req, _ := http.NewRequest(http.MethodGet, "https://"+addr+"/short", nil)
+			resp, err := tr.RoundTrip(req)
+			if err != nil {
+				// The stream was reset before the response header reached
+				// the client: aborted as well.
+				return
+			}
+			defer resp.Body.Close()
+			body, err := io.ReadAll(resp.Body)
+			if err == nil {
+				t.Fatalf("read a complete %d byte body for a cut upstream response", len(body))
+			}
+		})
+	}
+}
+
+func TestWithProxyResponseAbortPanicsOnlyForAbortedResponses(t *testing.T) {
+	for _, aborted := range []bool{false, true} {
+		h := WithProxyResponseAbort(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			w.WriteHeader(http.StatusOK)
+			if aborted {
+				markProxyResponseAborted(r.Context())
+			}
+		}))
+		var recovered any
+		func() {
+			defer func() { recovered = recover() }()
+			h.ServeHTTP(httptest.NewRecorder(), httptest.NewRequest(http.MethodGet, "/", nil))
+		}()
+		if aborted && recovered != http.ErrAbortHandler {
+			t.Fatalf("aborted response: recovered %v, want http.ErrAbortHandler", recovered)
+		}
+		if !aborted && recovered != nil {
+			t.Fatalf("complete response: recovered %v, want no panic", recovered)
 		}
 	}
 }

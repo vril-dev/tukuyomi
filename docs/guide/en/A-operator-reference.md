@@ -363,7 +363,9 @@ Three patterns for the response on upstream failure:
 
 A buffered upstream response (`max_response_buffer_bytes` above `0`)
 whose body ends before its declared `Content-Length`, or before the end
-of a chunked body, is an upstream failure.
+of a chunked body, is an upstream failure. A streamed one is aborted
+(HTTP/1 closes the connection, HTTP/2 and HTTP/3 reset the stream) and,
+like a response the client disconnects from, is not cached.
 
 Routing model:
 

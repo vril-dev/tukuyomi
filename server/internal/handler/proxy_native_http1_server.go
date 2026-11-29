@@ -357,7 +357,7 @@ func (s *nativeHTTP1Server) serveConn(baseCtx context.Context, conn net.Conn, tl
 			},
 		}
 		req.Body = body
-		reqCtx, _ := withNewProxyRequestContextState(ctx)
+		reqCtx, reqState := withNewProxyRequestContextState(ctx)
 		req = req.WithContext(reqCtx)
 		rw = newNativeHTTP1ResponseWriter(conn, br, req, &s.scrubbedHeaders, cancel, s.isClosing, func() {
 			sc.setIdle(false, &s.idleConnections)
@@ -366,6 +366,11 @@ func (s *nativeHTTP1Server) serveConn(baseCtx context.Context, conn net.Conn, tl
 			}
 		})
 		s.Handler.ServeHTTP(rw, req)
+		if reqState.ResponseAborted && !rw.isHijacked() {
+			// Close without the final chunk, so the client does not take
+			// the response as complete.
+			return
+		}
 		if !rw.isHijacked() && !nativeHTTP1DrainUnreadRequestBody(body, nativeHTTP1MaxUnreadRequestBodyDrainBytes) {
 			rw.closeAfter = true
 		}
@@ -393,8 +398,12 @@ func (s *nativeHTTP1Server) serveHTTP2Conn(ctx context.Context, conn net.Conn) {
 		baseHandler = http.DefaultServeMux
 	}
 	handler := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		reqCtx, _ := withNewProxyRequestContextState(r.Context())
+		reqCtx, reqState := withNewProxyRequestContextState(r.Context())
 		baseHandler.ServeHTTP(newProxyObservedResponseWriter(w, reqCtx), r.WithContext(reqCtx))
+		if reqState.ResponseAborted {
+			// x/net resets the stream instead of ending it.
+			panic(http.ErrAbortHandler)
+		}
 	})
 	baseConfig := &http.Server{
 		Handler:           handler,

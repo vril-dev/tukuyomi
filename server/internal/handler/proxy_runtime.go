@@ -817,6 +817,10 @@ func ServeProxy(w http.ResponseWriter, r *http.Request) {
 	wrapped := wrapProxyResponseSanitizeWriter(w, r)
 	if decision, ok := proxyRouteDecisionFromContext(r.Context()); ok && shouldServeDirectProxyTarget(decision.Target) {
 		if err := serveDirectProxyTarget(wrapped, r, decision); err != nil {
+			if proxyContextResponseAborted(r.Context()) {
+				log.Printf("[PROXY][ERROR] direct target response copy failed method=%s path=%s err=%v", r.Method, r.URL.Path, err)
+				return
+			}
 			log.Printf("[PROXY][ERROR] direct target unavailable method=%s path=%s err=%v", r.Method, r.URL.Path, err)
 			currentProxyErrorResponse().Write(wrapped, r)
 		}

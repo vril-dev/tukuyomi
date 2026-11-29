@@ -1,6 +1,7 @@
 package main
 
 import (
+	"bufio"
 	"context"
 	"crypto/tls"
 	"io"
@@ -348,4 +349,103 @@ func reserveLocalPort(t *testing.T) string {
 		t.Fatalf("SplitHostPort: %v", err)
 	}
 	return port
+}
+
+// A streamed proxy response whose upstream body ends early must reset the
+// HTTP/3 stream instead of ending it as a complete response.
+func TestHTTP3AbortsStreamedResponseWithShortUpstreamBody(t *testing.T) {
+	restore := setServerTLSGlobalsForTest(t)
+	defer restore()
+	serverruntime.ResetHTTP3Status()
+
+	upstream, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer upstream.Close()
+	go func() {
+		for {
+			conn, err := upstream.Accept()
+			if err != nil {
+				return
+			}
+			go func() {
+				defer conn.Close()
+				_ = conn.SetDeadline(time.Now().Add(3 * time.Second))
+				br := bufio.NewReader(conn)
+				for {
+					line, err := br.ReadString('\n')
+					if err != nil || line == "\r\n" {
+						break
+					}
+				}
+				// One complete chunk, so the client gets the header, then a
+				// chunk cut inside its data.
+				_, _ = io.WriteString(conn, "HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nTransfer-Encoding: chunked\r\n\r\n5\r\nhello\r\n64\r\n"+strings.Repeat("A", 30))
+			}()
+		}
+	}()
+	proxyCfgPath := filepath.Join(t.TempDir(), "proxy.json")
+	if err := os.WriteFile(proxyCfgPath, []byte(`{
+  "upstreams": [{"name": "primary", "url": "http://`+upstream.Addr().String()+`", "weight": 1, "enabled": true}],
+  "default_route": {"name": "fallback", "action": {"upstream": "primary"}},
+  "max_response_buffer_bytes": 0
+}`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := handler.InitProxyRuntime(proxyCfgPath, 8); err != nil {
+		t.Fatalf("InitProxyRuntime: %v", err)
+	}
+
+	certFile, keyFile := writeServerTLSFiles(t, []string{"127.0.0.1", "localhost"})
+	tlsConfig, err := config.BuildServerTLSConfig(certFile, keyFile, "tls1.2")
+	if err != nil {
+		t.Fatalf("BuildServerTLSConfig: %v", err)
+	}
+	config.ServerTLSEnabled = true
+	config.ServerHTTP3Enabled = true
+	config.ServerHTTP3AltSvcMaxAgeSec = 86400
+	config.ServerMaxHeaderBytes = 1 << 20
+	config.ServerIdleTimeout = 30 * time.Second
+
+	var addr string
+	var http3Lifecycle *managedServerLifecycle
+	for attempt := 1; ; attempt++ {
+		addr = net.JoinHostPort("127.0.0.1", reserveLocalUDPPort(t))
+		config.ListenAddr = addr
+		http3Srv, _, err := buildManagedServerHTTP3ServerForAddr(addr, tlsConfig, http.HandlerFunc(handler.ServeProxy))
+		if err != nil {
+			t.Fatalf("buildManagedServerHTTP3ServerForAddr: %v", err)
+		}
+		http3Lifecycle = newManagedServerLifecycle(2 * time.Second)
+		err = runHTTP3Server(http3Lifecycle, nil, http3Srv)
+		if err == nil {
+			break
+		}
+		if attempt >= 5 || !strings.Contains(err.Error(), "address already in use") {
+			t.Fatalf("runHTTP3Server: %v", err)
+		}
+	}
+	defer func() { _ = http3Lifecycle.shutdown() }()
+
+	transport := &http3.Transport{TLSClientConfig: &tls.Config{InsecureSkipVerify: true}}
+	defer transport.Close()
+	client := &http.Client{Timeout: 5 * time.Second, Transport: transport}
+	deadline := time.Now().Add(5 * time.Second)
+	for {
+		resp, err := client.Get("https://" + addr + "/short")
+		if err != nil {
+			if time.Now().After(deadline) {
+				t.Fatalf("http3 request failed: %v", err)
+			}
+			time.Sleep(100 * time.Millisecond)
+			continue
+		}
+		body, err := io.ReadAll(resp.Body)
+		_ = resp.Body.Close()
+		if err == nil {
+			t.Fatalf("read a complete %d byte body over HTTP/3 for a cut upstream response", len(body))
+		}
+		return
+	}
 }

@@ -900,6 +900,10 @@ func writeDirectProxyResponse(w http.ResponseWriter, r *http.Request, resp *http
 		return nil
 	}
 	_, err := io.Copy(w, resp.Body)
+	if err != nil && r != nil {
+		// The status is already sent: the response can only be aborted.
+		markProxyResponseAborted(r.Context())
+	}
 	return err
 }
 

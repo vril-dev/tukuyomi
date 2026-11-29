@@ -1797,3 +1797,37 @@ func readTestFastCGILength(content []byte, offset int) (int, int, error) {
 	}
 	return int(b&0x7f)<<24 | int(content[offset])<<16 | int(content[offset+1])<<8 | int(content[offset+2]), offset + 3, nil
 }
+
+type directProxyFailingBody struct{ sent bool }
+
+func (b *directProxyFailingBody) Read(p []byte) (int, error) {
+	if b.sent {
+		return 0, io.ErrUnexpectedEOF
+	}
+	b.sent = true
+	return copy(p, "partial"), nil
+}
+
+func (b *directProxyFailingBody) Close() error { return nil }
+
+// A Runtime App body that fails after the status is written marks the
+// response as aborted, so the server does not finish it as complete.
+func TestWriteDirectProxyResponseMarksAbortedBody(t *testing.T) {
+	for _, failing := range []bool{false, true} {
+		req := httptest.NewRequest(http.MethodGet, "http://app.example.com/", nil)
+		ctx, _ := withNewProxyRequestContextState(req.Context())
+		req = req.WithContext(ctx)
+		var body io.ReadCloser = io.NopCloser(strings.NewReader("complete"))
+		if failing {
+			body = &directProxyFailingBody{}
+		}
+		resp := &http.Response{StatusCode: http.StatusOK, Header: http.Header{"Content-Type": []string{"text/plain"}}, Body: body, Request: req}
+		err := writeDirectProxyResponse(httptest.NewRecorder(), req, resp)
+		if failing != (err != nil) {
+			t.Fatalf("failing=%v err=%v", failing, err)
+		}
+		if got := proxyContextResponseAborted(req.Context()); got != failing {
+			t.Fatalf("failing=%v aborted=%v", failing, got)
+		}
+	}
+}

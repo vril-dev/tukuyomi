@@ -148,11 +148,11 @@ func SyncManagedOverrideRulesStorage() error {
 	if store == nil {
 		return nil
 	}
-	rules, _, found, err := loadRuntimeManagedOverrideRules(store)
+	rules, rec, found, err := loadRuntimeManagedOverrideRules(store)
 	if err != nil || !found {
 		return err
 	}
-	return migrateManagedOverrideRulesToWAFRuleAssets(store, rules)
+	return migrateManagedOverrideRulesToWAFRuleAssets(store, rules, rec)
 }
 
 func managedOverrideRuleSnapshot() ([]gin.H, error) {

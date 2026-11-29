@@ -712,7 +712,14 @@ func loadBypassExtraRuleAssetForWAF(rule string) (waf.OverrideRuleSource, bool, 
 	}, true, nil
 }
 
-func migrateManagedOverrideRulesToWAFRuleAssets(store *wafEventStore, rules []managedOverrideRuleVersion) error {
+// migrateManagedOverrideRulesToWAFRuleAssets moves the legacy override rules
+// of v1.0.x databases into waf_rule_assets once. Only names missing there are
+// added: an existing snippet is the operator's current one and is not
+// overwritten. The legacy domain is then closed with an empty version, so
+// later starts, imports and syncs do not copy the old text again (legacy
+// records are not read after the migration). When the process stops between
+// the two writes, the next run repeats the same steps.
+func migrateManagedOverrideRulesToWAFRuleAssets(store *wafEventStore, rules []managedOverrideRuleVersion, legacy configVersionRecord) error {
 	if len(rules) == 0 {
 		return nil
 	}
@@ -735,6 +742,9 @@ func migrateManagedOverrideRulesToWAFRuleAssets(store *wafEventStore, rules []ma
 		if err != nil {
 			return err
 		}
+		if _, ok := byPath[path]; ok {
+			continue
+		}
 		asset := wafRuleAssetVersion{
 			Path: path,
 			Kind: wafRuleAssetKindBypassExtra,
@@ -744,22 +754,16 @@ func migrateManagedOverrideRulesToWAFRuleAssets(store *wafEventStore, rules []ma
 		if asset.ETag == "" {
 			asset.ETag = bypassconf.ComputeETag(asset.Raw)
 		}
-		if idx, ok := byPath[path]; ok {
-			if next[idx].Kind == wafRuleAssetKindBypassExtra && string(next[idx].Raw) == string(asset.Raw) && next[idx].ETag == asset.ETag {
-				continue
-			}
-			next[idx] = asset
-			changed = true
-			continue
-		}
 		byPath[path] = len(next)
 		next = append(next, asset)
 		changed = true
 	}
-	if !changed {
-		return nil
+	if changed {
+		if _, _, err := store.writeWAFRuleAssetsVersion(rec.ETag, next, configVersionSourceApply, "", "migrate override rules to waf rule assets", 0); err != nil {
+			return err
+		}
 	}
-	_, _, err = store.writeWAFRuleAssetsVersion(rec.ETag, next, configVersionSourceApply, "", "migrate override rules to waf rule assets", 0)
+	_, _, err = store.writeManagedOverrideRulesVersion(legacy.ETag, nil, configVersionSourceApply, "", "close legacy override rules after migration to waf rule assets", 0)
 	return err
 }
 

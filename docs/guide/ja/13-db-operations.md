@@ -184,9 +184,10 @@ domain は次のとおりです。
 - `ip_reputation_scopes` / `ip_reputation_scope_values`
 - `response_cache_config`
 - `crs_disabled_rules`
-- `override_rules` / `override_rule_versions`（移行元として残る legacy table。
-  managed bypass の `extra_rule` body は、`waf_rule_assets` に種別
-  `bypass_extra_rule` として保存されます）
+- `override_rules` / `override_rule_versions`（v1.0.x の DB の legacy table。
+  中の rule は一度だけ `waf_rule_assets` へ移し、すでにある snippet は上書き
+  せず、その後は空の世代で閉じる。managed bypass の `extra_rule` body は、
+  `waf_rule_assets` に種別 `bypass_extra_rule` として保存されます）
 - `php_runtime_inventory` / `php_runtime_modules` /
   `php_runtime_default_disabled_modules`
 

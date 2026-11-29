@@ -162,9 +162,11 @@ Feature-owned rows carry `version_id`. Current normalized domains include:
 - `ip_reputation_scopes`, `ip_reputation_scope_values`
 - `response_cache_config`
 - `crs_disabled_rules`
-- `override_rules`, `override_rule_versions` (legacy tables kept as a migration
-  source; managed bypass `extra_rule` bodies are stored in `waf_rule_assets` as
-  kind `bypass_extra_rule`)
+- `override_rules`, `override_rule_versions` (legacy tables of v1.0.x
+  databases: their rules are moved into `waf_rule_assets` once, without
+  overwriting snippets that already exist there, and the tables are then closed
+  with an empty version; managed bypass `extra_rule` bodies are stored in
+  `waf_rule_assets` as kind `bypass_extra_rule`)
 - `php_runtime_inventory`, `php_runtime_modules`,
   `php_runtime_default_disabled_modules`
 

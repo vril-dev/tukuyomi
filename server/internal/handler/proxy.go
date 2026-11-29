@@ -921,13 +921,13 @@ func RejectExcessRequestHeaders(w http.ResponseWriter, r *http.Request, limits R
 	}
 	if count > limits.MaxCount {
 		requestHeaderLimitRejectedTotal.Add(1)
-		logRejectedRequestHeaders(&lastRequestHeaderLimitWarning, "[PROXY][HEADER_LIMIT][WARN]", r, "server.max_header_count", limits.MaxCount)
+		logRejectedRequestHeaders(&lastRequestHeaderLimitWarning, "[PROXY][HEADER_LIMIT][WARN]", r.RemoteAddr, "server.max_header_count", limits.MaxCount)
 		writeRequestHeaderFieldsTooLarge(w)
 		return true
 	}
 	if setting, limit := cookieLimitExceeded(r.Header["Cookie"], limits.MaxCookieBytes, limits.MaxCookiePairs); setting != "" {
 		requestCookieLimitRejectedTotal.Add(1)
-		logRejectedRequestHeaders(&lastRequestCookieLimitWarning, "[PROXY][COOKIE_LIMIT][WARN]", r, setting, limit)
+		logRejectedRequestHeaders(&lastRequestCookieLimitWarning, "[PROXY][COOKIE_LIMIT][WARN]", r.RemoteAddr, setting, limit)
 		writeRequestHeaderFieldsTooLarge(w)
 		return true
 	}
@@ -986,13 +986,13 @@ func writeRequestHeaderFieldsTooLarge(w http.ResponseWriter) {
 // logRejectedRequestHeaders logs the peer of a rejected request and the
 // exceeded setting at most once a minute per kind. It does not log header
 // names, values or cookies, which the client controls.
-func logRejectedRequestHeaders(last *atomic.Int64, tag string, r *http.Request, setting string, limit int) {
+func logRejectedRequestHeaders(last *atomic.Int64, tag string, remoteAddr string, setting string, limit int) {
 	now := time.Now().UnixNano()
 	prev := last.Load()
 	if now-prev < int64(time.Minute) || !last.CompareAndSwap(prev, now) {
 		return
 	}
-	peer := strings.TrimSpace(r.RemoteAddr)
+	peer := strings.TrimSpace(remoteAddr)
 	if host, _, err := net.SplitHostPort(peer); err == nil {
 		peer = host
 	}

@@ -66,8 +66,9 @@ container 起動で通常必要になる env:
 - `server.graceful_shutdown_timeout_sec`: deploy / reload 時に live
   connection を drain する上限。**超過後は force close**
 - `server.max_header_bytes`: request line と header を合わせた上限（既定
-  1 MiB、1 KiB〜16 MiB の範囲に収める）。HTTP/2・HTTP/3 では header list の
-  上限として使う
+  1 MiB、1 KiB〜16 MiB の範囲に収める）。HTTP/1 では、request line だけで
+  上限を超えると `414`、header まで含めて超えると `431` を返し、connection を
+  閉じる。HTTP/2・HTTP/3 では header list の上限として使う
 - `server.max_header_count`: public request 1 件の header field 数の上限
   （既定 100、最大 32767。`0` は既定値）。超えた request は、
   `max_concurrent_*` の上限と WAF 検査の前に `431 Request Header Fields Too
@@ -75,7 +76,10 @@ container 起動で通常必要になる env:
   拒否のたびに `tukuyomi_proxy_request_header_limit_rejected_total` が増え、
   warning log は 1 分に 1 回まで出る。前段の CDN や proxy が header を多く
   足す構成では上げる。HTTP/2・HTTP/3 のクライアントが分けて送った Cookie は
-  1 本と数える。変更には再起動が必要
+  1 本と数える。HTTP/1 では request を読みながら数え、shared listener の
+  admin path と `/healthz` も対象にして、超えたら plain text の `431` を返して
+  connection を閉じる。最初の `Host` と最初の `Transfer-Encoding` の行は
+  数えない。HTTP/2・HTTP/3 は decode した後に数える。変更には再起動が必要
 - `server.max_cookie_bytes`・`server.max_cookie_pairs`: public request 1 件の
   `Cookie` header について、値の合計の大きさ（既定 16384 bytes、最大 16 MiB）
   と cookie の数（`;` で区切った空白だけではない部分、既定 200、最大 32767）

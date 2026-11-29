@@ -60,8 +60,10 @@ Container startup usually needs only:
 - `server.idle_timeout_sec` bounds keep-alive idle time between requests.
 - `server.graceful_shutdown_timeout_sec` bounds deploy/reload drain time before force-closing live connections.
 - `server.max_header_bytes` bounds the request line and headers together
-  (default 1 MiB, kept between 1 KiB and 16 MiB). HTTP/2 and HTTP/3 use it as
-  the header list limit.
+  (default 1 MiB, kept between 1 KiB and 16 MiB). Over HTTP/1, a request line
+  that alone is over the bound gets `414 URI Too Long`, a longer header block
+  gets `431 Request Header Fields Too Large`, and the connection is closed.
+  HTTP/2 and HTTP/3 use it as the header list limit.
 - `server.max_header_count` bounds the number of header fields in one public
   request (default 100, at most 32767; `0` means the default). A request with
   more fields gets `431 Request Header Fields Too Large` before the
@@ -70,9 +72,15 @@ Container startup usually needs only:
   `[PROXY][HEADER_LIMIT][WARN]` line is logged at most once a minute with the
   connecting address (behind a CDN or proxy, its address). Raise the limit when
   a CDN or proxy in front adds many headers. Cookies that HTTP/2 and HTTP/3
-  clients split into several fields count as one. Admin paths and `/healthz` on
-  a shared listener are not counted; they do not reach the WAF. Changing it
-  requires a restart.
+  clients split into several fields count as one. Over HTTP/1 the server
+  counts the fields while it reads the request and stops reading at the limit;
+  it answers a plain-text 431 and closes the connection. This also applies to
+  admin paths and `/healthz` on a shared listener, because the client chooses
+  the request path. The first `Host` line and the first `Transfer-Encoding`
+  line are not counted; every other line is, including repeated `Host` and
+  `Content-Length` lines. HTTP/2 and HTTP/3 requests are counted after they are
+  decoded, and there admin paths and `/healthz` on a shared listener are not
+  counted. Changing it requires a restart.
 - `server.max_cookie_bytes` bounds the total size of the `Cookie` header values
   in one public request (default 16384, at most 16 MiB), and
   `server.max_cookie_pairs` bounds the number of cookies, counted as
@@ -85,9 +93,9 @@ Container startup usually needs only:
   request could use many seconds of CPU time and gigabytes of memory. Each
   rejection increments `tukuyomi_proxy_request_cookie_limit_rejected_total`,
   and a `[PROXY][COOKIE_LIMIT][WARN]` line naming the exceeded setting is
-  logged at most once a minute with the connecting address. As with
-  `server.max_header_count`, admin paths and `/healthz` on a shared listener
-  are not checked. Raise them only for applications that need larger cookies.
+  logged at most once a minute with the connecting address. Admin paths and
+  `/healthz` on a shared listener are not checked. Raise them only for
+  applications that need larger cookies.
   Changing them requires a restart.
 - TLS public listeners advertise HTTP/1.1 by default. When
   `server.http2.enabled=true`, HTTPS public listeners advertise `h2` and

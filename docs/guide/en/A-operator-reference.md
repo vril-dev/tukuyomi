@@ -74,6 +74,8 @@ Env typically required for container startup:
   budget.**
 - `server.max_header_bytes`: upper bound for the request line and
   headers together (default 1 MiB, kept between 1 KiB and 16 MiB).
+  Over HTTP/1, a request line that alone is over the bound gets `414`,
+  a longer header block gets `431`, and the connection is closed.
   HTTP/2 and HTTP/3 use it as the header list limit.
 - `server.max_header_count`: upper bound for the number of header
   fields in one public request (default 100, at most 32767; `0` means
@@ -84,7 +86,12 @@ Env typically required for container startup:
   `tukuyomi_proxy_request_header_limit_rejected_total`, and a warning is
   logged at most once a minute. Raise it when a CDN or proxy in front
   adds many headers. Cookies that HTTP/2 and HTTP/3 clients split into
-  several fields count as one. Changing it requires a restart.
+  several fields count as one. Over HTTP/1 the fields are counted while
+  the request is read, also on admin paths and `/healthz` of a shared
+  listener, and the connection is closed after a plain-text `431`. The
+  first `Host` and the first `Transfer-Encoding` line are not counted.
+  HTTP/2 and HTTP/3 requests are counted after decoding. Changing it
+  requires a restart.
 - `server.max_cookie_bytes` and `server.max_cookie_pairs`: upper bounds
   for the total size of the `Cookie` header values (default 16384 bytes,
   at most 16 MiB) and for the number of cookies (`;`-separated parts that

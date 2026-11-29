@@ -57,6 +57,7 @@ func runConfiguredPublicListeners(
 			WriteTimeout:      config.ServerWriteTimeout,
 			IdleTimeout:       config.ServerIdleTimeout,
 			MaxHeaderBytes:    config.ServerMaxHeaderBytes,
+			MaxHeaderCount:    config.ServerMaxHeaderCount,
 		}
 	}
 	serverFor := func(first bool, httpHandler http.Handler) *handler.NativeHTTP1Server {

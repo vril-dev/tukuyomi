@@ -2,9 +2,11 @@ package main
 
 import (
 	"crypto/tls"
+	"fmt"
 	"io"
 	"net/http"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -161,5 +163,67 @@ func TestRunConfiguredPublicListenersStartsHTTP3ForHTTPSRows(t *testing.T) {
 	}
 	if http3Resp.StatusCode != http.StatusOK || string(body) != "ok" {
 		t.Fatalf("unexpected http3 response: status=%d body=%q", http3Resp.StatusCode, string(body))
+	}
+}
+
+func TestRunConfiguredPublicListenersAppliesHeaderCountLimit(t *testing.T) {
+	restore := saveSupervisorListenerConfig()
+	defer restore()
+	prev := config.ServerMaxHeaderCount
+	defer func() { config.ServerMaxHeaderCount = prev }()
+	config.ServerMaxHeaderCount = 150
+	config.ServerReadHeaderTimeout = 5 * time.Second
+	config.ServerIdleTimeout = 5 * time.Second
+
+	var addrs []string
+	for _, name := range []string{"first", "second"} {
+		addr := "127.0.0.1:" + reserveLocalPort(t)
+		addrs = append(addrs, addr)
+		config.ServerPublicListeners = append(config.ServerPublicListeners, config.ServerPublicListener{
+			Name: name, ListenAddr: addr, Protocol: config.PublicListenerProtocolHTTP,
+			HTTPBehavior: config.PublicListenerHTTPBehaviorServe, Enabled: true,
+		})
+	}
+	var reached atomic.Int64
+	lifecycle := newManagedServerLifecycle(2 * time.Second)
+	if err := runConfiguredPublicListeners(lifecycle, nil, http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		reached.Add(1)
+		w.WriteHeader(http.StatusNoContent)
+	}), nil, listenerProxyProtocolRuntime{}, nil, nil); err != nil {
+		t.Fatalf("runConfiguredPublicListeners: %v", err)
+	}
+	defer func() { _ = lifecycle.shutdown() }()
+
+	get := func(addr string, fields int) int {
+		req, _ := http.NewRequest(http.MethodGet, "http://"+addr+"/", nil)
+		req.Header.Set("User-Agent", "") // the client then sends none
+		for i := 0; i < fields; i++ {
+			req.Header.Set(fmt.Sprintf("X-F%d", i), "v")
+		}
+		client := &http.Client{Timeout: 5 * time.Second, Transport: &http.Transport{DisableCompression: true}}
+		deadline := time.Now().Add(5 * time.Second)
+		for {
+			resp, err := client.Do(req)
+			if err == nil {
+				resp.Body.Close()
+				return resp.StatusCode
+			}
+			if time.Now().After(deadline) {
+				t.Fatalf("request to %s: %v", addr, err)
+			}
+			time.Sleep(50 * time.Millisecond)
+		}
+	}
+	for _, addr := range addrs {
+		if got := get(addr, 150); got != http.StatusNoContent {
+			t.Fatalf("%s at the limit: status=%d want 204", addr, got)
+		}
+		before := reached.Load()
+		if got := get(addr, 150+1); got != http.StatusRequestHeaderFieldsTooLarge {
+			t.Fatalf("%s over the limit: status=%d want 431", addr, got)
+		}
+		if reached.Load() != before {
+			t.Fatalf("%s over the limit reached the handler", addr)
+		}
 	}
 }

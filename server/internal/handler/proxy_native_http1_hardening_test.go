@@ -4,12 +4,15 @@ import (
 	"bufio"
 	"bytes"
 	"context"
+	"errors"
+	"fmt"
 	"io"
 	"net"
 	"net/http"
 	"net/http/httptest"
 	"reflect"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 )
@@ -741,5 +744,322 @@ func nativeHTTP1AssertPoolEmpty(t *testing.T, rt *nativeHTTP1Transport) {
 	defer rt.mu.Unlock()
 	if rt.totalIdle != 0 || len(rt.idle) != 0 || len(rt.active) != 0 || len(rt.waiters) != 0 {
 		t.Fatalf("pool not empty: totalIdle=%d idle=%d active=%d waiters=%d", rt.totalIdle, len(rt.idle), len(rt.active), len(rt.waiters))
+	}
+}
+
+type headerLimitCountingConn struct {
+	net.Conn
+	n *atomic.Int64
+}
+
+func (c *headerLimitCountingConn) Read(p []byte) (int, error) {
+	n, err := c.Conn.Read(p)
+	c.n.Add(int64(n))
+	return n, err
+}
+
+type headerLimitCountingListener struct {
+	net.Listener
+	n atomic.Int64
+}
+
+func (l *headerLimitCountingListener) Accept() (net.Conn, error) {
+	c, err := l.Listener.Accept()
+	if err != nil {
+		return nil, err
+	}
+	return &headerLimitCountingConn{Conn: c, n: &l.n}, nil
+}
+
+// startHeaderLimitServer serves the handler-side check of 1.6.8 behind the
+// parser, so a test only passes when the parser itself stops the request.
+// calls counts requests that reached the handler.
+func startHeaderLimitServer(t *testing.T, srv *nativeHTTP1Server) (addr string, ln *headerLimitCountingListener, calls *atomic.Int64) {
+	t.Helper()
+	calls = new(atomic.Int64)
+	srv.Handler = http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		calls.Add(1)
+		if RejectExcessRequestHeaders(w, r, RequestHeaderLimits{MaxCount: srv.MaxHeaderCount}) {
+			return
+		}
+		w.WriteHeader(http.StatusNoContent)
+	})
+	raw, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	ln = &headerLimitCountingListener{Listener: raw}
+	go srv.Serve(ln)
+	t.Cleanup(func() { _ = srv.Close(); _ = raw.Close() })
+	return raw.Addr().String(), ln, calls
+}
+
+type headerLimitResult struct {
+	status      int
+	contentType string
+	// end is what the client read after the response: io.EOF for a clean
+	// close, another error for a reset, nil when the connection stayed open.
+	end error
+}
+
+// sendHeaderLimitRequest writes raw and reads the response. After an error
+// response it waits for the server to close the connection (the server drains
+// for up to 500 ms first).
+func sendHeaderLimitRequest(t *testing.T, addr string, raw []byte) headerLimitResult {
+	t.Helper()
+	conn, err := net.Dial("tcp", addr)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer conn.Close()
+	_ = conn.SetDeadline(time.Now().Add(5 * time.Second))
+	_, _ = conn.Write(raw) // may fail with a reset when the server stops reading
+	br := bufio.NewReader(conn)
+	resp, err := http.ReadResponse(br, nil)
+	if err != nil {
+		return headerLimitResult{end: err}
+	}
+	_, _ = io.Copy(io.Discard, resp.Body)
+	_ = resp.Body.Close()
+	out := headerLimitResult{status: resp.StatusCode, contentType: resp.Header.Get("Content-Type")}
+	if resp.StatusCode < 400 {
+		return out
+	}
+	_ = conn.SetReadDeadline(time.Now().Add(2 * time.Second))
+	_, out.end = br.ReadByte()
+	var ne net.Error
+	if errors.As(out.end, &ne) && ne.Timeout() {
+		out.end = nil
+	}
+	return out
+}
+
+func headerLimitRequest(method, target string, hosts int, extra string, fields int, tail string) []byte {
+	var b bytes.Buffer
+	fmt.Fprintf(&b, "%s %s HTTP/1.1\r\n", method, target)
+	for i := 0; i < hosts; i++ {
+		b.WriteString("Host: example.com\r\n")
+	}
+	b.WriteString(extra)
+	for i := 0; i < fields; i++ {
+		fmt.Fprintf(&b, "X-N%d: v\r\n", i)
+	}
+	b.WriteString(tail)
+	b.WriteString("Connection: close\r\n\r\n")
+	if strings.Contains(extra, "chunked") {
+		b.WriteString("0\r\n\r\n")
+	}
+	return b.Bytes()
+}
+
+// The parser stops a 1 MiB header block at server.max_header_count instead of
+// reading it all, for any path: the request target is chosen by the client,
+// so /healthz and the admin paths on a shared listener are counted too.
+func TestNativeHTTP1StopsReadingAtHeaderCount(t *testing.T) {
+	for _, target := range []string{"/", "/healthz", "/tukuyomi-api/status"} {
+		t.Run(target, func(t *testing.T) {
+			addr, ln, calls := startHeaderLimitServer(t, &nativeHTTP1Server{})
+			var b bytes.Buffer
+			fmt.Fprintf(&b, "GET %s HTTP/1.1\r\nHost: example.com\r\n", target)
+			for i := 0; b.Len() < (1<<20)-64; i++ {
+				fmt.Fprintf(&b, "H%d:\r\n", i)
+			}
+			b.WriteString("\r\n")
+			got := sendHeaderLimitRequest(t, addr, b.Bytes())
+			if got.status != http.StatusRequestHeaderFieldsTooLarge || !strings.HasPrefix(got.contentType, "text/plain") {
+				t.Fatalf("status=%d content-type=%q want 431 text/plain", got.status, got.contentType)
+			}
+			if calls.Load() != 0 {
+				t.Fatalf("handler called %d times", calls.Load())
+			}
+			if n := ln.n.Load(); n > 64<<10+nativeHTTP1MaxUnreadRequestBodyDrainBytes {
+				t.Fatalf("server read %d bytes of a 1 MiB header block, want <= 64 KiB plus the drain", n)
+			}
+		})
+	}
+}
+
+// Exactly the limit passes and one more line gets 431. The first Host and the
+// first Transfer-Encoding line do not count; every other line does, including
+// repeated Host and Content-Length lines that r.Header drops or merges.
+func TestNativeHTTP1HeaderCountLimitBoundaries(t *testing.T) {
+	const limit = 100 // default of an unconfigured server
+	cases := []struct {
+		name  string
+		hosts int
+		extra string
+		lines int // counted lines in extra and repeated hosts
+	}{
+		{name: "host", hosts: 1},
+		{name: "repeated host", hosts: 3, lines: 2},
+		{name: "chunked", hosts: 1, extra: "Transfer-Encoding: chunked\r\n"},
+		{name: "repeated content-length", hosts: 1, extra: "Content-Length: 0\r\nContent-Length: 0\r\nContent-Length: 0\r\n", lines: 3},
+		{name: "case variants", hosts: 1, extra: "x-case: a\r\nX-CASE: b\r\n", lines: 2},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			addr, _, calls := startHeaderLimitServer(t, &nativeHTTP1Server{})
+			// Connection: close in the tail is one counted line.
+			n := limit - tc.lines - 1
+			if got := sendHeaderLimitRequest(t, addr, headerLimitRequest("POST", "/", tc.hosts, tc.extra, n, "")); got.status != http.StatusNoContent {
+				t.Fatalf("at the limit: status=%d want 204", got.status)
+			}
+			before := calls.Load()
+			if got := sendHeaderLimitRequest(t, addr, headerLimitRequest("POST", "/", tc.hosts, tc.extra, n+1, "")); got.status != http.StatusRequestHeaderFieldsTooLarge {
+				t.Fatalf("limit+1: status=%d want 431", got.status)
+			}
+			if calls.Load() != before {
+				t.Fatal("limit+1 reached the handler")
+			}
+		})
+	}
+}
+
+// Lines the request drops or merges are no way around the early check.
+func TestNativeHTTP1RepeatedDroppedLinesAreBounded(t *testing.T) {
+	for _, line := range []string{"Host: example.com\r\n", "Content-Length: 0\r\n", "Transfer-Encoding: chunked\r\n"} {
+		t.Run(strings.TrimSpace(line), func(t *testing.T) {
+			addr, ln, calls := startHeaderLimitServer(t, &nativeHTTP1Server{})
+			var b bytes.Buffer
+			b.WriteString("POST / HTTP/1.1\r\nHost: example.com\r\n")
+			for b.Len() < (1<<20)-64 {
+				b.WriteString(line)
+			}
+			b.WriteString("\r\n")
+			got := sendHeaderLimitRequest(t, addr, b.Bytes())
+			if got.status != http.StatusRequestHeaderFieldsTooLarge || calls.Load() != 0 {
+				t.Fatalf("status=%d calls=%d want 431 and 0", got.status, calls.Load())
+			}
+			if n := ln.n.Load(); n > 64<<10+nativeHTTP1MaxUnreadRequestBodyDrainBytes {
+				t.Fatalf("server read %d bytes", n)
+			}
+		})
+	}
+}
+
+// A small limit keeps a valid chunked POST: its Host and Transfer-Encoding
+// lines are not in r.Header and do not count.
+func TestNativeHTTP1SmallHeaderCountKeepsChunkedRequest(t *testing.T) {
+	for _, limit := range []int{1, 2, 3} {
+		t.Run(fmt.Sprint(limit), func(t *testing.T) {
+			addr, _, calls := startHeaderLimitServer(t, &nativeHTTP1Server{MaxHeaderCount: limit})
+			raw := "POST / HTTP/1.1\r\nHost: x\r\nTransfer-Encoding: chunked\r\n" + strings.Repeat("X-A: 1\r\n", limit) + "\r\n0\r\n\r\n"
+			if got := sendHeaderLimitRequest(t, addr, []byte(raw)); got.status != http.StatusNoContent {
+				t.Fatalf("at the limit: status=%d want 204", got.status)
+			}
+			raw = "POST / HTTP/1.1\r\nHost: x\r\nTransfer-Encoding: chunked\r\n" + strings.Repeat("X-A: 1\r\n", limit+1) + "\r\n0\r\n\r\n"
+			before := calls.Load()
+			if got := sendHeaderLimitRequest(t, addr, []byte(raw)); got.status != http.StatusRequestHeaderFieldsTooLarge || calls.Load() != before {
+				t.Fatalf("limit+1: status=%d want 431 and no handler call", got.status)
+			}
+		})
+	}
+}
+
+// 431 when the header block is over max_header_bytes, 414 only when the
+// request line alone is, and 400 for an invalid line even when the client
+// writes the words of a limit error into it.
+func TestNativeHTTP1ParseErrorStatus(t *testing.T) {
+	addr, _, _ := startHeaderLimitServer(t, &nativeHTTP1Server{MaxHeaderBytes: 4096})
+	for _, tc := range []struct {
+		name string
+		raw  string
+		want int
+	}{
+		{"one long header", "GET / HTTP/1.1\r\nHost: x\r\nX-Big: " + strings.Repeat("a", 5000) + "\r\n\r\n", http.StatusRequestHeaderFieldsTooLarge},
+		{"many headers in total", "GET / HTTP/1.1\r\nHost: x\r\n" + strings.Repeat("X-A: "+strings.Repeat("b", 90)+"\r\n", 50) + "\r\n", http.StatusRequestHeaderFieldsTooLarge},
+		{"long request line", "GET /" + strings.Repeat("a", 5000) + " HTTP/1.1\r\nHost: x\r\n\r\n", http.StatusRequestURITooLong},
+		{"line fits, headers do not", "GET /" + strings.Repeat("a", 4000) + " HTTP/1.1\r\nHost: x\r\nX-A: " + strings.Repeat("b", 200) + "\r\n\r\n", http.StatusRequestHeaderFieldsTooLarge},
+		{"invalid line", "GET / HTTP/1.1\r\nHost: x\r\nfoo bar\r\n\r\n", http.StatusBadRequest},
+		{"invalid line with limit words", "GET / HTTP/1.1\r\nHost: x\r\nfoo exceed limit\r\n\r\n", http.StatusBadRequest},
+		{"invalid name with limit words", "GET / HTTP/1.1\r\nHost: x\r\nX exceed limit: 1\r\n\r\n", http.StatusBadRequest},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			got := sendHeaderLimitRequest(t, addr, []byte(tc.raw))
+			if got.status != tc.want || got.end != io.EOF {
+				t.Fatalf("status=%d end=%v want %d and a clean close", got.status, got.end, tc.want)
+			}
+		})
+	}
+}
+
+// Before the limit an invalid line is 400; after it, 431.
+func TestNativeHTTP1HeaderErrorOrder(t *testing.T) {
+	addr, _, _ := startHeaderLimitServer(t, &nativeHTTP1Server{})
+	if got := sendHeaderLimitRequest(t, addr, headerLimitRequest("GET", "/", 1, "no colon line\r\n", 10, "")); got.status != http.StatusBadRequest {
+		t.Fatalf("invalid line first: status=%d want 400", got.status)
+	}
+	if got := sendHeaderLimitRequest(t, addr, headerLimitRequest("GET", "/", 1, "", 150, "no colon line\r\n")); got.status != http.StatusRequestHeaderFieldsTooLarge {
+		t.Fatalf("invalid line after the limit: status=%d want 431", got.status)
+	}
+}
+
+// A count rejection is a header limit rejection, not a parse error.
+func TestNativeHTTP1HeaderCountCounters(t *testing.T) {
+	srv := &nativeHTTP1Server{}
+	addr, _, _ := startHeaderLimitServer(t, srv)
+	rejected := requestHeaderLimitRejectedTotal.Load()
+	parseErrors := srv.parseErrors.Load()
+	if got := sendHeaderLimitRequest(t, addr, headerLimitRequest("GET", "/", 1, "", 101, "")); got.status != http.StatusRequestHeaderFieldsTooLarge || got.end != io.EOF {
+		t.Fatalf("status=%d end=%v want 431 and a clean close", got.status, got.end)
+	}
+	if got := requestHeaderLimitRejectedTotal.Load() - rejected; got != 1 {
+		t.Fatalf("header limit counter +%d want +1", got)
+	}
+	if got := srv.parseErrors.Load() - parseErrors; got != 0 {
+		t.Fatalf("parse errors +%d want +0", got)
+	}
+}
+
+// A rejection closes the connection cleanly when the rest of the request fits
+// in the drain: the client reads the response and then EOF, not a reset.
+func TestNativeHTTP1HeaderLimitClosesWithoutReset(t *testing.T) {
+	addr, _, _ := startHeaderLimitServer(t, &nativeHTTP1Server{MaxHeaderBytes: 16 << 10})
+	for name, raw := range map[string][]byte{
+		"field count":  headerLimitRequest("GET", "/", 1, "", 2000, ""),
+		"header bytes": []byte("GET / HTTP/1.1\r\nHost: x\r\nX-Big: " + strings.Repeat("a", 40<<10) + "\r\n\r\n"),
+		"request line": []byte("GET /" + strings.Repeat("a", 40<<10) + " HTTP/1.1\r\nHost: x\r\n\r\n"),
+	} {
+		t.Run(name, func(t *testing.T) {
+			got := sendHeaderLimitRequest(t, addr, raw)
+			if got.status == 0 || got.end != io.EOF {
+				t.Fatalf("status=%d end=%v want a response and then EOF", got.status, got.end)
+			}
+		})
+	}
+}
+
+// The second request on a keep-alive connection is counted the same way.
+func TestNativeHTTP1HeaderCountOnKeepAliveRequest(t *testing.T) {
+	addr, _, calls := startHeaderLimitServer(t, &nativeHTTP1Server{})
+	conn, err := net.Dial("tcp", addr)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer conn.Close()
+	_ = conn.SetDeadline(time.Now().Add(5 * time.Second))
+	br := bufio.NewReader(conn)
+	first := bytes.TrimSuffix(headerLimitRequest("GET", "/", 1, "", 10, ""), []byte("Connection: close\r\n\r\n"))
+	first = append(first, "\r\n"...)
+	for i, raw := range [][]byte{first, headerLimitRequest("GET", "/", 1, "", 150, "")} {
+		if _, err := conn.Write(raw); err != nil {
+			t.Fatal(err)
+		}
+		resp, err := http.ReadResponse(br, nil)
+		if err != nil {
+			t.Fatalf("request %d: %v", i+1, err)
+		}
+		_, _ = io.Copy(io.Discard, resp.Body)
+		_ = resp.Body.Close()
+		want := []int{http.StatusNoContent, http.StatusRequestHeaderFieldsTooLarge}[i]
+		if resp.StatusCode != want {
+			t.Fatalf("request %d: status=%d want %d", i+1, resp.StatusCode, want)
+		}
+	}
+	if calls.Load() != 1 {
+		t.Fatalf("handler calls=%d want 1", calls.Load())
+	}
+	if _, err := br.ReadByte(); err != io.EOF {
+		t.Fatalf("after the rejection: %v, want EOF", err)
 	}
 }

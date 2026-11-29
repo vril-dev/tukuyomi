@@ -3,6 +3,8 @@ package handler
 import (
 	"bufio"
 	"crypto/tls"
+	"errors"
+	"fmt"
 	"io"
 	"net"
 	"net/http"
@@ -106,6 +108,7 @@ func TestNativeHTTP1BuildRequest(t *testing.T) {
 		req, err := nativeHTTP1BuildRequest(
 			bufio.NewReader(strings.NewReader("GET / HTTP/1.0\r\n\r\n")),
 			nativeHTTP1MaxRequestHeaderBytes,
+			0,
 			&net.TCPAddr{IP: net.ParseIP("192.0.2.10"), Port: 12345},
 			tlsState,
 		)
@@ -130,14 +133,14 @@ func TestNativeHTTP1BuildRequest(t *testing.T) {
 	}
 	for _, tc := range invalid {
 		t.Run(tc.name, func(t *testing.T) {
-			if _, err := nativeHTTP1BuildRequest(bufio.NewReader(strings.NewReader(tc.raw)), nativeHTTP1MaxRequestHeaderBytes, nil, nil); err == nil {
+			if _, err := nativeHTTP1BuildRequest(bufio.NewReader(strings.NewReader(tc.raw)), nativeHTTP1MaxRequestHeaderBytes, 0, nil, nil); err == nil {
 				t.Fatal("nativeHTTP1BuildRequest succeeded; want error")
 			}
 		})
 	}
 
 	t.Run("oversized line", func(t *testing.T) {
-		if _, err := nativeHTTP1BuildRequest(bufio.NewReader(strings.NewReader("GET / HTTP/1.1\r\nHost: example.com\r\n\r\n")), 8, nil, nil); err == nil {
+		if _, err := nativeHTTP1BuildRequest(bufio.NewReader(strings.NewReader("GET / HTTP/1.1\r\nHost: example.com\r\n\r\n")), 8, 0, nil, nil); err == nil {
 			t.Fatal("nativeHTTP1BuildRequest succeeded; want header limit error")
 		}
 	})
@@ -145,9 +148,45 @@ func TestNativeHTTP1BuildRequest(t *testing.T) {
 
 func nativeHTTP1BuildRequestFromString(t *testing.T, raw string) *http.Request {
 	t.Helper()
-	req, err := nativeHTTP1BuildRequest(bufio.NewReader(strings.NewReader(raw)), nativeHTTP1MaxRequestHeaderBytes, nil, nil)
+	req, err := nativeHTTP1BuildRequest(bufio.NewReader(strings.NewReader(raw)), nativeHTTP1MaxRequestHeaderBytes, 0, nil, nil)
 	if err != nil {
 		t.Fatalf("nativeHTTP1BuildRequest: %v", err)
 	}
 	return req
+}
+
+type headerLimitReadCounter struct {
+	r io.Reader
+	n int
+}
+
+func (c *headerLimitReadCounter) Read(p []byte) (int, error) {
+	n, err := c.r.Read(p)
+	c.n += n
+	return n, err
+}
+
+func TestNativeHTTP1BuildRequestStopsAtHeaderCount(t *testing.T) {
+	var b strings.Builder
+	b.WriteString("GET / HTTP/1.1\r\nHost: example.com\r\n")
+	for i := 0; b.Len() < (1<<20)-64; i++ {
+		fmt.Fprintf(&b, "H%d:\r\n", i)
+	}
+	b.WriteString("\r\n")
+	rc := &headerLimitReadCounter{r: strings.NewReader(b.String())}
+	_, err := nativeHTTP1BuildRequest(bufio.NewReaderSize(rc, 4096), 1<<20, 100, nil, nil)
+	if !errors.Is(err, errNativeHTTP1HeaderFieldsTooMany) {
+		t.Fatalf("err=%v want the field count error", err)
+	}
+	if rc.n > 8<<10 {
+		t.Fatalf("read %d bytes, want <= 8 KiB", rc.n)
+	}
+}
+
+// Upstream responses and trailers are not counted.
+func TestNativeHTTP1ReadHeaderBlockDoesNotCountFields(t *testing.T) {
+	raw := strings.Repeat("X-A: v\r\n", 500) + "\r\n"
+	if h, err := nativeHTTP1ReadHeaderBlock(bufio.NewReader(strings.NewReader(raw)), 1<<20); err != nil || len(h["X-A"]) != 500 {
+		t.Fatalf("err=%v values=%d want 500", err, len(h["X-A"]))
+	}
 }

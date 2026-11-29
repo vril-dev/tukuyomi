@@ -4,6 +4,7 @@ import (
 	"bufio"
 	"bytes"
 	"crypto/tls"
+	"errors"
 	"fmt"
 	"io"
 	"net"
@@ -12,6 +13,8 @@ import (
 	"net/url"
 	"strconv"
 	"strings"
+
+	"tukuyomi/internal/config"
 )
 
 const (
@@ -19,6 +22,12 @@ const (
 	nativeHTTP1MaxResponseHeaderBytes = 1 << 20
 	nativeHTTP1MaxTrailerBytes        = 64 << 10
 	nativeHTTP1MaxChunkLineBytes      = 4096
+)
+
+var (
+	errNativeHTTP1HeadersTooLarge     = errors.New("HTTP/1 headers exceed limit")
+	errNativeHTTP1RequestLineTooLong  = errors.New("HTTP/1 request line exceeds limit")
+	errNativeHTTP1HeaderFieldsTooMany = errors.New("HTTP/1 header fields exceed count limit")
 )
 
 func nativeHTTP1ParseRequestLine(line []byte) (method, target, proto []byte, err error) {
@@ -53,12 +62,18 @@ func nativeHTTP1ParseRequestLine(line []byte) (method, target, proto []byte, err
 	return method, target, proto, nil
 }
 
-func nativeHTTP1BuildRequest(br *bufio.Reader, maxHeaderBytes int, remoteAddr net.Addr, tlsState *tls.ConnectionState) (*http.Request, error) {
+func nativeHTTP1BuildRequest(br *bufio.Reader, maxHeaderBytes int, maxHeaderCount int, remoteAddr net.Addr, tlsState *tls.ConnectionState) (*http.Request, error) {
 	if maxHeaderBytes <= 0 {
 		maxHeaderBytes = nativeHTTP1MaxRequestHeaderBytes
 	}
+	if maxHeaderCount <= 0 {
+		maxHeaderCount = config.DefaultServerMaxHeaderCount
+	}
 	line, err := nativeHTTP1ReadLineBytesLimited(br, maxHeaderBytes)
 	if err != nil {
+		if errors.Is(err, errNativeHTTP1HeadersTooLarge) {
+			return nil, errNativeHTTP1RequestLineTooLong
+		}
 		return nil, err
 	}
 	methodRaw, targetRaw, protoRaw, err := nativeHTTP1ParseRequestLine(line)
@@ -72,7 +87,7 @@ func nativeHTTP1BuildRequest(br *bufio.Reader, maxHeaderBytes int, remoteAddr ne
 	if proto == "HTTP/1.0" {
 		minor = 0
 	}
-	header, err := nativeHTTP1ReadRequestHeaderBlock(br, maxHeaderBytes-len(line))
+	header, err := nativeHTTP1ReadRequestHeaderBlock(br, maxHeaderBytes-len(line), maxHeaderCount)
 	if err != nil {
 		return nil, err
 	}
@@ -125,16 +140,17 @@ func nativeHTTP1BuildRequest(br *bufio.Reader, maxHeaderBytes int, remoteAddr ne
 }
 
 func nativeHTTP1ReadHeaderBlock(br *bufio.Reader, maxBytes int) (http.Header, error) {
-	return nativeHTTP1ReadHeaderBlockKind(br, maxBytes, "upstream response")
+	return nativeHTTP1ReadHeaderBlockKind(br, maxBytes, 0, "upstream response")
 }
 
-func nativeHTTP1ReadRequestHeaderBlock(br *bufio.Reader, maxBytes int) (http.Header, error) {
-	return nativeHTTP1ReadHeaderBlockKind(br, maxBytes, "request")
+func nativeHTTP1ReadRequestHeaderBlock(br *bufio.Reader, maxBytes int, maxFields int) (http.Header, error) {
+	return nativeHTTP1ReadHeaderBlockKind(br, maxBytes, maxFields, "request")
 }
 
-func nativeHTTP1ReadHeaderBlockKind(br *bufio.Reader, maxBytes int, kind string) (http.Header, error) {
+func nativeHTTP1ReadHeaderBlockKind(br *bufio.Reader, maxBytes int, maxFields int, kind string) (http.Header, error) {
 	header := make(http.Header)
 	used := 0
+	fields := 0
 	for {
 		line, err := nativeHTTP1ReadLineBytesLimited(br, maxBytes-used)
 		if err != nil {
@@ -160,8 +176,28 @@ func nativeHTTP1ReadHeaderBlockKind(br *bufio.Reader, maxBytes int, kind string)
 		if !nativeHTTP1SafeHeaderName(name) || !nativeHTTP1SafeHeaderValue(value) {
 			return nil, fmt.Errorf("invalid %s header %q", kind, name)
 		}
+		if maxFields > 0 && !nativeHTTP1RequestHeaderLineFree(header, name) {
+			fields++
+			if fields > maxFields {
+				return nil, errNativeHTTP1HeaderFieldsTooMany
+			}
+		}
 		nativeHTTP1AppendHeaderValue(header, name, value)
 	}
+}
+
+// nativeHTTP1RequestHeaderLineFree reports whether a request header line does
+// not count toward server.max_header_count: the first Host line and the first
+// Transfer-Encoding line, which nativeHTTP1BuildRequest moves out of
+// http.Request.Header. Every other line counts, including repeated Host,
+// Transfer-Encoding and Content-Length lines, so the lines that the request
+// later drops or merges stay bounded too.
+func nativeHTTP1RequestHeaderLineFree(header http.Header, name string) bool {
+	if name != "Host" && name != "Transfer-Encoding" {
+		return false
+	}
+	_, seen := header[name]
+	return !seen
 }
 
 func nativeHTTP1AppendHeaderValue(header http.Header, name string, value string) {
@@ -182,11 +218,11 @@ func nativeHTTP1ReadLineLimited(br *bufio.Reader, limit int) (string, error) {
 
 func nativeHTTP1ReadLineBytesLimited(br *bufio.Reader, limit int) ([]byte, error) {
 	if limit <= 0 {
-		return nil, fmt.Errorf("HTTP/1 headers exceed limit")
+		return nil, errNativeHTTP1HeadersTooLarge
 	}
 	part, err := br.ReadSlice('\n')
 	if len(part) > limit {
-		return nil, fmt.Errorf("HTTP/1 headers exceed limit")
+		return nil, errNativeHTTP1HeadersTooLarge
 	}
 	if err == nil {
 		if !bytes.HasSuffix(part, nativeHTTP1CRLFBytes) {
@@ -203,7 +239,7 @@ func nativeHTTP1ReadLineBytesLimited(br *bufio.Reader, limit int) ([]byte, error
 		part, err = br.ReadSlice('\n')
 		out.Write(part)
 		if out.Len() > limit {
-			return nil, fmt.Errorf("HTTP/1 headers exceed limit")
+			return nil, errNativeHTTP1HeadersTooLarge
 		}
 		if err == nil {
 			line := out.Bytes()

@@ -48,6 +48,7 @@ INSTALL_ADMIN_BOOTSTRAP_EMAIL_VALUE=""
 INSTALL_ADMIN_BOOTSTRAP_PASSWORD_GENERATED="0"
 INSTALL_ADMIN_BOOTSTRAP_PASSWORD_REPORTED="0"
 INSTALL_ADMIN_BOOTSTRAP_ATTEMPTED="0"
+INSTALL_WAF_RULE_ASSET_STAGE_ROOT=""
 
 log() {
   echo "[install] $*"
@@ -205,6 +206,13 @@ run_priv() {
   command -v sudo >/dev/null 2>&1 || die "sudo is required for host install; rerun as root or set DESTDIR for staged install"
   run_cmd sudo "$@"
 }
+
+cleanup() {
+  if [[ -n "${INSTALL_WAF_RULE_ASSET_STAGE_ROOT}" ]]; then
+    run_priv rm -rf "${INSTALL_WAF_RULE_ASSET_STAGE_ROOT}" || true
+  fi
+}
+trap cleanup EXIT
 
 join_dest() {
   local path="$1"
@@ -1007,12 +1015,14 @@ initialize_db() {
     local stage_root="${RUNTIME_DIR}/data/tmp/waf-rule-assets"
     run_priv rm -rf "${stage_root}"
     run_priv install -d -m 755 "${stage_root}"
+    INSTALL_WAF_RULE_ASSET_STAGE_ROOT="${stage_root}"
     run_priv "${ROOT_DIR}/scripts/stage_waf_rule_assets.sh" "${stage_root}" "${CRS_VERSION}"
     if use_service_account; then
       run_priv chown -R "${INSTALL_USER}:${INSTALL_GROUP}" "${stage_root}"
     fi
     run_runtime "WAF_RULE_ASSET_FS_ROOT=data/tmp/waf-rule-assets" db-import-waf-rule-assets
     run_priv rm -rf "${stage_root}"
+    INSTALL_WAF_RULE_ASSET_STAGE_ROOT=""
   fi
 
   if [[ "${seed_db}" == "1" ]]; then

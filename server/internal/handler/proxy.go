@@ -79,6 +79,14 @@ type proxyRequestBodyCounter struct {
 	rc     io.ReadCloser
 	bytes  int64
 	replay []byte
+	// readErr is the first error other than io.EOF from the client body,
+	// set once before readFailed. The body may be read by a transport
+	// goroutine while the handler checks it. Errors after Close are the
+	// transport's (it closes the body when the upstream fails), not the
+	// client's.
+	readErr    error
+	readFailed atomic.Bool
+	closed     atomic.Bool
 }
 
 func (c *proxyRequestBodyCounter) Read(p []byte) (int, error) {
@@ -92,6 +100,10 @@ func (c *proxyRequestBodyCounter) Read(p []byte) (int, error) {
 	}
 	n, err := c.rc.Read(p)
 	c.bytes += int64(n)
+	if err != nil && err != io.EOF && !c.closed.Load() && !c.readFailed.Load() {
+		c.readErr = err
+		c.readFailed.Store(true)
+	}
 	return n, err
 }
 
@@ -108,6 +120,7 @@ func (c *proxyRequestBodyCounter) Close() error {
 	if c == nil || c.rc == nil {
 		return nil
 	}
+	c.closed.Store(true)
 	return c.rc.Close()
 }
 
@@ -137,6 +150,31 @@ func proxyRequestBodyBytes(req *http.Request) int64 {
 		return 0
 	}
 	return counter.bytes
+}
+
+// proxyRequestBodyReadError returns the error the client request body failed
+// with. A RoundTrip error after it is the client's, not the upstream's.
+func proxyRequestBodyReadError(req *http.Request) error {
+	if req == nil {
+		return nil
+	}
+	counter, _ := req.Context().Value(ctxKeyRequestBodyCount).(*proxyRequestBodyCounter)
+	if state, ok := proxyRequestContextStateFromContext(req.Context()); ok && state.BodyCounter != nil {
+		counter = state.BodyCounter
+	}
+	if counter == nil || !counter.readFailed.Load() {
+		return nil
+	}
+	return counter.readErr
+}
+
+// writeProxyRequestBodyReadError answers a request whose body the client did
+// not finish, as maybeBufferProxyRequestBody's callers do.
+func writeProxyRequestBodyReadError(w http.ResponseWriter, r *http.Request, err error) {
+	log.Printf("[PROXY][INFO] tukuyomi_proxy request body read failed method=%s path=%s err=%v", r.Method, r.URL.Path, err)
+	w.Header().Set("Content-Type", "application/json; charset=utf-8")
+	w.WriteHeader(http.StatusBadRequest)
+	_ = json.NewEncoder(w).Encode(map[string]any{"error": err.Error()})
 }
 
 func ensureProxyRequestContextState(req *http.Request) (*http.Request, *proxyRequestContextState) {

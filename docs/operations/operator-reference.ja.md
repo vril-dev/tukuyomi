@@ -386,7 +386,7 @@ DB `app_config` の `waf.request_body` で、リクエストボディを WAF に
 - `enforce` では、WAF が解析できないボディ（tukuyomi が上限で切ったものを除く）と、クエリまたはボディの引数が 1000 個を超えるリクエストにも `400` を返します。Coraza は `SecArgumentsLimit` を超えた引数を捨てるためです。`detect` ではドライランのイベントとして記録し、`off` では適用しません
 - ルール ID `1090200`〜`1090299` は、tukuyomi が設定済みのルールアセットの後ろに追加するルール用に予約しています。カスタムルールでは使わないでください
 - ランタイムでの可視化は、`/tukuyomi-api/status` の `waf_request_body_mode`、`waf_request_body_inspect_limit_bytes`、`waf_request_body_oversize_action` で確認できます。ボディの判定で決まった遮断とドライランのイベントには、`request_body_reason`（`rule`、`oversize`、`parse_error`、`arguments_limit`）が付きます
-- プロキシ設定の `buffer_request_body` は最大 64 MiB までバッファーし、それを超えると `413` を返します。宣言した `Content-Length` より短い、またはチャンク形式の終わりまで届かないクライアントの本文には `400` を返し、アップストリームを呼び出しません
+- プロキシ設定の `buffer_request_body` は最大 64 MiB までバッファーし、それを超えると `413` を返します。宣言した `Content-Length` より短い、またはチャンク形式の終わりまで届かないクライアントの本文には `400` を返します。`buffer_request_body` を有効にしたルートではアップストリームを呼び出しません。無効のルートでは、アップストリームへの送信をそこで止め、その失敗はパッシブヘルスチェックとサーキットブレーカーでアップストリームの障害に数えず、再試行もしません
 
 ### ランタイムでのバックエンド操作
 

@@ -91,6 +91,10 @@ func (e *tukuyomiProxyEngine) ServeHTTP(w http.ResponseWriter, r *http.Request) 
 
 	res, err := e.transport.RoundTrip(outReq)
 	if err != nil {
+		if bodyErr := proxyRequestBodyReadError(r); bodyErr != nil {
+			writeProxyRequestBodyReadError(w, r, bodyErr)
+			return
+		}
 		handleProxyRoundTripError(w, r, err)
 		return
 	}

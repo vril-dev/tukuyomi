@@ -440,7 +440,7 @@ DB `app_config` controls how request bodies reach the WAF under `waf.request_bod
 - With `enforce`, tukuyomi also answers `400` for bodies the WAF cannot parse (unless tukuyomi truncated them at the limit) and for requests with more than 1000 arguments in the query or body, because Coraza drops arguments beyond `SecArgumentsLimit`. With `detect` these are recorded as dry-run events; with `off` they do not apply.
 - Rule IDs `1090200` to `1090299` are reserved for rules that tukuyomi appends after the configured rule assets. Do not use them in custom rules.
 - Runtime visibility: `waf_request_body_mode`, `waf_request_body_inspect_limit_bytes` and `waf_request_body_oversize_action` in `/tukuyomi-api/status`. Block and dry-run events decided by the body policy carry `request_body_reason` (`rule`, `oversize`, `parse_error` or `arguments_limit`).
-- `buffer_request_body` in the proxy config buffers at most 64 MiB and answers `413` beyond that. A client body that ends before its declared `Content-Length`, or before the end of a chunked body, gets `400`, and the upstream is not called.
+- `buffer_request_body` in the proxy config buffers at most 64 MiB and answers `413` beyond that. A client body that ends before its declared `Content-Length`, or before the end of a chunked body, gets `400`. With `buffer_request_body` the upstream is not called; without it the upload to the upstream stops there, and the failed attempt is neither counted against the upstream for passive health and the circuit breaker nor retried.
 
 ### Runtime Backend Operations
 

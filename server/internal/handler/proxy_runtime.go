@@ -821,6 +821,10 @@ func ServeProxy(w http.ResponseWriter, r *http.Request) {
 				log.Printf("[PROXY][ERROR] direct target response copy failed method=%s path=%s err=%v", r.Method, r.URL.Path, err)
 				return
 			}
+			if bodyErr := proxyRequestBodyReadError(r); bodyErr != nil {
+				writeProxyRequestBodyReadError(wrapped, r, bodyErr)
+				return
+			}
 			log.Printf("[PROXY][ERROR] direct target unavailable method=%s path=%s err=%v", r.Method, r.URL.Path, err)
 			currentProxyErrorResponse().Write(wrapped, r)
 		}
@@ -2594,6 +2598,18 @@ func (d *dynamicProxyTransport) RoundTrip(req *http.Request) (*http.Response, er
 		if metrics != nil {
 			metrics.RecordAttempt(candidate.Name, candidate.Target, candidate.Managed, time.Since(attemptStarted))
 		}
+		if err != nil && proxyRequestBodyReadError(req) != nil {
+			// The client did not finish its body: not the upstream's
+			// failure, and not worth another attempt.
+			if tracker != nil && candidate.Key != "" {
+				tracker.ReleaseTarget(candidate.Key)
+			}
+			if cancel != nil {
+				cancel()
+			}
+			endProxyTransportSpan(span, nil, err)
+			return nil, err
+		}
 		if err != nil {
 			if tracker != nil && candidate.Key != "" {
 				tracker.RecordPassiveFailure(candidate.Key, 0, err)
@@ -2733,6 +2749,13 @@ func roundTripSingleProxyTargetFast(req *http.Request, candidate proxyRouteTarge
 	resp, err := attemptRT.RoundTrip(req)
 	if metrics != nil {
 		metrics.RecordAttempt(candidate.Name, candidate.Target, candidate.Managed, time.Since(attemptStarted))
+	}
+	if err != nil && proxyRequestBodyReadError(req) != nil {
+		// The client did not finish its body: not the upstream's failure.
+		if tracker != nil && candidate.Key != "" {
+			tracker.ReleaseTarget(candidate.Key)
+		}
+		return nil, err
 	}
 	if err != nil {
 		if tracker != nil && candidate.Key != "" {

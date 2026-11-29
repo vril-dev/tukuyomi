@@ -215,6 +215,16 @@ MinIO integration test は通常回帰では skip されます。実行する場
 - CLI / automation は user ごとの **personal access token** を使う
 - Gateway と Center の管理 UI は username / password login と
   DB-backed session cookie を使う
+- sign-in と MFA の body は 8 KiB まで読む。password の確認は argon2id
+  （1 回あたり 64 MiB と CPU core 1 つの約 0.1 秒）なので、sign-in の確認は
+  同時に 2 件まで、さらに 8 件まで最長 5 秒待たせ、超えると `503`
+  （`scope=admin_login`）を返す。sign-in 済みの user による password の確認は、
+  同じ値の別の上限で数える（`scope=admin_password_check`）。拒否のたびに
+  `tukuyomi_admin_password_check_rejected_total` が増え、log は 1 分に 1 回まで
+  出る。sign-in が大量に送られている間は、`admin.trusted_cidrs` の内側の
+  operator も sign-in できない。既存の session と API token は使える。
+  `admin.rate_limit` や前段の proxy で sign-in の量を絞ること。存在しない user
+  と無効な user も同じ password の確認を通る
 - operator は各管理 UI の **User > 2段階認証** から、認証アプリの TOTP
   による 2段階認証を有効化できる。QR コードは `otpauth://` URI から
   ブラウザー内で生成され、外部 MFA サービスとは通信しない

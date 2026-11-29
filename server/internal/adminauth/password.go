@@ -41,6 +41,20 @@ var defaultPasswordHashParams = PasswordHashParams{
 	KeyLength:   32,
 }
 
+// DummyPasswordHash has the default parameters and a stored value no password
+// produces. Checking a password against it costs what a real check costs, so
+// a sign-in for an unknown or disabled user takes as long as for a real one.
+// It must follow defaultPasswordHashParams when those change.
+var DummyPasswordHash = fmt.Sprintf("$%s$v=%d$m=%d,t=%d,p=%d$%s$%s",
+	passwordHashAlgorithm,
+	passwordHashVersion,
+	defaultPasswordHashParams.MemoryKiB,
+	defaultPasswordHashParams.Iterations,
+	defaultPasswordHashParams.Parallelism,
+	base64.RawStdEncoding.EncodeToString(make([]byte, defaultPasswordHashParams.SaltLength)),
+	base64.RawStdEncoding.EncodeToString(make([]byte, defaultPasswordHashParams.KeyLength)),
+)
+
 func HashPassword(password string) (string, error) {
 	return hashPasswordWithParams(password, defaultPasswordHashParams)
 }

@@ -335,6 +335,7 @@ func registerCenterAPI(r *gin.Engine, runtimeCfg RuntimeConfig) {
 		handler.AdminAuthCookieNamesMiddleware(centerAdminAuthCookieNames),
 		middleware.AdminAuthRequiredWithResolver(handler.DBAdminAuthResolverWithCookieNames(centerAdminAuthCookieNames)),
 	)
+	passwordChecks := handler.AdminPasswordCheckLimit(handler.NewAdminPasswordCheckGuard())
 	api.GET("/", func(c *gin.Context) {
 		c.JSON(http.StatusOK, gin.H{
 			"message": "tukuyomi-center API",
@@ -373,16 +374,16 @@ func registerCenterAPI(r *gin.Engine, runtimeCfg RuntimeConfig) {
 	api.GET("/settings", getCenterSettings(runtimeCfg))
 	api.PUT("/settings", putCenterSettings(runtimeCfg))
 	api.GET("/auth/account", handler.GetAdminAccount)
-	api.PUT("/auth/account", handler.PutAdminAccount)
-	api.PUT("/auth/password", handler.PutAdminPassword)
+	api.PUT("/auth/account", passwordChecks, handler.PutAdminAccount)
+	api.PUT("/auth/password", passwordChecks, handler.PutAdminPassword)
 	api.GET("/auth/api-tokens", handler.GetAdminAPITokens)
-	api.POST("/auth/api-tokens", handler.PostAdminAPIToken)
+	api.POST("/auth/api-tokens", passwordChecks, handler.PostAdminAPIToken)
 	api.POST("/auth/api-tokens/:token_id/revoke", handler.PostAdminAPITokenRevoke)
 	api.GET("/auth/mfa", handler.GetAdminMFA)
-	api.POST("/auth/mfa/setup", handler.PostAdminMFASetup)
+	api.POST("/auth/mfa/setup", passwordChecks, handler.PostAdminMFASetup)
 	api.POST("/auth/mfa/enable", handler.PostAdminMFAEnable)
-	api.POST("/auth/mfa/recovery-codes/regenerate", handler.PostAdminMFARecoveryCodesRegenerate)
-	api.POST("/auth/mfa/disable", handler.PostAdminMFADisable)
+	api.POST("/auth/mfa/recovery-codes/regenerate", passwordChecks, handler.PostAdminMFARecoveryCodesRegenerate)
+	api.POST("/auth/mfa/disable", passwordChecks, handler.PostAdminMFADisable)
 	registerCenterDeviceAdminRoutes(api, runtimeCfg)
 }
 

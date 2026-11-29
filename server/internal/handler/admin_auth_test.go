@@ -3,6 +3,7 @@ package handler
 import (
 	"bytes"
 	"encoding/json"
+	"io"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -1347,4 +1348,187 @@ func adminMFALockStateForTest(t *testing.T, store *wafEventStore, userID int64) 
 		t.Fatalf("load mfa lock state: %v", err)
 	}
 	return failed, lockedUntil
+}
+
+type adminAuthReadCounter struct {
+	r io.Reader
+	n int
+}
+
+func (c *adminAuthReadCounter) Read(p []byte) (int, error) {
+	n, err := c.r.Read(p)
+	c.n += n
+	return n, err
+}
+
+func setupAdminPasswordCheckTest(t *testing.T) *wafEventStore {
+	t.Helper()
+	gin.SetMode(gin.TestMode)
+	restore := saveAdminAuthConfig()
+	t.Cleanup(restore)
+	config.APIBasePath = "/tukuyomi-api"
+	config.APIAuthDisable = false
+	config.AdminSessionSecret = "session-secret-123456"
+	config.AdminSessionTTL = time.Hour
+	config.AdminExternalMode = "full_external"
+	initAdminGuardsForTest(t)
+	store := initConfigDBStoreForTest(t)
+	passwordHash, err := adminauth.HashPassword("correct horse battery staple")
+	if err != nil {
+		t.Fatalf("hash password: %v", err)
+	}
+	if _, err := store.createAdminUser("admin", "", adminauth.AdminRoleOwner, passwordHash, false, time.Now().UTC()); err != nil {
+		t.Fatalf("create admin user: %v", err)
+	}
+	if _, err := store.createAdminUser("gone", "", adminauth.AdminRoleViewer, passwordHash, false, time.Now().UTC()); err != nil {
+		t.Fatalf("create disabled user: %v", err)
+	}
+	if _, err := store.exec(`UPDATE admin_users SET disabled_at_unix = ? WHERE username_normalized = ?`, time.Now().UTC().Unix(), "gone"); err != nil {
+		t.Fatalf("disable user: %v", err)
+	}
+	return store
+}
+
+func postAdminLoginForTest(r *gin.Engine, identifier, password string) *httptest.ResponseRecorder {
+	body, _ := json.Marshal(map[string]string{"identifier": identifier, "password": password})
+	req := httptest.NewRequest(http.MethodPost, config.APIBasePath+"/auth/login", bytes.NewReader(body))
+	req.Header.Set("Content-Type", "application/json")
+	req.RemoteAddr = "192.0.2.10:1234"
+	res := httptest.NewRecorder()
+	r.ServeHTTP(res, req)
+	return res
+}
+
+// The sign-in and MFA bodies are read up to 8 KiB, not to their end.
+func TestAdminAuthBodiesAreLimited(t *testing.T) {
+	setupAdminPasswordCheckTest(t)
+	r := gin.New()
+	RegisterAdminAuthRoutes(r)
+	for _, path := range []string{"/auth/login", "/auth/mfa/verify"} {
+		t.Run(path, func(t *testing.T) {
+			rc := &adminAuthReadCounter{r: io.MultiReader(strings.NewReader(`{"identifier":"admin","password":"`), strings.NewReader(strings.Repeat("a", 32<<20)), strings.NewReader(`"}`))}
+			req := httptest.NewRequest(http.MethodPost, config.APIBasePath+path, rc)
+			req.Header.Set("Content-Type", "application/json")
+			res := httptest.NewRecorder()
+			r.ServeHTTP(res, req)
+			if res.Code != http.StatusBadRequest {
+				t.Fatalf("status=%d want 400", res.Code)
+			}
+			if rc.n > 64<<10 {
+				t.Fatalf("read %d bytes of a 32 MiB body", rc.n)
+			}
+		})
+	}
+	// A body under the limit is still parsed.
+	if res := postAdminLoginForTest(r, "admin", strings.Repeat("a", 6000)); res.Code != http.StatusUnauthorized {
+		t.Fatalf("7 KiB login: status=%d want 401", res.Code)
+	}
+}
+
+// A password over the length argon2id accepts is wrong credentials, not an
+// internal error.
+func TestAdminLoginTooLongPasswordIsUnauthorized(t *testing.T) {
+	setupAdminPasswordCheckTest(t)
+	r := gin.New()
+	RegisterAdminAuthRoutes(r)
+	if res := postAdminLoginForTest(r, "admin", strings.Repeat("a", 1025)); res.Code != http.StatusUnauthorized {
+		t.Fatalf("status=%d body=%s want 401", res.Code, res.Body.String())
+	}
+}
+
+// Unknown and disabled users take a password check too, so the answer time
+// does not tell which names exist.
+func TestAdminLoginChecksPasswordForUnknownUsers(t *testing.T) {
+	setupAdminPasswordCheckTest(t)
+	r := gin.New()
+	RegisterAdminAuthRoutes(r)
+	timed := func(identifier string) time.Duration {
+		start := time.Now()
+		if res := postAdminLoginForTest(r, identifier, "wrong password"); res.Code != http.StatusUnauthorized {
+			t.Fatalf("%s: status=%d want 401", identifier, res.Code)
+		}
+		return time.Since(start)
+	}
+	known := timed("admin")
+	for _, identifier := range []string{"nobody", "gone"} {
+		if got := timed(identifier); got < known/4 {
+			t.Fatalf("%s took %v, a known user %v: the password check was skipped", identifier, got, known)
+		}
+	}
+}
+
+// Sign-ins wait for a free password check slot and get 503 when none is free
+// in time; the rejection is counted.
+func TestAdminLoginPasswordCheckLimit(t *testing.T) {
+	setupAdminPasswordCheckTest(t)
+	guard := middleware.NewQueuedConcurrencyGuard(1, 1, 300*time.Millisecond, "admin_login")
+	r := gin.New()
+	registerAdminAuthRoutesAtWithCookieNames(r, config.APIBasePath, adminauth.DefaultCookieNames(), true, guard)
+
+	if !guard.Acquire() {
+		t.Fatal("could not take the only slot")
+	}
+	rejected := adminPasswordCheckRejectedTotal.Load()
+	res := postAdminLoginForTest(r, "admin", "correct horse battery staple")
+	if res.Code != http.StatusServiceUnavailable || !strings.Contains(res.Body.String(), "admin_login") {
+		t.Fatalf("slot taken: status=%d body=%s want 503 admin_login", res.Code, res.Body.String())
+	}
+	if got := adminPasswordCheckRejectedTotal.Load() - rejected; got != 1 {
+		t.Fatalf("rejections +%d want +1", got)
+	}
+	// A sign-in that is not even well formed does not wait for a slot.
+	if res := postAdminLoginForTest(r, "admin", ""); res.Code != http.StatusUnauthorized {
+		t.Fatalf("empty password: status=%d want 401", res.Code)
+	}
+	// A queued sign-in gets the slot when it is released.
+	done := make(chan *httptest.ResponseRecorder, 1)
+	go func() { done <- postAdminLoginForTest(r, "admin", "correct horse battery staple") }()
+	time.Sleep(50 * time.Millisecond)
+	guard.Release()
+	if res := <-done; res.Code != http.StatusOK {
+		t.Fatalf("queued sign-in: status=%d body=%s want 200", res.Code, res.Body.String())
+	}
+	if res := postAdminLoginForTest(r, "admin", "correct horse battery staple"); res.Code != http.StatusOK {
+		t.Fatalf("free slot: status=%d want 200", res.Code)
+	}
+}
+
+// Signed-in password checks have their own slots, so they work while the
+// sign-in slots are full, and are limited the same way.
+func TestAdminPasswordCheckLimitForSignedInRoutes(t *testing.T) {
+	setupAdminPasswordCheckTest(t)
+	loginGuard := middleware.NewQueuedConcurrencyGuard(1, 0, 0, "admin_login")
+	checkGuard := middleware.NewQueuedConcurrencyGuard(1, 0, 0, "admin_password_check")
+	r := gin.New()
+	registerAdminAuthRoutesAtWithCookieNames(r, config.APIBasePath, adminauth.DefaultCookieNames(), true, loginGuard)
+	api := r.Group(config.APIBasePath, middleware.AdminAuth())
+	api.PUT("/auth/account", AdminPasswordCheckLimit(checkGuard), PutAdminAccount)
+	session, csrf := loginAdminForTest(t, r, "admin", "correct horse battery staple")
+
+	putAccount := func() *httptest.ResponseRecorder {
+		body, _ := json.Marshal(map[string]string{"current_password": "correct horse battery staple", "username": "admin"})
+		req := httptest.NewRequest(http.MethodPut, config.APIBasePath+"/auth/account", bytes.NewReader(body))
+		req.Header.Set("Content-Type", "application/json")
+		req.Header.Set(adminauth.CSRFHeaderName, csrf.Value)
+		req.AddCookie(session)
+		req.AddCookie(csrf)
+		res := httptest.NewRecorder()
+		r.ServeHTTP(res, req)
+		return res
+	}
+	if !loginGuard.Acquire() {
+		t.Fatal("could not take the sign-in slot")
+	}
+	defer loginGuard.Release()
+	if res := putAccount(); res.Code != http.StatusOK {
+		t.Fatalf("sign-in slots full: status=%d body=%s want 200", res.Code, res.Body.String())
+	}
+	if !checkGuard.Acquire() {
+		t.Fatal("could not take the password check slot")
+	}
+	res := putAccount()
+	checkGuard.Release()
+	if res.Code != http.StatusServiceUnavailable || !strings.Contains(res.Body.String(), "admin_password_check") {
+		t.Fatalf("password check slots full: status=%d body=%s want 503", res.Code, res.Body.String())
+	}
 }

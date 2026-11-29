@@ -748,6 +748,7 @@ func PostAdminMFAVerifyHandler(c *gin.Context) {
 func postAdminMFAVerify(c *gin.Context, cookieNames adminauth.CookieNames) {
 	cookieNames = cookieNames.Normalized()
 	var req adminMFAVerifyRequest
+	c.Request.Body = http.MaxBytesReader(c.Writer, c.Request.Body, maxAdminAuthRequestBodyBytes)
 	if err := c.ShouldBindJSON(&req); err != nil {
 		clearAdminAuthCookiesWithNames(c, cookieNames)
 		c.JSON(http.StatusBadRequest, gin.H{"error": "invalid mfa payload"})

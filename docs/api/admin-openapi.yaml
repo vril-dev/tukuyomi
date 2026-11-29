@@ -102,6 +102,8 @@ paths:
           $ref: '#/components/responses/Unauthorized'
         '500':
           $ref: '#/components/responses/InternalError'
+        '503':
+          description: Too many password checks are running or waiting; retry after `Retry-After`.
 
   /tukuyomi-api/auth/logout:
     post:

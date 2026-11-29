@@ -232,6 +232,17 @@ run it, prepare an existing bucket and set
 - CLI / automation use **per-user personal access tokens**.
 - Gateway and Center admin UIs use username / password login plus a
   DB-backed session cookie.
+- Sign-in and MFA bodies are read up to 8 KiB. Passwords are checked
+  with argon2id (64 MiB and about a tenth of a second of a CPU core per
+  check), so at most 2 sign-in checks run at once and up to 8 more wait
+  for at most 5 seconds; the rest get `503` (`scope=admin_login`).
+  Password checks of signed-in users have their own limit with the same
+  values (`scope=admin_password_check`). Rejections increment
+  `tukuyomi_admin_password_check_rejected_total` and are logged at most
+  once a minute. During a sign-in flood, operators inside
+  `admin.trusted_cidrs` cannot sign in either; sessions and API tokens
+  keep working. Throttle sign-ins with `admin.rate_limit` or a proxy in
+  front. Unknown and disabled users take the same password check.
 - Operators can enable local TOTP two-step verification from each admin
   UI's **User > Two-step verification** section. The QR code is generated
   in the browser from an `otpauth://` URI; no external MFA service is

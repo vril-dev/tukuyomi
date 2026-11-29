@@ -322,10 +322,15 @@ func (s *wafEventStore) authenticateAdminPassword(identifier string, password st
 		return adminauth.Principal{}, false, nil
 	}
 	user, ok, err := s.loadAdminUserForLogin(identifier)
-	if err != nil || !ok {
+	if err != nil {
 		return adminauth.Principal{}, false, err
 	}
+	if !ok {
+		_, _ = adminauth.VerifyPassword(adminauth.DummyPasswordHash, password)
+		return adminauth.Principal{}, false, nil
+	}
 	if user.Disabled {
+		_, _ = adminauth.VerifyPassword(adminauth.DummyPasswordHash, password)
 		return adminauth.Principal{}, false, errAdminAuthDisabledUser
 	}
 	matched, err := adminauth.VerifyPassword(user.PasswordHash, password)

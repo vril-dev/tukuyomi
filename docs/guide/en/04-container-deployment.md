@@ -479,6 +479,7 @@ enable built-in HTTP/3, **open both TCP and UDP** on the listener port.
 
   ```bash
   PUID="$(id -u)" GUID="$(id -g)" docker compose build coraza
+  PUID="$(id -u)" GUID="$(id -g)" docker compose --profile scheduled-tasks stop coraza scheduled-task-runner
   PUID="$(id -u)" GUID="$(id -g)" docker compose run --rm --no-deps coraza /app/server bootstrap-scheduled-task-defaults
   PUID="$(id -u)" GUID="$(id -g)" docker compose --profile scheduled-tasks up -d coraza scheduled-task-runner
   ```

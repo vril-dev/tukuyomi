@@ -472,6 +472,7 @@ client -> ALB / nginx / ingress -> tukuyomi container -> app container/service
 
   ```bash
   PUID="$(id -u)" GUID="$(id -g)" docker compose build coraza
+  PUID="$(id -u)" GUID="$(id -g)" docker compose --profile scheduled-tasks stop coraza scheduled-task-runner
   PUID="$(id -u)" GUID="$(id -g)" docker compose run --rm --no-deps coraza /app/server bootstrap-scheduled-task-defaults
   PUID="$(id -u)" GUID="$(id -g)" docker compose --profile scheduled-tasks up -d coraza scheduled-task-runner
   ```

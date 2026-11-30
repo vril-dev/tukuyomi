@@ -45,8 +45,9 @@ bootstrap 後の runtime source of truth ではありません。第3章でも�
 
 ## 12.2.1　組み込み archive task
 
-`make install` が scheduled tasks 有効の Gateway role を配置するとき、次の
-組み込み task を bootstrap します。
+`make install` が scheduled tasks 有効の Gateway role を配置するとき、または
+`make compose-up` が compose の構成を起動するとき、次の組み込み task を
+bootstrap します。
 
 ```json
 {
@@ -168,13 +169,17 @@ repository の compose 導線では、proxy-owned command 向けに実体のあ�
 sidecar service を使えます。
 
 ```bash
-make compose-up-scheduled-tasks
+make compose-up
 ```
+
+`make compose-up` は `coraza` と一緒に `scheduled-task-runner` を起動します。起動の前に組み込みの archive task を一度だけ登録する（`bootstrap-scheduled-task-defaults`）ので、先に `make db-import` を実行してください。生の command もこの順番を守ります。`coraza` は起動時に scheduled task を読むので、task の登録は service の起動前に行い、動いている間には行いません。
 
 生の compose command はこれです。
 
 ```bash
-PUID="$(id -u)" GUID="$(id -g)" docker compose --profile scheduled-tasks up -d --build coraza scheduled-task-runner
+PUID="$(id -u)" GUID="$(id -g)" docker compose build coraza
+PUID="$(id -u)" GUID="$(id -g)" docker compose run --rm --no-deps coraza /app/server bootstrap-scheduled-task-defaults
+PUID="$(id -u)" GUID="$(id -g)" docker compose --profile scheduled-tasks up -d coraza scheduled-task-runner
 ```
 
 `artisan schedule:run` のような **application job** は、application tree を

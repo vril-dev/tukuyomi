@@ -334,6 +334,7 @@ book references them with `../../images/ui-samples/`.
 make env-init
 make db-migrate
 make crs-install
+make db-import
 make compose-up
 ```
 

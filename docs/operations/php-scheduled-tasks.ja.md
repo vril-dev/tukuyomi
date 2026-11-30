@@ -34,7 +34,8 @@
 ## 組み込み既定タスク
 
 `make install` は、Gateway role が scheduled tasks を所有する構成で、次の
-product-owned default task を一度だけ bootstrap します。
+product-owned default task を一度だけ bootstrap します。`make compose-up` も
+compose の構成で同じことをします。
 
 ```json
 {
@@ -142,13 +143,17 @@ timer が毎分起動し、service が上記の 1 回実行コマンドを起動
 リポジトリの compose 導線では、プロキシが所有するコマンド向けに sidecar サービスを使えます。
 
 ```bash
-make compose-up-scheduled-tasks
+make compose-up
 ```
+
+`make compose-up` は、`coraza` と一緒に `scheduled-task-runner` を起動します。起動の前に組み込みの archive task を一度だけ登録する（`bootstrap-scheduled-task-defaults`）ので、先に `make db-import` を実行してください。生のコマンドもこの順番を守ります。`coraza` は起動時にスケジュールタスクを読むので、タスクの登録はサービスの起動前に行い、動いている間には行いません。
 
 同等の compose コマンドは次のとおりです。
 
 ```bash
-PUID="$(id -u)" GUID="$(id -g)" docker compose --profile scheduled-tasks up -d --build coraza scheduled-task-runner
+PUID="$(id -u)" GUID="$(id -g)" docker compose build coraza
+PUID="$(id -u)" GUID="$(id -g)" docker compose run --rm --no-deps coraza /app/server bootstrap-scheduled-task-defaults
+PUID="$(id -u)" GUID="$(id -g)" docker compose --profile scheduled-tasks up -d coraza scheduled-task-runner
 ```
 
 `artisan schedule:run` のようなアプリケーション側ジョブは、アプリケーションツリーを `coraza` と `scheduled-task-runner` の両方へマウントする必要があります。配置環境ごとの上書きファイルとして [docs/build/docker-compose.scheduled-tasks.app.example.yml](../build/docker-compose.scheduled-tasks.app.example.yml) を使ってください。

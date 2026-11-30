@@ -159,8 +159,8 @@ help:
 	@echo "  make compose-config             Validate docker compose config"
 	@echo "  make compose-config-mysql       Validate compose config with mysql profile"
 	@echo "  make compose-config-scheduled-tasks Validate compose config with scheduled-tasks profile"
-	@echo "  make compose-up                 Build embedded UI and start coraza service"
-	@echo "  make compose-up-scheduled-tasks Build embedded UI and start coraza + scheduled-task sidecar (proxy-owned paths only)"
+	@echo "  make compose-up                 Build embedded UI, register the default archive task, start coraza + scheduled-task sidecar"
+	@echo "  make compose-up-scheduled-tasks Same as compose-up"
 	@echo "  make compose-down               Stop stack"
 	@echo "  make mysql-up                   Start local mysql profile service"
 	@echo "  make mysql-down                 Stop local mysql profile service"
@@ -754,10 +754,11 @@ compose-config-scheduled-tasks:
 	@echo "[compose-config-scheduled-tasks] ok"
 
 compose-up: ui-build-sync center-ui-build-sync
-	PUID="$(PUID)" GUID="$(GUID)" CORAZA_PORT="$(CORAZA_PORT)" WAF_LISTEN_PORT="$(WAF_LISTEN_PORT)" docker compose up -d --build coraza
-
-compose-up-scheduled-tasks: ui-build-sync center-ui-build-sync
+	PUID="$(PUID)" GUID="$(GUID)" CORAZA_PORT="$(CORAZA_PORT)" WAF_LISTEN_PORT="$(WAF_LISTEN_PORT)" docker compose build coraza
+	PUID="$(PUID)" GUID="$(GUID)" CORAZA_PORT="$(CORAZA_PORT)" WAF_LISTEN_PORT="$(WAF_LISTEN_PORT)" docker compose run --rm --no-deps coraza /app/server bootstrap-scheduled-task-defaults
 	PUID="$(PUID)" GUID="$(GUID)" CORAZA_PORT="$(CORAZA_PORT)" WAF_LISTEN_PORT="$(WAF_LISTEN_PORT)" docker compose --profile scheduled-tasks up -d --build coraza scheduled-task-runner
+
+compose-up-scheduled-tasks: compose-up
 
 compose-down:
 	PUID="$(PUID)" GUID="$(GUID)" CORAZA_PORT="$(CORAZA_PORT)" docker compose --profile mysql --profile scheduled-tasks down --remove-orphans

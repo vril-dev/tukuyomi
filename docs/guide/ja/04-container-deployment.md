@@ -422,7 +422,7 @@ repository に同梱された Docker Compose 導線は、同じ topology をロ�
 確認するための reference として残しています。
 
 ```bash
-make compose-up-scheduled-tasks
+make compose-up
 ```
 
 platform manifest に落とす前に、まずこのローカル topology で確認する運用が
@@ -464,13 +464,16 @@ client -> ALB / nginx / ingress -> tukuyomi container -> app container/service
 - ローカル compose 導線は proxy-owned path だけを前提にしています。
 
   ```bash
-  make compose-up-scheduled-tasks
+  make compose-up
   ```
 
+- `make compose-up` は `coraza` と一緒に `scheduled-task-runner` を起動します。起動の前に組み込みの archive task を一度だけ登録する（`bootstrap-scheduled-task-defaults`）ので、先に `make db-import` を実行してください。生の command もこの順番を守ります。`coraza` は起動時に scheduled task を読むので、task の登録は service の起動前に行い、動いている間には行いません。
 - 生の compose コマンド:
 
   ```bash
-  PUID="$(id -u)" GUID="$(id -g)" docker compose --profile scheduled-tasks up -d --build coraza scheduled-task-runner
+  PUID="$(id -u)" GUID="$(id -g)" docker compose build coraza
+  PUID="$(id -u)" GUID="$(id -g)" docker compose run --rm --no-deps coraza /app/server bootstrap-scheduled-task-defaults
+  PUID="$(id -u)" GUID="$(id -g)" docker compose --profile scheduled-tasks up -d coraza scheduled-task-runner
   ```
 
 - `artisan schedule:run` のような application command を動かすには、

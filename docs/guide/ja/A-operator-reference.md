@@ -310,6 +310,7 @@ UI sample は共通の `docs/images/ui-samples/` にあります。本書から�
 make env-init
 make db-migrate
 make crs-install
+make db-import
 make compose-up
 ```
 

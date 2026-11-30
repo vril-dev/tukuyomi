@@ -50,7 +50,8 @@ The default path is governed by the effective DB `app_config`:
 ## 12.2.1 Built-in archive task
 
 When `make install` installs a Gateway role with scheduled tasks enabled,
-it bootstraps one built-in task:
+or `make compose-up` starts the compose stack, it bootstraps one built-in
+task:
 
 ```json
 {
@@ -175,13 +176,17 @@ Through the repository's compose flow you can run a real sidecar
 service for proxy-owned commands:
 
 ```bash
-make compose-up-scheduled-tasks
+make compose-up
 ```
 
-The raw compose command:
+`make compose-up` starts `scheduled-task-runner` together with `coraza`. Before it starts them, it registers the built-in archive task once (`bootstrap-scheduled-task-defaults`), so run `make db-import` first. The raw commands keep that order: `coraza` reads the scheduled tasks when it starts, so register the task before the services start, not while they run.
+
+The raw compose commands:
 
 ```bash
-PUID="$(id -u)" GUID="$(id -g)" docker compose --profile scheduled-tasks up -d --build coraza scheduled-task-runner
+PUID="$(id -u)" GUID="$(id -g)" docker compose build coraza
+PUID="$(id -u)" GUID="$(id -g)" docker compose run --rm --no-deps coraza /app/server bootstrap-scheduled-task-defaults
+PUID="$(id -u)" GUID="$(id -g)" docker compose --profile scheduled-tasks up -d coraza scheduled-task-runner
 ```
 
 For **application jobs** like `artisan schedule:run`, mount the

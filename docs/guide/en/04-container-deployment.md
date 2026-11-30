@@ -427,7 +427,7 @@ The Docker Compose flow shipped in the repository is kept as a reference
 for validating the same topology locally:
 
 ```bash
-make compose-up-scheduled-tasks
+make compose-up
 ```
 
 The natural workflow is to validate the topology locally first, then
@@ -471,13 +471,16 @@ enable built-in HTTP/3, **open both TCP and UDP** on the listener port.
 - The local Compose flow assumes proxy-owned paths only:
 
   ```bash
-  make compose-up-scheduled-tasks
+  make compose-up
   ```
 
-- The raw compose command:
+- `make compose-up` starts `scheduled-task-runner` together with `coraza`. Before it starts them, it registers the built-in archive task once (`bootstrap-scheduled-task-defaults`), so run `make db-import` first. The raw commands keep that order: `coraza` reads the scheduled tasks when it starts, so register the task before the services start, not while they run.
+- The raw compose commands:
 
   ```bash
-  PUID="$(id -u)" GUID="$(id -g)" docker compose --profile scheduled-tasks up -d --build coraza scheduled-task-runner
+  PUID="$(id -u)" GUID="$(id -g)" docker compose build coraza
+  PUID="$(id -u)" GUID="$(id -g)" docker compose run --rm --no-deps coraza /app/server bootstrap-scheduled-task-defaults
+  PUID="$(id -u)" GUID="$(id -g)" docker compose --profile scheduled-tasks up -d coraza scheduled-task-runner
   ```
 
 - To run an application command like `artisan schedule:run`, mount the

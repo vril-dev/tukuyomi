@@ -1,0 +1,295 @@
+name: release
+
+# Builds, checks and smoke-tests the release assets. A pushed v* tag ends in a
+# draft GitHub Release with the 7 assets; the maintainer writes the notes and
+# publishes it. Pull requests that change this workflow or the check script,
+# and manual runs, are dry runs: they stop before the draft.
+
+on:
+  push:
+    tags:
+      - "v*"
+  pull_request:
+    branches:
+      - main
+    paths:
+      - ".github/workflows/release.yml"
+      - "scripts/check_release_assets.sh"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: release-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  verify:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    permissions:
+      contents: read
+      actions: read
+    outputs:
+      version: ${{ steps.version.outputs.version }}
+      previous_tag: ${{ steps.previous.outputs.previous_tag }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: Check the release tag
+        if: github.event_name == 'push'
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          TAG: ${{ github.ref_name }}
+          TAGGED_SHA: ${{ github.sha }}
+        run: |
+          set -euo pipefail
+          if [[ ! "${TAG}" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
+            echo "release tags must look like v1.2.3: ${TAG}" >&2
+            exit 1
+          fi
+
+          # Ask the API: a checkout can present an annotated tag as a plain ref.
+          ref_type="$(gh api "repos/${GH_REPO}/git/ref/tags/${TAG}" --jq '.object.type')"
+          if [[ "${ref_type}" != "tag" ]]; then
+            echo "${TAG} must be an annotated tag (git tag -a); it is a ${ref_type}" >&2
+            exit 1
+          fi
+          tag_sha="$(gh api "repos/${GH_REPO}/git/ref/tags/${TAG}" --jq '.object.sha')"
+          commit_sha="$(gh api "repos/${GH_REPO}/git/tags/${tag_sha}" --jq '.object.sha')"
+          if [[ "${commit_sha}" != "${TAGGED_SHA}" ]]; then
+            echo "${TAG} points to ${commit_sha}, the run checked out ${TAGGED_SHA}" >&2
+            exit 1
+          fi
+
+          if ! git merge-base --is-ancestor "${TAGGED_SHA}" origin/main; then
+            echo "${TAG} (${TAGGED_SHA}) is not on main" >&2
+            exit 1
+          fi
+
+          ci_runs="$(gh api "repos/${GH_REPO}/actions/workflows/ci.yml/runs?head_sha=${TAGGED_SHA}&event=push&branch=main&status=success" --jq '.total_count')"
+          if [[ "${ci_runs}" -lt 1 ]]; then
+            echo "main CI has not passed for ${TAGGED_SHA}; wait for it or re-run it, then push the tag again" >&2
+            exit 1
+          fi
+
+          if gh api "repos/${GH_REPO}/releases/tags/${TAG}" >/dev/null 2>&1; then
+            echo "a published release for ${TAG} already exists" >&2
+            exit 1
+          fi
+
+      - name: Detect the version
+        id: version
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          TAG: ${{ github.ref_name }}
+        run: |
+          set -euo pipefail
+          version="$(bash scripts/detect_version.sh)"
+          if [[ "${EVENT_NAME}" == "push" && "${version}" != "${TAG}" ]]; then
+            echo "scripts/detect_version.sh prints ${version}, expected ${TAG}" >&2
+            exit 1
+          fi
+          if [[ ! "${version}" =~ ^v[0-9]+\.[0-9]+\.[0-9]+([-+.][0-9A-Za-z.-]+)?$ ]]; then
+            echo "unexpected version: ${version}" >&2
+            exit 1
+          fi
+          echo "version=${version}" >> "${GITHUB_OUTPUT}"
+          echo "release version: ${version}"
+
+      - name: Find the previous release
+        id: previous
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+        run: |
+          set -euo pipefail
+          previous_tag="$(gh api "repos/${GH_REPO}/releases/latest" --jq '.tag_name' 2>/dev/null || true)"
+          if [[ -n "${previous_tag}" && ! "${previous_tag}" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
+            echo "ignoring unexpected latest release tag: ${previous_tag}"
+            previous_tag=""
+          fi
+          echo "previous_tag=${previous_tag}" >> "${GITHUB_OUTPUT}"
+          echo "previous release: ${previous_tag:-none}"
+
+  build:
+    needs: verify
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    env:
+      VERSION: ${{ needs.verify.outputs.version }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
+        with:
+          go-version-file: server/go.mod
+          cache-dependency-path: server/go.sum
+
+      - name: Install the guide build tools
+        run: |
+          set -euo pipefail
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            pandoc poppler-utils fonts-noto-cjk fonts-ipaexfont fonts-dejavu-core
+          pandoc --version | head -n 1
+          google-chrome --version
+          fc-list :lang=ja family | sort -u
+
+      - name: Build the release assets
+        run: make release-assets VERSION="${VERSION}"
+
+      - name: Check the release assets
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RELEASE_ASSETS_PREVIOUS_TAG: ${{ needs.verify.outputs.previous_tag }}
+        run: make release-assets-check VERSION="${VERSION}"
+
+      - name: Validate the EPUBs with EPUBCheck
+        env:
+          EPUBCHECK_VERSION: "5.4.0"
+          EPUBCHECK_SHA256: "33350c61038e71dfb3d45a76aed04bf5481e6d5500cb780f6e98db8bbd15a28c"
+        run: |
+          set -euo pipefail
+          work="${RUNNER_TEMP}/epubcheck"
+          mkdir -p "${work}"
+          curl -fsSL -o "${work}/epubcheck.zip" \
+            "https://github.com/w3c/epubcheck/releases/download/v${EPUBCHECK_VERSION}/epubcheck-${EPUBCHECK_VERSION}.zip"
+          echo "${EPUBCHECK_SHA256}  ${work}/epubcheck.zip" | sha256sum --strict -c -
+          unzip -q "${work}/epubcheck.zip" -d "${work}"
+          java -version
+          for epub in docs/dist/tukuyomi-guide-en.epub docs/dist/tukuyomi-guide-ja.epub; do
+            java -jar "${work}/epubcheck-${EPUBCHECK_VERSION}/epubcheck.jar" "${epub}"
+          done
+
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: release-assets
+          path: |
+            dist/release/
+            docs/dist/tukuyomi-guide-en.pdf
+            docs/dist/tukuyomi-guide-ja.pdf
+            docs/dist/tukuyomi-guide-en.epub
+            docs/dist/tukuyomi-guide-ja.epub
+          if-no-files-found: error
+          retention-days: 7
+
+  smoke-amd64:
+    needs: [verify, build]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    env:
+      VERSION: ${{ needs.verify.outputs.version }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
+        with:
+          go-version-file: server/go.mod
+          cache-dependency-path: server/go.sum
+      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+        with:
+          node-version: "24"
+          cache: "npm"
+          cache-dependency-path: |
+            web/tukuyomi-admin/package-lock.json
+            web/tukuyomi-center/package-lock.json
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: release-assets
+
+      - name: Run the release-binary smoke on the amd64 tarball
+        run: RELEASE_BINARY_SMOKE_SKIP_BUILD=1 RELEASE_BINARY_SMOKE_ARCH=amd64 make release-binary-smoke VERSION="${VERSION}"
+
+      - name: Run the HTTP/3 public-entry smoke
+        run: make http3-public-entry-smoke VERSION="${VERSION}"
+
+      - name: Run the deployment smoke
+        run: make deployment-smoke VERSION="${VERSION}"
+
+  smoke-arm64:
+    needs: [verify, build]
+    runs-on: ubuntu-24.04-arm
+    timeout-minutes: 30
+    env:
+      VERSION: ${{ needs.verify.outputs.version }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
+        with:
+          go-version-file: server/go.mod
+          cache-dependency-path: server/go.sum
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: release-assets
+
+      - name: Install the asset check tools
+        run: |
+          set -euo pipefail
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends poppler-utils
+
+      # On an arm64 host the check also runs the arm64 binary's release-metadata.
+      - name: Check the release assets on arm64
+        run: make release-assets-check VERSION="${VERSION}"
+
+      - name: Run the release-binary smoke on the arm64 tarball
+        run: RELEASE_BINARY_SMOKE_SKIP_BUILD=1 RELEASE_BINARY_SMOKE_ARCH=arm64 make release-binary-smoke VERSION="${VERSION}"
+
+  draft:
+    needs: [verify, build, smoke-amd64, smoke-arm64]
+    if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    permissions:
+      contents: write
+    env:
+      GH_TOKEN: ${{ github.token }}
+      GH_REPO: ${{ github.repository }}
+      TAG: ${{ github.ref_name }}
+      VERSION: ${{ needs.verify.outputs.version }}
+      RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+      TAGGED_SHA: ${{ github.sha }}
+    # No checkout and no build tools here: this job only holds the write token.
+    steps:
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: release-assets
+
+      - name: Create the draft release
+        run: |
+          set -euo pipefail
+          if [[ "${TAG}" != "${VERSION}" || ! "${TAG}" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
+            echo "tag ${TAG} and version ${VERSION} do not match" >&2
+            exit 1
+          fi
+          (cd dist/release && sha256sum --strict -c tukuyomi-SHA256SUMS)
+
+          # Only a token that can write sees drafts; a failed earlier run may
+          # have left one.
+          existing="$(gh api --paginate "repos/${GH_REPO}/releases" --jq ".[] | select(.tag_name == \"${TAG}\") | .html_url")"
+          if [[ -n "${existing}" ]]; then
+            echo "a release for ${TAG} already exists (draft or published): ${existing}" >&2
+            echo "delete the draft and re-run this job if it is a leftover" >&2
+            exit 1
+          fi
+
+          gh release create "${TAG}" --verify-tag --draft --title "${TAG}" \
+            --notes "Draft created by ${RUN_URL} from ${TAGGED_SHA}. Write the release notes before publishing." \
+            dist/release/tukuyomi-linux-amd64.tar.gz \
+            dist/release/tukuyomi-linux-arm64.tar.gz \
+            dist/release/tukuyomi-SHA256SUMS \
+            docs/dist/tukuyomi-guide-en.pdf \
+            docs/dist/tukuyomi-guide-ja.pdf \
+            docs/dist/tukuyomi-guide-en.epub \
+            docs/dist/tukuyomi-guide-ja.epub

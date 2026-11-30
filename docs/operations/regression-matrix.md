@@ -186,6 +186,7 @@ These areas are still outside the normal command set:
 
 - full multi-arch public tarball smoke from one arbitrary workstation
   - `release-binary-smoke` now documents host-native default behavior, but non-native artifacts still need matching hardware, a release host, or explicit emulation policy
+  - the release workflow (`.github/workflows/release.yml`) runs it on both architectures for each release tag
 
 ## Related docs
 

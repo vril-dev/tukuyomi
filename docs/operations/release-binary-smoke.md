@@ -65,13 +65,50 @@ guide PDFs and EPUBs under `docs/dist/`. The release directory contains
 versioned tarballs for traceability and stable per-tag aliases such as
 `tukuyomi-linux-amd64.tar.gz`.
 
+To check those files before you attach them, run:
+
+```bash
+make release-assets-check
+```
+
+It fails when one of the 7 assets is missing or empty, when a checksum does
+not match, when a tarball has entries outside its bundle directory or packs a
+secret-looking file such as `.env` or `*.key`, when a binary is not built with
+the Go version of `server/go.mod` and `CGO_ENABLED=0` for its architecture,
+when the binary of the host architecture does not report `VERSION` in
+`release-metadata`, when a guide PDF has fewer than 100 pages or lacks the
+embedded Noto Sans CJK JP and IPAexGothic fonts, or when an EPUB is not a valid
+EPUB container. Set `RELEASE_ASSETS_PREVIOUS_TAG=vX.Y.Z` to also print the
+packed files and Go module dependencies that changed since that release; the
+differences are for the release notes and never fail the check.
+
+## Release workflow
+
+`.github/workflows/release.yml` runs the same steps on GitHub Actions.
+
+- Pushing an annotated `vX.Y.Z` tag starts it. The tagged commit must be on
+  `main`, and main CI must have passed for it.
+- It builds the assets with `make release-assets`, checks them with
+  `make release-assets-check` and EPUBCheck, runs `release-binary-smoke` on
+  the amd64 tarball and, on an arm64 runner, on the arm64 tarball, and runs
+  `http3-public-entry-smoke` and `deployment-smoke`.
+- When every step passes, it creates a draft GitHub Release with the 7 assets.
+  It never publishes the release, never marks it as latest, and does not write
+  the release notes; review the draft, write the notes, and publish it
+  yourself.
+- Pull requests that change the workflow or `scripts/check_release_assets.sh`,
+  and manual runs from the Actions page, run the same steps but do not create
+  a draft.
+- If a release or draft for the tag already exists, the workflow stops. Delete
+  a leftover draft before you re-run it.
+
 ## Multi-arch policy
 
 Local release-binary smoke is defined as host-native by default.
 
 - `amd64` hosts should normally smoke `RELEASE_BINARY_SMOKE_ARCH=amd64`
 - `arm64` hosts should normally smoke `RELEASE_BINARY_SMOKE_ARCH=arm64`
-- non-native artifact validation should happen on matching hardware, a release host, or dedicated CI that is explicitly responsible for that architecture
+- non-native artifact validation should happen on matching hardware, a release host, or dedicated CI that is explicitly responsible for that architecture; the release workflow runs the arm64 smoke on an arm64 runner
 
 If you intentionally want to try a cross-arch local run, set:
 

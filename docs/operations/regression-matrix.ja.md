@@ -181,6 +181,7 @@ performance に敏感な release 前、または proxy transport と WAF inspect
 
 - 任意の workstation 1 台からの完全な multi-arch public tarball smoke
   - `release-binary-smoke` は host-native を既定にしていますが、非 native artifact には対応 hardware、release host、または emulation 方針が別途必要です
+  - リリースのワークフロー（`.github/workflows/release.yml`）は、リリースのタグごとに両方のアーキテクチャーで実行します
 
 ## 関連ドキュメント
 

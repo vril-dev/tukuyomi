@@ -65,13 +65,41 @@ Linux 向けリリース tarball と、`docs/dist/` 配下の運用ガイドの 
 リリースディレクトリには、追跡用のバージョン付き tarball と、GitHub Release tag
 に添付しやすい `tukuyomi-linux-amd64.tar.gz` 形式のファイル名も出力されます。
 
+添付する前に成果物を確かめるには、次を実行します。
+
+```bash
+make release-assets-check
+```
+
+次のどれかに当たると失敗します。
+
+- 7 つの成果物のどれかが無いか、空である
+- チェックサムが合わない
+- tarball に、バンドルのディレクトリーの外のエントリーか、`.env` や `*.key` のような秘密らしいファイルが入っている
+- バイナリーが、`server/go.mod` の Go のバージョン、`CGO_ENABLED=0`、そのアーキテクチャーでビルドされていない
+- 実行ホストと同じアーキテクチャーのバイナリーの `release-metadata` が、`VERSION` を返さない
+- 運用ガイドの PDF が 100 ページに満たないか、Noto Sans CJK JP と IPAexGothic のフォントを埋め込んでいない
+- EPUB が、EPUB のコンテナーとして正しくない
+
+`RELEASE_ASSETS_PREVIOUS_TAG=vX.Y.Z` を指定すると、そのリリースから変わった同梱ファイルと Go のモジュールの依存も表示します。差はリリースノートを書くためのもので、確認の失敗にはなりません。
+
+## リリースのワークフロー
+
+`.github/workflows/release.yml` は、同じ手順を GitHub Actions で実行します。
+
+- 注釈付きの `vX.Y.Z` タグを push すると始まります。タグのコミットは `main` にあり、そのコミットで main の CI が通っている必要があります。
+- `make release-assets` で成果物を作り、`make release-assets-check` と EPUBCheck で確かめます。amd64 の tarball で `release-binary-smoke` を実行し、arm64 のランナーで arm64 の tarball でも実行します。`http3-public-entry-smoke` と `deployment-smoke` も実行します。
+- すべて通ると、7 つの成果物を付けた GitHub Release の下書き（draft）を作ります。リリースの公開、Latest の指定、リリースノートの作成は行いません。下書きを確かめ、リリースノートを書いてから、自分で公開してください。
+- このワークフローか `scripts/check_release_assets.sh` を変える pull request と、Actions の画面からの手動の実行では、同じ手順を実行しますが、下書きは作りません。
+- そのタグのリリースか下書きがすでにあると、ワークフローは止まります。残った下書きは、消してから実行し直してください。
+
 ## マルチアーキテクチャ方針
 
 ローカルの release-binary smoke は、既定では実行ホストと同じアーキテクチャの成果物を対象にします。
 
 - `amd64` host では通常 `RELEASE_BINARY_SMOKE_ARCH=amd64`
 - `arm64` host では通常 `RELEASE_BINARY_SMOKE_ARCH=arm64`
-- 非 native 成果物の検証は、対応 hardware、release host、またはその arch を担当する専用 CI で行う前提です
+- 非 native 成果物の検証は、対応 hardware、release host、またはその arch を担当する専用 CI で行う前提です。リリースのワークフローは、arm64 のランナーで arm64 の smoke を実行します
 
 ローカルで別アーキテクチャの成果物をあえて試す場合だけ、次を指定してください。
 

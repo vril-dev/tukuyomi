@@ -78,7 +78,7 @@ export PUID GUID CORAZA_PORT HOST_CORAZA_PORT WAF_LISTEN_PORT WAF_ADMIN_USERNAME
 	help setup env-init crs-install crs-ensure \
 	install deploy-render install-smoke deploy-render-smoke \
 	go-test go-fuzz-short go-build db-migrate db-import db-import-waf-rule-assets build \
-	release-linux-amd64 release-linux-arm64 release-linux-all release-assets release-artifacts \
+	release-linux-amd64 release-linux-arm64 release-linux-all release-assets release-artifacts release-assets-check \
 	guide-pdf guide-pdf-ja guide-pdf-en guide-epub guide-epub-ja guide-epub-en \
 	ui-install ui-test ui-build ui-sync ui-build-sync center-ui-install center-ui-test center-ui-build center-ui-sync center-ui-build-sync \
 	fleet-preview-up fleet-preview-down gateway-preview-up gateway-preview-down gateway-preview-smoke center-preview-up center-preview-down \
@@ -116,6 +116,7 @@ help:
 	@echo "  make guide-pdf                  Build Japanese + English operator guide PDFs"
 	@echo "  make guide-epub                 Build Japanese + English operator guide EPUBs"
 	@echo "  make release-assets             Build release tarballs + operator guide PDFs and EPUBs"
+	@echo "  make release-assets-check       Check the release assets (checksums, Go build, version, guides)"
 	@echo ""
 	@echo "  make ui-install                 Install Gateway UI dependencies"
 	@echo "  make ui-test                    Run Gateway UI tests"
@@ -617,6 +618,9 @@ guide-epub-en:
 
 release-assets release-artifacts: release-linux-all guide-pdf guide-epub
 	@echo "[release] assets ready in $(abspath $(RELEASE_DIR)) and docs/dist"
+
+release-assets-check:
+	VERSION="$(VERSION)" APP_NAME="$(APP_NAME)" RELEASE_DIR="$(RELEASE_DIR)" RELEASE_ASSETS_PREVIOUS_TAG="$(RELEASE_ASSETS_PREVIOUS_TAG)" ./scripts/check_release_assets.sh
 
 ui-install:
 	cd $(UI_DIR) && $(NPM) ci

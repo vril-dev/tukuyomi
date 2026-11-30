@@ -54,15 +54,19 @@ bootstrap 後の runtime source of truth ではありません。第3章でも�
   "enabled": true,
   "schedule": "17 3 * * *",
   "timezone": "UTC",
-  "command": "./bin/tukuyomi archive-waf-logs",
+  "command": "\"${PROXY_BIN:-./bin/tukuyomi}\" archive-waf-logs",
   "timeout_sec": 3600
 }
 ```
 
 これは `03:17 UTC` に 1 日 1 回実行され、期限切れの WAF / access event を
-hot DB storage から `persistent_storage` へ移します。bootstrap は一度だけ
-です。operator が後でこの task を変更、無効化、または削除した場合、以後の
-install はその判断を維持します。
+hot DB storage から `persistent_storage` へ移します。command は
+`PROXY_BIN` が指す binary を実行し（container の例は設定済みで、
+`server/Dockerfile` の image では `/app/server`）、host install では
+`./bin/tukuyomi` を実行します。bootstrap は一度だけです。operator が後で
+この task を変更、無効化、または削除した場合、以後の install はその判断を
+維持します。`db-import` はすべての scheduled task を seed で置き換えるので、
+次の bootstrap で archive task がもう一度登録されます。
 
 ## 12.3　Task Model
 

@@ -42,15 +42,19 @@ product-owned default task を一度だけ bootstrap します。
   "enabled": true,
   "schedule": "17 3 * * *",
   "timezone": "UTC",
-  "command": "./bin/tukuyomi archive-waf-logs",
+  "command": "\"${PROXY_BIN:-./bin/tukuyomi}\" archive-waf-logs",
   "timeout_sec": 3600
 }
 ```
 
 この default は、hot DB storage から期限切れの WAF ／アクセスイベントを
-`persistent_storage` へ archive します。bootstrap は一度だけです。operator
-が後でこの task を変更、無効化、または削除した場合、以後の install では
-再作成も初期値へのリセットも行いません。
+`persistent_storage` へ archive します。コマンドは `PROXY_BIN` が指す
+バイナリーを実行します（コンテナーの例は設定済みで、`server/Dockerfile` の
+イメージでは `/app/server`）。ホストインストールでは `./bin/tukuyomi` を
+実行します。bootstrap は一度だけです。operator が後でこの task を変更、
+無効化、または削除した場合、以後の install では再作成も初期値へのリセットも
+行いません。`db-import` はすべてのスケジュールタスクを seed で置き換えるので、
+次の bootstrap で archive task がもう一度登録されます。
 
 ## タスクモデル
 

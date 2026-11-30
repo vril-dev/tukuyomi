@@ -291,7 +291,7 @@ func defaultWAFLogArchiveScheduledTask() ScheduledTaskRecord {
 		Enabled:    true,
 		Schedule:   "17 3 * * *",
 		Timezone:   "UTC",
-		Command:    "./bin/tukuyomi archive-waf-logs",
+		Command:    `"${PROXY_BIN:-./bin/tukuyomi}" archive-waf-logs`,
 		TimeoutSec: 3600,
 	}
 }

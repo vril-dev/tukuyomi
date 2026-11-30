@@ -44,14 +44,18 @@ owns scheduled tasks:
   "enabled": true,
   "schedule": "17 3 * * *",
   "timezone": "UTC",
-  "command": "./bin/tukuyomi archive-waf-logs",
+  "command": "\"${PROXY_BIN:-./bin/tukuyomi}\" archive-waf-logs",
   "timeout_sec": 3600
 }
 ```
 
 This default archives expired WAF/access events from hot DB storage into
-`persistent_storage`. Bootstrap is one-shot. If an operator changes, disables,
-or deletes the task later, future installs do not recreate or reset it.
+`persistent_storage`. The command runs the binary named by `PROXY_BIN` (set by
+the container examples, `/app/server` in `server/Dockerfile` images), or
+`./bin/tukuyomi` in a host install. Bootstrap is one-shot. If an operator
+changes, disables, or deletes the task later, future installs do not recreate
+or reset it. `db-import` replaces every scheduled task with the seed, so the
+next bootstrap registers the archive task again.
 
 ## Task Model
 

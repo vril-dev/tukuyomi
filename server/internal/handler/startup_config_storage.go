@@ -426,6 +426,8 @@ func importScheduledTaskConfigStorage() error {
 		return fmt.Errorf("import normalized scheduled tasks config: %w", err)
 	}
 	_ = store.DeleteConfigBlob(scheduledTaskConfigBlobKey)
+	// The seed replaced every task, so the default tasks are missing again.
+	_ = store.DeleteConfigBlob(defaultScheduledTaskMarkerKey)
 	return nil
 }
 

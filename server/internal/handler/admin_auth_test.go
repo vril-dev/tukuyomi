@@ -1442,12 +1442,20 @@ func TestAdminLoginChecksPasswordForUnknownUsers(t *testing.T) {
 	setupAdminPasswordCheckTest(t)
 	r := gin.New()
 	RegisterAdminAuthRoutes(r)
+	// The fastest of a few sign-ins, so a pause of the machine does not
+	// decide the comparison.
 	timed := func(identifier string) time.Duration {
-		start := time.Now()
-		if res := postAdminLoginForTest(r, identifier, "wrong password"); res.Code != http.StatusUnauthorized {
-			t.Fatalf("%s: status=%d want 401", identifier, res.Code)
+		var fastest time.Duration
+		for i := 0; i < 3; i++ {
+			start := time.Now()
+			if res := postAdminLoginForTest(r, identifier, "wrong password"); res.Code != http.StatusUnauthorized {
+				t.Fatalf("%s: status=%d want 401", identifier, res.Code)
+			}
+			if d := time.Since(start); i == 0 || d < fastest {
+				fastest = d
+			}
 		}
-		return time.Since(start)
+		return fastest
 	}
 	known := timed("admin")
 	for _, identifier := range []string{"nobody", "gone"} {

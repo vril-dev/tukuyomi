@@ -16,6 +16,7 @@ import (
 	"syscall"
 	"testing"
 	"time"
+	"unicode/utf8"
 
 	"github.com/gin-gonic/gin"
 	"tukuyomi/internal/config"
@@ -1730,5 +1731,200 @@ func TestSQLiteStoreRejectsNonFilePaths(t *testing.T) {
 	}
 	if entries, err := os.ReadDir("."); err != nil || len(entries) != 0 {
 		t.Fatalf("rejected paths must leave nothing behind: %v %v", entries, err)
+	}
+}
+
+func oversizedWAFEventForTest(fill string) map[string]any {
+	evt := map[string]any{
+		"ts":      time.Now().UTC().Format(time.RFC3339Nano),
+		"service": "coraza",
+		"level":   "INFO",
+		"event":   "proxy_access",
+		"ip":      "192.0.2.10",
+		"country": "JP",
+		"status":  200,
+		"rule_id": 942100,
+	}
+	for key := range wafEventBoundedFields {
+		evt[key] = fill
+	}
+	evt["path"] = "/" + fill
+	return evt
+}
+
+func appendWAFEventForTest(t *testing.T, store *wafEventStore, evt map[string]any) {
+	t.Helper()
+	raw, err := json.Marshal(evt)
+	if err != nil {
+		t.Fatalf("marshal event: %v", err)
+	}
+	if err := store.AppendWAFEventLines([][]byte{raw}); err != nil {
+		t.Fatalf("AppendWAFEventLines: %v", err)
+	}
+}
+
+func TestIngestWAFEventLineBoundsClientControlledFields(t *testing.T) {
+	store := initConfigDBStoreForTest(t)
+	appendWAFEventForTest(t, store, oversizedWAFEventForTest(strings.Repeat("a", 100*1024)))
+
+	var path, reqID, method, matchedVariable, rawJSON string
+	if err := store.queryRow(`SELECT path, req_id, method, matched_variable, raw_json FROM waf_events`).Scan(&path, &reqID, &method, &matchedVariable, &rawJSON); err != nil {
+		t.Fatalf("select row: %v", err)
+	}
+	for name, got := range map[string]string{"path": path, "req_id": reqID, "method": method, "matched_variable": matchedVariable} {
+		if len(got) > wafEventBoundedFields[name] {
+			t.Fatalf("%s column is %d bytes, want <= %d", name, len(got), wafEventBoundedFields[name])
+		}
+	}
+	var stored map[string]any
+	if err := json.Unmarshal([]byte(rawJSON), &stored); err != nil {
+		t.Fatalf("decode raw_json: %v", err)
+	}
+	for key, limit := range wafEventBoundedFields {
+		if got := len(anyToString(stored[key])); got > limit {
+			t.Fatalf("raw_json %s is %d bytes, want <= %d", key, got, limit)
+		}
+	}
+	if got := anyToString(stored["ip"]); got != "192.0.2.10" {
+		t.Fatalf("ip=%q changed", got)
+	}
+	if got := intValue(stored["status"]); got != 200 {
+		t.Fatalf("status=%d changed", got)
+	}
+}
+
+func TestIngestWAFEventLineKeepsFieldsUpToLimitUnchanged(t *testing.T) {
+	store := initConfigDBStoreForTest(t)
+	evt := oversizedWAFEventForTest("x")
+	for key, limit := range wafEventBoundedFields {
+		evt[key] = strings.Repeat("a", limit)
+	}
+	raw, err := json.Marshal(evt)
+	if err != nil {
+		t.Fatalf("marshal event: %v", err)
+	}
+	// Before the limit existed the stored JSON was the decoded event, encoded again.
+	var decoded map[string]any
+	if err := json.Unmarshal(raw, &decoded); err != nil {
+		t.Fatalf("decode event: %v", err)
+	}
+	want, err := json.Marshal(decoded)
+	if err != nil {
+		t.Fatalf("encode event: %v", err)
+	}
+	if err := store.AppendWAFEventLines([][]byte{raw}); err != nil {
+		t.Fatalf("AppendWAFEventLines: %v", err)
+	}
+	var got string
+	if err := store.queryRow(`SELECT raw_json FROM waf_events`).Scan(&got); err != nil {
+		t.Fatalf("select raw_json: %v", err)
+	}
+	if got != string(want) {
+		t.Fatalf("event at the limit was changed: got %d bytes, want %d bytes", len(got), len(want))
+	}
+}
+
+func TestIngestWAFEventLineCutsOnCharacterBoundary(t *testing.T) {
+	for name, unit := range map[string]string{"3-byte": "あ", "4-byte": "\U0001F600"} {
+		t.Run(name, func(t *testing.T) {
+			store := initConfigDBStoreForTest(t)
+			path := "/" + strings.Repeat(unit, 1000)
+			evt := oversizedWAFEventForTest("x")
+			evt["path"] = path
+			appendWAFEventForTest(t, store, evt)
+
+			var got, rawJSON string
+			if err := store.queryRow(`SELECT path, raw_json FROM waf_events`).Scan(&got, &rawJSON); err != nil {
+				t.Fatalf("select row: %v", err)
+			}
+			if !utf8.ValidString(got) || len(got) > maxDBEventFieldBytes || !strings.HasPrefix(path, got) {
+				t.Fatalf("path column: valid=%v len=%d prefix=%v", utf8.ValidString(got), len(got), strings.HasPrefix(path, got))
+			}
+			var stored map[string]any
+			if err := json.Unmarshal([]byte(rawJSON), &stored); err != nil {
+				t.Fatalf("decode raw_json: %v", err)
+			}
+			if anyToString(stored["path"]) != got {
+				t.Fatalf("raw_json path differs from the path column")
+			}
+		})
+	}
+}
+
+func TestIngestWAFEventLineWorstCaseEscapedSize(t *testing.T) {
+	store := initConfigDBStoreForTest(t)
+	// "<" is written as \u003c by encoding/json, the largest growth (6x).
+	appendWAFEventForTest(t, store, oversizedWAFEventForTest(strings.Repeat("<", 100*1024)))
+	var n int
+	if err := store.queryRow(`SELECT LENGTH(raw_json) FROM waf_events`).Scan(&n); err != nil {
+		t.Fatalf("select length: %v", err)
+	}
+	t.Logf("raw_json of one row with every bounded field full of '<': %d bytes", n)
+	limit := 4096
+	for _, fieldLimit := range wafEventBoundedFields {
+		limit += fieldLimit * 6
+	}
+	if n > limit {
+		t.Fatalf("raw_json is %d bytes, want <= %d", n, limit)
+	}
+}
+
+func TestReadWAFRequestLogsFindsEventForOverlongRequestID(t *testing.T) {
+	store := initConfigDBStoreForTest(t)
+	reqID := strings.Repeat("r", 5000)
+	evt := oversizedWAFEventForTest("x")
+	evt["req_id"] = reqID
+	appendWAFEventForTest(t, store, evt)
+
+	lines, err := store.ReadWAFRequestLogs("", reqID, "", time.Time{}, time.Time{})
+	if err != nil {
+		t.Fatalf("ReadWAFRequestLogs: %v", err)
+	}
+	if len(lines) != 1 {
+		t.Fatalf("lines=%d want=1 for the full request ID", len(lines))
+	}
+}
+
+func TestIngestWAFEventLineReplacesNUL(t *testing.T) {
+	store := initConfigDBStoreForTest(t)
+	evt := oversizedWAFEventForTest("x")
+	evt["path"] = "/a\x00b"
+	evt["req_id"] = "r\x00"
+	appendWAFEventForTest(t, store, evt)
+	var path, reqID, rawJSON string
+	if err := store.queryRow(`SELECT path, req_id, raw_json FROM waf_events`).Scan(&path, &reqID, &rawJSON); err != nil {
+		t.Fatalf("select row: %v", err)
+	}
+	if path != "/a�b" || reqID != "r�" || strings.Contains(rawJSON, `\u0000`) {
+		t.Fatalf("path=%q req_id=%q raw_json has NUL=%v", path, reqID, strings.Contains(rawJSON, `\u0000`))
+	}
+}
+
+// PostgreSQL text columns reject NUL; one such event must not fail the
+// events written with it.
+func TestLogsStatsPostgresStoreKeepsBatchWithNUL(t *testing.T) {
+	dsn := strings.TrimSpace(os.Getenv("WAF_TEST_PGSQL_DSN"))
+	if dsn == "" {
+		t.Skip("WAF_TEST_PGSQL_DSN is not set")
+	}
+	if err := InitLogsStatsStoreWithBackend("db", "pgsql", "", dsn, 30); err != nil {
+		t.Fatalf("init pgsql store: %v", err)
+	}
+	t.Cleanup(func() { _ = InitLogsStatsStore(false, "", 0) })
+	store := getLogsStatsStore()
+	if _, err := store.db.Exec(`DELETE FROM waf_events WHERE path IN ($1, $2)`, "/pg-nul-ok", "/pg-nul-�"); err != nil {
+		t.Fatalf("cleanup: %v", err)
+	}
+	good := []byte(`{"ts":"2026-11-30T00:00:00Z","event":"proxy_access","path":"/pg-nul-ok","status":200}`)
+	withNUL := []byte(`{"ts":"2026-11-30T00:00:01Z","event":"proxy_access","path":"/pg-nul-\u0000","status":200}`)
+	if err := store.AppendWAFEventLines([][]byte{good, withNUL}); err != nil {
+		t.Fatalf("AppendWAFEventLines: %v", err)
+	}
+	var n int
+	if err := store.db.QueryRow(`SELECT COUNT(*) FROM waf_events WHERE path IN ($1, $2)`, "/pg-nul-ok", "/pg-nul-�").Scan(&n); err != nil {
+		t.Fatalf("count: %v", err)
+	}
+	if n != 2 {
+		t.Fatalf("stored %d of 2 events", n)
 	}
 }

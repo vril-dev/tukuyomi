@@ -17,6 +17,7 @@ import (
 	"strings"
 	"sync"
 	"time"
+	"unicode/utf8"
 
 	"github.com/gin-gonic/gin"
 	"tukuyomi/internal/bypassconf"
@@ -857,7 +858,13 @@ func clampText(v string, max int) string {
 	if len(v) <= max {
 		return v
 	}
-	return v[:max]
+	// Cut on a character boundary. A byte cut can leave a partial UTF-8
+	// sequence, which a text column may reject.
+	cut := max
+	for i := 0; i < utf8.UTFMax-1 && cut > 0 && !utf8.RuneStart(v[cut]); i++ {
+		cut--
+	}
+	return v[:cut]
 }
 
 func requestFPTunerProposal(req fpTunerProviderRequest) (fpTunerProviderDecision, string, error) {

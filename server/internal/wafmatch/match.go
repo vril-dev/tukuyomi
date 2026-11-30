@@ -2,6 +2,7 @@ package wafmatch
 
 import (
 	"strings"
+	"unicode/utf8"
 
 	"tukuyomi/internal/waf"
 )
@@ -40,7 +41,8 @@ func SelectPrimary(matches []waf.Match, interruptionRuleID int, maxValueBytes in
 
 func normalizePrimary(md waf.MatchData, maxValueBytes int) (Primary, bool) {
 	variable := strings.TrimSpace(md.Variable)
-	key := strings.TrimSpace(md.Key)
+	// The key is the argument, header or cookie name chosen by the client.
+	key := clampText(strings.TrimSpace(md.Key), maxValueBytes)
 	if variable != "" && key != "" {
 		variable += ":" + key
 	}
@@ -111,5 +113,11 @@ func clampText(v string, max int) string {
 	if len(v) <= max {
 		return v
 	}
-	return v[:max]
+	// Cut on a character boundary. A byte cut can leave a partial UTF-8
+	// sequence, which a text column may reject.
+	cut := max
+	for i := 0; i < utf8.UTFMax-1 && cut > 0 && !utf8.RuneStart(v[cut]); i++ {
+		cut--
+	}
+	return v[:cut]
 }

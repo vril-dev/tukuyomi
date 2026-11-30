@@ -38,7 +38,29 @@ const (
 	logStatsDBDriverPostgres = "pgsql"
 
 	maxDBMatchedValueBytes = 2048
+	// maxDBEventFieldBytes bounds each client-controlled text field of a
+	// stored event. It is also below the PostgreSQL btree entry limit (about
+	// 2.7 KB) that idx_waf_events_path is subject to.
+	maxDBEventFieldBytes = 2048
+	// maxDBRequestIDBytes matches the MySQL req_id column, VARCHAR(128), which
+	// already cuts longer values.
+	maxDBRequestIDBytes = 128
 )
+
+// wafEventBoundedFields maps the event fields that carry text chosen by the
+// client (request line, Host, X-Request-ID, method) to their stored limit.
+var wafEventBoundedFields = map[string]int{
+	"path":             maxDBEventFieldBytes,
+	"original_path":    maxDBEventFieldBytes,
+	"rewritten_path":   maxDBEventFieldBytes,
+	"original_query":   maxDBEventFieldBytes,
+	"rewritten_query":  maxDBEventFieldBytes,
+	"original_host":    maxDBEventFieldBytes,
+	"rewritten_host":   maxDBEventFieldBytes,
+	"req_id":           maxDBRequestIDBytes,
+	"method":           maxDBEventFieldBytes,
+	"matched_variable": maxDBEventFieldBytes,
+}
 
 const securityBlockWhereSQL = `(event IN ('waf_block', 'rate_limited', 'country_block', 'proxy_route_access_block', 'ip_reputation', 'bot_challenge', 'bot_quarantine') OR (event = 'semantic_anomaly' AND status > 0))`
 
@@ -901,7 +923,8 @@ func (s *wafEventStore) ReadWAFRequestLogs(logPath string, reqIDFilter string, c
 
 	query := `SELECT raw_json FROM waf_events WHERE req_id = ?`
 	args := make([]any, 0, 4)
-	args = append(args, reqIDFilter)
+	// Stored req_id values are bounded at ingest; look up with the same bound.
+	args = append(args, clampText(reqIDFilter, maxDBRequestIDBytes))
 	if !from.IsZero() {
 		query += ` AND ts_unix >= ?`
 		args = append(args, from.UTC().Unix())
@@ -1213,6 +1236,8 @@ func ingestWAFEventLine(stmt *sql.Stmt, rawLine []byte) error {
 	if err := json.Unmarshal(line, &m); err != nil {
 		return nil
 	}
+	replaceWAFEventNULs(m)
+	clampWAFEventFields(m)
 
 	event := strings.TrimSpace(logFieldString(m["event"]))
 	if event == "" {
@@ -1261,6 +1286,29 @@ func ingestWAFEventLine(stmt *sql.Stmt, rawLine []byte) error {
 		lineHash,
 	)
 	return err
+}
+
+// clampWAFEventFields bounds wafEventBoundedFields before the columns are
+// derived and raw_json is encoded, so the columns and the stored JSON agree.
+// Fields at or under the limit, and every other field, are left as they are.
+func clampWAFEventFields(m map[string]any) {
+	for key, limit := range wafEventBoundedFields {
+		if v, ok := m[key].(string); ok && len(v) > limit {
+			m[key] = clampText(v, limit)
+		}
+	}
+}
+
+// replaceWAFEventNULs replaces NUL in the top-level text of an event, which
+// becomes column values. PostgreSQL text columns reject NUL, and one event
+// with a NUL in its path (GET /%00) failed the whole batch of events written
+// with it. U+FFFD is what encoding/json already writes for invalid UTF-8.
+func replaceWAFEventNULs(m map[string]any) {
+	for key, value := range m {
+		if v, ok := value.(string); ok && strings.IndexByte(v, 0) >= 0 {
+			m[key] = strings.ReplaceAll(v, "\x00", "\uFFFD")
+		}
+	}
 }
 
 func (s *wafEventStore) loadIngestState(source string) (logIngestState, error) {

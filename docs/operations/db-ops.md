@@ -131,6 +131,11 @@ WAF, access, and request-security event records used by:
 Current runtime writes these events directly to DB. `waf-events.ndjson` is a
 legacy import source only when an operator intentionally ingests old file logs.
 
+Text that the client chooses is bounded when an event is stored: the path,
+query, host, method and matched variable of an event are cut to 2048 bytes and
+`req_id` to 128 bytes, on a character boundary, and NUL is stored as U+FFFD.
+Searching by `req_id` uses the same bound.
+
 ### 2. Versioned runtime config tables
 
 Operator-owned runtime config uses immutable versions:

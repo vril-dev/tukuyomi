@@ -1,7 +1,9 @@
 package wafmatch
 
 import (
+	"strings"
 	"testing"
+	"unicode/utf8"
 
 	"tukuyomi/internal/waf"
 )
@@ -182,5 +184,37 @@ func TestSelectPrimaryClampsValue(t *testing.T) {
 	}
 	if got.Value != "abc" {
 		t.Fatalf("value=%q want abc", got.Value)
+	}
+}
+
+func TestSelectPrimaryClampsKeyOfVariable(t *testing.T) {
+	got, ok := SelectPrimary([]waf.Match{
+		{
+			RuleID: 941100,
+			MatchedData: []waf.MatchData{
+				{Variable: "ARGS_NAMES", Key: strings.Repeat("k", 100*1024), Value: "v"},
+			},
+		},
+	}, 941100, 2048)
+	if !ok {
+		t.Fatal("expected primary match")
+	}
+	if want := len("ARGS_NAMES:") + 2048; len(got.Variable) != want {
+		t.Fatalf("variable is %d bytes, want %d", len(got.Variable), want)
+	}
+}
+
+func TestClampTextKeepsRuneBoundary(t *testing.T) {
+	if got := clampText("ab\u3042", 3); got != "ab" {
+		t.Fatalf("3-byte character: got %q want %q", got, "ab")
+	}
+	if got := clampText("a\U0001F600", 3); got != "a" || !utf8.ValidString(got) {
+		t.Fatalf("4-byte character: got %q want %q", got, "a")
+	}
+	if got := clampText("abc", 3); got != "abc" {
+		t.Fatalf("within the limit: got %q", got)
+	}
+	if got := clampText("abc", 0); got != "" {
+		t.Fatalf("limit zero: got %q", got)
 	}
 }

@@ -151,6 +151,11 @@ WAF / access / request-security の event record です。次の endpoint が
 `waf-events.ndjson` は、古い file log を operator が **明示的に取り込む**
 場合だけの **legacy import source** です。
 
+client が決める文字列は、event を保存するときに上限で切ります。event の
+path、query、host、method、matched variable は 2048 bytes、`req_id` は
+128 bytes までで、文字の途中では切りません。NUL は U+FFFD として保存します。
+`req_id` での検索も同じ上限で切ります。
+
 ### 13.3.2　Versioned runtime config tables
 
 operator-owned な runtime config は、**immutable version** で管理します。

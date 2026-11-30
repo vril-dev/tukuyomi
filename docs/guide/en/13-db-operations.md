@@ -161,6 +161,11 @@ The current runtime **writes events directly to the DB**.
 `waf-events.ndjson` is a **legacy import source** used only when an
 operator explicitly ingests an old file log.
 
+Text that the client chooses is bounded when an event is stored: the
+path, query, host, method and matched variable of an event are cut to
+2048 bytes and `req_id` to 128 bytes, on a character boundary, and NUL
+is stored as U+FFFD. Searching by `req_id` uses the same bound.
+
 ### 13.3.2 Versioned runtime config tables
 
 Operator-owned runtime configuration is managed with **immutable

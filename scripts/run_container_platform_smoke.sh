@@ -284,24 +284,24 @@ PY
 
 check_operator_disclosure() {
   log "checking operator-visible support-boundary disclosure"
-  rg -n 'Tier 1: Mutable single-instance' "${ROOT_DIR}/docs/build/container-deployment.md" >/dev/null
-  rg -n 'admin\.read_only=true' \
+  grep -n -E 'Tier 1: Mutable single-instance' "${ROOT_DIR}/docs/build/container-deployment.md" >/dev/null
+  grep -n -E 'admin\.read_only=true' \
     "${ROOT_DIR}/docs/build/container-deployment.md" \
     "${ROOT_DIR}/docs/build/container-deployment.ja.md" \
     "${ROOT_DIR}/docs/operations/php-scheduled-tasks.md" \
     "${ROOT_DIR}/docs/operations/php-scheduled-tasks.ja.md" >/dev/null
-  rg -n 'distributed mutable' \
+  grep -n -E 'distributed mutable' \
     "${ROOT_DIR}/docs/build/container-deployment.md" \
     "${ROOT_DIR}/docs/build/container-deployment.ja.md" >/dev/null
-  rg -n 'single-instance sidecar|single-instance mutable topology' \
+  grep -n -E 'single-instance sidecar|single-instance mutable topology' \
     "${ROOT_DIR}/docs/operations/php-scheduled-tasks.md" \
     "${ROOT_DIR}/docs/operations/php-scheduled-tasks.ja.md" >/dev/null
-  rg -n 'dedicated singleton scheduler|dedicated scheduler role' \
+  grep -n -E 'dedicated singleton scheduler|dedicated scheduler role' \
     "${ROOT_DIR}/docs/build/container-deployment.md" \
     "${ROOT_DIR}/docs/build/container-deployment.ja.md" \
     "${ROOT_DIR}/docs/operations/php-scheduled-tasks.md" \
     "${ROOT_DIR}/docs/operations/php-scheduled-tasks.ja.md" >/dev/null
-  rg -n 'Admin Read-Only|This deployment is admin read-only' \
+  grep -n -E 'Admin Read-Only|This deployment is admin read-only' \
     "${ROOT_DIR}/web/tukuyomi-admin/src/components/Layout.tsx" >/dev/null
 }
 

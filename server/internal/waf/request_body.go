@@ -28,7 +28,7 @@ const (
 // failures for the Go-side request body policy. The flag rules never block.
 const builtinRequestBodyDirectives = `
 SecRequestBodyAccess On
-SecRule REQUEST_HEADERS:Content-Type "@rx ^application/(?:[a-z0-9.+-]+\+)?json(?:\s*;.*)?$" "id:1090201,phase:1,t:none,t:lowercase,pass,nolog,ctl:requestBodyProcessor=JSON"
+SecRule REQUEST_HEADERS:Content-Type "@rx ^application/(?:(?:[a-z0-9.+-]+\+)?json|x-amz-json-1\.[01])(?:\s*;.*)?$" "id:1090201,phase:1,t:none,t:lowercase,pass,nolog,ctl:requestBodyProcessor=JSON"
 SecRule REQUEST_HEADERS:Content-Type "@rx ^(?:application|text)/(?:[a-z0-9.+-]+\+)?xml(?:\s*;.*)?$" "id:1090202,phase:1,t:none,t:lowercase,pass,nolog,ctl:requestBodyProcessor=XML"
 SecRule REQBODY_ERROR "!@eq 0" "id:1090210,phase:2,t:none,pass,nolog"
 SecRule MULTIPART_STRICT_ERROR "!@eq 0" "id:1090211,phase:2,t:none,pass,nolog"
@@ -215,7 +215,9 @@ func requestBodyContentTypeSupported(values []string) bool {
 	}
 	mediaType = strings.ToLower(mediaType)
 	switch mediaType {
-	case "application/x-www-form-urlencoded", "multipart/form-data", "application/json", "application/xml", "text/xml":
+	case "application/x-www-form-urlencoded", "multipart/form-data", "application/json", "application/xml", "text/xml",
+		// JSON of the AWS JSON protocols, which CRS 901360 also parses as JSON.
+		"application/x-amz-json-1.0", "application/x-amz-json-1.1":
 		return true
 	}
 	return strings.HasSuffix(mediaType, "+json") || strings.HasSuffix(mediaType, "+xml")

@@ -380,7 +380,7 @@ DB `app_config` の `waf.request_body` で、リクエストボディを WAF に
 ```
 
 - `mode`: `enforce`（既定）はボディを検査して遮断します。`detect` は、ボディが原因の遮断をアクション `would_block` の `waf_block_dry_run` イベントとして記録し、リクエストは通します。`off` はボディを検査せず、1.6.0 より前のリリースと同じ動作に戻します
-- 検査する Content-Type は `application/x-www-form-urlencoded`、`multipart/form-data`、JSON（`application/json`、`*+json`）、XML（`application/xml`、`text/xml`、`*+xml`）です。判定には最初の `Content-Type` ヘッダーを使います。`application/octet-stream` や `text/plain` などのボディは、検査せずに転送します
+- 検査する Content-Type は `application/x-www-form-urlencoded`、`multipart/form-data`、JSON（`application/json`、`*+json`、AWS の JSON プロトコルの `application/x-amz-json-1.0`・`-1.1`）、XML（`application/xml`、`text/xml`、`*+xml`）です。判定には最初の `Content-Type` ヘッダーを使います。`application/octet-stream` や `text/plain` などのボディは、検査せずに転送します
 - `inspect_limit_bytes`（1024〜1048576、既定 16384）: 読み込んで検査するのは最大でこのバイト数までです。残りのボディはそのまま upstream へ流すため、リクエストごとのメモリー使用量は上限内に収まります。検査の負荷は検査するサイズに比例して増えます。CRS を使う場合、平文で 1 KiB あたりおよそ 4 ms の CPU を使うため、上限を上げるのは 1 リクエストあたりの CPU の増加を許容できる場合に限ってください
 - `oversize_action`: `inspect_prefix`（既定）は先頭の `inspect_limit_bytes` だけを検査し、ボディ全体を転送します。`reject` は転送せずに `413` を返します
 - multipart のアップロードでは、フィールド名、フィールドの値、ファイル名を検査します。ファイルの中身は CRS の引数ルールの照合対象になりません。上限を超える大きなファイルの後ろに置かれたフィールドは検査されません

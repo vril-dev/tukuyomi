@@ -72,6 +72,8 @@ func TestRequestBodyEnforceBlocksSupportedContentTypes(t *testing.T) {
 		{"multipart filename", "multipart/form-data; boundary=XX", "--XX\r\nContent-Disposition: form-data; name=\"f\"; filename=\"<script>.txt\"\r\nContent-Type: text/plain\r\n\r\nhello\r\n--XX--\r\n", 100001},
 		{"json", "application/json; charset=utf-8", `{"q":"<script>"}`, 100001},
 		{"json suffix", "application/problem+json", `{"q":"<script>"}`, 100001},
+		{"aws json 1.0", "application/x-amz-json-1.0", `{"q":"<script>"}`, 100001},
+		{"aws json 1.1", "application/x-amz-json-1.1", `{"q":"<script>"}`, 100001},
 		{"xml", "application/xml", `<r><a>evil-xml</a></r>`, 100002},
 	}
 	for _, tc := range cases {
@@ -100,6 +102,7 @@ func TestRequestBodyBenignBodiesPassAndAreForwardedIntact(t *testing.T) {
 	cases := []struct{ contentType, body string }{
 		{"application/x-www-form-urlencoded", "name=alice&comment=hello"},
 		{"application/json", `{"name":"alice","tags":["a","b"]}`},
+		{"application/x-amz-json-1.1", `{"TableName":"orders","Key":{"id":{"S":"1"}}}`},
 		{"multipart/form-data; boundary=XX", "--XX\r\nContent-Disposition: form-data; name=\"name\"\r\n\r\nalice\r\n--XX--\r\n"},
 		{"text/plain", "<script> is not parsed for text/plain"},
 		{"application/octet-stream", "<script>"},

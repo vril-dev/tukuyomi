@@ -105,7 +105,7 @@ func TestImportPreviewConfigStorageSeedsDefaultScheduledArchiveTask(t *testing.T
 		t.Fatalf("scheduled task count=%d want 1", len(cfg.Tasks))
 	}
 	task := cfg.Tasks[0]
-	if task.Name != defaultWAFLogArchiveTaskName || task.Command != "./bin/tukuyomi archive-waf-logs" || task.Schedule != "17 3 * * *" || task.Timezone != "UTC" || !task.Enabled {
+	if task.Name != defaultWAFLogArchiveTaskName || task.Command != `"${PROXY_BIN:-./bin/tukuyomi}" archive-waf-logs` || task.Schedule != "17 3 * * *" || task.Timezone != "UTC" || !task.Enabled {
 		t.Fatalf("default scheduled archive task=%+v", task)
 	}
 	if _, _, found, err := store.GetConfigBlob(defaultScheduledTaskMarkerKey); err != nil || !found {

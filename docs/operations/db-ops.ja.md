@@ -68,6 +68,10 @@ SQLite のパス既定値:
 
 - `db/tukuyomi.db`
 
+`db_path` にはファイルのパスを指定します。`?` の後にドライバーのオプションを続けられます（例: `db/tukuyomi.db?_pragma=busy_timeout(10000)`。ビジータイムアウトの既定は 5000 ミリ秒）。`:memory:`、`file:` で始まる URI、ファイル部分が空のパス、`vfs` オプションは起動時に拒否します。
+
+SQLite の DB ファイルと、その `-wal` ／ `-shm` ／ `-journal` ファイルは、所有者だけが読み書きできる `0600` です。tukuyomi は DB ファイルをこのモードで作成し、既存のファイルも起動のたびに `0600` にします。他のユーザーが所有している、ファイルシステムが `chmod` を受け付けないなどの理由で変更できない場合は、起動に失敗します。バックアップや監視など DB を読む作業は、ランタイムユーザーとして実行してください。
+
 DSN の要件:
 
 - `mysql`: `db_dsn` が必須
@@ -86,6 +90,8 @@ DSN の要件:
 - 誤検知チューナーの最新イベントルックアップ
 
 現在のランタイムは、これらのイベントを DB へ直接書き込みます。`waf-events.ndjson` は、古いファイルログをオペレーターが明示的に取り込む場合のみ使用するレガシーなインポート元です。
+
+クライアントが決める文字列は、イベントを保存するときに上限で切ります。イベントのパス、クエリ、ホスト、メソッド、一致した変数は 2048 バイト、`req_id` は 128 バイトまでで、文字の途中では切りません。NUL は U+FFFD として保存します。`req_id` での検索も同じ上限で切ります。
 
 ### 2. バージョン管理されたランタイム設定テーブル
 
@@ -113,7 +119,7 @@ DSN の要件:
 - `ip_reputation_scopes`、`ip_reputation_scope_values`
 - `response_cache_config`
 - `crs_disabled_rules`
-- `override_rules`、`override_rule_versions`（移行元として残るレガシーテーブルです。マネージドなバイパスの `extra_rule` の本体は、`waf_rule_assets` に種別 `bypass_extra_rule` として保存されます）
+- `override_rules`、`override_rule_versions`（v1.0.x の DB のレガシーテーブルです。中のルールは一度だけ `waf_rule_assets` へ移し、すでにある snippet は上書きせず、その後は空の世代で閉じます。マネージドなバイパスの `extra_rule` の本体は、`waf_rule_assets` に種別 `bypass_extra_rule` として保存されます）
 - `php_runtime_inventory`、`php_runtime_modules`、`php_runtime_default_disabled_modules`
 
 ### 3. `config_blobs`
@@ -220,7 +226,7 @@ sqlite3 data/db/tukuyomi.db "PRAGMA wal_checkpoint(TRUNCATE); VACUUM;"
 DB が紛失または破損した場合:
 
 1. スタックを停止します（`docker compose down`）
-2. DB バックアップから復元します。壊れた DB ファイルを退避し再シードする方法は、設定ファイルが既知の正常なシード／エクスポートである場合に限ります
+2. DB バックアップから復元します。壊れた DB ファイルを退避し再シードする方法は、設定ファイルが既知の正常なシード／エクスポートである場合に限ります。復元したファイルの所有者はランタイムユーザーのままにします（次の起動で `0600` にするため、他のユーザーの所有だと起動に失敗します）
 3. スタックを起動します（`docker compose up -d coraza`）。スキーマブートストラップと初期シードが実行されます
 4. サービスを起動します。新しい WAF ／アクセスイベントは `waf_events` へ直接書き込まれます。古い `waf-events.ndjson` を明示的に取り込む場合のみ、レガシーログファイルを設定したうえで `/tukuyomi-api/logs/stats` を呼び出します
 

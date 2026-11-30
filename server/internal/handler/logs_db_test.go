@@ -13,8 +13,10 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"syscall"
 	"testing"
 	"time"
+	"unicode/utf8"
 
 	"github.com/gin-gonic/gin"
 	"tukuyomi/internal/config"
@@ -1393,4 +1395,536 @@ func callLogsRead(t *testing.T, path string) readResp {
 
 func itoa64(v int64) string {
 	return fmt.Sprintf("%d", v)
+}
+
+// sqliteModeSnapshot returns the permission bits of the database file and its
+// -wal / -shm companions; a missing file is reported as 0.
+func sqliteModeSnapshot(t *testing.T, dbPath string) map[string]os.FileMode {
+	t.Helper()
+	out := map[string]os.FileMode{}
+	for _, suffix := range []string{"", "-wal", "-shm"} {
+		info, err := os.Lstat(dbPath + suffix)
+		if os.IsNotExist(err) {
+			out[suffix] = 0
+			continue
+		}
+		if err != nil {
+			t.Fatalf("lstat %s: %v", dbPath+suffix, err)
+		}
+		out[suffix] = info.Mode().Perm()
+	}
+	return out
+}
+
+func requireSQLiteOwnerOnly(t *testing.T, dbPath string) {
+	t.Helper()
+	for suffix, mode := range sqliteModeSnapshot(t, dbPath) {
+		if suffix != "" && mode == 0 {
+			t.Fatalf("%s%s does not exist while the store is open", filepath.Base(dbPath), suffix)
+		}
+		if mode != 0o600 {
+			t.Fatalf("%s%s mode=%04o want=0600", filepath.Base(dbPath), suffix, mode)
+		}
+	}
+}
+
+func requireFileMode(t *testing.T, path string, want os.FileMode) {
+	t.Helper()
+	info, err := os.Stat(path)
+	if err != nil {
+		t.Fatalf("stat %s: %v", filepath.Base(path), err)
+	}
+	if got := info.Mode().Perm(); got != want {
+		t.Fatalf("%s mode=%04o want=%04o", filepath.Base(path), got, want)
+	}
+}
+
+func setTestUmask(t *testing.T, mask int) {
+	t.Helper()
+	old := syscall.Umask(mask)
+	t.Cleanup(func() { syscall.Umask(old) })
+}
+
+func TestSQLiteStoreCreatesOwnerOnlyFiles(t *testing.T) {
+	for _, mask := range []int{0o022, 0o000} {
+		t.Run(fmt.Sprintf("umask_%04o", mask), func(t *testing.T) {
+			setTestUmask(t, mask)
+			dir := filepath.Join(t.TempDir(), "db")
+			dbPath := filepath.Join(dir, "tukuyomi.db")
+			if err := InitLogsStatsStoreWithBackend("db", "sqlite", dbPath, "", 30); err != nil {
+				t.Fatalf("init sqlite store: %v", err)
+			}
+			t.Cleanup(func() { _ = InitLogsStatsStore(false, "", 0) })
+			store := getLogsStatsStore()
+			if err := store.UpsertConfigBlob(cacheConfigBlobKey, []byte("ALLOW prefix=/a methods=GET ttl=1\n"), "", time.Unix(1700000000, 0).UTC()); err != nil {
+				t.Fatalf("upsert config blob: %v", err)
+			}
+			requireSQLiteOwnerOnly(t, dbPath)
+			info, err := os.Stat(dir)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if info.Mode().Perm() != 0o755 {
+				t.Fatalf("db dir mode=%04o want=0755 (unchanged)", info.Mode().Perm())
+			}
+		})
+	}
+}
+
+func TestSQLiteMigrateCreatesOwnerOnlyFile(t *testing.T) {
+	setTestUmask(t, 0o022)
+	dbPath := filepath.Join(t.TempDir(), "db", "tukuyomi.db")
+	if err := MigrateLogsStatsStoreWithBackend("db", "sqlite", dbPath, ""); err != nil {
+		t.Fatalf("migrate sqlite store: %v", err)
+	}
+	if got := sqliteModeSnapshot(t, dbPath)[""]; got != 0o600 {
+		t.Fatalf("db mode=%04o want=0600", got)
+	}
+}
+
+func TestSQLiteStoreTightensExistingFiles(t *testing.T) {
+	setTestUmask(t, 0o022)
+	dir := t.TempDir()
+	dbPath := filepath.Join(dir, "tukuyomi.db")
+	dirInfo, err := os.Stat(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	dirMode := dirInfo.Mode().Perm()
+	if err := InitLogsStatsStoreWithBackend("db", "sqlite", dbPath, "", 30); err != nil {
+		t.Fatalf("init sqlite store: %v", err)
+	}
+	raw := []byte("ALLOW prefix=/keep methods=GET ttl=1\n")
+	if err := getLogsStatsStore().UpsertConfigBlob(cacheConfigBlobKey, raw, "", time.Unix(1700000000, 0).UTC()); err != nil {
+		t.Fatalf("upsert config blob: %v", err)
+	}
+	if err := InitLogsStatsStore(false, "", 0); err != nil {
+		t.Fatal(err)
+	}
+
+	// The state an older version leaves after a crash: the files it created
+	// as 0644 (0664 for the main file under a group-friendly umask). The
+	// companions must not be empty: SQLite deletes an empty -wal and creates
+	// it again with the mode of the main file, which would hide a missing chmod.
+	for suffix, mode := range map[string]os.FileMode{"": 0o664, "-wal": 0o644, "-shm": 0o644} {
+		if suffix != "" {
+			if err := os.WriteFile(dbPath+suffix, bytes.Repeat([]byte{0xAB}, 64), 0o600); err != nil {
+				t.Fatal(err)
+			}
+		}
+		if err := os.Chmod(dbPath+suffix, mode); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	if err := InitLogsStatsStoreWithBackend("db", "sqlite", dbPath, "", 30); err != nil {
+		t.Fatalf("init on existing files: %v", err)
+	}
+	t.Cleanup(func() { _ = InitLogsStatsStore(false, "", 0) })
+	requireSQLiteOwnerOnly(t, dbPath)
+	got, _, found, err := getLogsStatsStore().GetConfigBlob(cacheConfigBlobKey)
+	if err != nil || !found || string(got) != string(raw) {
+		t.Fatalf("data after narrowing: found=%v err=%v got=%q", found, err, got)
+	}
+	if info, err := os.Stat(dir); err != nil || info.Mode().Perm() != dirMode {
+		t.Fatalf("existing dir mode changed: want=%04o got=%v err=%v", dirMode, info, err)
+	}
+}
+
+func TestSecureSQLiteDBFilesRejectsUnsafeTargets(t *testing.T) {
+	setTestUmask(t, 0o022)
+	dir := t.TempDir()
+
+	if err := secureSQLiteDBFiles(dir); err == nil {
+		t.Fatal("a directory must be rejected")
+	}
+	fifo := filepath.Join(dir, "pipe.db")
+	if err := syscall.Mkfifo(fifo, 0o666); err != nil {
+		t.Fatal(err)
+	}
+	fifoBefore, err := os.Stat(fifo)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := secureSQLiteDBFiles(fifo); err == nil {
+		t.Fatal("a named pipe must be rejected")
+	}
+	if info, err := os.Stat(fifo); err != nil || info.Mode() != fifoBefore.Mode() {
+		t.Fatalf("named pipe mode must stay untouched: before=%v after=%v err=%v", fifoBefore.Mode(), info, err)
+	}
+
+	db := filepath.Join(dir, "a.db")
+	victim := filepath.Join(dir, "victim.txt")
+	if err := os.WriteFile(victim, []byte("v"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(victim, db+"-shm"); err != nil {
+		t.Fatal(err)
+	}
+	if err := secureSQLiteDBFiles(db); err == nil {
+		t.Fatal("a symlinked -shm must be rejected")
+	}
+	requireFileMode(t, victim, 0o644)
+
+	wal := filepath.Join(dir, "b.db")
+	if err := os.Mkdir(wal+"-wal", 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := secureSQLiteDBFiles(wal); err == nil {
+		t.Fatal("a directory in place of -wal must be rejected")
+	}
+
+	dangling := filepath.Join(dir, "c.db")
+	missing := filepath.Join(dir, "target.db")
+	if err := os.Symlink(missing, dangling); err != nil {
+		t.Fatal(err)
+	}
+	if err := secureSQLiteDBFiles(dangling); err == nil {
+		t.Fatal("a dangling symlink must be rejected")
+	}
+	if _, err := os.Lstat(missing); !os.IsNotExist(err) {
+		t.Fatalf("the symlink target must not be created: %v", err)
+	}
+}
+
+func TestSecureSQLiteDBFilesNarrowsCompanions(t *testing.T) {
+	setTestUmask(t, 0o022)
+	dir := t.TempDir()
+	p := filepath.Join(dir, "x.db")
+	for _, suffix := range []string{"", "-wal", "-shm", "-journal"} {
+		if err := os.WriteFile(p+suffix, nil, 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := secureSQLiteDBFiles(p); err != nil {
+		t.Fatalf("secure: %v", err)
+	}
+	for _, suffix := range []string{"", "-wal", "-shm", "-journal"} {
+		requireFileMode(t, p+suffix, 0o600)
+	}
+	// missing companions are not an error and are not created
+	q := filepath.Join(dir, "y.db")
+	if err := secureSQLiteDBFiles(q); err != nil {
+		t.Fatalf("secure fresh: %v", err)
+	}
+	for _, suffix := range []string{"-wal", "-shm", "-journal"} {
+		if _, err := os.Lstat(q + suffix); !os.IsNotExist(err) {
+			t.Fatalf("%s must not be created: %v", suffix, err)
+		}
+	}
+}
+
+// SQLite places -wal / -shm next to the file a symlink points to, so those are
+// the companions that must be narrowed, not files next to the symlink.
+func TestSecureSQLiteDBFilesNarrowsSymlinkTarget(t *testing.T) {
+	dir := t.TempDir()
+	realDir := filepath.Join(dir, "real")
+	linkDir := filepath.Join(dir, "link")
+	for _, d := range []string{realDir, linkDir} {
+		if err := os.Mkdir(d, 0o755); err != nil {
+			t.Fatal(err)
+		}
+	}
+	target := filepath.Join(realDir, "real.db")
+	for _, suffix := range []string{"", "-wal", "-shm"} {
+		if err := os.WriteFile(target+suffix, nil, 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+	link := filepath.Join(linkDir, "link.db")
+	if err := os.Symlink(target, link); err != nil {
+		t.Fatal(err)
+	}
+	if err := secureSQLiteDBFiles(link); err != nil {
+		t.Fatalf("secure through symlink: %v", err)
+	}
+	for _, suffix := range []string{"", "-wal", "-shm"} {
+		requireFileMode(t, target+suffix, 0o600)
+	}
+	if _, err := os.Lstat(link + "-wal"); !os.IsNotExist(err) {
+		t.Fatalf("nothing may be created next to the symlink: %v", err)
+	}
+}
+
+func TestSecureSQLiteDBFilesReportsCreateFailure(t *testing.T) {
+	if os.Geteuid() == 0 {
+		t.Skip("root ignores file permissions")
+	}
+	dir := filepath.Join(t.TempDir(), "ro")
+	if err := os.Mkdir(dir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Chmod(dir, 0o555); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = os.Chmod(dir, 0o755) })
+	p := filepath.Join(dir, "tukuyomi.db")
+	if err := InitLogsStatsStoreWithBackend("db", "sqlite", p, "", 30); err == nil {
+		t.Fatal("a database file the process cannot create must stop the start")
+	} else if !strings.Contains(err.Error(), "secure db file") {
+		t.Fatalf("unexpected error: %v", err)
+	}
+	if getLogsStatsStore() != nil {
+		t.Fatal("store must stay nil after a failed start")
+	}
+}
+
+// The owner gets exactly 0600, so a database file left read-only by the owner
+// opens again instead of failing in SQLite.
+func TestSecureSQLiteDBFilesSetsOwnerReadWrite(t *testing.T) {
+	p := filepath.Join(t.TempDir(), "ro.db")
+	if err := os.WriteFile(p, nil, 0o400); err != nil {
+		t.Fatal(err)
+	}
+	if err := secureSQLiteDBFiles(p); err != nil {
+		t.Fatalf("secure: %v", err)
+	}
+	requireFileMode(t, p, 0o600)
+}
+
+func TestSQLiteStoreSecuresFileWhenPathHasDriverOptions(t *testing.T) {
+	setTestUmask(t, 0o022)
+	dir := t.TempDir()
+	dbPath := filepath.Join(dir, "x.db")
+	if err := InitLogsStatsStoreWithBackend("db", "sqlite", dbPath+"?_pragma=busy_timeout(1234)", "", 30); err != nil {
+		t.Fatalf("init sqlite store: %v", err)
+	}
+	t.Cleanup(func() { _ = InitLogsStatsStore(false, "", 0) })
+	// Canary for the driver rule the file part follows: the suffix is stripped
+	// from a plain path and still reaches the driver.
+	var timeout int
+	if err := getLogsStatsStore().db.QueryRow(`PRAGMA busy_timeout`).Scan(&timeout); err != nil || timeout != 1234 {
+		t.Fatalf("busy_timeout=%d err=%v want=1234", timeout, err)
+	}
+	requireSQLiteOwnerOnly(t, dbPath)
+	if size, err := getLogsStatsStore().estimateDBSizeBytes(); err != nil || size <= 0 {
+		t.Fatalf("db size estimate=%d err=%v want>0", size, err)
+	}
+	entries, err := os.ReadDir(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, e := range entries {
+		if strings.Contains(e.Name(), "?") {
+			t.Fatalf("stray file %q", e.Name())
+		}
+	}
+}
+
+func TestSQLiteStoreRejectsNonFilePaths(t *testing.T) {
+	t.Chdir(t.TempDir())
+	for _, p := range []string{
+		":memory:",
+		"file::memory:?cache=shared",
+		"file:" + filepath.Join(t.TempDir(), "u.db"),
+		"?_pragma=busy_timeout(1234)",
+		filepath.Join("sub", "v.db") + "?vfs=unix-dotfile",
+		filepath.Join("sub", "w.db") + "?_pragma=busy_timeout(1234)&vfs=",
+		filepath.Join("sub", "q.db") + "?%zz",
+	} {
+		if err := InitLogsStatsStoreWithBackend("db", "sqlite", p, "", 30); err == nil {
+			t.Errorf("db_path %q must be rejected", p)
+		}
+		if getLogsStatsStore() != nil {
+			t.Errorf("store must stay nil after rejecting %q", p)
+		}
+	}
+	if entries, err := os.ReadDir("."); err != nil || len(entries) != 0 {
+		t.Fatalf("rejected paths must leave nothing behind: %v %v", entries, err)
+	}
+}
+
+func oversizedWAFEventForTest(fill string) map[string]any {
+	evt := map[string]any{
+		"ts":      time.Now().UTC().Format(time.RFC3339Nano),
+		"service": "coraza",
+		"level":   "INFO",
+		"event":   "proxy_access",
+		"ip":      "192.0.2.10",
+		"country": "JP",
+		"status":  200,
+		"rule_id": 942100,
+	}
+	for key := range wafEventBoundedFields {
+		evt[key] = fill
+	}
+	evt["path"] = "/" + fill
+	return evt
+}
+
+func appendWAFEventForTest(t *testing.T, store *wafEventStore, evt map[string]any) {
+	t.Helper()
+	raw, err := json.Marshal(evt)
+	if err != nil {
+		t.Fatalf("marshal event: %v", err)
+	}
+	if err := store.AppendWAFEventLines([][]byte{raw}); err != nil {
+		t.Fatalf("AppendWAFEventLines: %v", err)
+	}
+}
+
+func TestIngestWAFEventLineBoundsClientControlledFields(t *testing.T) {
+	store := initConfigDBStoreForTest(t)
+	appendWAFEventForTest(t, store, oversizedWAFEventForTest(strings.Repeat("a", 100*1024)))
+
+	var path, reqID, method, matchedVariable, rawJSON string
+	if err := store.queryRow(`SELECT path, req_id, method, matched_variable, raw_json FROM waf_events`).Scan(&path, &reqID, &method, &matchedVariable, &rawJSON); err != nil {
+		t.Fatalf("select row: %v", err)
+	}
+	for name, got := range map[string]string{"path": path, "req_id": reqID, "method": method, "matched_variable": matchedVariable} {
+		if len(got) > wafEventBoundedFields[name] {
+			t.Fatalf("%s column is %d bytes, want <= %d", name, len(got), wafEventBoundedFields[name])
+		}
+	}
+	var stored map[string]any
+	if err := json.Unmarshal([]byte(rawJSON), &stored); err != nil {
+		t.Fatalf("decode raw_json: %v", err)
+	}
+	for key, limit := range wafEventBoundedFields {
+		if got := len(anyToString(stored[key])); got > limit {
+			t.Fatalf("raw_json %s is %d bytes, want <= %d", key, got, limit)
+		}
+	}
+	if got := anyToString(stored["ip"]); got != "192.0.2.10" {
+		t.Fatalf("ip=%q changed", got)
+	}
+	if got := intValue(stored["status"]); got != 200 {
+		t.Fatalf("status=%d changed", got)
+	}
+}
+
+func TestIngestWAFEventLineKeepsFieldsUpToLimitUnchanged(t *testing.T) {
+	store := initConfigDBStoreForTest(t)
+	evt := oversizedWAFEventForTest("x")
+	for key, limit := range wafEventBoundedFields {
+		evt[key] = strings.Repeat("a", limit)
+	}
+	raw, err := json.Marshal(evt)
+	if err != nil {
+		t.Fatalf("marshal event: %v", err)
+	}
+	// Before the limit existed the stored JSON was the decoded event, encoded again.
+	var decoded map[string]any
+	if err := json.Unmarshal(raw, &decoded); err != nil {
+		t.Fatalf("decode event: %v", err)
+	}
+	want, err := json.Marshal(decoded)
+	if err != nil {
+		t.Fatalf("encode event: %v", err)
+	}
+	if err := store.AppendWAFEventLines([][]byte{raw}); err != nil {
+		t.Fatalf("AppendWAFEventLines: %v", err)
+	}
+	var got string
+	if err := store.queryRow(`SELECT raw_json FROM waf_events`).Scan(&got); err != nil {
+		t.Fatalf("select raw_json: %v", err)
+	}
+	if got != string(want) {
+		t.Fatalf("event at the limit was changed: got %d bytes, want %d bytes", len(got), len(want))
+	}
+}
+
+func TestIngestWAFEventLineCutsOnCharacterBoundary(t *testing.T) {
+	for name, unit := range map[string]string{"3-byte": "あ", "4-byte": "\U0001F600"} {
+		t.Run(name, func(t *testing.T) {
+			store := initConfigDBStoreForTest(t)
+			path := "/" + strings.Repeat(unit, 1000)
+			evt := oversizedWAFEventForTest("x")
+			evt["path"] = path
+			appendWAFEventForTest(t, store, evt)
+
+			var got, rawJSON string
+			if err := store.queryRow(`SELECT path, raw_json FROM waf_events`).Scan(&got, &rawJSON); err != nil {
+				t.Fatalf("select row: %v", err)
+			}
+			if !utf8.ValidString(got) || len(got) > maxDBEventFieldBytes || !strings.HasPrefix(path, got) {
+				t.Fatalf("path column: valid=%v len=%d prefix=%v", utf8.ValidString(got), len(got), strings.HasPrefix(path, got))
+			}
+			var stored map[string]any
+			if err := json.Unmarshal([]byte(rawJSON), &stored); err != nil {
+				t.Fatalf("decode raw_json: %v", err)
+			}
+			if anyToString(stored["path"]) != got {
+				t.Fatalf("raw_json path differs from the path column")
+			}
+		})
+	}
+}
+
+func TestIngestWAFEventLineWorstCaseEscapedSize(t *testing.T) {
+	store := initConfigDBStoreForTest(t)
+	// "<" is written as \u003c by encoding/json, the largest growth (6x).
+	appendWAFEventForTest(t, store, oversizedWAFEventForTest(strings.Repeat("<", 100*1024)))
+	var n int
+	if err := store.queryRow(`SELECT LENGTH(raw_json) FROM waf_events`).Scan(&n); err != nil {
+		t.Fatalf("select length: %v", err)
+	}
+	t.Logf("raw_json of one row with every bounded field full of '<': %d bytes", n)
+	limit := 4096
+	for _, fieldLimit := range wafEventBoundedFields {
+		limit += fieldLimit * 6
+	}
+	if n > limit {
+		t.Fatalf("raw_json is %d bytes, want <= %d", n, limit)
+	}
+}
+
+func TestReadWAFRequestLogsFindsEventForOverlongRequestID(t *testing.T) {
+	store := initConfigDBStoreForTest(t)
+	reqID := strings.Repeat("r", 5000)
+	evt := oversizedWAFEventForTest("x")
+	evt["req_id"] = reqID
+	appendWAFEventForTest(t, store, evt)
+
+	lines, err := store.ReadWAFRequestLogs("", reqID, "", time.Time{}, time.Time{})
+	if err != nil {
+		t.Fatalf("ReadWAFRequestLogs: %v", err)
+	}
+	if len(lines) != 1 {
+		t.Fatalf("lines=%d want=1 for the full request ID", len(lines))
+	}
+}
+
+func TestIngestWAFEventLineReplacesNUL(t *testing.T) {
+	store := initConfigDBStoreForTest(t)
+	evt := oversizedWAFEventForTest("x")
+	evt["path"] = "/a\x00b"
+	evt["req_id"] = "r\x00"
+	appendWAFEventForTest(t, store, evt)
+	var path, reqID, rawJSON string
+	if err := store.queryRow(`SELECT path, req_id, raw_json FROM waf_events`).Scan(&path, &reqID, &rawJSON); err != nil {
+		t.Fatalf("select row: %v", err)
+	}
+	if path != "/a�b" || reqID != "r�" || strings.Contains(rawJSON, `\u0000`) {
+		t.Fatalf("path=%q req_id=%q raw_json has NUL=%v", path, reqID, strings.Contains(rawJSON, `\u0000`))
+	}
+}
+
+// PostgreSQL text columns reject NUL; one such event must not fail the
+// events written with it.
+func TestLogsStatsPostgresStoreKeepsBatchWithNUL(t *testing.T) {
+	dsn := strings.TrimSpace(os.Getenv("WAF_TEST_PGSQL_DSN"))
+	if dsn == "" {
+		t.Skip("WAF_TEST_PGSQL_DSN is not set")
+	}
+	if err := InitLogsStatsStoreWithBackend("db", "pgsql", "", dsn, 30); err != nil {
+		t.Fatalf("init pgsql store: %v", err)
+	}
+	t.Cleanup(func() { _ = InitLogsStatsStore(false, "", 0) })
+	store := getLogsStatsStore()
+	if _, err := store.db.Exec(`DELETE FROM waf_events WHERE path IN ($1, $2)`, "/pg-nul-ok", "/pg-nul-�"); err != nil {
+		t.Fatalf("cleanup: %v", err)
+	}
+	good := []byte(`{"ts":"2026-11-30T00:00:00Z","event":"proxy_access","path":"/pg-nul-ok","status":200}`)
+	withNUL := []byte(`{"ts":"2026-11-30T00:00:01Z","event":"proxy_access","path":"/pg-nul-\u0000","status":200}`)
+	if err := store.AppendWAFEventLines([][]byte{good, withNUL}); err != nil {
+		t.Fatalf("AppendWAFEventLines: %v", err)
+	}
+	var n int
+	if err := store.db.QueryRow(`SELECT COUNT(*) FROM waf_events WHERE path IN ($1, $2)`, "/pg-nul-ok", "/pg-nul-�").Scan(&n); err != nil {
+		t.Fatalf("count: %v", err)
+	}
+	if n != 2 {
+		t.Fatalf("stored %d of 2 events", n)
+	}
 }

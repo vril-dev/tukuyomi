@@ -51,9 +51,9 @@
 - `server.write_timeout_sec` はレスポンス書き込みの上限です。slow client がデータプレーンの goroutine を保持し続けることなくクローズします
 - `server.idle_timeout_sec` は keep-alive のリクエスト間アイドル時間の上限です
 - `server.graceful_shutdown_timeout_sec` は、デプロイ／リロード時に稼働中のコネクションをドレインする上限時間です。超過後は強制クローズします
-- `server.max_header_bytes` は、リクエストラインとヘッダーを合わせた大きさの上限です（既定 1 MiB、1 KiB〜16 MiB の範囲に収めます）。HTTP/2 と HTTP/3 では、ヘッダーリストの上限として使います
-- `server.max_header_count` は、公開側のリクエスト 1 件に含められるヘッダーの本数の上限です（既定 100、最大 32767。`0` は既定値の意味です）。超えたリクエストは、`max_concurrent_*` の上限と WAF の検査の前に `431 Request Header Fields Too Large` で拒否します。拒否のたびに `tukuyomi_proxy_request_header_limit_rejected_total` が増え、`[PROXY][HEADER_LIMIT][WARN]` の行を 1 分に 1 回まで、接続元のアドレス（CDN やプロキシの後ろでは、そのアドレス）とともにログに出します。前段の CDN やプロキシがヘッダーを多く足す構成では、上限を上げてください。HTTP/2 と HTTP/3 のクライアントが分けて送った Cookie は 1 本と数えます。リスナーを共有する構成の管理用のパスと `/healthz` は数えません（WAF に届かないため）。変更には再起動が必要です
-- `server.max_cookie_bytes` は、公開側のリクエスト 1 件に含まれる `Cookie` ヘッダーの値を合計した大きさの上限です（既定 16384、最大 16 MiB）。`server.max_cookie_pairs` は Cookie の数の上限で、`;` で区切った部分のうち空白だけではないものを数えます（既定 200、最大 32767）。`Cookie` の行が複数あるときは合計します。`0` は既定値の意味です。どちらかを超えたリクエストは、`max_concurrent_*` の上限と WAF の検査の前に `431 Request Header Fields Too Large` で拒否します。WAF を使わないルートでも同じです。WAF は Cookie の名前と値をすべて検査するので、Cookie ヘッダーはほかのヘッダーよりバイトあたりの負荷がずっと大きく、この上限が無いと、1 件のリクエストで何秒もの CPU 時間と数 GB のメモリーを使わせられます。拒否のたびに `tukuyomi_proxy_request_cookie_limit_rejected_total` が増え、超えた設定の名前を書いた `[PROXY][COOKIE_LIMIT][WARN]` の行を 1 分に 1 回まで、接続元のアドレスとともにログに出します。`server.max_header_count` と同じく、リスナーを共有する構成の管理用のパスと `/healthz` は対象外です。大きな Cookie を使うアプリケーションの場合だけ上げてください。変更には再起動が必要です
+- `server.max_header_bytes` は、リクエストラインとヘッダーを合わせた大きさの上限です（既定 1 MiB、1 KiB〜16 MiB の範囲に収めます）。HTTP/1 では、リクエストラインだけで上限を超えると `414 URI Too Long`、ヘッダーまで含めて超えると `431 Request Header Fields Too Large` を返し、接続を閉じます。HTTP/2 と HTTP/3 では、ヘッダーリストの上限として使います
+- `server.max_header_count` は、公開側のリクエスト 1 件に含められるヘッダーの本数の上限です（既定 100、最大 32767。`0` は既定値の意味です）。超えたリクエストは、`max_concurrent_*` の上限と WAF の検査の前に `431 Request Header Fields Too Large` で拒否します。拒否のたびに `tukuyomi_proxy_request_header_limit_rejected_total` が増え、`[PROXY][HEADER_LIMIT][WARN]` の行を 1 分に 1 回まで、接続元のアドレス（CDN やプロキシの後ろでは、そのアドレス）とともにログに出します。前段の CDN やプロキシがヘッダーを多く足す構成では、上限を上げてください。HTTP/2 と HTTP/3 のクライアントが分けて送った Cookie は 1 本と数えます。HTTP/1 では、リクエストを読みながら本数を数え、上限を超えた時点で読むのをやめて、テキストの 431 を返し接続を閉じます。リクエストのパスはクライアントが選べるので、リスナーを共有する構成の管理用のパスと `/healthz` もこの対象です。最初の `Host` の行と最初の `Transfer-Encoding` の行は数えず、それ以外の行は、繰り返された `Host` や `Content-Length` の行も含めてすべて数えます。HTTP/2 と HTTP/3 では、デコードした後に数え、リスナーを共有する構成の管理用のパスと `/healthz` は数えません。変更には再起動が必要です
+- `server.max_cookie_bytes` は、公開側のリクエスト 1 件に含まれる `Cookie` ヘッダーの値を合計した大きさの上限です（既定 16384、最大 16 MiB）。`server.max_cookie_pairs` は Cookie の数の上限で、`;` で区切った部分のうち空白だけではないものを数えます（既定 200、最大 32767）。`Cookie` の行が複数あるときは合計します。`0` は既定値の意味です。どちらかを超えたリクエストは、`max_concurrent_*` の上限と WAF の検査の前に `431 Request Header Fields Too Large` で拒否します。WAF を使わないルートでも同じです。WAF は Cookie の名前と値をすべて検査するので、Cookie ヘッダーはほかのヘッダーよりバイトあたりの負荷がずっと大きく、この上限が無いと、1 件のリクエストで何秒もの CPU 時間と数 GB のメモリーを使わせられます。拒否のたびに `tukuyomi_proxy_request_cookie_limit_rejected_total` が増え、超えた設定の名前を書いた `[PROXY][COOKIE_LIMIT][WARN]` の行を 1 分に 1 回まで、接続元のアドレスとともにログに出します。リスナーを共有する構成の管理用のパスと `/healthz` は対象外です。大きな Cookie を使うアプリケーションの場合だけ上げてください。変更には再起動が必要です
 - TLS 公開リスナーは既定で HTTP/1.1 をアドバタイズします。`server.http2.enabled=true`
   の場合は、HTTPS 公開リスナーが ALPN で `h2` と `http/1.1` を提示します。
   HTTP/1.1 は残るため、HTTP/1.1 の Upgrade を使う WebSocket 経路も引き続き利用できます。
@@ -169,6 +169,7 @@ TLS 証明書の選択は TLS ハンドシェイク時点で完了するため�
 - `admin.session_secret` はサーバー側のみで保持します
 - CLI ／自動化処理では、ユーザー単位の個人アクセストークンを使用します
 - Gateway と Center の管理 UI は、ユーザー名／パスワードでのサインインと、DB ベースのセッションクッキーを使用します
+- サインインと MFA の本文は 8 KiB まで読みます。パスワードの確認には argon2id を使い、1 回あたり 64 MiB と CPU コア 1 つの約 0.1 秒を使うため、サインインの確認は同時に 2 件まで動かし、さらに 8 件まで最長 5 秒待たせます。それを超えると `scope=admin_login` の `503` を返します。サインイン済みのユーザーによるパスワードの確認（アカウントとパスワードの変更、API トークンの作成、MFA の設定・無効化・リカバリーコードの再生成）は、同じ値の別の上限で数えます（`scope=admin_password_check`）。拒否のたびに `tukuyomi_admin_password_check_rejected_total` が増え、`[ADMIN][PASSWORD_CHECK][WARN]` の行を 1 分に 1 回までログに出します。サインインが大量に送られている間は、`admin.trusted_cidrs` の内側の operator もサインインできません。既存のセッションと API トークンは使えます。`admin.rate_limit` や前段のプロキシでサインインの量を絞ってください。存在しないユーザーと無効なユーザーも同じパスワードの確認を通るので、応答の時間からユーザー名の有無は分かりません
 - operator は各管理 UI の **User > 2段階認証** から、認証アプリの TOTP による 2段階認証を有効化できます。QR コードは `otpauth://` URI からブラウザー内で生成され、外部 MFA サービスとは通信しません。
 - リカバリーコードは表示された時点で保存してください。2段階認証の有効化後は、パスワードでのサインインは短時間の MFA チャレンジだけを作成し、認証コードまたは未使用のリカバリーコードが通った後にブラウザーセッションクッキーを発行します。
 - 1 つの MFA チャレンジで確認するコードは 5 回までです。超えた場合は、パスワードからサインインし直してください。
@@ -287,6 +288,8 @@ make compose-down
 - `error_html_file` 設定時は、HTML を受け付けるクライアントへメンテナンスページを返し、それ以外には平文の `503` を返します
 - `error_redirect_url` 設定時は、`GET` ／ `HEAD` をリダイレクトし、それ以外には平文の `503` を返します
 
+宣言した `Content-Length` より本文が短い、またはチャンク形式の本文が終わりまで届かないアップストリームの応答も、応答をバッファーする構成（`max_response_buffer_bytes` が `0` より大きい）では障害として扱い、上のとおりに応答します。バッファーしない構成では、クライアントへステータスを送った後なので、応答を途中で打ち切ります。HTTP/1 では本文の終わりを送らずに接続を閉じ、HTTP/2 と HTTP/3 ではストリームをリセットします。こうして打ち切った応答と、クライアントが途中で切断した応答は、応答キャッシュに保存しません。
+
 ルーティングモデル:
 
 - `routes[]` は `priority` の昇順で先頭マッチ
@@ -377,14 +380,14 @@ DB `app_config` の `waf.request_body` で、リクエストボディを WAF に
 ```
 
 - `mode`: `enforce`（既定）はボディを検査して遮断します。`detect` は、ボディが原因の遮断をアクション `would_block` の `waf_block_dry_run` イベントとして記録し、リクエストは通します。`off` はボディを検査せず、1.6.0 より前のリリースと同じ動作に戻します
-- 検査する Content-Type は `application/x-www-form-urlencoded`、`multipart/form-data`、JSON（`application/json`、`*+json`）、XML（`application/xml`、`text/xml`、`*+xml`）です。判定には最初の `Content-Type` ヘッダーを使います。`application/octet-stream` や `text/plain` などのボディは、検査せずに転送します
+- 検査する Content-Type は `application/x-www-form-urlencoded`、`multipart/form-data`、JSON（`application/json`、`*+json`、AWS の JSON プロトコルの `application/x-amz-json-1.0`・`-1.1`）、XML（`application/xml`、`text/xml`、`*+xml`）です。判定には最初の `Content-Type` ヘッダーを使います。`application/octet-stream` や `text/plain` などのボディは、検査せずに転送します
 - `inspect_limit_bytes`（1024〜1048576、既定 16384）: 読み込んで検査するのは最大でこのバイト数までです。残りのボディはそのまま upstream へ流すため、リクエストごとのメモリー使用量は上限内に収まります。検査の負荷は検査するサイズに比例して増えます。CRS を使う場合、平文で 1 KiB あたりおよそ 4 ms の CPU を使うため、上限を上げるのは 1 リクエストあたりの CPU の増加を許容できる場合に限ってください
 - `oversize_action`: `inspect_prefix`（既定）は先頭の `inspect_limit_bytes` だけを検査し、ボディ全体を転送します。`reject` は転送せずに `413` を返します
 - multipart のアップロードでは、フィールド名、フィールドの値、ファイル名を検査します。ファイルの中身は CRS の引数ルールの照合対象になりません。上限を超える大きなファイルの後ろに置かれたフィールドは検査されません
 - `enforce` では、WAF が解析できないボディ（tukuyomi が上限で切ったものを除く）と、クエリまたはボディの引数が 1000 個を超えるリクエストにも `400` を返します。Coraza は `SecArgumentsLimit` を超えた引数を捨てるためです。`detect` ではドライランのイベントとして記録し、`off` では適用しません
 - ルール ID `1090200`〜`1090299` は、tukuyomi が設定済みのルールアセットの後ろに追加するルール用に予約しています。カスタムルールでは使わないでください
 - ランタイムでの可視化は、`/tukuyomi-api/status` の `waf_request_body_mode`、`waf_request_body_inspect_limit_bytes`、`waf_request_body_oversize_action` で確認できます。ボディの判定で決まった遮断とドライランのイベントには、`request_body_reason`（`rule`、`oversize`、`parse_error`、`arguments_limit`）が付きます
-- プロキシ設定の `buffer_request_body` は最大 64 MiB までバッファーし、それを超えると `413` を返します
+- プロキシ設定の `buffer_request_body` は最大 64 MiB までバッファーし、それを超えると `413` を返します。宣言した `Content-Length` より短い、またはチャンク形式の終わりまで届かないクライアントの本文には `400` を返します。`buffer_request_body` を有効にしたルートではアップストリームを呼び出しません。無効のルートでは、アップストリームへの送信をそこで止め、その失敗はパッシブヘルスチェックとサーキットブレーカーでアップストリームの障害に数えず、再試行もしません
 
 ### ランタイムでのバックエンド操作
 

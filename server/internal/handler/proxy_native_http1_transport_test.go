@@ -829,3 +829,189 @@ func TestBuildProxyTransportDefaultProfileUsesNativeHTTP1(t *testing.T) {
 		t.Fatalf("transport=%T want *nativeHTTP1Transport", rt)
 	}
 }
+
+type idleGapUpstream struct {
+	srv    *httptest.Server
+	conns  atomic.Int64
+	closed chan struct{}
+}
+
+// startIdleGapUpstream closes idle keep-alive connections after idle and
+// reports every closed connection on closed.
+func startIdleGapUpstream(t *testing.T, idle time.Duration, useTLS bool) *idleGapUpstream {
+	t.Helper()
+	u := &idleGapUpstream{closed: make(chan struct{}, 64)}
+	u.srv = httptest.NewUnstartedServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_, _ = io.Copy(io.Discard, r.Body)
+		w.Header().Set("Content-Length", "2")
+		_, _ = w.Write([]byte("ok"))
+	}))
+	u.srv.Config.IdleTimeout = idle
+	u.srv.Config.ConnState = func(_ net.Conn, st http.ConnState) {
+		switch st {
+		case http.StateNew:
+			u.conns.Add(1)
+		case http.StateClosed:
+			select {
+			case u.closed <- struct{}{}:
+			default:
+			}
+		}
+	}
+	if useTLS {
+		u.srv.StartTLS()
+	} else {
+		u.srv.Start()
+	}
+	t.Cleanup(u.srv.Close)
+	return u
+}
+
+func idleGapTransport(t *testing.T) *nativeHTTP1Transport {
+	t.Helper()
+	rt, err := buildProxyNativeHTTP1Transport(normalizeProxyRulesConfig(ProxyRulesConfig{MaxIdleConns: 100, MaxIdleConnsPerHost: 100, MaxConnsPerHost: 100}), proxyTransportProfile{
+		TLS: proxyTransportTLSConfig{InsecureSkipVerify: true},
+	})
+	if err != nil {
+		t.Fatalf("buildProxyNativeHTTP1Transport: %v", err)
+	}
+	t.Cleanup(rt.CloseIdleConnections)
+	return rt
+}
+
+// idleGapPost sends a POST whose body cannot be replayed, so the transport
+// cannot hide a dead connection by sending again.
+func idleGapPost(rt http.RoundTripper, rawURL string) error {
+	req, err := http.NewRequest(http.MethodPost, rawURL+"/p", strings.NewReader("hello"))
+	if err != nil {
+		return err
+	}
+	req.GetBody = nil
+	resp, err := rt.RoundTrip(req)
+	if err != nil {
+		return err
+	}
+	_, _ = io.Copy(io.Discard, resp.Body)
+	return resp.Body.Close()
+}
+
+// A pooled connection that the upstream closed while it was idle is not
+// reused: the next request opens a new connection instead of failing.
+func TestNativeHTTP1TransportReplacesIdleConnClosedByUpstream(t *testing.T) {
+	for _, mode := range []string{"plain", "tls"} {
+		t.Run(mode, func(t *testing.T) {
+			up := startIdleGapUpstream(t, 100*time.Millisecond, mode == "tls")
+			rt := idleGapTransport(t)
+			for i := 0; i < 3; i++ {
+				if err := idleGapPost(rt, up.srv.URL); err != nil {
+					t.Fatalf("POST %d: %v", i+1, err)
+				}
+				select {
+				case <-up.closed:
+				case <-time.After(5 * time.Second):
+					t.Fatal("upstream did not close the idle connection")
+				}
+				// Let the FIN reach the pooled connection on loopback.
+				time.Sleep(20 * time.Millisecond)
+			}
+			if got := up.conns.Load(); got != 3 {
+				t.Fatalf("upstream connections=%d want 3", got)
+			}
+		})
+	}
+}
+
+// The check does not drop live connections.
+func TestNativeHTTP1TransportKeepsLiveIdleConn(t *testing.T) {
+	for _, mode := range []string{"plain", "tls"} {
+		t.Run(mode, func(t *testing.T) {
+			up := startIdleGapUpstream(t, time.Minute, mode == "tls")
+			rt := idleGapTransport(t)
+			for i := 0; i < 50; i++ {
+				if err := idleGapPost(rt, up.srv.URL); err != nil {
+					t.Fatalf("POST %d: %v", i+1, err)
+				}
+			}
+			if got := up.conns.Load(); got != 1 {
+				t.Fatalf("upstream connections=%d want 1", got)
+			}
+		})
+	}
+}
+
+func TestNativeHTTP1IdleConnClosedByPeer(t *testing.T) {
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer ln.Close()
+	pair := func(t *testing.T) (client, server net.Conn) {
+		t.Helper()
+		accepted := make(chan net.Conn, 1)
+		go func() {
+			c, _ := ln.Accept()
+			accepted <- c
+		}()
+		client, err := net.Dial("tcp", ln.Addr().String())
+		if err != nil {
+			t.Fatal(err)
+		}
+		server = <-accepted
+		t.Cleanup(func() { _ = client.Close(); _ = server.Close() })
+		return client, server
+	}
+	eventually := func(t *testing.T, conn net.Conn, want bool) {
+		t.Helper()
+		deadline := time.Now().Add(2 * time.Second)
+		for nativeHTTP1IdleConnClosedByPeer(conn) != want {
+			if time.Now().After(deadline) {
+				t.Fatalf("closed by peer=%v, want %v", !want, want)
+			}
+			time.Sleep(5 * time.Millisecond)
+		}
+	}
+
+	t.Run("live", func(t *testing.T) {
+		client, _ := pair(t)
+		if nativeHTTP1IdleConnClosedByPeer(client) {
+			t.Fatal("a live connection was reported closed")
+		}
+	})
+	t.Run("peer closed", func(t *testing.T) {
+		client, server := pair(t)
+		_ = server.Close()
+		eventually(t, client, true)
+	})
+	t.Run("peer wrote unexpected data", func(t *testing.T) {
+		client, server := pair(t)
+		_, _ = server.Write([]byte("x"))
+		eventually(t, client, true)
+		// The peek does not consume the byte.
+		buf := make([]byte, 1)
+		_ = client.SetReadDeadline(time.Now().Add(time.Second))
+		if n, err := client.Read(buf); n != 1 || err != nil || buf[0] != 'x' {
+			t.Fatalf("read after the check: n=%d err=%v", n, err)
+		}
+	})
+	t.Run("closed locally", func(t *testing.T) {
+		client, _ := pair(t)
+		_ = client.Close()
+		if !nativeHTTP1IdleConnClosedByPeer(client) {
+			t.Fatal("a closed connection was reported live")
+		}
+	})
+	t.Run("tls peer closed", func(t *testing.T) {
+		client, server := pair(t)
+		tlsClient := tls.Client(client, &tls.Config{InsecureSkipVerify: true})
+		_ = server.Close()
+		eventually(t, tlsClient, true)
+	})
+	t.Run("not a socket", func(t *testing.T) {
+		a, b := net.Pipe()
+		defer a.Close()
+		defer b.Close()
+		if nativeHTTP1IdleConnClosedByPeer(a) {
+			t.Fatal("a connection without a socket was reported closed")
+		}
+	})
+}

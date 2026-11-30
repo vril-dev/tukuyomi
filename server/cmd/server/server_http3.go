@@ -13,6 +13,7 @@ import (
 	"github.com/quic-go/quic-go/http3"
 
 	"tukuyomi/internal/config"
+	"tukuyomi/internal/handler"
 	"tukuyomi/internal/serverruntime"
 )
 
@@ -41,7 +42,7 @@ func buildManagedServerHTTP3ServerForAddr(listenAddr string, tlsConfig *tls.Conf
 	}
 	srv := &http3.Server{
 		Addr:           listenAddr,
-		Handler:        appHandler,
+		Handler:        handler.WithProxyResponseAbort(appHandler),
 		TLSConfig:      tlsConfig.Clone(),
 		MaxHeaderBytes: config.ServerMaxHeaderBytes,
 		IdleTimeout:    config.ServerIdleTimeout,

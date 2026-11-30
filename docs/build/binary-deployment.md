@@ -169,6 +169,10 @@ Behavior:
 - role config files are root-owned `0640` with read access granted only through
   the service group
 - env files stay root-owned `0640` because they are expected to carry secrets
+- the SQLite DB file and its `-wal` / `-shm` / `-journal` files are owned by the
+  runtime user with mode `0600`; the runtime sets this mode on every start and
+  refuses to start when it cannot, so run backups and other DB reads as the
+  runtime user
 - after DB migration, host install runs the admin bootstrap for each installed
   role DB. If no bootstrap password is provided, or if the development
   placeholder password is still present, the installer generates a random

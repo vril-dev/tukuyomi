@@ -219,6 +219,17 @@ Status API では、現在の HTTP/2 / h2c 関連設定を次の field で確認
   health check は、選ばれた live target と同じ transport mode に追従する
 - `upstream_keepalive_sec` で HTTP/1.1 / HTTPS / h2c upstream dial の TCP
   keepalive 間隔を制御できる。reload 後の実効値は `/status` で確認すること
+- idle の HTTP/1 upstream connection を再利用する前に、upstream がその
+  connection を閉じていないかを確かめる。idle の後の request は、失敗せずに
+  新しい connection を開く。確かめてから request を送るまでの間に upstream
+  が閉じた connection や、NAT や firewall が黙って切った connection は、なお
+  失敗しうる。`idle_conn_timeout`（既定 90 秒）は upstream の keep-alive の
+  timeout より短くし、TCP keepalive は有効のままにすること
+- retry（`retry_attempts`、`retry_methods`）で request を送り直すのは、body
+  をもう一度読める場合だけ。`buffer_request_body` を有効にした route か、body
+  の無い request が当たる。それ以外は 1 回だけ送り、最初の response を返す。
+  長さを付けない HTTP/3 の request（browser の `GET` など）は長さの分からない
+  body として扱うので、retry するには `buffer_request_body` を有効にすること
 
 ## 6.5　次章への橋渡し
 

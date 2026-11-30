@@ -1,8 +1,10 @@
 package handler
 
 import (
+	"bufio"
 	"crypto/sha256"
 	"io"
+	"net"
 	"net/http"
 	"net/http/httptest"
 	"net/url"
@@ -13,6 +15,7 @@ import (
 	"strings"
 	"sync/atomic"
 	"testing"
+	"time"
 
 	"github.com/gin-gonic/gin"
 
@@ -802,4 +805,136 @@ func TestServeProxyWithMemoryFrontFallsBackToDisk(t *testing.T) {
 	if stats.MemoryMisses == 0 {
 		t.Fatal("expected memory miss when rehydrating from disk")
 	}
+}
+
+func initShortBodyResponseCacheForTest(t *testing.T) string {
+	t.Helper()
+	cacheStoreDir := t.TempDir()
+	cacheStoreCfgPath := filepath.Join(t.TempDir(), "cache-store.json")
+	if err := os.WriteFile(cacheStoreCfgPath, []byte(`{"enabled":true,"store_dir":`+strconv.Quote(cacheStoreDir)+`,"max_bytes":16777216}`), 0o600); err != nil {
+		t.Fatalf("write cache store config: %v", err)
+	}
+	if err := InitResponseCacheRuntime(cacheStoreCfgPath); err != nil {
+		t.Fatalf("init response cache runtime: %v", err)
+	}
+	rs, err := cacheconf.LoadFromString(`ALLOW prefix=/static methods=GET,HEAD ttl=60`)
+	if err != nil {
+		t.Fatalf("load cache rules: %v", err)
+	}
+	cacheconf.Set(rs)
+	return cacheStoreDir
+}
+
+func requireNoCacheTempBodies(t *testing.T, dir string) {
+	t.Helper()
+	matches, err := filepath.Glob(filepath.Join(dir, ".tukuyomi-cache-body-*"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(matches) != 0 {
+		t.Fatalf("temporary cache bodies left behind: %v", matches)
+	}
+}
+
+// A streamed response whose upstream body ends early is aborted, and the
+// partial body must not be stored and served to the next clients.
+func TestServeProxyWithCacheDoesNotStoreShortStreamedResponse(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+	for _, tc := range shortBodyStreamCases {
+		t.Run(tc.name, func(t *testing.T) {
+			initProxyRuntimeForShortBodyTest(t, shortBodyProxyConfig(startShortBodyUpstreamForTest(t, tc.wire), `"max_response_buffer_bytes": 0`))
+			cacheStoreDir := initShortBodyResponseCacheForTest(t)
+			r := gin.New()
+			r.NoRoute(ProxyHandler)
+			srv := httptest.NewServer(r)
+			defer srv.Close()
+
+			for i, want := range []string{"MISS", "MISS"} {
+				res, err := http.Get(srv.URL + "/static/a.txt")
+				if err != nil {
+					t.Fatalf("request %d: %v", i+1, err)
+				}
+				_, _ = io.Copy(io.Discard, res.Body)
+				_ = res.Body.Close()
+				if got := res.Header.Get(proxyResponseCacheHeader); got != want {
+					t.Fatalf("request %d: cache=%q want %q", i+1, got, want)
+				}
+			}
+			requireNoCacheTempBodies(t, cacheStoreDir)
+		})
+	}
+}
+
+// A client that disconnects in the middle of a streamed body leaves a
+// partial copy, which must not be stored either.
+func TestServeProxyWithCacheDoesNotStoreResponseAfterClientDisconnect(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+	const total = 8 << 20
+	var upstreamRequests atomic.Int32
+	upstreamDone := make(chan struct{}, 2)
+	clientGone := make(chan struct{})
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		defer func() { upstreamDone <- struct{}{} }()
+		n := upstreamRequests.Add(1)
+		w.Header().Set("Content-Type", "text/plain")
+		w.Header().Set("Content-Length", strconv.Itoa(total))
+		chunk := []byte(strings.Repeat("A", 64<<10))
+		if _, err := w.Write(chunk); err != nil {
+			return
+		}
+		w.(http.Flusher).Flush()
+		if n == 1 {
+			<-clientGone
+		}
+		for sent := len(chunk); sent < total; sent += len(chunk) {
+			if _, err := w.Write(chunk); err != nil {
+				return
+			}
+		}
+	}))
+	defer upstream.Close()
+	initProxyRuntimeForShortBodyTest(t, shortBodyProxyConfig(upstream.URL, `"max_response_buffer_bytes": 0`))
+	cacheStoreDir := initShortBodyResponseCacheForTest(t)
+	r := gin.New()
+	r.NoRoute(ProxyHandler)
+	srv := httptest.NewServer(r)
+	defer srv.Close()
+
+	conn, err := net.Dial("tcp", strings.TrimPrefix(srv.URL, "http://"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	_ = conn.SetDeadline(time.Now().Add(5 * time.Second))
+	if _, err := io.WriteString(conn, "GET /static/big.txt HTTP/1.1\r\nHost: example.com\r\n\r\n"); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := http.ReadResponse(bufio.NewReader(conn), nil); err != nil {
+		t.Fatalf("ReadResponse: %v", err)
+	}
+	_ = conn.Close()
+	close(clientGone)
+	<-upstreamDone
+
+	// The proxy may still be finishing the first request. The temporary
+	// body is stored or removed when it returns, so wait for that.
+	deadline := time.Now().Add(5 * time.Second)
+	for {
+		matches, _ := filepath.Glob(filepath.Join(cacheStoreDir, ".tukuyomi-cache-body-*"))
+		if len(matches) == 0 || time.Now().After(deadline) {
+			break
+		}
+		time.Sleep(20 * time.Millisecond)
+	}
+	req, _ := http.NewRequest(http.MethodGet, srv.URL+"/static/big.txt", nil)
+	req.Host = "example.com" // the same cache key as the first request
+	res, err := http.DefaultClient.Do(req)
+	if err != nil {
+		t.Fatalf("second request: %v", err)
+	}
+	body, _ := io.ReadAll(res.Body)
+	_ = res.Body.Close()
+	if got := res.Header.Get(proxyResponseCacheHeader); got != "MISS" {
+		t.Fatalf("second request: cache=%q body=%d bytes, want MISS", got, len(body))
+	}
+	requireNoCacheTempBodies(t, cacheStoreDir)
 }

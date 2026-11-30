@@ -1,14 +1,25 @@
 package handler
 
 import (
+	"bufio"
+	"crypto/tls"
+	"errors"
 	"io"
 	"net"
 	"net/http"
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"strconv"
 	"strings"
+	"sync/atomic"
 	"testing"
+	"time"
+
+	"github.com/gin-gonic/gin"
+	"golang.org/x/net/http2"
+
+	"tukuyomi/internal/config"
 )
 
 func TestServeProxySupportsCustomErrorHTML(t *testing.T) {
@@ -148,5 +159,433 @@ func TestServeProxyRedirectsGETRequestsToMaintenanceURL(t *testing.T) {
 	}
 	if got := res.Header.Get("Location"); got != "/maintenance" {
 		t.Fatalf("unexpected redirect location: %q", got)
+	}
+}
+
+// startShortBodyUpstreamForTest answers every request with wire as it is, then
+// closes the connection, so wire can end before its declared body does.
+func startShortBodyUpstreamForTest(t *testing.T, wire string) string {
+	t.Helper()
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatalf("listen raw upstream: %v", err)
+	}
+	t.Cleanup(func() { _ = ln.Close() })
+	go func() {
+		for {
+			conn, err := ln.Accept()
+			if err != nil {
+				return
+			}
+			go func() {
+				defer conn.Close()
+				_ = conn.SetDeadline(time.Now().Add(3 * time.Second))
+				br := bufio.NewReader(conn)
+				for {
+					line, err := br.ReadString('\n')
+					if err != nil {
+						return
+					}
+					if line == "\r\n" {
+						break
+					}
+				}
+				_, _ = io.WriteString(conn, wire)
+			}()
+		}
+	}()
+	return "http://" + ln.Addr().String()
+}
+
+func shortBodyProxyConfig(upstreamURL string, extra string) string {
+	return `{
+  "upstreams": [
+    { "name": "primary", "url": ` + strconv.Quote(upstreamURL) + `, "weight": 1, "enabled": true }
+  ],
+  "default_route": {"name":"fallback","action":{"upstream":"primary"}},
+  ` + extra + `
+}`
+}
+
+func initProxyRuntimeForShortBodyTest(t *testing.T, raw string) {
+	t.Helper()
+	proxyCfgPath := filepath.Join(t.TempDir(), "proxy.json")
+	if err := os.WriteFile(proxyCfgPath, []byte(raw), 0o600); err != nil {
+		t.Fatalf("write proxy config: %v", err)
+	}
+	if err := InitProxyRuntime(proxyCfgPath, 8); err != nil {
+		t.Fatalf("init proxy runtime: %v", err)
+	}
+}
+
+// A response the proxy buffers is rewritten with the length it read, so a body
+// the upstream cut short must fail the request instead of becoming a 200.
+func TestProxyBufferedResponseRejectsShortUpstreamBody(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+	const bufferedProxy = `"max_response_buffer_bytes": 1048576`
+	const compressedProxy = `"max_response_buffer_bytes": 1048576,
+  "response_compression": {"enabled": true, "algorithms": ["gzip"], "min_bytes": 1, "mime_types": ["text/*"]}`
+	cases := []struct {
+		name  string
+		proxy string
+		wire  string
+	}{
+		{"content length", bufferedProxy, "HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nContent-Length: 1000\r\n\r\n" + strings.Repeat("A", 100)},
+		{"content length, compressed", compressedProxy, "HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nContent-Length: 1000\r\n\r\n" + strings.Repeat("A", 100)},
+		{"chunk cut before its CRLF", bufferedProxy, "HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nTransfer-Encoding: chunked\r\n\r\n5\r\nhello"},
+		{"chunk cut inside its data", bufferedProxy, "HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nTransfer-Encoding: chunked\r\n\r\n64\r\n" + strings.Repeat("A", 30)},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			initProxyRuntimeForShortBodyTest(t, shortBodyProxyConfig(startShortBodyUpstreamForTest(t, tc.wire), tc.proxy))
+			r := gin.New()
+			r.NoRoute(ProxyHandler)
+			srv := httptest.NewServer(r)
+			defer srv.Close()
+
+			req, _ := http.NewRequest(http.MethodGet, srv.URL+"/short", nil)
+			req.Header.Set("Accept-Encoding", "gzip")
+			res, err := (&http.Client{Transport: &http.Transport{DisableCompression: true}}).Do(req)
+			if err != nil {
+				t.Fatalf("request failed: %v", err)
+			}
+			defer res.Body.Close()
+			body, _ := io.ReadAll(res.Body)
+			if res.StatusCode != http.StatusBadGateway {
+				t.Fatalf("status=%d content-length=%d body=%d bytes, want 502", res.StatusCode, res.ContentLength, len(body))
+			}
+		})
+	}
+}
+
+// Without buffering the declared length goes to the client, which can see that
+// the body is short. This must keep failing the client.
+func TestProxyStreamedResponseShortUpstreamBodyFailsClient(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+	initProxyRuntimeForShortBodyTest(t, shortBodyProxyConfig(startShortBodyUpstreamForTest(t,
+		"HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nContent-Length: 1000\r\n\r\n"+strings.Repeat("A", 100)),
+		`"max_response_buffer_bytes": 0`))
+	r := gin.New()
+	r.NoRoute(ProxyHandler)
+	srv := httptest.NewServer(r)
+	defer srv.Close()
+
+	res, err := http.Get(srv.URL + "/short")
+	if err != nil {
+		t.Fatalf("request failed: %v", err)
+	}
+	defer res.Body.Close()
+	body, err := io.ReadAll(res.Body)
+	if err == nil {
+		t.Fatalf("read %d of %d bytes without an error", len(body), res.ContentLength)
+	}
+}
+
+// A client that closes before the end of its body must not reach the upstream
+// as a complete request: neither as a shorter one (buffer_request_body
+// rewrites the length to what it read) nor as a chunked body whose last chunk
+// lacks its CRLF. The WAF engine is loaded, so bodies of inspected types take
+// the WAF path, which replays the prefix it read.
+func TestProxyRejectsShortClientRequestBody(t *testing.T) {
+	r, _ := startBodyInspectionProxyForTest(t, 1024, config.WAFRequestBodyOversizeInspectPrefix)
+	var completeRequests atomic.Int32
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if _, err := io.Copy(io.Discard, r.Body); err == nil {
+			completeRequests.Add(1)
+		}
+	}))
+	defer upstream.Close()
+	srv, addr := nativeHTTP1StartConfiguredTestServer(t, &nativeHTTP1Server{Handler: r})
+	defer srv.Close()
+
+	const (
+		formType = "Content-Type: application/x-www-form-urlencoded\r\n"
+		jsonType = "Content-Type: application/json\r\n"
+		// Parses on its own, so the WAF has no parse error to block on.
+		completeJSON = `{"a":"A"}`
+	)
+	requests := []struct{ name, header, body string }{
+		{"content length", "Content-Length: 1000\r\n", strings.Repeat("A", 100)},
+		{"chunk cut before its CRLF", "Transfer-Encoding: chunked\r\n", "5\r\nhello"},
+		{"form, content length", formType + "Content-Length: 1000\r\n", "a=" + strings.Repeat("A", 18)},
+		{"form, chunk cut before its CRLF", formType + "Transfer-Encoding: chunked\r\n", "14\r\na=" + strings.Repeat("A", 18)},
+		{"JSON, content length", jsonType + "Content-Length: 1000\r\n", completeJSON},
+		{"JSON, chunk cut before its CRLF", jsonType + "Transfer-Encoding: chunked\r\n", "9\r\n" + completeJSON},
+	}
+	for _, buffered := range []bool{true, false} {
+		// Buffered or not, the client did not finish its body.
+		wantStatus := http.StatusBadRequest
+		raw := shortBodyProxyConfig(upstream.URL, `"buffer_request_body": `+strconv.FormatBool(buffered))
+		importProxyRuntimeDBForTest(t, raw)
+		initProxyRuntimeForShortBodyTest(t, raw)
+
+		for _, tc := range requests {
+			t.Run("buffer_request_body="+strconv.FormatBool(buffered)+"/"+tc.name, func(t *testing.T) {
+				completeRequests.Store(0)
+				conn, err := net.Dial("tcp", addr)
+				if err != nil {
+					t.Fatalf("Dial: %v", err)
+				}
+				defer conn.Close()
+				if _, err := io.WriteString(conn, "POST /upload HTTP/1.1\r\nHost: example.com\r\n"+tc.header+"\r\n"+tc.body); err != nil {
+					t.Fatalf("write request: %v", err)
+				}
+				_ = conn.(*net.TCPConn).CloseWrite()
+				_ = conn.SetReadDeadline(time.Now().Add(3 * time.Second))
+				resp, err := http.ReadResponse(bufio.NewReader(conn), nil)
+				if err != nil {
+					t.Fatalf("ReadResponse: %v", err)
+				}
+				_ = resp.Body.Close()
+				if resp.StatusCode != wantStatus {
+					t.Fatalf("status=%d want %d", resp.StatusCode, wantStatus)
+				}
+				time.Sleep(100 * time.Millisecond)
+				if got := completeRequests.Load(); got != 0 {
+					t.Fatalf("upstream received %d complete requests for a body the client never finished", got)
+				}
+			})
+		}
+	}
+}
+
+// shortBodyStreamCases are upstream responses cut before their declared end.
+var shortBodyStreamCases = []struct{ name, wire string }{
+	{"content length", "HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nContent-Length: 1000\r\n\r\n" + strings.Repeat("A", 100)},
+	{"chunk cut before its CRLF", "HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nTransfer-Encoding: chunked\r\n\r\n5\r\nhello"},
+	{"chunk cut inside its data", "HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nTransfer-Encoding: chunked\r\n\r\n64\r\n" + strings.Repeat("A", 30)},
+}
+
+// Without buffering the status is already sent when the upstream body ends
+// early, so the response must end with an error for the client instead of a
+// final chunk that makes it look complete.
+func TestProxyStreamedResponseAbortsShortUpstreamBodyOverHTTP1(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+	for _, tc := range shortBodyStreamCases {
+		t.Run(tc.name, func(t *testing.T) {
+			initProxyRuntimeForShortBodyTest(t, shortBodyProxyConfig(startShortBodyUpstreamForTest(t, tc.wire), `"max_response_buffer_bytes": 0`))
+			r := gin.New()
+			r.NoRoute(ProxyHandler)
+			srv, addr := nativeHTTP1StartConfiguredTestServer(t, &nativeHTTP1Server{Handler: r})
+			defer srv.Close()
+
+			conn, err := net.Dial("tcp", addr)
+			if err != nil {
+				t.Fatalf("Dial: %v", err)
+			}
+			defer conn.Close()
+			_ = conn.SetDeadline(time.Now().Add(5 * time.Second))
+			if _, err := io.WriteString(conn, "GET /short HTTP/1.1\r\nHost: example.com\r\n\r\n"); err != nil {
+				t.Fatalf("write request: %v", err)
+			}
+			resp, err := http.ReadResponse(bufio.NewReader(conn), nil)
+			if err != nil {
+				t.Fatalf("ReadResponse: %v", err)
+			}
+			body, err := io.ReadAll(resp.Body)
+			if err == nil {
+				t.Fatalf("read a complete %d byte body for a cut upstream response", len(body))
+			}
+		})
+	}
+}
+
+func TestProxyStreamedResponseAbortsShortUpstreamBodyOverHTTP2(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+	cert := nativeHTTP1TestCertificate(t)
+	for _, tc := range shortBodyStreamCases {
+		t.Run(tc.name, func(t *testing.T) {
+			initProxyRuntimeForShortBodyTest(t, shortBodyProxyConfig(startShortBodyUpstreamForTest(t, tc.wire), `"max_response_buffer_bytes": 0`))
+			r := gin.New()
+			r.NoRoute(ProxyHandler)
+			srv, addr := nativeHTTP1StartConfiguredTLSHTTP2Server(t, &nativeHTTP1Server{Handler: r}, &tls.Config{Certificates: []tls.Certificate{cert}})
+			defer srv.Close()
+
+			tr := &http2.Transport{TLSClientConfig: &tls.Config{InsecureSkipVerify: true}}
+			defer tr.CloseIdleConnections()
+			req, _ := http.NewRequest(http.MethodGet, "https://"+addr+"/short", nil)
+			resp, err := tr.RoundTrip(req)
+			if err != nil {
+				// The stream was reset before the response header reached
+				// the client: aborted as well.
+				return
+			}
+			defer resp.Body.Close()
+			body, err := io.ReadAll(resp.Body)
+			if err == nil {
+				t.Fatalf("read a complete %d byte body for a cut upstream response", len(body))
+			}
+		})
+	}
+}
+
+func TestWithProxyResponseAbortPanicsOnlyForAbortedResponses(t *testing.T) {
+	for _, aborted := range []bool{false, true} {
+		h := WithProxyResponseAbort(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			w.WriteHeader(http.StatusOK)
+			if aborted {
+				markProxyResponseAborted(r.Context())
+			}
+		}))
+		var recovered any
+		func() {
+			defer func() { recovered = recover() }()
+			h.ServeHTTP(httptest.NewRecorder(), httptest.NewRequest(http.MethodGet, "/", nil))
+		}()
+		if aborted && recovered != http.ErrAbortHandler {
+			t.Fatalf("aborted response: recovered %v, want http.ErrAbortHandler", recovered)
+		}
+		if !aborted && recovered != nil {
+			t.Fatalf("complete response: recovered %v, want no panic", recovered)
+		}
+	}
+}
+
+// proxyBackendHealthForTest sums the passive failures of all backends and
+// reports whether any circuit is open.
+func proxyBackendHealthForTest(t *testing.T) (passiveFailures int, open bool) {
+	t.Helper()
+	_, _, _, health, _ := ProxyRulesSnapshot()
+	if len(health.Backends) == 0 {
+		t.Fatal("no backends in the health status")
+	}
+	for _, b := range health.Backends {
+		passiveFailures += b.PassiveFailures
+		open = open || b.CircuitState == "open"
+	}
+	return passiveFailures, open
+}
+
+// A client that stops its upload is not an upstream failure: it gets 400,
+// the upstream keeps a clean passive health record and the circuit stays
+// closed. An upstream that fails the same request is still counted.
+func TestProxyClientUploadCutIsNotChargedToUpstream(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+	initConfigDBStoreForTest(t)
+	var failUpstream atomic.Bool
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer ln.Close()
+	go func() {
+		for {
+			conn, err := ln.Accept()
+			if err != nil {
+				return
+			}
+			go func() {
+				defer conn.Close()
+				_ = conn.SetDeadline(time.Now().Add(3 * time.Second))
+				req, err := http.ReadRequest(bufio.NewReader(conn))
+				if err != nil {
+					return
+				}
+				_, _ = io.Copy(io.Discard, req.Body)
+				if failUpstream.Load() {
+					return // close without a response
+				}
+				_, _ = io.WriteString(conn, "HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok")
+			}()
+		}
+	}()
+	const health = `"buffer_request_body": false,
+  "passive_health_enabled": true,
+  "passive_failure_threshold": 1,
+  "circuit_breaker_enabled": true,
+  "circuit_breaker_open_sec": 30`
+	upstreamURL := strconv.Quote("http://" + ln.Addr().String())
+	configs := map[string]string{
+		// One target takes the single-target path of the transport.
+		"single upstream": shortBodyProxyConfig("http://"+ln.Addr().String(), health),
+		// A pool takes the path that walks the ordered targets.
+		"backend pool": `{
+  "upstreams": [
+    { "name": "a", "url": ` + upstreamURL + `, "weight": 1, "enabled": true },
+    { "name": "b", "url": ` + upstreamURL + `, "weight": 1, "enabled": true }
+  ],
+  "backend_pools": [{ "name": "origin", "members": ["a", "b"] }],
+  "default_route": {"name": "fallback", "action": {"backend_pool": "origin"}},
+  ` + health + `
+}`,
+	}
+	send := func(t *testing.T, addr, header, body string) int {
+		t.Helper()
+		conn, err := net.Dial("tcp", addr)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer conn.Close()
+		_, _ = io.WriteString(conn, "POST /upload HTTP/1.1\r\nHost: example.com\r\n"+header+"\r\n"+body)
+		_ = conn.(*net.TCPConn).CloseWrite()
+		_ = conn.SetReadDeadline(time.Now().Add(3 * time.Second))
+		resp, err := http.ReadResponse(bufio.NewReader(conn), nil)
+		if err != nil {
+			t.Fatalf("ReadResponse: %v", err)
+		}
+		_ = resp.Body.Close()
+		return resp.StatusCode
+	}
+	for cfgName, raw := range configs {
+		for _, tc := range []struct{ name, header, body string }{
+			{"chunk cut inside data", "Transfer-Encoding: chunked\r\n", "64\r\n" + strings.Repeat("A", 30)},
+			{"chunk cut at a boundary", "Transfer-Encoding: chunked\r\n", "5\r\nhello\r\n"},
+			{"chunk cut before CRLF", "Transfer-Encoding: chunked\r\n", "5\r\nhello"},
+			{"content length cut", "Content-Length: 1000\r\n", strings.Repeat("A", 100)},
+		} {
+			t.Run(cfgName+"/"+tc.name, func(t *testing.T) {
+				failUpstream.Store(false)
+				importProxyRuntimeDBForTest(t, raw)
+				initProxyRuntimeForShortBodyTest(t, raw)
+				r := gin.New()
+				r.NoRoute(ProxyHandler)
+				srv, addr := nativeHTTP1StartConfiguredTestServer(t, &nativeHTTP1Server{Handler: r})
+				defer srv.Close()
+
+				if got := send(t, addr, tc.header, tc.body); got != http.StatusBadRequest {
+					t.Fatalf("cut upload: status=%d want 400", got)
+				}
+				if failures, open := proxyBackendHealthForTest(t); failures != 0 || open {
+					t.Fatalf("after a cut upload: passive failures=%d open circuit=%v, want 0 and none", failures, open)
+				}
+				if got := send(t, addr, "Content-Length: 2\r\n", "ok"); got != http.StatusOK {
+					t.Fatalf("complete upload: status=%d want 200", got)
+				}
+				failUpstream.Store(true)
+				if got := send(t, addr, "Content-Length: 2\r\n", "ok"); got != http.StatusBadGateway {
+					t.Fatalf("failing upstream: status=%d want 502", got)
+				}
+				if failures, _ := proxyBackendHealthForTest(t); failures != 1 {
+					t.Fatalf("after an upstream failure: passive failures=%d want 1", failures)
+				}
+			})
+		}
+	}
+}
+
+type failingRequestBodyForTest struct{}
+
+func (failingRequestBodyForTest) Read([]byte) (int, error) { return 0, io.ErrUnexpectedEOF }
+func (failingRequestBodyForTest) Close() error             { return nil }
+
+// Only an error from the client body counts as the client's. Once the
+// transport closes the body (it does when the upstream fails), a read error
+// is the transport's.
+func TestProxyRequestBodyReadErrorIgnoresReadsAfterClose(t *testing.T) {
+	for _, closeFirst := range []bool{false, true} {
+		req := httptest.NewRequest(http.MethodPost, "http://example.com/", nil)
+		req.Body = failingRequestBodyForTest{}
+		req = attachProxyRequestBodyCounter(req)
+		if closeFirst {
+			_ = req.Body.Close()
+		}
+		_, _ = req.Body.Read(make([]byte, 8))
+		got := proxyRequestBodyReadError(req)
+		if closeFirst && got != nil {
+			t.Fatalf("read after close: recorded %v, want nil", got)
+		}
+		if !closeFirst && !errors.Is(got, io.ErrUnexpectedEOF) {
+			t.Fatalf("client read error: recorded %v, want io.ErrUnexpectedEOF", got)
+		}
 	}
 }

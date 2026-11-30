@@ -159,8 +159,8 @@ help:
 	@echo "  make compose-config             Validate docker compose config"
 	@echo "  make compose-config-mysql       Validate compose config with mysql profile"
 	@echo "  make compose-config-scheduled-tasks Validate compose config with scheduled-tasks profile"
-	@echo "  make compose-up                 Build embedded UI and start coraza service"
-	@echo "  make compose-up-scheduled-tasks Build embedded UI and start coraza + scheduled-task sidecar (proxy-owned paths only)"
+	@echo "  make compose-up                 Build embedded UI, register the default archive task, start coraza + scheduled-task sidecar"
+	@echo "  make compose-up-scheduled-tasks Same as compose-up"
 	@echo "  make compose-down               Stop stack"
 	@echo "  make mysql-up                   Start local mysql profile service"
 	@echo "  make mysql-down                 Stop local mysql profile service"
@@ -328,6 +328,7 @@ install-smoke: build
 	test -d "$$tmp/opt/tukuyomi/data/run"; \
 	test -f "$$tmp/opt/tukuyomi/db/tukuyomi.db"; \
 	python3 -c 'import sqlite3, sys; db=sqlite3.connect(sys.argv[1]); assert db.execute("SELECT COUNT(*) FROM admin_users").fetchone()[0] == 1' "$$tmp/opt/tukuyomi/db/tukuyomi.db"; \
+	python3 -c 'import os, sys; assert os.stat(sys.argv[1]).st_mode & 0o077 == 0' "$$tmp/opt/tukuyomi/db/tukuyomi.db"; \
 	python3 -c 'import json, sys; assert json.load(open(sys.argv[1], encoding="utf-8"))["runtime"]["process_model"] == "supervised"' "$$tmp/opt/tukuyomi/conf/config.json"; \
 	python3 -c 'import json, sys; path=sys.argv[1]; obj=json.load(open(path, encoding="utf-8")); obj.setdefault("runtime", {})["process_model"]="single"; storage=obj.setdefault("storage", {}); storage["db_retention_days"]=storage.pop("hot_log_retention_days"); json.dump(obj, open(path, "w", encoding="utf-8"), indent=2)' "$$tmp/opt/tukuyomi/conf/config.json"; \
 	TARGET=linux-systemd \
@@ -753,10 +754,12 @@ compose-config-scheduled-tasks:
 	@echo "[compose-config-scheduled-tasks] ok"
 
 compose-up: ui-build-sync center-ui-build-sync
-	PUID="$(PUID)" GUID="$(GUID)" CORAZA_PORT="$(CORAZA_PORT)" WAF_LISTEN_PORT="$(WAF_LISTEN_PORT)" docker compose up -d --build coraza
-
-compose-up-scheduled-tasks: ui-build-sync center-ui-build-sync
+	PUID="$(PUID)" GUID="$(GUID)" CORAZA_PORT="$(CORAZA_PORT)" WAF_LISTEN_PORT="$(WAF_LISTEN_PORT)" docker compose build coraza
+	PUID="$(PUID)" GUID="$(GUID)" CORAZA_PORT="$(CORAZA_PORT)" WAF_LISTEN_PORT="$(WAF_LISTEN_PORT)" docker compose --profile scheduled-tasks stop coraza scheduled-task-runner
+	PUID="$(PUID)" GUID="$(GUID)" CORAZA_PORT="$(CORAZA_PORT)" WAF_LISTEN_PORT="$(WAF_LISTEN_PORT)" docker compose run --rm --no-deps coraza /app/server bootstrap-scheduled-task-defaults
 	PUID="$(PUID)" GUID="$(GUID)" CORAZA_PORT="$(CORAZA_PORT)" WAF_LISTEN_PORT="$(WAF_LISTEN_PORT)" docker compose --profile scheduled-tasks up -d --build coraza scheduled-task-runner
+
+compose-up-scheduled-tasks: compose-up
 
 compose-down:
 	PUID="$(PUID)" GUID="$(GUID)" CORAZA_PORT="$(CORAZA_PORT)" docker compose --profile mysql --profile scheduled-tasks down --remove-orphans

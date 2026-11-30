@@ -14,7 +14,9 @@ import (
 	"math/big"
 	"net"
 	"net/http"
+	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -549,5 +551,43 @@ func waitNativeHTTP1TLSHandshakeFailures(srv *nativeHTTP1Server, wait time.Durat
 			return got
 		}
 		time.Sleep(time.Millisecond)
+	}
+}
+
+func TestNativeHTTP1ServeTLSRejectsHeaderCountAndCloses(t *testing.T) {
+	cert := nativeHTTP1TestCertificate(t)
+	var calls atomic.Int64
+	srv, addr := nativeHTTP1StartConfiguredTLSServer(t, &nativeHTTP1Server{
+		Handler: http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			calls.Add(1)
+			w.WriteHeader(http.StatusNoContent)
+		}),
+	}, &tls.Config{Certificates: []tls.Certificate{cert}})
+	defer srv.Close()
+
+	conn, err := tls.Dial("tcp", addr, &tls.Config{InsecureSkipVerify: true, NextProtos: []string{"http/1.1"}})
+	if err != nil {
+		t.Fatalf("tls Dial: %v", err)
+	}
+	defer conn.Close()
+	_ = conn.SetDeadline(time.Now().Add(5 * time.Second))
+	if _, err := conn.Write(headerLimitRequest("GET", "/", 1, "", 2000, "")); err != nil {
+		t.Fatalf("write request: %v", err)
+	}
+	br := bufio.NewReader(conn)
+	resp, err := http.ReadResponse(br, nil)
+	if err != nil {
+		t.Fatalf("ReadResponse: %v", err)
+	}
+	_, _ = io.ReadAll(resp.Body)
+	_ = resp.Body.Close()
+	if resp.StatusCode != http.StatusRequestHeaderFieldsTooLarge || !strings.HasPrefix(resp.Header.Get("Content-Type"), "text/plain") {
+		t.Fatalf("status=%d content-type=%q want 431 text/plain", resp.StatusCode, resp.Header.Get("Content-Type"))
+	}
+	if calls.Load() != 0 {
+		t.Fatalf("handler called %d times", calls.Load())
+	}
+	if _, err := br.ReadByte(); err != io.EOF {
+		t.Fatalf("after the response: %v, want EOF", err)
 	}
 }

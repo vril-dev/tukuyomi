@@ -65,6 +65,7 @@ func registerAdminAPIRoutes(r *gin.Engine) {
 		middleware.AdminAuth(),
 	)
 	adminMutate := adminhttp.ReadOnlyMutationMiddleware()
+	passwordChecks := handler.AdminPasswordCheckLimit(handler.NewAdminPasswordCheckGuard())
 	api.GET("/", func(c *gin.Context) {
 		endpoints := []string{
 			config.APIBasePath + "/status",
@@ -259,15 +260,15 @@ func registerAdminAPIRoutes(r *gin.Engine) {
 	api.POST("/edge/device-auth/refresh", adminMutate, handler.PostEdgeDeviceStatusRefresh)
 	api.POST("/edge/device-auth/remote-ssh/signing-key/refresh", adminMutate, handler.PostEdgeRemoteSSHSigningKeyRefresh)
 	api.GET("/auth/account", handler.GetAdminAccount)
-	api.PUT("/auth/account", adminMutate, handler.PutAdminAccount)
-	api.PUT("/auth/password", adminMutate, handler.PutAdminPassword)
+	api.PUT("/auth/account", adminMutate, passwordChecks, handler.PutAdminAccount)
+	api.PUT("/auth/password", adminMutate, passwordChecks, handler.PutAdminPassword)
 	api.GET("/auth/mfa", handler.GetAdminMFA)
-	api.POST("/auth/mfa/setup", adminMutate, handler.PostAdminMFASetup)
+	api.POST("/auth/mfa/setup", adminMutate, passwordChecks, handler.PostAdminMFASetup)
 	api.POST("/auth/mfa/enable", adminMutate, handler.PostAdminMFAEnable)
-	api.POST("/auth/mfa/recovery-codes/regenerate", adminMutate, handler.PostAdminMFARecoveryCodesRegenerate)
-	api.POST("/auth/mfa/disable", adminMutate, handler.PostAdminMFADisable)
+	api.POST("/auth/mfa/recovery-codes/regenerate", adminMutate, passwordChecks, handler.PostAdminMFARecoveryCodesRegenerate)
+	api.POST("/auth/mfa/disable", adminMutate, passwordChecks, handler.PostAdminMFADisable)
 	api.GET("/auth/api-tokens", handler.GetAdminAPITokens)
-	api.POST("/auth/api-tokens", adminMutate, handler.PostAdminAPIToken)
+	api.POST("/auth/api-tokens", adminMutate, passwordChecks, handler.PostAdminAPIToken)
 	api.POST("/auth/api-tokens/:token_id/revoke", adminMutate, handler.PostAdminAPITokenRevoke)
 	registerProxyRuleAdminRoutes(api)
 	api.GET("/verify-manifest", handler.GetVerifyManifest)

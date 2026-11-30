@@ -817,6 +817,14 @@ func ServeProxy(w http.ResponseWriter, r *http.Request) {
 	wrapped := wrapProxyResponseSanitizeWriter(w, r)
 	if decision, ok := proxyRouteDecisionFromContext(r.Context()); ok && shouldServeDirectProxyTarget(decision.Target) {
 		if err := serveDirectProxyTarget(wrapped, r, decision); err != nil {
+			if proxyContextResponseAborted(r.Context()) {
+				log.Printf("[PROXY][ERROR] direct target response copy failed method=%s path=%s err=%v", r.Method, r.URL.Path, err)
+				return
+			}
+			if bodyErr := proxyRequestBodyReadError(r); bodyErr != nil {
+				writeProxyRequestBodyReadError(wrapped, r, bodyErr)
+				return
+			}
 			log.Printf("[PROXY][ERROR] direct target unavailable method=%s path=%s err=%v", r.Method, r.URL.Path, err)
 			currentProxyErrorResponse().Write(wrapped, r)
 		}
@@ -2556,12 +2564,17 @@ func (d *dynamicProxyTransport) RoundTrip(req *http.Request) (*http.Response, er
 	}
 
 	var lastErr error
+	// A body that cannot be read again allows a single sent attempt:
+	// another one would fail before it is sent and hide the first answer.
+	// Targets skipped before sending do not use the body up.
+	bodyReplayable := req.Body == nil || req.GetBody != nil || proxyRequestKnownBodyless(req)
+	sentAttempts := 0
 	for attempt := 0; attempt < maxAttempts; attempt++ {
 		candidate := targets[attempt]
 		if normalizeProxyHTTP2Mode(candidate.HTTP2Mode) == proxyHTTP2ModeDefault && selection.SelectedHTTP2Mode != "" {
 			candidate.HTTP2Mode = selection.SelectedHTTP2Mode
 		}
-		attemptReq, cancel, err := cloneProxyRetryRequest(req, ctx, classification, candidate, attempt, retryPolicy)
+		attemptReq, cancel, err := cloneProxyRetryRequest(req, ctx, classification, candidate, sentAttempts, retryPolicy)
 		if err != nil {
 			if cancel != nil {
 				cancel()
@@ -2586,9 +2599,22 @@ func (d *dynamicProxyTransport) RoundTrip(req *http.Request) (*http.Response, er
 		otel.GetTextMapPropagator().Inject(ctx, propagation.HeaderCarrier(attemptReq.Header))
 		attemptStarted := time.Now()
 		attemptRT := proxyRoundTripperForCandidate(profiles, transports, candidate.TransportKey, selection.SelectedTransportKey, candidate.HTTP2Mode)
+		sentAttempts++
 		resp, err := attemptRT.RoundTrip(attemptReq)
 		if metrics != nil {
 			metrics.RecordAttempt(candidate.Name, candidate.Target, candidate.Managed, time.Since(attemptStarted))
+		}
+		if err != nil && proxyRequestBodyReadError(req) != nil {
+			// The client did not finish its body: not the upstream's
+			// failure, and not worth another attempt.
+			if tracker != nil && candidate.Key != "" {
+				tracker.ReleaseTarget(candidate.Key)
+			}
+			if cancel != nil {
+				cancel()
+			}
+			endProxyTransportSpan(span, nil, err)
+			return nil, err
 		}
 		if err != nil {
 			if tracker != nil && candidate.Key != "" {
@@ -2597,7 +2623,7 @@ func (d *dynamicProxyTransport) RoundTrip(req *http.Request) (*http.Response, er
 			}
 			if metrics != nil {
 				metrics.RecordError(candidate.Name, candidate.Target, candidate.Managed, proxyTransportErrorKindTransport)
-				if attempt+1 < maxAttempts && retryPolicy.Enabled() {
+				if attempt+1 < maxAttempts && retryPolicy.Enabled() && bodyReplayable {
 					metrics.RecordRetry(candidate.Name, candidate.Target, candidate.Managed, proxyTransportRetryReasonTransport)
 				}
 			}
@@ -2605,7 +2631,7 @@ func (d *dynamicProxyTransport) RoundTrip(req *http.Request) (*http.Response, er
 				cancel()
 			}
 			lastErr = err
-			if attempt+1 < maxAttempts && retryPolicy.Enabled() {
+			if attempt+1 < maxAttempts && retryPolicy.Enabled() && bodyReplayable {
 				if retryPolicy.Backoff > 0 {
 					time.Sleep(retryPolicy.Backoff)
 				}
@@ -2617,7 +2643,7 @@ func (d *dynamicProxyTransport) RoundTrip(req *http.Request) (*http.Response, er
 
 		passiveUnhealthyStatus := retryPolicy.PassiveUnhealthyStatus(resp.StatusCode)
 		statusCountsAsError := retryPolicy.StatusCountsAsError(resp.StatusCode)
-		shouldRetryStatus := retryPolicy.Enabled() && attempt+1 < maxAttempts && retryPolicy.RetryableStatus(resp.StatusCode)
+		shouldRetryStatus := retryPolicy.Enabled() && attempt+1 < maxAttempts && bodyReplayable && retryPolicy.RetryableStatus(resp.StatusCode)
 		if shouldRetryStatus {
 			if tracker != nil && candidate.Key != "" {
 				if passiveUnhealthyStatus {
@@ -2730,6 +2756,13 @@ func roundTripSingleProxyTargetFast(req *http.Request, candidate proxyRouteTarge
 	if metrics != nil {
 		metrics.RecordAttempt(candidate.Name, candidate.Target, candidate.Managed, time.Since(attemptStarted))
 	}
+	if err != nil && proxyRequestBodyReadError(req) != nil {
+		// The client did not finish its body: not the upstream's failure.
+		if tracker != nil && candidate.Key != "" {
+			tracker.ReleaseTarget(candidate.Key)
+		}
+		return nil, err
+	}
 	if err != nil {
 		if tracker != nil && candidate.Key != "" {
 			tracker.RecordPassiveFailure(candidate.Key, 0, err)
@@ -2803,15 +2836,29 @@ func cloneProxyRetryRequest(req *http.Request, ctx context.Context, classificati
 		return nil, nil, fmt.Errorf("request is required")
 	}
 	out := cloneProxyRetryBaseRequest(req, ctx)
+	// attempt counts the attempts already sent: only those have read the body.
 	if attempt > 0 && req.Body != nil {
 		if req.GetBody == nil {
-			return nil, nil, fmt.Errorf("request body is not rewindable for retry")
+			if !proxyRequestKnownBodyless(req) {
+				return nil, nil, fmt.Errorf("request body is not rewindable for retry")
+			}
+			// An empty body of the same kind as the first attempt's, so the
+			// retry is written with the same framing: http.NoBody stays
+			// http.NoBody, anything else gets the empty reader the HTTP/1
+			// codec builds. Never req.Body itself: the first attempt's sender
+			// may still be reading it (native HTTP/2).
+			if req.Body == http.NoBody {
+				out.Body = http.NoBody
+			} else {
+				out.Body = io.NopCloser(bytes.NewReader(nil))
+			}
+		} else {
+			body, err := req.GetBody()
+			if err != nil {
+				return nil, nil, err
+			}
+			out.Body = body
 		}
-		body, err := req.GetBody()
-		if err != nil {
-			return nil, nil, err
-		}
-		out.Body = body
 	}
 	if out.URL == nil {
 		out.URL = &url.URL{}
@@ -2825,6 +2872,21 @@ func cloneProxyRetryRequest(req *http.Request, ctx context.Context, classificati
 		cancel = nextCancel
 	}
 	return out, cancel, nil
+}
+
+// proxyRequestKnownBodyless reports whether req carries no body by its own
+// framing, without reading the body. An HTTP/1 request with neither
+// Content-Length nor Transfer-Encoding has no body (RFC 9112 section 6.3); the
+// HTTP/1 codec reports it as ContentLength -1. HTTP/2 and HTTP/3 also report
+// -1 for a body of unknown length, so there only ContentLength 0 counts.
+func proxyRequestKnownBodyless(req *http.Request) bool {
+	if req.Body == http.NoBody {
+		return true
+	}
+	if len(req.TransferEncoding) > 0 {
+		return false
+	}
+	return req.ContentLength == 0 || (req.ContentLength < 0 && req.ProtoMajor == 1)
 }
 
 func (r *proxyTrackedReadCloser) Close() error {

@@ -426,6 +426,8 @@ func importScheduledTaskConfigStorage() error {
 		return fmt.Errorf("import normalized scheduled tasks config: %w", err)
 	}
 	_ = store.DeleteConfigBlob(scheduledTaskConfigBlobKey)
+	// The seed replaced every task, so the default tasks are missing again.
+	_ = store.DeleteConfigBlob(defaultScheduledTaskMarkerKey)
 	return nil
 }
 
@@ -530,11 +532,11 @@ func importManagedOverrideRulesStorage() error {
 	if store == nil {
 		return fmt.Errorf("db store is not initialized")
 	}
-	rules, _, found, err := loadRuntimeManagedOverrideRules(store)
+	rules, rec, found, err := loadRuntimeManagedOverrideRules(store)
 	if err != nil || !found {
 		return err
 	}
-	return migrateManagedOverrideRulesToWAFRuleAssets(store, rules)
+	return migrateManagedOverrideRulesToWAFRuleAssets(store, rules, rec)
 }
 
 func importResponseCacheConfigStorage() error {

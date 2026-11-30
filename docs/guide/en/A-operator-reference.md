@@ -74,6 +74,8 @@ Env typically required for container startup:
   budget.**
 - `server.max_header_bytes`: upper bound for the request line and
   headers together (default 1 MiB, kept between 1 KiB and 16 MiB).
+  Over HTTP/1, a request line that alone is over the bound gets `414`,
+  a longer header block gets `431`, and the connection is closed.
   HTTP/2 and HTTP/3 use it as the header list limit.
 - `server.max_header_count`: upper bound for the number of header
   fields in one public request (default 100, at most 32767; `0` means
@@ -84,7 +86,12 @@ Env typically required for container startup:
   `tukuyomi_proxy_request_header_limit_rejected_total`, and a warning is
   logged at most once a minute. Raise it when a CDN or proxy in front
   adds many headers. Cookies that HTTP/2 and HTTP/3 clients split into
-  several fields count as one. Changing it requires a restart.
+  several fields count as one. Over HTTP/1 the fields are counted while
+  the request is read, also on admin paths and `/healthz` of a shared
+  listener, and the connection is closed after a plain-text `431`. The
+  first `Host` and the first `Transfer-Encoding` line are not counted.
+  HTTP/2 and HTTP/3 requests are counted after decoding. Changing it
+  requires a restart.
 - `server.max_cookie_bytes` and `server.max_cookie_pairs`: upper bounds
   for the total size of the `Cookie` header values (default 16384 bytes,
   at most 16 MiB) and for the number of cookies (`;`-separated parts that
@@ -225,6 +232,17 @@ run it, prepare an existing bucket and set
 - CLI / automation use **per-user personal access tokens**.
 - Gateway and Center admin UIs use username / password login plus a
   DB-backed session cookie.
+- Sign-in and MFA bodies are read up to 8 KiB. Passwords are checked
+  with argon2id (64 MiB and about a tenth of a second of a CPU core per
+  check), so at most 2 sign-in checks run at once and up to 8 more wait
+  for at most 5 seconds; the rest get `503` (`scope=admin_login`).
+  Password checks of signed-in users have their own limit with the same
+  values (`scope=admin_password_check`). Rejections increment
+  `tukuyomi_admin_password_check_rejected_total` and are logged at most
+  once a minute. During a sign-in flood, operators inside
+  `admin.trusted_cidrs` cannot sign in either; sessions and API tokens
+  keep working. Throttle sign-ins with `admin.rate_limit` or a proxy in
+  front. Unknown and disabled users take the same password check.
 - Operators can enable local TOTP two-step verification from each admin
   UI's **User > Two-step verification** section. The QR code is generated
   in the browser from an `otpauth://` URI; no external MFA service is
@@ -316,6 +334,7 @@ book references them with `../../images/ui-samples/`.
 make env-init
 make db-migrate
 make crs-install
+make db-import
 make compose-up
 ```
 
@@ -353,6 +372,12 @@ Three patterns for the response on upstream failure:
   plain-text `503` for everything else.
 - `error_redirect_url` set: redirect `GET` / `HEAD`, plain-text `503`
   for everything else.
+
+A buffered upstream response (`max_response_buffer_bytes` above `0`)
+whose body ends before its declared `Content-Length`, or before the end
+of a chunked body, is an upstream failure. A streamed one is aborted
+(HTTP/1 closes the connection, HTTP/2 and HTTP/3 reset the stream) and,
+like a response the client disconnects from, is not cached.
 
 Routing model:
 

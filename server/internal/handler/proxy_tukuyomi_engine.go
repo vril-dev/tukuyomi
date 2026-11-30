@@ -91,6 +91,10 @@ func (e *tukuyomiProxyEngine) ServeHTTP(w http.ResponseWriter, r *http.Request) 
 
 	res, err := e.transport.RoundTrip(outReq)
 	if err != nil {
+		if bodyErr := proxyRequestBodyReadError(r); bodyErr != nil {
+			writeProxyRequestBodyReadError(w, r, bodyErr)
+			return
+		}
 		handleProxyRoundTripError(w, r, err)
 		return
 	}
@@ -114,6 +118,8 @@ func (e *tukuyomiProxyEngine) ServeHTTP(w http.ResponseWriter, r *http.Request) 
 	w.WriteHeader(res.StatusCode)
 	writeMu.Unlock()
 	if err := copyTukuyomiProxyResponseBody(w, res.Body, tukuyomiProxyFlushInterval(res, e.flushInterval())); err != nil {
+		// The status is already sent: the response can only be aborted.
+		markProxyResponseAborted(r.Context())
 		logTukuyomiProxyCopyError(r, err)
 		return
 	}

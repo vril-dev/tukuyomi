@@ -36,7 +36,7 @@ The default path wiring is controlled by effective DB `app_config` defaults:
 ## Built-In Defaults
 
 `make install` bootstraps one product-owned default task when the Gateway role
-owns scheduled tasks:
+owns scheduled tasks, and `make compose-up` does the same for the compose stack:
 
 ```json
 {
@@ -44,14 +44,18 @@ owns scheduled tasks:
   "enabled": true,
   "schedule": "17 3 * * *",
   "timezone": "UTC",
-  "command": "./bin/tukuyomi archive-waf-logs",
+  "command": "\"${PROXY_BIN:-./bin/tukuyomi}\" archive-waf-logs",
   "timeout_sec": 3600
 }
 ```
 
 This default archives expired WAF/access events from hot DB storage into
-`persistent_storage`. Bootstrap is one-shot. If an operator changes, disables,
-or deletes the task later, future installs do not recreate or reset it.
+`persistent_storage`. The command runs the binary named by `PROXY_BIN` (set by
+the container examples, `/app/server` in `server/Dockerfile` images), or
+`./bin/tukuyomi` in a host install. Bootstrap is one-shot. If an operator
+changes, disables, or deletes the task later, future installs do not recreate
+or reset it. `db-import` replaces every scheduled task with the seed, so the
+next bootstrap registers the archive task again.
 
 ## Task Model
 
@@ -140,13 +144,18 @@ Requirements:
 The repository compose path now exposes a real sidecar service for proxy-owned commands:
 
 ```bash
-make compose-up-scheduled-tasks
+make compose-up
 ```
 
-Equivalent raw compose command:
+`make compose-up` starts `scheduled-task-runner` together with `coraza`. Before it starts them, it registers the built-in archive task once (`bootstrap-scheduled-task-defaults`), so run `make db-import` first. The raw commands keep that order: `coraza` reads the scheduled tasks when it starts, so register the task before the services start, not while they run.
+
+Equivalent raw compose commands:
 
 ```bash
-PUID="$(id -u)" GUID="$(id -g)" docker compose --profile scheduled-tasks up -d --build coraza scheduled-task-runner
+PUID="$(id -u)" GUID="$(id -g)" docker compose build coraza
+PUID="$(id -u)" GUID="$(id -g)" docker compose --profile scheduled-tasks stop coraza scheduled-task-runner
+PUID="$(id -u)" GUID="$(id -g)" docker compose run --rm --no-deps coraza /app/server bootstrap-scheduled-task-defaults
+PUID="$(id -u)" GUID="$(id -g)" docker compose --profile scheduled-tasks up -d coraza scheduled-task-runner
 ```
 
 Application jobs such as `artisan schedule:run` still need an application tree mounted into both `coraza` and `scheduled-task-runner`. Use a deployment-specific override file such as [docs/build/docker-compose.scheduled-tasks.app.example.yml](../build/docker-compose.scheduled-tasks.app.example.yml).

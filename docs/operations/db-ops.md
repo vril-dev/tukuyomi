@@ -100,6 +100,17 @@ Default SQLite path:
 
 - `db/tukuyomi.db`
 
+`db_path` is a file path. Driver options can follow a `?`, for example
+`db/tukuyomi.db?_pragma=busy_timeout(10000)` (the default busy timeout is
+5000 ms). `:memory:`, `file:` URIs, a path with an empty file part, and the
+`vfs` option are rejected at startup.
+
+The SQLite DB file and its `-wal` / `-shm` / `-journal` files are owner-only
+(`0600`). tukuyomi creates the DB file with this mode and sets existing files to
+`0600` on every start. If it cannot (for example, the file belongs to another
+user or the filesystem refuses `chmod`), the start fails. Run backups,
+monitoring and other DB reads as the runtime user.
+
 DSN requirements:
 
 - `mysql`: `db_dsn` is required.
@@ -119,6 +130,11 @@ WAF, access, and request-security event records used by:
 
 Current runtime writes these events directly to DB. `waf-events.ndjson` is a
 legacy import source only when an operator intentionally ingests old file logs.
+
+Text that the client chooses is bounded when an event is stored: the path,
+query, host, method and matched variable of an event are cut to 2048 bytes and
+`req_id` to 128 bytes, on a character boundary, and NUL is stored as U+FFFD.
+Searching by `req_id` uses the same bound.
 
 ### 2. Versioned runtime config tables
 
@@ -151,9 +167,11 @@ Feature-owned rows carry `version_id`. Current normalized domains include:
 - `ip_reputation_scopes`, `ip_reputation_scope_values`
 - `response_cache_config`
 - `crs_disabled_rules`
-- `override_rules`, `override_rule_versions` (legacy tables kept as a migration
-  source; managed bypass `extra_rule` bodies are stored in `waf_rule_assets` as
-  kind `bypass_extra_rule`)
+- `override_rules`, `override_rule_versions` (legacy tables of v1.0.x
+  databases: their rules are moved into `waf_rule_assets` once, without
+  overwriting snippets that already exist there, and the tables are then closed
+  with an empty version; managed bypass `extra_rule` bodies are stored in
+  `waf_rule_assets` as kind `bypass_extra_rule`)
 - `php_runtime_inventory`, `php_runtime_modules`,
   `php_runtime_default_disabled_modules`
 
@@ -291,7 +309,9 @@ If DB is missing or corrupted:
 
 1. Stop stack (`docker compose down`).
 2. Restore the DB from backup, or move the broken DB file aside only when the
-   configured files are a known-good seed/export.
+   configured files are a known-good seed/export. Keep a restored file owned by
+   the runtime user: the next start sets it to `0600` and fails if another user
+   owns it.
 3. Start stack (`docker compose up -d coraza`) so schema bootstrap and initial
    seeding run.
 4. Start the service; new WAF/access events are written directly to

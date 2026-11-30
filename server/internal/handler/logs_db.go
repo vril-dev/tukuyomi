@@ -11,6 +11,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"net/url"
 	"os"
 	"path/filepath"
 	"strconv"
@@ -37,7 +38,29 @@ const (
 	logStatsDBDriverPostgres = "pgsql"
 
 	maxDBMatchedValueBytes = 2048
+	// maxDBEventFieldBytes bounds each client-controlled text field of a
+	// stored event. It is also below the PostgreSQL btree entry limit (about
+	// 2.7 KB) that idx_waf_events_path is subject to.
+	maxDBEventFieldBytes = 2048
+	// maxDBRequestIDBytes matches the MySQL req_id column, VARCHAR(128), which
+	// already cuts longer values.
+	maxDBRequestIDBytes = 128
 )
+
+// wafEventBoundedFields maps the event fields that carry text chosen by the
+// client (request line, Host, X-Request-ID, method) to their stored limit.
+var wafEventBoundedFields = map[string]int{
+	"path":             maxDBEventFieldBytes,
+	"original_path":    maxDBEventFieldBytes,
+	"rewritten_path":   maxDBEventFieldBytes,
+	"original_query":   maxDBEventFieldBytes,
+	"rewritten_query":  maxDBEventFieldBytes,
+	"original_host":    maxDBEventFieldBytes,
+	"rewritten_host":   maxDBEventFieldBytes,
+	"req_id":           maxDBRequestIDBytes,
+	"method":           maxDBEventFieldBytes,
+	"matched_variable": maxDBEventFieldBytes,
+}
 
 const securityBlockWhereSQL = `(event IN ('waf_block', 'rate_limited', 'country_block', 'proxy_route_access_block', 'ip_reputation', 'bot_challenge', 'bot_quarantine') OR (event = 'semantic_anomaly' AND status > 0))`
 
@@ -278,13 +301,90 @@ func mysqlDSNWithMultiStatements(dbDSN string) (string, error) {
 	return cfg.FormatDSN(), nil
 }
 
+// SQLiteDBFilePart returns the file name the SQLite driver opens for a db_path.
+// The driver strips a "?options" suffix from a plain path; file: URIs and
+// :memory: cannot be located on disk, so they are rejected. The vfs option is
+// rejected because another VFS may keep files this process does not narrow.
+func SQLiteDBFilePart(p string) (string, error) {
+	file, query, _ := strings.Cut(p, "?")
+	if file == "" || file == ":memory:" || strings.HasPrefix(file, "file:") {
+		return "", fmt.Errorf("sqlite db path must be a file path: %q", p)
+	}
+	options, err := url.ParseQuery(query)
+	if err != nil {
+		return "", fmt.Errorf("parse sqlite db path options: %w", err)
+	}
+	if _, ok := options["vfs"]; ok {
+		return "", fmt.Errorf("sqlite db path option vfs is not supported: %q", p)
+	}
+	return file, nil
+}
+
+// secureSQLiteDBFiles makes the database file and its -wal / -shm / -journal
+// companions owner-only. The driver creates a missing database file as 0644 and
+// SQLite gives the companions the mode of the database file, so a missing
+// database file is created here first. Existing files are narrowed with chmod
+// and never opened: closing a descriptor drops every POSIX lock the process
+// holds on the file, including SQLite's. SQLite places the companions next to
+// the file a symlink points to, so they are looked up there. Only regular
+// files are touched: chmod follows symlinks.
+func secureSQLiteDBFiles(path string) error {
+	if _, err := os.Stat(path); os.IsNotExist(err) {
+		f, err := os.OpenFile(path, os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0o600)
+		if err == nil {
+			err = f.Close()
+		}
+		if err != nil && !errors.Is(err, os.ErrExist) {
+			return err
+		}
+	}
+	info, err := os.Stat(path)
+	if err != nil {
+		return err
+	}
+	if !info.Mode().IsRegular() {
+		return fmt.Errorf("%s is not a regular file", path)
+	}
+	if err := os.Chmod(path, 0o600); err != nil {
+		return err
+	}
+	resolved, err := filepath.EvalSymlinks(path)
+	if err != nil {
+		return err
+	}
+	for _, suffix := range []string{"-wal", "-shm", "-journal"} {
+		companion := resolved + suffix
+		info, err := os.Lstat(companion)
+		if os.IsNotExist(err) {
+			continue
+		}
+		if err != nil {
+			return err
+		}
+		if !info.Mode().IsRegular() {
+			return fmt.Errorf("%s is not a regular file", companion)
+		}
+		if err := os.Chmod(companion, 0o600); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
 func openWAFEventStoreSQLite(dbPath string, retentionDays int) (*wafEventStore, error) {
 	p := strings.TrimSpace(dbPath)
 	if p == "" {
 		return nil, fmt.Errorf("db path is empty")
 	}
-	if err := os.MkdirAll(filepath.Dir(p), 0o755); err != nil {
+	dbFile, err := SQLiteDBFilePart(p)
+	if err != nil {
+		return nil, err
+	}
+	if err := os.MkdirAll(filepath.Dir(dbFile), 0o755); err != nil {
 		return nil, fmt.Errorf("mkdir db dir: %w", err)
+	}
+	if err := secureSQLiteDBFiles(dbFile); err != nil {
+		return nil, fmt.Errorf("secure db file: %w", err)
 	}
 
 	gormDB, db, err := openGORMDatabase(logStatsDBDriverSQLite, p, "")
@@ -328,7 +428,7 @@ func openWAFEventStoreSQLite(dbPath string, retentionDays int) (*wafEventStore, 
 		gormDB:        gormDB,
 		db:            db,
 		dbDriver:      logStatsDBDriverSQLite,
-		dbPath:        p,
+		dbPath:        dbFile,
 		retentionDays: retentionDays,
 	}, nil
 }
@@ -823,7 +923,8 @@ func (s *wafEventStore) ReadWAFRequestLogs(logPath string, reqIDFilter string, c
 
 	query := `SELECT raw_json FROM waf_events WHERE req_id = ?`
 	args := make([]any, 0, 4)
-	args = append(args, reqIDFilter)
+	// Stored req_id values are bounded at ingest; look up with the same bound.
+	args = append(args, clampText(reqIDFilter, maxDBRequestIDBytes))
 	if !from.IsZero() {
 		query += ` AND ts_unix >= ?`
 		args = append(args, from.UTC().Unix())
@@ -1135,6 +1236,8 @@ func ingestWAFEventLine(stmt *sql.Stmt, rawLine []byte) error {
 	if err := json.Unmarshal(line, &m); err != nil {
 		return nil
 	}
+	replaceWAFEventNULs(m)
+	clampWAFEventFields(m)
 
 	event := strings.TrimSpace(logFieldString(m["event"]))
 	if event == "" {
@@ -1183,6 +1286,29 @@ func ingestWAFEventLine(stmt *sql.Stmt, rawLine []byte) error {
 		lineHash,
 	)
 	return err
+}
+
+// clampWAFEventFields bounds wafEventBoundedFields before the columns are
+// derived and raw_json is encoded, so the columns and the stored JSON agree.
+// Fields at or under the limit, and every other field, are left as they are.
+func clampWAFEventFields(m map[string]any) {
+	for key, limit := range wafEventBoundedFields {
+		if v, ok := m[key].(string); ok && len(v) > limit {
+			m[key] = clampText(v, limit)
+		}
+	}
+}
+
+// replaceWAFEventNULs replaces NUL in the top-level text of an event, which
+// becomes column values. PostgreSQL text columns reject NUL, and one event
+// with a NUL in its path (GET /%00) failed the whole batch of events written
+// with it. U+FFFD is what encoding/json already writes for invalid UTF-8.
+func replaceWAFEventNULs(m map[string]any) {
+	for key, value := range m {
+		if v, ok := value.(string); ok && strings.IndexByte(v, 0) >= 0 {
+			m[key] = strings.ReplaceAll(v, "\x00", "\uFFFD")
+		}
+	}
 }
 
 func (s *wafEventStore) loadIngestState(source string) (logIngestState, error) {

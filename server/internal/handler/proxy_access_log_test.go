@@ -1032,3 +1032,75 @@ func (zeroReader) Read(p []byte) (int, error) {
 	clear(p)
 	return len(p), nil
 }
+
+func TestProxyHandlerBoundsClientControlledFieldsInStoredEvents(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+	store := initConfigDBStoreForTest(t)
+
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.WriteHeader(http.StatusOK)
+	}))
+	defer upstream.Close()
+
+	proxyCfgPath := filepath.Join(t.TempDir(), "proxy.json")
+	raw := `{
+  "upstreams": [
+    { "name": "primary", "url": ` + strconv.Quote(upstream.URL) + `, "weight": 1, "enabled": true }
+  ],
+  "default_route": {"name":"fallback","action":{"upstream":"primary"}}
+}`
+	if err := os.WriteFile(proxyCfgPath, []byte(raw), 0o600); err != nil {
+		t.Fatalf("write proxy config: %v", err)
+	}
+	importProxyRuntimeDBForTest(t, raw)
+	if err := InitProxyRuntime(proxyCfgPath, 2); err != nil {
+		t.Fatalf("InitProxyRuntime: %v", err)
+	}
+
+	r := gin.New()
+	r.NoRoute(ProxyHandler)
+	srv := httptest.NewServer(r)
+	defer srv.Close()
+
+	big := func(n int) string { return strings.Repeat("a", n) }
+	req, err := http.NewRequest(http.MethodGet, srv.URL+"/"+big(700*1024)+"?"+big(50*1024)+"=1", nil)
+	if err != nil {
+		t.Fatalf("new request: %v", err)
+	}
+	req.Host = big(50*1024) + ".example"
+	req.Header.Set("X-Request-ID", big(50*1024))
+	res, err := http.DefaultClient.Do(req)
+	if err != nil {
+		t.Fatalf("do request: %v", err)
+	}
+	res.Body.Close()
+	if res.StatusCode != http.StatusOK {
+		t.Fatalf("status=%d want=%d", res.StatusCode, http.StatusOK)
+	}
+	_ = readProxyLogEvents(t)
+
+	rows, err := store.query(`SELECT event, LENGTH(path), LENGTH(req_id), LENGTH(raw_json) FROM waf_events`)
+	if err != nil {
+		t.Fatalf("select rows: %v", err)
+	}
+	defer rows.Close()
+	n := 0
+	for rows.Next() {
+		var event string
+		var pathLen, reqIDLen, rawLen int
+		if err := rows.Scan(&event, &pathLen, &reqIDLen, &rawLen); err != nil {
+			t.Fatalf("scan row: %v", err)
+		}
+		n++
+		t.Logf("%s: path=%d req_id=%d raw_json=%d", event, pathLen, reqIDLen, rawLen)
+		if pathLen > maxDBEventFieldBytes || reqIDLen > maxDBRequestIDBytes {
+			t.Fatalf("%s: path=%d req_id=%d, want <= %d and <= %d", event, pathLen, reqIDLen, maxDBEventFieldBytes, maxDBRequestIDBytes)
+		}
+		if limit := 9*maxDBEventFieldBytes + maxDBRequestIDBytes + 4096; rawLen > limit {
+			t.Fatalf("%s: raw_json=%d want <= %d", event, rawLen, limit)
+		}
+	}
+	if n < 2 {
+		t.Fatalf("rows=%d want at least proxy_route and proxy_access", n)
+	}
+}

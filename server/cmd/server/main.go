@@ -425,6 +425,7 @@ func runServerWithConfig(workerReady *workerReadyNotifier, configLoaded bool) {
 		WriteTimeout:      config.ServerWriteTimeout,
 		IdleTimeout:       config.ServerIdleTimeout,
 		MaxHeaderBytes:    config.ServerMaxHeaderBytes,
+		MaxHeaderCount:    config.ServerMaxHeaderCount,
 	}
 	handler.RegisterNativeHTTP1ServerMetricsSource(publicSrv)
 	serverruntime.ResetHTTP2Status()

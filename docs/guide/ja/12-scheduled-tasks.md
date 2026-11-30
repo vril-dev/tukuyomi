@@ -45,8 +45,9 @@ bootstrap 後の runtime source of truth ではありません。第3章でも�
 
 ## 12.2.1　組み込み archive task
 
-`make install` が scheduled tasks 有効の Gateway role を配置するとき、次の
-組み込み task を bootstrap します。
+`make install` が scheduled tasks 有効の Gateway role を配置するとき、または
+`make compose-up` が compose の構成を起動するとき、次の組み込み task を
+bootstrap します。
 
 ```json
 {
@@ -54,15 +55,19 @@ bootstrap 後の runtime source of truth ではありません。第3章でも�
   "enabled": true,
   "schedule": "17 3 * * *",
   "timezone": "UTC",
-  "command": "./bin/tukuyomi archive-waf-logs",
+  "command": "\"${PROXY_BIN:-./bin/tukuyomi}\" archive-waf-logs",
   "timeout_sec": 3600
 }
 ```
 
 これは `03:17 UTC` に 1 日 1 回実行され、期限切れの WAF / access event を
-hot DB storage から `persistent_storage` へ移します。bootstrap は一度だけ
-です。operator が後でこの task を変更、無効化、または削除した場合、以後の
-install はその判断を維持します。
+hot DB storage から `persistent_storage` へ移します。command は
+`PROXY_BIN` が指す binary を実行し（container の例は設定済みで、
+`server/Dockerfile` の image では `/app/server`）、host install では
+`./bin/tukuyomi` を実行します。bootstrap は一度だけです。operator が後で
+この task を変更、無効化、または削除した場合、以後の install はその判断を
+維持します。`db-import` はすべての scheduled task を seed で置き換えるので、
+次の bootstrap で archive task がもう一度登録されます。
 
 ## 12.3　Task Model
 
@@ -164,13 +169,18 @@ repository の compose 導線では、proxy-owned command 向けに実体のあ�
 sidecar service を使えます。
 
 ```bash
-make compose-up-scheduled-tasks
+make compose-up
 ```
+
+`make compose-up` は `coraza` と一緒に `scheduled-task-runner` を起動します。起動の前に組み込みの archive task を一度だけ登録する（`bootstrap-scheduled-task-defaults`）ので、先に `make db-import` を実行してください。生の command もこの順番を守ります。`coraza` は起動時に scheduled task を読むので、task の登録は service の起動前に行い、動いている間には行いません。
 
 生の compose command はこれです。
 
 ```bash
-PUID="$(id -u)" GUID="$(id -g)" docker compose --profile scheduled-tasks up -d --build coraza scheduled-task-runner
+PUID="$(id -u)" GUID="$(id -g)" docker compose build coraza
+PUID="$(id -u)" GUID="$(id -g)" docker compose --profile scheduled-tasks stop coraza scheduled-task-runner
+PUID="$(id -u)" GUID="$(id -g)" docker compose run --rm --no-deps coraza /app/server bootstrap-scheduled-task-defaults
+PUID="$(id -u)" GUID="$(id -g)" docker compose --profile scheduled-tasks up -d coraza scheduled-task-runner
 ```
 
 `artisan schedule:run` のような **application job** は、application tree を

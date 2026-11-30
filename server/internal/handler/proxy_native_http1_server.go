@@ -18,12 +18,14 @@ import (
 
 	"golang.org/x/net/http2"
 
+	"tukuyomi/internal/config"
 	"tukuyomi/internal/proxybuffer"
 )
 
 type nativeHTTP1Server struct {
 	Handler             http.Handler
 	MaxHeaderBytes      int
+	MaxHeaderCount      int
 	BaseContext         func(net.Listener) context.Context
 	ReadTimeout         time.Duration
 	ReadHeaderTimeout   time.Duration
@@ -313,15 +315,23 @@ func (s *nativeHTTP1Server) serveConn(baseCtx context.Context, conn net.Conn, tl
 		}
 		readStart := time.Now()
 		s.setHeaderReadDeadline(conn, readStart)
-		req, err := nativeHTTP1BuildRequest(br, s.maxHeaderBytes(), conn.RemoteAddr(), tlsState)
+		req, err := nativeHTTP1BuildRequest(br, s.maxHeaderBytes(), s.maxHeaderCount(), conn.RemoteAddr(), tlsState)
 		sc.setIdle(false, &s.idleConnections)
 		if err != nil {
 			if err != io.EOF {
 				if nativeHTTP1IsTimeoutError(err) {
 					nativeHTTP1WriteRequestTimeout(conn)
 				} else {
-					s.parseErrors.Add(1)
+					if errors.Is(err, errNativeHTTP1HeaderFieldsTooMany) {
+						requestHeaderLimitRejectedTotal.Add(1)
+						logRejectedRequestHeaders(&lastRequestHeaderLimitWarning, "[PROXY][HEADER_LIMIT][WARN]", conn.RemoteAddr().String(), "server.max_header_count", s.maxHeaderCount())
+					} else {
+						s.parseErrors.Add(1)
+					}
 					nativeHTTP1WriteParseError(conn, err)
+					if nativeHTTP1IsHeaderLimitError(err) {
+						nativeHTTP1DrainAfterHeaderLimit(conn, br)
+					}
 				}
 			}
 			return
@@ -347,7 +357,7 @@ func (s *nativeHTTP1Server) serveConn(baseCtx context.Context, conn net.Conn, tl
 			},
 		}
 		req.Body = body
-		reqCtx, _ := withNewProxyRequestContextState(ctx)
+		reqCtx, reqState := withNewProxyRequestContextState(ctx)
 		req = req.WithContext(reqCtx)
 		rw = newNativeHTTP1ResponseWriter(conn, br, req, &s.scrubbedHeaders, cancel, s.isClosing, func() {
 			sc.setIdle(false, &s.idleConnections)
@@ -356,6 +366,11 @@ func (s *nativeHTTP1Server) serveConn(baseCtx context.Context, conn net.Conn, tl
 			}
 		})
 		s.Handler.ServeHTTP(rw, req)
+		if reqState.ResponseAborted && !rw.isHijacked() {
+			// Close without the final chunk, so the client does not take
+			// the response as complete.
+			return
+		}
 		if !rw.isHijacked() && !nativeHTTP1DrainUnreadRequestBody(body, nativeHTTP1MaxUnreadRequestBodyDrainBytes) {
 			rw.closeAfter = true
 		}
@@ -383,8 +398,12 @@ func (s *nativeHTTP1Server) serveHTTP2Conn(ctx context.Context, conn net.Conn) {
 		baseHandler = http.DefaultServeMux
 	}
 	handler := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		reqCtx, _ := withNewProxyRequestContextState(r.Context())
+		reqCtx, reqState := withNewProxyRequestContextState(r.Context())
 		baseHandler.ServeHTTP(newProxyObservedResponseWriter(w, reqCtx), r.WithContext(reqCtx))
+		if reqState.ResponseAborted {
+			// x/net resets the stream instead of ending it.
+			panic(http.ErrAbortHandler)
+		}
 	})
 	baseConfig := &http.Server{
 		Handler:           handler,
@@ -453,6 +472,13 @@ func (s *nativeHTTP1Server) maxHeaderBytes() int {
 		return s.MaxHeaderBytes
 	}
 	return nativeHTTP1MaxRequestHeaderBytes
+}
+
+func (s *nativeHTTP1Server) maxHeaderCount() int {
+	if s.MaxHeaderCount > 0 {
+		return s.MaxHeaderCount
+	}
+	return config.DefaultServerMaxHeaderCount
 }
 
 func (s *nativeHTTP1Server) tlsHandshakeTimeout() time.Duration {
@@ -1162,12 +1188,29 @@ func (w *nativeHTTP1ResponseWriter) countScrubbedHeader() {
 
 func nativeHTTP1WriteParseError(conn net.Conn, err error) {
 	status := http.StatusBadRequest
-	if strings.Contains(err.Error(), "exceed limit") {
+	switch {
+	case errors.Is(err, errNativeHTTP1RequestLineTooLong):
 		status = http.StatusRequestURITooLong
+	case errors.Is(err, errNativeHTTP1HeadersTooLarge), errors.Is(err, errNativeHTTP1HeaderFieldsTooMany):
+		status = http.StatusRequestHeaderFieldsTooLarge
 	}
 	reason := http.StatusText(status)
 	body := reason + "\n"
 	_, _ = fmt.Fprintf(conn, "HTTP/1.1 %d %s\r\nConnection: close\r\nContent-Length: %d\r\nContent-Type: text/plain; charset=utf-8\r\n\r\n%s", status, reason, len(body), body)
+}
+
+func nativeHTTP1IsHeaderLimitError(err error) bool {
+	return errors.Is(err, errNativeHTTP1RequestLineTooLong) ||
+		errors.Is(err, errNativeHTTP1HeadersTooLarge) ||
+		errors.Is(err, errNativeHTTP1HeaderFieldsTooMany)
+}
+
+// nativeHTTP1DrainAfterHeaderLimit reads and discards what the client is still
+// sending after a header limit rejection, so that closing the connection does
+// not reset it before the client has read the response.
+func nativeHTTP1DrainAfterHeaderLimit(conn net.Conn, br *bufio.Reader) {
+	_ = conn.SetReadDeadline(time.Now().Add(500 * time.Millisecond))
+	_, _ = io.CopyN(io.Discard, br, nativeHTTP1MaxUnreadRequestBodyDrainBytes)
 }
 
 func nativeHTTP1WriteRequestTimeout(conn net.Conn) {

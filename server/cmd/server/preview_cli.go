@@ -40,7 +40,11 @@ func previewBootstrapOptionsFromEnv() handler.PreviewBootstrapOptions {
 
 func previewRuntimeDBExists() bool {
 	if strings.EqualFold(config.DBDriver, "sqlite") {
-		_, err := os.Stat(config.DBPath)
+		dbFile, err := handler.SQLiteDBFilePart(config.DBPath)
+		if err != nil {
+			return true
+		}
+		_, err = os.Stat(dbFile)
 		return err == nil
 	}
 	return true

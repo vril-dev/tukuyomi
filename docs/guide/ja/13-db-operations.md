@@ -115,6 +115,18 @@ DB 接続 bootstrap は `data/conf/config.json` の `storage` block で設定し
 
 default の SQLite path は `db/tukuyomi.db` です。
 
+`db_path` には file path を指定します。`?` の後に driver の option を続け
+られます（例: `db/tukuyomi.db?_pragma=busy_timeout(10000)`。busy timeout
+の既定は 5000 ms）。`:memory:`、`file:` で始まる URI、file 部分が空の
+path、`vfs` option は起動時に拒否します。
+
+SQLite の DB file と、その `-wal` / `-shm` / `-journal` file は、所有者
+だけが読み書きできる `0600` です。tukuyomi は DB file をこの mode で作成し、
+既存の file も起動のたびに `0600` にします。他の user が所有している、
+file system が `chmod` を受け付けないなどの理由で変更できない場合は、起動に
+失敗します。backup や監視など DB を読む作業は、runtime user として実行
+してください。
+
 DSN 要件:
 
 - `mysql`: `db_dsn` が必須
@@ -138,6 +150,11 @@ WAF / access / request-security の event record です。次の endpoint が
 現在の runtime は、これらの event を **DB に直接書き込みます**。
 `waf-events.ndjson` は、古い file log を operator が **明示的に取り込む**
 場合だけの **legacy import source** です。
+
+client が決める文字列は、event を保存するときに上限で切ります。event の
+path、query、host、method、matched variable は 2048 bytes、`req_id` は
+128 bytes までで、文字の途中では切りません。NUL は U+FFFD として保存します。
+`req_id` での検索も同じ上限で切ります。
 
 ### 13.3.2　Versioned runtime config tables
 
@@ -172,9 +189,10 @@ domain は次のとおりです。
 - `ip_reputation_scopes` / `ip_reputation_scope_values`
 - `response_cache_config`
 - `crs_disabled_rules`
-- `override_rules` / `override_rule_versions`（移行元として残る legacy table。
-  managed bypass の `extra_rule` body は、`waf_rule_assets` に種別
-  `bypass_extra_rule` として保存されます）
+- `override_rules` / `override_rule_versions`（v1.0.x の DB の legacy table。
+  中の rule は一度だけ `waf_rule_assets` へ移し、すでにある snippet は上書き
+  せず、その後は空の世代で閉じる。managed bypass の `extra_rule` body は、
+  `waf_rule_assets` に種別 `bypass_extra_rule` として保存されます）
 - `php_runtime_inventory` / `php_runtime_modules` /
   `php_runtime_default_disabled_modules`
 
@@ -331,6 +349,8 @@ DB が missing / corrupted の場合:
 1. **stack を止める**（`docker compose down`）。
 2. **DB backup から復元** する。壊れた DB file を退避して再 seed するのは、
    設定 file が **known-good な seed / export** の場合だけに限ること。
+   復元した file の所有者は runtime user のままにすること（次の起動で
+   `0600` にするため、他の user の所有だと起動に失敗する）。
 3. **stack を起動** する（`docker compose up -d coraza`）。schema bootstrap
    と initial seed が走る。
 4. service を起動する。新しい WAF / access event は `waf_events` に直接

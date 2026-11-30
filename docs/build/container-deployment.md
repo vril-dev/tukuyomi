@@ -417,7 +417,7 @@ The repository compose path remains the local runnable reference for the same
 topology:
 
 ```bash
-make compose-up-scheduled-tasks
+make compose-up
 ```
 
 Use it to validate the topology locally before turning it into a platform
@@ -446,13 +446,17 @@ If `tukuyomi` itself is the direct public entrypoint and built-in HTTP/3 is enab
 - local compose path for proxy-owned commands only:
 
 ```bash
-make compose-up-scheduled-tasks
+make compose-up
 ```
 
-- equivalent raw compose command:
+- `make compose-up` starts `scheduled-task-runner` together with `coraza`. Before it starts them, it registers the built-in archive task once (`bootstrap-scheduled-task-defaults`), so run `make db-import` first. The raw commands keep that order: `coraza` reads the scheduled tasks when it starts, so register the task before the services start, not while they run.
+- equivalent raw compose commands:
 
 ```bash
-PUID="$(id -u)" GUID="$(id -g)" docker compose --profile scheduled-tasks up -d --build coraza scheduled-task-runner
+PUID="$(id -u)" GUID="$(id -g)" docker compose build coraza
+PUID="$(id -u)" GUID="$(id -g)" docker compose --profile scheduled-tasks stop coraza scheduled-task-runner
+PUID="$(id -u)" GUID="$(id -g)" docker compose run --rm --no-deps coraza /app/server bootstrap-scheduled-task-defaults
+PUID="$(id -u)" GUID="$(id -g)" docker compose --profile scheduled-tasks up -d coraza scheduled-task-runner
 ```
 
 - application commands such as `artisan schedule:run` need the application tree mounted into both `coraza` and `scheduled-task-runner`

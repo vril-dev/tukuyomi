@@ -369,7 +369,7 @@ Azure Container Apps のサンプルは、引き続きプライマリ ingress �
 リポジトリ同梱の compose 導線は、同じトポロジをローカルで確認するためのリファレンスとして残しています。
 
 ```bash
-make compose-up-scheduled-tasks
+make compose-up
 ```
 
 プラットフォームのマニフェストへ落とし込む前に、まずこのローカルトポロジで確認する運用が自然です。
@@ -397,13 +397,17 @@ make compose-up-scheduled-tasks
 - ローカル compose 導線は、プロキシ所有のパスのみを前提としています。
 
 ```bash
-make compose-up-scheduled-tasks
+make compose-up
 ```
 
+- `make compose-up` は、`coraza` と一緒に `scheduled-task-runner` を起動します。起動の前に組み込みの archive task を一度だけ登録する（`bootstrap-scheduled-task-defaults`）ので、先に `make db-import` を実行してください。生のコマンドもこの順番を守ります。`coraza` は起動時にスケジュールタスクを読むので、タスクの登録はサービスの起動前に行い、動いている間には行いません。
 - 生の compose コマンドは次のとおりです。
 
 ```bash
-PUID="$(id -u)" GUID="$(id -g)" docker compose --profile scheduled-tasks up -d --build coraza scheduled-task-runner
+PUID="$(id -u)" GUID="$(id -g)" docker compose build coraza
+PUID="$(id -u)" GUID="$(id -g)" docker compose --profile scheduled-tasks stop coraza scheduled-task-runner
+PUID="$(id -u)" GUID="$(id -g)" docker compose run --rm --no-deps coraza /app/server bootstrap-scheduled-task-defaults
+PUID="$(id -u)" GUID="$(id -g)" docker compose --profile scheduled-tasks up -d coraza scheduled-task-runner
 ```
 
 - `artisan schedule:run` のようなアプリケーションコマンドを動かすには、アプリケーションツリーを `coraza` と `scheduled-task-runner` の両方にマウントする必要があります

@@ -66,8 +66,9 @@ container 起動で通常必要になる env:
 - `server.graceful_shutdown_timeout_sec`: deploy / reload 時に live
   connection を drain する上限。**超過後は force close**
 - `server.max_header_bytes`: request line と header を合わせた上限（既定
-  1 MiB、1 KiB〜16 MiB の範囲に収める）。HTTP/2・HTTP/3 では header list の
-  上限として使う
+  1 MiB、1 KiB〜16 MiB の範囲に収める）。HTTP/1 では、request line だけで
+  上限を超えると `414`、header まで含めて超えると `431` を返し、connection を
+  閉じる。HTTP/2・HTTP/3 では header list の上限として使う
 - `server.max_header_count`: public request 1 件の header field 数の上限
   （既定 100、最大 32767。`0` は既定値）。超えた request は、
   `max_concurrent_*` の上限と WAF 検査の前に `431 Request Header Fields Too
@@ -75,7 +76,10 @@ container 起動で通常必要になる env:
   拒否のたびに `tukuyomi_proxy_request_header_limit_rejected_total` が増え、
   warning log は 1 分に 1 回まで出る。前段の CDN や proxy が header を多く
   足す構成では上げる。HTTP/2・HTTP/3 のクライアントが分けて送った Cookie は
-  1 本と数える。変更には再起動が必要
+  1 本と数える。HTTP/1 では request を読みながら数え、shared listener の
+  admin path と `/healthz` も対象にして、超えたら plain text の `431` を返して
+  connection を閉じる。最初の `Host` と最初の `Transfer-Encoding` の行は
+  数えない。HTTP/2・HTTP/3 は decode した後に数える。変更には再起動が必要
 - `server.max_cookie_bytes`・`server.max_cookie_pairs`: public request 1 件の
   `Cookie` header について、値の合計の大きさ（既定 16384 bytes、最大 16 MiB）
   と cookie の数（`;` で区切った空白だけではない部分、既定 200、最大 32767）
@@ -211,6 +215,16 @@ MinIO integration test は通常回帰では skip されます。実行する場
 - CLI / automation は user ごとの **personal access token** を使う
 - Gateway と Center の管理 UI は username / password login と
   DB-backed session cookie を使う
+- sign-in と MFA の body は 8 KiB まで読む。password の確認は argon2id
+  （1 回あたり 64 MiB と CPU core 1 つの約 0.1 秒）なので、sign-in の確認は
+  同時に 2 件まで、さらに 8 件まで最長 5 秒待たせ、超えると `503`
+  （`scope=admin_login`）を返す。sign-in 済みの user による password の確認は、
+  同じ値の別の上限で数える（`scope=admin_password_check`）。拒否のたびに
+  `tukuyomi_admin_password_check_rejected_total` が増え、log は 1 分に 1 回まで
+  出る。sign-in が大量に送られている間は、`admin.trusted_cidrs` の内側の
+  operator も sign-in できない。既存の session と API token は使える。
+  `admin.rate_limit` や前段の proxy で sign-in の量を絞ること。存在しない user
+  と無効な user も同じ password の確認を通る
 - operator は各管理 UI の **User > 2段階認証** から、認証アプリの TOTP
   による 2段階認証を有効化できる。QR コードは `otpauth://` URI から
   ブラウザー内で生成され、外部 MFA サービスとは通信しない
@@ -296,6 +310,7 @@ UI sample は共通の `docs/images/ui-samples/` にあります。本書から�
 make env-init
 make db-migrate
 make crs-install
+make db-import
 make compose-up
 ```
 
@@ -329,6 +344,12 @@ upstream failure 時の応答は次の 3 通りです。
   plain text `503`
 - `error_redirect_url` 設定時: `GET` / `HEAD` を redirect、その他は
   plain text `503`
+
+buffer する upstream の response（`max_response_buffer_bytes` が `0` より
+大きい）で、宣言した `Content-Length` より body が短い、または chunked body
+が終わりまで届かないものは failure として扱う。buffer しない response は
+途中で打ち切り（HTTP/1 は connection を閉じ、HTTP/2・HTTP/3 は stream を
+reset）、client が途中で切断した response と同じく cache に保存しない。
 
 routing model:
 

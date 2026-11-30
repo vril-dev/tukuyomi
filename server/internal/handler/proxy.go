@@ -69,12 +69,26 @@ type proxyRequestContextState struct {
 	ResponseStatus         int
 	ResponseWritten        bool
 	ResponseBytes          int64
+	// ResponseAborted is set when the response body could not be completed
+	// after the status was written. The server then aborts the response
+	// instead of finishing it, and the response cache does not store it.
+	ResponseAborted bool
 }
 
 type proxyRequestBodyCounter struct {
-	rc     io.ReadCloser
-	bytes  int64
+	rc io.ReadCloser
+	// bytes is atomic: a transport goroutine may read the body while the
+	// handler reads the count.
+	bytes  atomic.Int64
 	replay []byte
+	// readErr is the first error other than io.EOF from the client body,
+	// set once before readFailed. The body may be read by a transport
+	// goroutine while the handler checks it. Errors after Close are the
+	// transport's (it closes the body when the upstream fails), not the
+	// client's.
+	readErr    error
+	readFailed atomic.Bool
+	closed     atomic.Bool
 }
 
 func (c *proxyRequestBodyCounter) Read(p []byte) (int, error) {
@@ -87,7 +101,11 @@ func (c *proxyRequestBodyCounter) Read(p []byte) (int, error) {
 		return n, nil
 	}
 	n, err := c.rc.Read(p)
-	c.bytes += int64(n)
+	c.bytes.Add(int64(n))
+	if err != nil && err != io.EOF && !c.closed.Load() && !c.readFailed.Load() {
+		c.readErr = err
+		c.readFailed.Store(true)
+	}
 	return n, err
 }
 
@@ -104,6 +122,7 @@ func (c *proxyRequestBodyCounter) Close() error {
 	if c == nil || c.rc == nil {
 		return nil
 	}
+	c.closed.Store(true)
 	return c.rc.Close()
 }
 
@@ -126,13 +145,38 @@ func proxyRequestBodyBytes(req *http.Request) int64 {
 		return 0
 	}
 	if state, ok := proxyRequestContextStateFromContext(req.Context()); ok && state.BodyCounter != nil {
-		return state.BodyCounter.bytes
+		return state.BodyCounter.bytes.Load()
 	}
 	counter, _ := req.Context().Value(ctxKeyRequestBodyCount).(*proxyRequestBodyCounter)
 	if counter == nil {
 		return 0
 	}
-	return counter.bytes
+	return counter.bytes.Load()
+}
+
+// proxyRequestBodyReadError returns the error the client request body failed
+// with. A RoundTrip error after it is the client's, not the upstream's.
+func proxyRequestBodyReadError(req *http.Request) error {
+	if req == nil {
+		return nil
+	}
+	counter, _ := req.Context().Value(ctxKeyRequestBodyCount).(*proxyRequestBodyCounter)
+	if state, ok := proxyRequestContextStateFromContext(req.Context()); ok && state.BodyCounter != nil {
+		counter = state.BodyCounter
+	}
+	if counter == nil || !counter.readFailed.Load() {
+		return nil
+	}
+	return counter.readErr
+}
+
+// writeProxyRequestBodyReadError answers a request whose body the client did
+// not finish, as maybeBufferProxyRequestBody's callers do.
+func writeProxyRequestBodyReadError(w http.ResponseWriter, r *http.Request, err error) {
+	log.Printf("[PROXY][INFO] tukuyomi_proxy request body read failed method=%s path=%s err=%v", r.Method, r.URL.Path, err)
+	w.Header().Set("Content-Type", "application/json; charset=utf-8")
+	w.WriteHeader(http.StatusBadRequest)
+	_ = json.NewEncoder(w).Encode(map[string]any{"error": err.Error()})
 }
 
 func ensureProxyRequestContextState(req *http.Request) (*http.Request, *proxyRequestContextState) {
@@ -250,6 +294,32 @@ func proxyContextResponseBytes(ctx context.Context) int64 {
 		return state.ResponseBytes
 	}
 	return 0
+}
+
+func markProxyResponseAborted(ctx context.Context) {
+	if state, ok := proxyRequestContextStateFromContext(ctx); ok {
+		state.ResponseAborted = true
+	}
+}
+
+func proxyContextResponseAborted(ctx context.Context) bool {
+	state, ok := proxyRequestContextStateFromContext(ctx)
+	return ok && state.ResponseAborted
+}
+
+// WithProxyResponseAbort serves next with a per-request proxy state and
+// panics with http.ErrAbortHandler after next returns when the proxy could
+// not complete the response body, so that an HTTP/2 or HTTP/3 server resets
+// the stream instead of ending it as a complete response. The panic is
+// raised outside the handlers, which recover their own panics.
+func WithProxyResponseAbort(next http.Handler) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		ctx, state := withNewProxyRequestContextState(r.Context())
+		next.ServeHTTP(w, r.WithContext(ctx))
+		if state.ResponseAborted {
+			panic(http.ErrAbortHandler)
+		}
+	})
 }
 
 var errProxyResponseObserverUnsupported = errors.New("response capability is not supported")
@@ -921,13 +991,13 @@ func RejectExcessRequestHeaders(w http.ResponseWriter, r *http.Request, limits R
 	}
 	if count > limits.MaxCount {
 		requestHeaderLimitRejectedTotal.Add(1)
-		logRejectedRequestHeaders(&lastRequestHeaderLimitWarning, "[PROXY][HEADER_LIMIT][WARN]", r, "server.max_header_count", limits.MaxCount)
+		logRejectedRequestHeaders(&lastRequestHeaderLimitWarning, "[PROXY][HEADER_LIMIT][WARN]", r.RemoteAddr, "server.max_header_count", limits.MaxCount)
 		writeRequestHeaderFieldsTooLarge(w)
 		return true
 	}
 	if setting, limit := cookieLimitExceeded(r.Header["Cookie"], limits.MaxCookieBytes, limits.MaxCookiePairs); setting != "" {
 		requestCookieLimitRejectedTotal.Add(1)
-		logRejectedRequestHeaders(&lastRequestCookieLimitWarning, "[PROXY][COOKIE_LIMIT][WARN]", r, setting, limit)
+		logRejectedRequestHeaders(&lastRequestCookieLimitWarning, "[PROXY][COOKIE_LIMIT][WARN]", r.RemoteAddr, setting, limit)
 		writeRequestHeaderFieldsTooLarge(w)
 		return true
 	}
@@ -986,13 +1056,13 @@ func writeRequestHeaderFieldsTooLarge(w http.ResponseWriter) {
 // logRejectedRequestHeaders logs the peer of a rejected request and the
 // exceeded setting at most once a minute per kind. It does not log header
 // names, values or cookies, which the client controls.
-func logRejectedRequestHeaders(last *atomic.Int64, tag string, r *http.Request, setting string, limit int) {
+func logRejectedRequestHeaders(last *atomic.Int64, tag string, remoteAddr string, setting string, limit int) {
 	now := time.Now().UnixNano()
 	prev := last.Load()
 	if now-prev < int64(time.Minute) || !last.CompareAndSwap(prev, now) {
 		return
 	}
-	peer := strings.TrimSpace(r.RemoteAddr)
+	peer := strings.TrimSpace(remoteAddr)
 	if host, _, err := net.SplitHostPort(peer); err == nil {
 		peer = host
 	}

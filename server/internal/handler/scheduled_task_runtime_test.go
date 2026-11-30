@@ -6,6 +6,8 @@ import (
 	"strings"
 	"testing"
 	"time"
+
+	"tukuyomi/internal/config"
 )
 
 func TestValidateScheduledTaskConfigFileRequiresCommand(t *testing.T) {
@@ -401,5 +403,72 @@ func TestPruneScheduledTaskStateRemovesDBRowsWhenDBBacked(t *testing.T) {
 	}
 	if _, ok := state["task-b"]; ok {
 		t.Fatalf("task-b state should be pruned")
+	}
+}
+
+func TestDefaultWAFLogArchiveTaskRunsTheBinaryNamedByPROXYBIN(t *testing.T) {
+	restore := resetPHPFoundationRuntimesForTest(t)
+	defer restore()
+
+	tmp := t.TempDir()
+	outputPath := filepath.Join(tmp, "output.log")
+	stub := filepath.Join(tmp, "image-binary")
+	if err := os.WriteFile(stub, []byte("#!/bin/sh\nset -eu\nprintf '%s\\n' \"$*\" >> \"$TASK_OUTPUT\"\n"), 0o755); err != nil {
+		t.Fatalf("write binary stub: %v", err)
+	}
+	t.Setenv("PROXY_BIN", stub)
+
+	task := defaultWAFLogArchiveScheduledTask()
+	task.Schedule = "* * * * *"
+	task.Env = map[string]string{"TASK_OUTPUT": outputPath}
+	configPath := filepath.Join(tmp, "data", "php", "scheduled-tasks.json")
+	if err := os.MkdirAll(filepath.Dir(configPath), 0o755); err != nil {
+		t.Fatalf("mkdir config dir: %v", err)
+	}
+	if err := os.WriteFile(configPath, []byte(mustJSON(ScheduledTaskConfigFile{Tasks: []ScheduledTaskRecord{task}})), 0o600); err != nil {
+		t.Fatalf("write scheduled task config: %v", err)
+	}
+	if err := InitScheduledTaskRuntime(configPath, 2); err != nil {
+		t.Fatalf("InitScheduledTaskRuntime: %v", err)
+	}
+	if err := RunDueScheduledTasks(time.Date(2026, 4, 15, 3, 17, 0, 0, time.UTC)); err != nil {
+		t.Fatalf("RunDueScheduledTasks: %v", err)
+	}
+	out, err := os.ReadFile(outputPath)
+	if err != nil {
+		t.Fatalf("read output: %v", err)
+	}
+	if got := strings.TrimSpace(string(out)); got != "archive-waf-logs" {
+		t.Fatalf("binary called with %q want archive-waf-logs", got)
+	}
+}
+
+func TestImportScheduledTaskConfigStorageResetsDefaultTaskMarker(t *testing.T) {
+	tmp := t.TempDir()
+	if err := InitLogsStatsStoreWithBackend("db", "sqlite", filepath.Join(tmp, "store.db"), "", 30); err != nil {
+		t.Fatalf("InitLogsStatsStoreWithBackend: %v", err)
+	}
+	defer func() { _ = InitLogsStatsStore(false, "", 0) }()
+	seedPath := filepath.Join(tmp, "scheduled-tasks.json")
+	if err := os.WriteFile(seedPath, []byte(`{"tasks":[]}`), 0o600); err != nil {
+		t.Fatalf("write seed: %v", err)
+	}
+	prev := config.ScheduledTaskConfigFile
+	config.ScheduledTaskConfigFile = seedPath
+	defer func() { config.ScheduledTaskConfigFile = prev }()
+
+	if err := importScheduledTaskConfigStorage(); err != nil {
+		t.Fatalf("first import: %v", err)
+	}
+	if result, err := BootstrapDefaultScheduledTasks(seedPath); err != nil || !result.Added {
+		t.Fatalf("first bootstrap result=%+v err=%v", result, err)
+	}
+	// db-import run again on the same DB replaces the tasks with the seed.
+	if err := importScheduledTaskConfigStorage(); err != nil {
+		t.Fatalf("second import: %v", err)
+	}
+	result, err := BootstrapDefaultScheduledTasks(seedPath)
+	if err != nil || !result.Added {
+		t.Fatalf("bootstrap after the second import result=%+v err=%v, want the default task added again", result, err)
 	}
 }

@@ -2,9 +2,12 @@ package handler
 
 import (
 	"errors"
+	"log"
+	"net"
 	"net/http"
 	"strconv"
 	"strings"
+	"sync/atomic"
 	"time"
 
 	"github.com/gin-gonic/gin"
@@ -12,7 +15,96 @@ import (
 	"tukuyomi/internal/adminauth"
 	"tukuyomi/internal/adminguard"
 	"tukuyomi/internal/config"
+	"tukuyomi/internal/middleware"
 )
+
+const (
+	// maxAdminAuthRequestBodyBytes bounds the bodies of the sign-in, the MFA
+	// check and the signed-in password checks, which carry an identifier, a
+	// password or a code.
+	maxAdminAuthRequestBodyBytes = 8 * 1024
+
+	// An argon2id password check uses 64 MiB and about a tenth of a second
+	// of a core, so only a few run at once. A rejected check fails the
+	// operator's attempt, so the others wait in a short queue instead (the
+	// shape of the app deploy baseline upload limit in
+	// internal/center/enrollment.go).
+	MaxConcurrentAdminPasswordChecks = 2
+	MaxQueuedAdminPasswordChecks     = 8
+	AdminPasswordCheckQueueTimeout   = 5 * time.Second
+)
+
+var (
+	// adminPasswordCheckRejectedTotal counts sign-ins and signed-in password
+	// checks rejected because the argon2id checks were at their limit.
+	adminPasswordCheckRejectedTotal atomic.Uint64
+	// lastAdminPasswordCheckWarning holds the UnixNano time of the last
+	// rejection warning, so a flood logs at most once a minute.
+	lastAdminPasswordCheckWarning atomic.Int64
+)
+
+func newAdminPasswordCheckGuard(name string) *middleware.ConcurrencyGuard {
+	return middleware.NewQueuedConcurrencyGuard(MaxConcurrentAdminPasswordChecks, MaxQueuedAdminPasswordChecks, AdminPasswordCheckQueueTimeout, name)
+}
+
+// NewAdminPasswordCheckGuard limits the argon2id checks of signed-in
+// operators (current password, password change). The sign-in has its own
+// guard, so a sign-in flood does not also stop password changes.
+func NewAdminPasswordCheckGuard() *middleware.ConcurrencyGuard {
+	return newAdminPasswordCheckGuard("admin_password_check")
+}
+
+// AdminPasswordCheckLimit holds a slot of guard while the handler runs, for
+// routes that check a password with argon2id, and bounds their bodies.
+func AdminPasswordCheckLimit(guard *middleware.ConcurrencyGuard) gin.HandlerFunc {
+	return func(c *gin.Context) {
+		c.Request.Body = http.MaxBytesReader(c.Writer, c.Request.Body, maxAdminAuthRequestBodyBytes)
+		if !acquireAdminPasswordCheck(c, guard) {
+			return
+		}
+		defer guard.Release()
+		c.Next()
+	}
+}
+
+// acquireAdminPasswordCheck takes a slot of guard as the public proxy surface
+// takes its slot: a request that already waited in the global queue does not
+// wait again, and a rejection reports the whole wait.
+func acquireAdminPasswordCheck(c *gin.Context, guard *middleware.ConcurrencyGuard) bool {
+	alreadyQueued := middleware.RequestAlreadyQueued(c.Request.Context())
+	var result middleware.ConcurrencyAcquireResult
+	if alreadyQueued {
+		result = guard.AcquireContextNoQueue(c.Request.Context())
+	} else {
+		result = guard.AcquireContext(c.Request.Context())
+	}
+	if !result.Allowed {
+		if alreadyQueued {
+			result = middleware.MergeRequestQueueResult(c.Request.Context(), result)
+		}
+		adminPasswordCheckRejectedTotal.Add(1)
+		logRejectedAdminPasswordCheck(c.Request.RemoteAddr, guard.Name())
+		guard.RejectWithResult(c, result)
+		return false
+	}
+	guard.AnnotateQueuedResponse(c, result)
+	return true
+}
+
+// logRejectedAdminPasswordCheck logs the peer of a rejected password check
+// at most once a minute, as logRejectedRequestHeaders does.
+func logRejectedAdminPasswordCheck(remoteAddr string, scope string) {
+	now := time.Now().UnixNano()
+	prev := lastAdminPasswordCheckWarning.Load()
+	if now-prev < int64(time.Minute) || !lastAdminPasswordCheckWarning.CompareAndSwap(prev, now) {
+		return
+	}
+	peer := strings.TrimSpace(remoteAddr)
+	if host, _, err := net.SplitHostPort(peer); err == nil {
+		peer = host
+	}
+	log.Printf("[ADMIN][PASSWORD_CHECK][WARN] rejected a request from %s: %d password checks are running and %d waiting (scope=%s, 503)", peer, MaxConcurrentAdminPasswordChecks, MaxQueuedAdminPasswordChecks, scope)
+}
 
 type adminLoginRequest struct {
 	Username   string `json:"username"`
@@ -32,14 +124,16 @@ func RegisterAdminAuthRoutesAt(r *gin.Engine, apiBasePath string) {
 }
 
 func RegisterAdminAuthRoutesAtWithCookieNames(r *gin.Engine, apiBasePath string, cookieNames adminauth.CookieNames) {
-	registerAdminAuthRoutesAtWithCookieNames(r, apiBasePath, cookieNames, true)
+	registerAdminAuthRoutesAtWithCookieNames(r, apiBasePath, cookieNames, true, newAdminPasswordCheckGuard("admin_login"))
 }
 
 func RegisterRequiredAdminAuthRoutesAtWithCookieNames(r *gin.Engine, apiBasePath string, cookieNames adminauth.CookieNames) {
-	registerAdminAuthRoutesAtWithCookieNames(r, apiBasePath, cookieNames, false)
+	registerAdminAuthRoutesAtWithCookieNames(r, apiBasePath, cookieNames, false, newAdminPasswordCheckGuard("admin_login"))
 }
 
-func registerAdminAuthRoutesAtWithCookieNames(r *gin.Engine, apiBasePath string, cookieNames adminauth.CookieNames, allowDisabled bool) {
+// registerAdminAuthRoutesAtWithCookieNames registers the sign-in routes;
+// loginChecks limits the argon2id checks of the sign-in.
+func registerAdminAuthRoutesAtWithCookieNames(r *gin.Engine, apiBasePath string, cookieNames adminauth.CookieNames, allowDisabled bool, loginChecks *middleware.ConcurrencyGuard) {
 	if r == nil {
 		return
 	}
@@ -55,7 +149,7 @@ func registerAdminAuthRoutesAtWithCookieNames(r *gin.Engine, apiBasePath string,
 		getAdminSession(c, cookieNames, allowDisabled)
 	})
 	api.POST("/auth/login", func(c *gin.Context) {
-		postAdminLogin(c, cookieNames, allowDisabled)
+		postAdminLogin(c, cookieNames, allowDisabled, loginChecks)
 	})
 	api.POST("/auth/mfa/verify", func(c *gin.Context) {
 		postAdminMFAVerify(c, cookieNames)
@@ -140,11 +234,7 @@ func getAdminSession(c *gin.Context, cookieNames adminauth.CookieNames, allowDis
 	})
 }
 
-func PostAdminLoginHandler(c *gin.Context) {
-	postAdminLogin(c, adminauth.DefaultCookieNames(), true)
-}
-
-func postAdminLogin(c *gin.Context, cookieNames adminauth.CookieNames, allowDisabled bool) {
+func postAdminLogin(c *gin.Context, cookieNames adminauth.CookieNames, allowDisabled bool, passwordChecks *middleware.ConcurrencyGuard) {
 	cookieNames = cookieNames.Normalized()
 	if allowDisabled && config.APIAuthDisable {
 		c.JSON(http.StatusOK, gin.H{
@@ -158,6 +248,7 @@ func postAdminLogin(c *gin.Context, cookieNames adminauth.CookieNames, allowDisa
 	}
 
 	var req adminLoginRequest
+	c.Request.Body = http.MaxBytesReader(c.Writer, c.Request.Body, maxAdminAuthRequestBodyBytes)
 	if err := c.ShouldBindJSON(&req); err != nil {
 		c.JSON(http.StatusBadRequest, gin.H{"error": "invalid login payload"})
 		return
@@ -168,7 +259,7 @@ func postAdminLogin(c *gin.Context, cookieNames adminauth.CookieNames, allowDisa
 		c.JSON(http.StatusUnauthorized, gin.H{"error": "invalid credentials"})
 		return
 	}
-	postAdminPasswordLoginWithCookieNames(c, req, cookieNames)
+	postAdminPasswordLoginWithCookieNames(c, req, cookieNames, passwordChecks)
 }
 
 func PostAdminLogoutHandler(c *gin.Context) {
@@ -202,11 +293,7 @@ func postAdminLogout(c *gin.Context, cookieNames adminauth.CookieNames, allowDis
 	c.JSON(http.StatusOK, gin.H{"ok": true})
 }
 
-func postAdminPasswordLogin(c *gin.Context, req adminLoginRequest) {
-	postAdminPasswordLoginWithCookieNames(c, req, adminauth.DefaultCookieNames())
-}
-
-func postAdminPasswordLoginWithCookieNames(c *gin.Context, req adminLoginRequest, cookieNames adminauth.CookieNames) {
+func postAdminPasswordLoginWithCookieNames(c *gin.Context, req adminLoginRequest, cookieNames adminauth.CookieNames, passwordChecks *middleware.ConcurrencyGuard) {
 	cookieNames = cookieNames.Normalized()
 	identifier := adminLoginIdentifier(req)
 	if identifier == "" || strings.TrimSpace(req.Password) == "" {
@@ -221,10 +308,18 @@ func postAdminPasswordLoginWithCookieNames(c *gin.Context, req adminLoginRequest
 		return
 	}
 	now := time.Now().UTC()
-	principal, ok, err := store.authenticateAdminPassword(identifier, req.Password, now)
+	// The slot is taken after the body is read, so a client that sends its
+	// body slowly does not hold it.
+	if !acquireAdminPasswordCheck(c, passwordChecks) {
+		return
+	}
+	principal, ok, err := func() (adminauth.Principal, bool, error) {
+		defer passwordChecks.Release()
+		return store.authenticateAdminPassword(identifier, req.Password, now)
+	}()
 	if err != nil {
 		clearAdminAuthCookiesWithNames(c, cookieNames)
-		if errors.Is(err, errAdminAuthDisabledUser) || errors.Is(err, adminauth.ErrInvalidPasswordHash) || errors.Is(err, adminauth.ErrUnsupportedPasswordHash) {
+		if errors.Is(err, errAdminAuthDisabledUser) || errors.Is(err, adminauth.ErrInvalidPassword) || errors.Is(err, adminauth.ErrInvalidPasswordHash) || errors.Is(err, adminauth.ErrUnsupportedPasswordHash) {
 			c.JSON(http.StatusUnauthorized, gin.H{"error": "invalid credentials"})
 			return
 		}

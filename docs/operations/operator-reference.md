@@ -60,8 +60,10 @@ Container startup usually needs only:
 - `server.idle_timeout_sec` bounds keep-alive idle time between requests.
 - `server.graceful_shutdown_timeout_sec` bounds deploy/reload drain time before force-closing live connections.
 - `server.max_header_bytes` bounds the request line and headers together
-  (default 1 MiB, kept between 1 KiB and 16 MiB). HTTP/2 and HTTP/3 use it as
-  the header list limit.
+  (default 1 MiB, kept between 1 KiB and 16 MiB). Over HTTP/1, a request line
+  that alone is over the bound gets `414 URI Too Long`, a longer header block
+  gets `431 Request Header Fields Too Large`, and the connection is closed.
+  HTTP/2 and HTTP/3 use it as the header list limit.
 - `server.max_header_count` bounds the number of header fields in one public
   request (default 100, at most 32767; `0` means the default). A request with
   more fields gets `431 Request Header Fields Too Large` before the
@@ -70,9 +72,15 @@ Container startup usually needs only:
   `[PROXY][HEADER_LIMIT][WARN]` line is logged at most once a minute with the
   connecting address (behind a CDN or proxy, its address). Raise the limit when
   a CDN or proxy in front adds many headers. Cookies that HTTP/2 and HTTP/3
-  clients split into several fields count as one. Admin paths and `/healthz` on
-  a shared listener are not counted; they do not reach the WAF. Changing it
-  requires a restart.
+  clients split into several fields count as one. Over HTTP/1 the server
+  counts the fields while it reads the request and stops reading at the limit;
+  it answers a plain-text 431 and closes the connection. This also applies to
+  admin paths and `/healthz` on a shared listener, because the client chooses
+  the request path. The first `Host` line and the first `Transfer-Encoding`
+  line are not counted; every other line is, including repeated `Host` and
+  `Content-Length` lines. HTTP/2 and HTTP/3 requests are counted after they are
+  decoded, and there admin paths and `/healthz` on a shared listener are not
+  counted. Changing it requires a restart.
 - `server.max_cookie_bytes` bounds the total size of the `Cookie` header values
   in one public request (default 16384, at most 16 MiB), and
   `server.max_cookie_pairs` bounds the number of cookies, counted as
@@ -85,9 +93,9 @@ Container startup usually needs only:
   request could use many seconds of CPU time and gigabytes of memory. Each
   rejection increments `tukuyomi_proxy_request_cookie_limit_rejected_total`,
   and a `[PROXY][COOKIE_LIMIT][WARN]` line naming the exceeded setting is
-  logged at most once a minute with the connecting address. As with
-  `server.max_header_count`, admin paths and `/healthz` on a shared listener
-  are not checked. Raise them only for applications that need larger cookies.
+  logged at most once a minute with the connecting address. Admin paths and
+  `/healthz` on a shared listener are not checked. Raise them only for
+  applications that need larger cookies.
   Changing them requires a restart.
 - TLS public listeners advertise HTTP/1.1 by default. When
   `server.http2.enabled=true`, HTTPS public listeners advertise `h2` and
@@ -208,6 +216,7 @@ routing runs.
 - Keep a dedicated `admin.session_secret` server-side.
 - CLI and automation use per-user personal access tokens.
 - The embedded Gateway and Center admin UIs use username/password login and DB-backed session cookies.
+- Sign-in and MFA bodies are read up to 8 KiB. Passwords are checked with argon2id, which uses 64 MiB and about a tenth of a second of a CPU core per check, so at most 2 sign-in checks run at once and up to 8 more wait for at most 5 seconds; the rest get `503` with `scope=admin_login`. Password checks of signed-in users (account and password changes, API token creation, MFA setup, disable and recovery-code regeneration) have their own limit with the same values (`scope=admin_password_check`). Rejections increment `tukuyomi_admin_password_check_rejected_total`, and a `[ADMIN][PASSWORD_CHECK][WARN]` line is logged at most once a minute. During a sign-in flood, operators inside `admin.trusted_cidrs` cannot sign in either; existing sessions and API tokens keep working. Throttle sign-ins with `admin.rate_limit` or a proxy in front. Unknown and disabled users take the same password check, so the answer time does not show which user names exist.
 - Operators can enable local TOTP two-step verification from each admin UI's **User > Two-step verification** section.
   The QR code is generated in the browser from an `otpauth://` URI; no external MFA service is contacted.
 - Save recovery codes when they are shown. Once two-step verification is enabled, password login creates only a short-lived MFA challenge, and the browser session cookie is issued after a valid authenticator code or unused recovery code.
@@ -328,6 +337,8 @@ Upstream failure response behavior:
 - If `error_html_file` is set, HTML-capable clients receive that page and other clients receive plain text `503`.
 - If `error_redirect_url` is set, `GET` / `HEAD` requests are redirected there and other methods receive plain text `503`.
 
+An upstream response whose body ends before its declared `Content-Length`, or before the end of a chunked body, is an upstream failure when the response is buffered (`max_response_buffer_bytes` above `0`), and is answered as above. When the response is streamed, the client already has the status, so tukuyomi aborts the response instead: HTTP/1 closes the connection before the end of the body, and HTTP/2 and HTTP/3 reset the stream. A response aborted this way, or one the client disconnects from, is not stored in the response cache.
+
 Routing model:
 
 - `routes[]` are evaluated in ascending `priority` order with first-match semantics.
@@ -423,14 +434,14 @@ DB `app_config` controls how request bodies reach the WAF under `waf.request_bod
 ```
 
 - `mode`: `enforce` (default) inspects bodies and blocks. `detect` records body-caused blocks as `waf_block_dry_run` events with action `would_block` and lets the request through. `off` does not inspect bodies and restores the behavior of releases before 1.6.0.
-- Inspected content types: `application/x-www-form-urlencoded`, `multipart/form-data`, JSON (`application/json`, `*+json`) and XML (`application/xml`, `text/xml`, `*+xml`). The first `Content-Type` header decides. Other bodies, such as `application/octet-stream` or `text/plain`, are forwarded without body inspection.
+- Inspected content types: `application/x-www-form-urlencoded`, `multipart/form-data`, JSON (`application/json`, `*+json`, and `application/x-amz-json-1.0` / `-1.1` of the AWS JSON protocols) and XML (`application/xml`, `text/xml`, `*+xml`). The first `Content-Type` header decides. Other bodies, such as `application/octet-stream` or `text/plain`, are forwarded without body inspection.
 - `inspect_limit_bytes` (1024 to 1048576, default 16384): at most this many bytes are read and inspected. The rest of the body streams to the upstream unchanged, so memory per request stays bounded. Inspection cost grows with the inspected size: with CRS, plain text costs roughly 4 ms of CPU per KiB, so raise the limit only where the extra CPU per request is acceptable.
 - `oversize_action`: `inspect_prefix` (default) inspects the first `inspect_limit_bytes` and forwards the whole body. `reject` answers `413` without forwarding.
 - In multipart uploads, field names, field values and filenames are inspected; file contents are not matched by CRS argument rules. A field placed after a large file beyond the limit is not inspected.
 - With `enforce`, tukuyomi also answers `400` for bodies the WAF cannot parse (unless tukuyomi truncated them at the limit) and for requests with more than 1000 arguments in the query or body, because Coraza drops arguments beyond `SecArgumentsLimit`. With `detect` these are recorded as dry-run events; with `off` they do not apply.
 - Rule IDs `1090200` to `1090299` are reserved for rules that tukuyomi appends after the configured rule assets. Do not use them in custom rules.
 - Runtime visibility: `waf_request_body_mode`, `waf_request_body_inspect_limit_bytes` and `waf_request_body_oversize_action` in `/tukuyomi-api/status`. Block and dry-run events decided by the body policy carry `request_body_reason` (`rule`, `oversize`, `parse_error` or `arguments_limit`).
-- `buffer_request_body` in the proxy config buffers at most 64 MiB and answers `413` beyond that.
+- `buffer_request_body` in the proxy config buffers at most 64 MiB and answers `413` beyond that. A client body that ends before its declared `Content-Length`, or before the end of a chunked body, gets `400`. With `buffer_request_body` the upstream is not called; without it the upload to the upstream stops there, and the failed attempt is neither counted against the upstream for passive health and the circuit breaker nor retried.
 
 ### Runtime Backend Operations
 

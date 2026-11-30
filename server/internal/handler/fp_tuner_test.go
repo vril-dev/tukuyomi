@@ -11,6 +11,7 @@ import (
 	"strings"
 	"testing"
 	"time"
+	"unicode/utf8"
 
 	"github.com/gin-gonic/gin"
 	"tukuyomi/internal/config"
@@ -1295,5 +1296,34 @@ func setFPTunerAuditFileForTest(t *testing.T, path string) func() {
 	config.FPTunerAuditFile = path
 	return func() {
 		config.FPTunerAuditFile = prev
+	}
+}
+
+func TestClampTextKeepsRuneBoundary(t *testing.T) {
+	cases := []struct {
+		name string
+		in   string
+		max  int
+		want string
+	}{
+		{"within the limit", "abc", 3, "abc"},
+		{"ascii cut", "abcdef", 3, "abc"},
+		{"cut would split a 3-byte character", "ab\u3042", 3, "ab"},
+		{"cut after a whole 3-byte character", "a\u3042b", 4, "a\u3042"},
+		{"cut would split a 4-byte character at its second byte", "a\U0001F600", 2, "a"},
+		{"cut would split a 4-byte character at its fourth byte", "a\U0001F600", 4, "a"},
+		{"limit zero", "abc", 0, ""},
+		{"only continuation bytes stay bounded", "\x80\x80\x80\x80\x80\x80", 4, "\x80"},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			got := clampText(tc.in, tc.max)
+			if got != tc.want {
+				t.Fatalf("clampText(%q, %d)=%q want=%q", tc.in, tc.max, got, tc.want)
+			}
+			if utf8.ValidString(tc.in) && !utf8.ValidString(got) {
+				t.Fatalf("clampText(%q, %d)=%q is not valid UTF-8", tc.in, tc.max, got)
+			}
+		})
 	}
 }

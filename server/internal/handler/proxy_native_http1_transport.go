@@ -201,7 +201,7 @@ func nativeHTTP1ObservedEmptyProxyRequestBody(req *http.Request) bool {
 		return false
 	}
 	counter, ok := req.Body.(*proxyRequestBodyCounter)
-	return ok && counter.bytes == 0
+	return ok && counter.bytes.Load() == 0
 }
 
 func nativeHTTP1HasIdempotencyKey(header http.Header) bool {

@@ -76,8 +76,10 @@ type proxyRequestContextState struct {
 }
 
 type proxyRequestBodyCounter struct {
-	rc     io.ReadCloser
-	bytes  int64
+	rc io.ReadCloser
+	// bytes is atomic: a transport goroutine may read the body while the
+	// handler reads the count.
+	bytes  atomic.Int64
 	replay []byte
 	// readErr is the first error other than io.EOF from the client body,
 	// set once before readFailed. The body may be read by a transport
@@ -99,7 +101,7 @@ func (c *proxyRequestBodyCounter) Read(p []byte) (int, error) {
 		return n, nil
 	}
 	n, err := c.rc.Read(p)
-	c.bytes += int64(n)
+	c.bytes.Add(int64(n))
 	if err != nil && err != io.EOF && !c.closed.Load() && !c.readFailed.Load() {
 		c.readErr = err
 		c.readFailed.Store(true)
@@ -143,13 +145,13 @@ func proxyRequestBodyBytes(req *http.Request) int64 {
 		return 0
 	}
 	if state, ok := proxyRequestContextStateFromContext(req.Context()); ok && state.BodyCounter != nil {
-		return state.BodyCounter.bytes
+		return state.BodyCounter.bytes.Load()
 	}
 	counter, _ := req.Context().Value(ctxKeyRequestBodyCount).(*proxyRequestBodyCounter)
 	if counter == nil {
 		return 0
 	}
-	return counter.bytes
+	return counter.bytes.Load()
 }
 
 // proxyRequestBodyReadError returns the error the client request body failed

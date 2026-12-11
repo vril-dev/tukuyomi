@@ -32,7 +32,7 @@ GUIDE_BOOK_CHAPTERS=(
 
 # guide_book_load LANG VERSION
 #
-# Sets GUIDE_BOOK_DIR, GUIDE_BOOK_TITLE, GUIDE_BOOK_SUBTITLE,
+# Sets GUIDE_BOOK_LANG, GUIDE_BOOK_DIR, GUIDE_BOOK_TITLE, GUIDE_BOOK_SUBTITLE,
 # GUIDE_BOOK_COVER_TAGLINE, GUIDE_BOOK_META_VERSION, GUIDE_BOOK_EDITION_SUBTITLE
 # and GUIDE_BOOK_TOC_TITLE for LANG. Returns 1 for an unknown LANG.
 guide_book_load() {
@@ -41,19 +41,21 @@ guide_book_load() {
 
   case "$lang" in
     ja)
+      GUIDE_BOOK_LANG="ja"
       GUIDE_BOOK_DIR="$GUIDE_BOOK_ROOT/ja"
       GUIDE_BOOK_TITLE="tukuyomi 運用ガイド（日本語版）"
-      GUIDE_BOOK_SUBTITLE="Coraza + CRS WAF を中核とする application-edge control plane の導入と運用"
-      GUIDE_BOOK_COVER_TAGLINE="運用ガイド ── 日本語版"
+      GUIDE_BOOK_SUBTITLE="IoT／Edge WAF ゲートウェイの導入と運用"
+      GUIDE_BOOK_COVER_TAGLINE="運用ガイド"
       GUIDE_BOOK_META_VERSION="${version} ベース"
       GUIDE_BOOK_EDITION_SUBTITLE="${GUIDE_BOOK_SUBTITLE}（${GUIDE_BOOK_META_VERSION}）"
       GUIDE_BOOK_TOC_TITLE="目次"
       ;;
     en)
+      GUIDE_BOOK_LANG="en"
       GUIDE_BOOK_DIR="$GUIDE_BOOK_ROOT/en"
       GUIDE_BOOK_TITLE="tukuyomi Operation Guide (English Edition)"
-      GUIDE_BOOK_SUBTITLE="Deploying and operating an application-edge control plane built around Coraza + CRS WAF"
-      GUIDE_BOOK_COVER_TAGLINE="Operation Guide ── English Edition"
+      GUIDE_BOOK_SUBTITLE="Deploying and Operating an IoT/Edge WAF Gateway"
+      GUIDE_BOOK_COVER_TAGLINE="English Edition"
       GUIDE_BOOK_META_VERSION="based on ${version}"
       GUIDE_BOOK_EDITION_SUBTITLE="${GUIDE_BOOK_SUBTITLE} (${GUIDE_BOOK_META_VERSION})"
       GUIDE_BOOK_TOC_TITLE="Contents"

@@ -6,7 +6,7 @@
 #   docs/guide/build-epub.sh ja
 #   docs/guide/build-epub.sh en
 #
-# Pipeline: pandoc (Markdown -> EPUB 3)
+# Pipeline: Chrome headless (cover image), pandoc (Markdown -> EPUB 3)
 
 set -euo pipefail
 
@@ -14,12 +14,15 @@ SCRIPT_DIR="$(cd "$(dirname "$0")" && pwd)"
 DOCS_ROOT="$(cd "$SCRIPT_DIR/.." && pwd)"
 REPO_ROOT="$(cd "$DOCS_ROOT/.." && pwd)"
 DIST="$DOCS_ROOT/dist"
+TMP_BASE="$DOCS_ROOT/.tmp/build-epub"
 CSS="$SCRIPT_DIR/epub.css"
 
 # shellcheck source=./lib/guide_book.sh
 source "$SCRIPT_DIR/lib/guide_book.sh"
 # shellcheck source=./lib/guide_epub.sh
 source "$SCRIPT_DIR/lib/guide_epub.sh"
+# shellcheck source=./lib/guide_cover.sh
+source "$SCRIPT_DIR/lib/guide_cover.sh"
 
 mkdir -p "$DIST"
 
@@ -47,6 +50,10 @@ build_one() {
   # Do not leave a previous build in place if this one fails.
   rm -f "$out"
 
+  local tmp="$TMP_BASE-$lang"
+  rm -rf "$tmp"
+  mkdir -p "$tmp"
+
   local files=()
   local chapter
   for chapter in "${GUIDE_BOOK_CHAPTERS[@]}"; do
@@ -58,6 +65,9 @@ build_one() {
     files+=("$path")
   done
 
+  echo "[cover][$lang] Chrome headless: rendering the cover"
+  guide_cover_render "$tmp/cover.jpg" 1600 2560 1 "$GUIDE_BOOK_META_VERSION" "$TODAY"
+
   # Chapters reference images relative to the language directory
   # (../../images/ui-samples/), so resolve resources from there.
   guide_epub_build "$lang" "$out" "$CSS" "$book" \
@@ -66,6 +76,7 @@ build_one() {
     "lang=${lang}" \
     "date=${TODAY}" \
     "toc-title=${GUIDE_BOOK_TOC_TITLE}" \
+    "cover-image=$tmp/cover.jpg" \
     -- "${files[@]}"
 
   echo "[3/3][$lang] done"

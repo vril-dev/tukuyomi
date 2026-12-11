@@ -35,69 +35,25 @@ body {
   text-rendering: optimizeLegibility;
 }
 
-/* 表紙 */
+/* 表紙: build-pdf.sh が A4 の縦横比で描いた表紙の画像を 1 ページ全面に置く */
 .cover {
   width: 210mm;
   height: 297mm;
-  display: flex;
-  flex-direction: column;
-  justify-content: center;
-  align-items: center;
-  text-align: center;
+  margin: 0;
+  padding: 0;
+  overflow: hidden;
   page-break-after: always;
-  background: linear-gradient(160deg, #0c1626 0%, #1a2940 45%, #2c4a7a 100%);
-  color: #f4f6fa !important;
-  padding: 50mm 25mm;
-  box-sizing: border-box;
+}
+
+.cover img {
+  display: block;
+  width: 210mm;
+  height: 297mm;
+  max-width: none;
   margin: 0;
-}
-
-.cover .eyebrow {
-  font-size: 10pt;
-  font-weight: 400;
-  letter-spacing: 0.5em;
-  color: #d6dde8 !important;
-  border: 1px solid rgba(255, 255, 255, 0.45);
-  padding: 4pt 18pt 4pt 22pt;
-  margin-bottom: 5em;
-  text-transform: none;
-}
-
-.cover h1 {
-  font-size: 64pt;
-  margin: 0;
-  border: none !important;
-  padding: 0 !important;
-  page-break-before: avoid;
-  font-weight: 800;
-  letter-spacing: 0.01em;
-  color: #ffffff !important;
-  line-height: 1;
-}
-
-.cover .tagline {
-  font-size: 22pt;
-  font-weight: 500;
-  color: #ffffff !important;
-  margin: 0.5em 0 0;
-  letter-spacing: 0.08em;
-}
-
-.cover .subtitle {
-  font-size: 11pt;
-  font-weight: 400;
-  color: #c9d1de !important;
-  margin: 3.5em 0 0;
-  max-width: 140mm;
-  line-height: 1.75;
-}
-
-.cover .meta {
-  font-size: 11pt;
-  color: #aab4c5 !important;
-  line-height: 2;
-  margin-top: auto;
-  padding-top: 3em;
+  border: 0;
+  border-radius: 0;
+  object-fit: cover;
 }
 
 /* 見出し */

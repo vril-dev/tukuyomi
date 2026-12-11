@@ -56,11 +56,14 @@ guide_epub_build() {
 
   # pandoc only warns when an image cannot be found, so compare the distinct
   # image targets in the parsed Markdown with the media files in the EPUB.
+  # A cover image (pandoc cover-image metadata) is not counted.
   if ! EPUB_PATH="$out" PANDOC_FROM="$from" python3 - "${files[@]}" <<'PY'
 import json
 import os
+import posixpath
 import subprocess
 import sys
+import xml.etree.ElementTree as ET
 import zipfile
 
 
@@ -84,7 +87,19 @@ refs = set()
 collect_images(json.loads(ast), refs)
 
 with zipfile.ZipFile(os.environ["EPUB_PATH"]) as epub:
-    media = [name for name in epub.namelist() if name.startswith("EPUB/media/")]
+    opf_name = "EPUB/content.opf"
+    opf = ET.fromstring(epub.read(opf_name))
+    ns = {"opf": "http://www.idpf.org/2007/opf"}
+    covers = {
+        posixpath.normpath(posixpath.join(posixpath.dirname(opf_name), item.get("href")))
+        for item in opf.iterfind("opf:manifest/opf:item", ns)
+        if "cover-image" in (item.get("properties") or "").split()
+    }
+    media = [
+        name
+        for name in epub.namelist()
+        if name.startswith("EPUB/media/") and name not in covers
+    ]
 
 if len(media) != len(refs):
     print(f"images: {len(refs)} referenced, {len(media)} embedded", file=sys.stderr)

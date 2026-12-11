@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # Cover image renderer shared by the operator guide builders
-# (build-pdf.sh, build-epub.sh). Source this file after lib/guide_book.sh; it
-# only defines variables and functions.
+# (build-pdf.sh, build-epub.sh, build-kindle.sh). Source this file after
+# lib/guide_book.sh; it only defines variables and functions.
 
 GUIDE_COVER_BACKGROUND="$GUIDE_BOOK_ROOT/cover/background.jpg"
 

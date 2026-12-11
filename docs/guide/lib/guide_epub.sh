@@ -1,6 +1,7 @@
 #!/usr/bin/env bash
-# EPUB 3 build step for the operator guide EPUB builders (build-epub.sh).
-# Source this file; it only defines functions.
+# EPUB 3 build step shared by the operator guide EPUB builders
+# (build-epub.sh, build-kindle.sh). Source this file; it only defines
+# functions.
 
 # guide_epub_build LABEL OUT CSS RESOURCE_PATH KEY=VALUE... -- CHAPTER...
 #

@@ -130,5 +130,5 @@ DB `app_config_*`, the admin API, the Make target index) — which
 many earlier chapters reference — into a dictionary you can read
 alongside the prose.
 
-Finally, **Appendix B** collects the v1.2.0 release notes for the
-feature set behind this edition.
+For the changes in each release, treat the release notes attached to
+each GitHub Releases tag as the authoritative source.

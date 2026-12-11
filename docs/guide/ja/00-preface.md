@@ -22,7 +22,8 @@ Linux、Docker、HTTP/HTTPS、TLS、systemd、リバースプロキシの基本�
 
 ## 本書の前提となる tukuyomi のバージョン
 
-本書は **tukuyomi v1.2.0** を起点に書いています。
+本書は tukuyomi の **v1.x 系** を対象とし、リリースに合わせて内容を更新しています。
+どのバージョンの時点の内容かは、表紙・タイトルページ、または奥付に記載しています。
 
 以後のリリースで設定 key 名や Make ターゲット名が変わった場合は、上流リポジトリの
 GitHub Releases に置かれている各 release tag のリリースノートと、`README.ja.md` の

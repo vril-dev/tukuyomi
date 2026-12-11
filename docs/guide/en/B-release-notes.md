@@ -1,12 +1,12 @@
 # Appendix B. Release notes
 
-This appendix collects excerpts from the release notes for the latest releases
-— including this book's reference version — polished for book reading. They are
+This appendix collects excerpts from the release notes of the main releases up
+to v1.3.0, polished for book reading. They are
 presented newest-first: the current breaking-change note, **v1.3.0**,
 **v1.2.0**, then **v1.1.0**. For later releases, treat the release notes
 attached to GitHub Releases tags as the authoritative source.
 
-This book is written against **v1.3.0**. Remote SSH first appears as an
+These excerpts were compiled as of **v1.3.0**. Remote SSH first appears as an
 operator-facing chapter in v1.3.0. Center / IoT / Edge enrollment first appears
 in v1.2.0. v1.1.0 is included as the preceding major step (DB-backed runtime
 authority, the admin auth overhaul, and `make install`).

@@ -25,7 +25,9 @@ OWASP CRS is not required.
 
 ## Reference version
 
-This book is written against **tukuyomi v1.2.0**.
+This book covers the **tukuyomi v1.x** series and is updated along with its
+releases. The version the content reflects is shown on the cover or the title
+page.
 
 If a configuration key or Make target name changes in a later release, treat
 the release notes attached to each GitHub Releases tag and the latest

@@ -3,7 +3,7 @@ title: "tukuyomi 運用ガイド"
 subtitle: "Coraza + CRS WAF を中核とする application-edge control plane の導入と運用"
 language: ja
 audience: "tukuyomi を導入・運用するエンジニア（インフラ／SRE／プラットフォーム担当）"
-version: "1.3.0 ベース"
+version: "v1.x 系"
 build: "pandoc → HTML → Chrome headless で PDF 化、pandoc で EPUB 化"
 ---
 

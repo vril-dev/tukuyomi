@@ -3,7 +3,7 @@ title: "tukuyomi Operation Guide"
 subtitle: "Deploying and operating an application-edge control plane built around Coraza + CRS WAF"
 language: en
 audience: "Engineers who deploy and operate tukuyomi (infra / SRE / platform)"
-version: "based on 1.3.0"
+version: "v1.x series"
 build: "pandoc → HTML → Chrome headless (PDF); pandoc (EPUB)"
 ---
 

@@ -20,6 +20,7 @@ import (
 	"golang.org/x/net/http2"
 	"golang.org/x/net/http2/h2c"
 
+	"sync"
 	"tukuyomi/internal/config"
 )
 
@@ -766,5 +767,70 @@ func TestProxyRequestBodyReadErrorIgnoresReadsAfterClose(t *testing.T) {
 		if !closeFirst && !errors.Is(got, io.ErrUnexpectedEOF) {
 			t.Fatalf("client read error: recorded %v, want io.ErrUnexpectedEOF", got)
 		}
+	}
+}
+
+// An HTTP/2 upstream may answer before it has read the request. Clients that
+// share its connection must all get their whole response.
+func TestProxyHTTP2UpstreamAnswersBeforeReadingRequests(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+	initConfigDBStoreForTest(t)
+	want := strings.Repeat("x", 3000)
+	answer := http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) { _, _ = io.WriteString(w, want) })
+	plain := httptest.NewServer(h2c.NewHandler(answer, &http2.Server{}))
+	defer plain.Close()
+	encrypted := httptest.NewUnstartedServer(answer)
+	encrypted.EnableHTTP2 = true
+	encrypted.StartTLS()
+	defer encrypted.Close()
+	cert := nativeHTTP1TestCertificate(t)
+	for name, upstream := range map[string]string{
+		"h2c":   `{"upstreams": [{"name": "a", "url": ` + strconv.Quote(plain.URL) + `, "weight": 1, "enabled": true, "http2_mode": "h2c_prior_knowledge"}],`,
+		"https": `{"tls_insecure_skip_verify": true, "force_http2": true, "upstreams": [{"name": "a", "url": ` + strconv.Quote(encrypted.URL) + `, "weight": 1, "enabled": true}],`,
+	} {
+		t.Run(name, func(t *testing.T) {
+			raw := upstream + ` "default_route": {"name": "fallback", "action": {"upstream": "a"}}}`
+			importProxyRuntimeDBForTest(t, raw)
+			initProxyRuntimeForShortBodyTest(t, raw)
+			r := gin.New()
+			r.NoRoute(ProxyHandler)
+			srv, addr := nativeHTTP1StartConfiguredTestServer(t, &nativeHTTP1Server{Handler: r})
+			defer srv.Close()
+			tlsSrv, tlsAddr := nativeHTTP1StartConfiguredTLSHTTP2Server(t, &nativeHTTP1Server{Handler: r}, &tls.Config{Certificates: []tls.Certificate{cert}})
+			defer tlsSrv.Close()
+			http1Client := &http.Transport{MaxIdleConnsPerHost: 16}
+			defer http1Client.CloseIdleConnections()
+			http2Client := &http2.Transport{TLSClientConfig: &tls.Config{InsecureSkipVerify: true}}
+			defer http2Client.CloseIdleConnections()
+			var wg sync.WaitGroup
+			for worker := range 16 {
+				wg.Add(1)
+				go func() {
+					defer wg.Done()
+					client, target := http.RoundTripper(http1Client), "http://"+addr+"/"
+					if worker%2 == 1 {
+						client, target = http2Client, "https://"+tlsAddr+"/"
+					}
+					for i := range 25 {
+						req, _ := http.NewRequest(http.MethodGet, target, nil)
+						if i%2 == 1 {
+							req, _ = http.NewRequest(http.MethodPost, target, strings.NewReader("hello"))
+						}
+						resp, err := client.RoundTrip(req)
+						if err != nil {
+							t.Errorf("%s %s: %v", req.Method, target, err)
+							return
+						}
+						body, err := io.ReadAll(resp.Body)
+						_ = resp.Body.Close()
+						if resp.StatusCode != http.StatusOK || err != nil || string(body) != want {
+							t.Errorf("%s %s: status=%d bytes=%d err=%v", req.Method, target, resp.StatusCode, len(body), err)
+							return
+						}
+					}
+				}()
+			}
+			wg.Wait()
+		})
 	}
 }

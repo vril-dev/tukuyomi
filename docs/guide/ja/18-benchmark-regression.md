@@ -136,21 +136,21 @@ branch 間比較をする場合は、**同じホスト・同じ concurrency・�
 | `BENCH_MIN_RPS` | 未設定 | 行単位の最低 RPS gate |
 | `WAF_BENCH_SCENARIOS` | `allow,block-xss` | `make bench-waf` で実行する WAF scenario |
 
-### 18.1.7　出力の正本
+### 18.1.7　参照元となる出力ファイル
 
-proxy benchmark の正本は次の 2 ファイル（+ optional な profile）です。
+proxy benchmark の結果は、次の 2 ファイル（+ optional な profile）を参照元とします。
 
 - Markdown summary: `data/tmp/reports/proxy/proxy-benchmark-summary.md`
 - Machine-readable JSON: `data/tmp/reports/proxy/proxy-benchmark-summary.json`
 - 任意の raw profile: `data/tmp/reports/proxy/proxy-benchmark-*.pprof`
 
-WAF benchmark の正本:
+WAF benchmark の結果は、次の 2 ファイルを参照元とします。
 
 - Markdown summary: `data/tmp/reports/proxy/waf-benchmark-summary.md`
 - Machine-readable JSON: `data/tmp/reports/proxy/waf-benchmark-summary.json`
 
 これらを **branch 間比較**、**release note 用の要約**、**tuning 議論**、
-**Markdown を parse したくない自動化** などの正本として使います。
+**Markdown を parse したくない自動化** などの参照元として使います。
 
 ### 18.1.8　Hot Path Logging と Profile Capture
 

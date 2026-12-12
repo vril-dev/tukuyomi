@@ -25,7 +25,9 @@ OWASP CRS is not required.
 
 ## Reference version
 
-This book is written against **tukuyomi v1.2.0**.
+This book covers the **tukuyomi v1.x** series and is updated along with its
+releases. The version the content reflects is shown on the cover or the title
+page.
 
 If a configuration key or Make target name changes in a later release, treat
 the release notes attached to each GitHub Releases tag and the latest
@@ -54,6 +56,26 @@ often faster than scanning the prose.
   verbatim in the text.
 - Inline command snippets and key names are typeset as `code` so that they
   remain searchable when you grep the upstream sources.
+
+## Reporting errors
+
+If you find an error or an unclear passage in this book, please report it in
+the [GitHub Issues](https://github.com/vril-dev/tukuyomi/issues).
+
+## Disclaimer and trademarks
+
+- This book is provided for information only. You are responsible for any
+  deployment, configuration, or operation you carry out based on it. Check the
+  behavior in a test environment before you apply it to production.
+- The content reflects the version shown on the cover or the title page.
+  Behavior and screens may change in later releases.
+- A WAF does not guarantee protection against every attack.
+- The author and the tukuyomi developers cannot accept liability for damages
+  arising from the use of this book. The warranty and liability terms for the
+  tukuyomi software itself are in the repository's `LICENSE`.
+- Company and product names in this book are trademarks or registered
+  trademarks of their respective owners. The ™ and ® symbols are omitted from
+  the text.
 
 With that out of the way, Chapter 1 takes the bird's-eye view: where tukuyomi
 sits in the picture, and what it bundles into a single binary.

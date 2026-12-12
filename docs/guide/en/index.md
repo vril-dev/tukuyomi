@@ -1,10 +1,10 @@
 ---
 title: "tukuyomi Operation Guide"
-subtitle: "Deploying and operating an application-edge control plane built around Coraza + CRS WAF"
+subtitle: "Deploying and Operating an IoT/Edge WAF Gateway"
 language: en
 audience: "Engineers who deploy and operate tukuyomi (infra / SRE / platform)"
-version: "based on 1.3.0"
-build: "pandoc → HTML → Chrome headless (PDF); pandoc (EPUB)"
+version: "v1.x series"
+build: "Chrome headless (cover image); pandoc → HTML → Chrome headless (PDF); pandoc (EPUB)"
 ---
 
 # tukuyomi Operation Guide (English Edition)
@@ -162,7 +162,13 @@ this book with the relative path `../../images/ui-samples/`.
 - EPUB: pandoc writes EPUB 3 directly from the same chapter files, styled by
   `docs/guide/epub.css`. Text reflows to the reader's screen and font
   settings, and no fonts are embedded. The title page shows the title, the
-  subtitle with the base version, and the build date; there is no cover image.
-  Build script: `make guide-epub` or `docs/guide/build-epub.sh en`.
+  subtitle with the base version, and the build date, and the book has a
+  cover image. Build script: `make guide-epub` or `docs/guide/build-epub.sh en`.
+- Cover: `docs/guide/lib/guide_cover.sh` overlays the title, subtitle, base
+  version, and build date on the art in `docs/guide/cover/background.jpg` and
+  renders it with Chrome headless. The PDF places an A4-ratio rendering over
+  the whole first page; the EPUB attaches it through pandoc `cover-image`.
 - The PDF and EPUB builders share the chapter list and the title, subtitle,
-  and version label in `docs/guide/lib/guide_book.sh`.
+  and version label in `docs/guide/lib/guide_book.sh`, the cover rendering in
+  `docs/guide/lib/guide_cover.sh`, and the EPUB writing and image check in
+  `docs/guide/lib/guide_epub.sh`.

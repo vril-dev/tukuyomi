@@ -173,7 +173,7 @@ make gateway-preview-down
 preview が動いたら、次の 2 点を意識しながら第3章以降に進んでください。
 
 1. preview と本番では、**起動経路が異なります**。本番は systemd ユニット
-   またはコンテナで起動し、`data/conf/config.json` と DB row が正本になります。
+   またはコンテナで起動し、`data/conf/config.json` と DB row が正となります。
    preview のように毎回 DB を初期化しません。
 2. preview と本番で**共通**なのは、**DB が runtime authority であるという
    構造**です。preview で UI から触った設定は、本番 deployment でも

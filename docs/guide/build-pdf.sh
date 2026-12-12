@@ -6,7 +6,8 @@
 #   docs/guide/build-pdf.sh ja
 #   docs/guide/build-pdf.sh en
 #
-# Pipeline: pandoc (Markdown -> HTML5) -> Chrome headless (HTML -> PDF)
+# Pipeline: Chrome headless (cover image), pandoc (Markdown -> HTML5),
+#           Chrome headless (HTML -> PDF)
 
 set -euo pipefail
 
@@ -19,6 +20,8 @@ CSS="$SCRIPT_DIR/book.css"
 
 # shellcheck source=./lib/guide_book.sh
 source "$SCRIPT_DIR/lib/guide_book.sh"
+# shellcheck source=./lib/guide_cover.sh
+source "$SCRIPT_DIR/lib/guide_cover.sh"
 
 mkdir -p "$DIST" "$TMP_BASE"
 
@@ -34,7 +37,7 @@ usage() {
 
 build_one() {
   local lang="$1"
-  local book title subtitle cover_tagline meta_version out
+  local book title meta_version out
 
   if ! guide_book_load "$lang" "$DOC_VERSION"; then
     usage
@@ -42,10 +45,11 @@ build_one() {
   fi
   book="$GUIDE_BOOK_DIR"
   title="$GUIDE_BOOK_TITLE"
-  subtitle="$GUIDE_BOOK_SUBTITLE"
-  cover_tagline="$GUIDE_BOOK_COVER_TAGLINE"
   meta_version="$GUIDE_BOOK_META_VERSION"
   out="$DIST/tukuyomi-guide-${lang}.pdf"
+
+  # Do not leave a previous build in place if this one fails.
+  rm -f "$out"
 
   local tmp="$TMP_BASE-$lang"
   rm -rf "$tmp"
@@ -62,20 +66,13 @@ build_one() {
     files+=("$path")
   done
 
+  # The cover is an image rendered at the A4 aspect ratio; the text block is
+  # scaled down so that it stays clear of the gate in the art.
+  echo "[cover][$lang] Chrome headless: rendering the cover"
+  guide_cover_render "$tmp/cover.jpg" 1600 2263 0.72 "$meta_version" "$TODAY"
+
   local cover_html
-  cover_html=$(cat <<EOF
-<section class="cover">
-  <div class="eyebrow">Operation Guide</div>
-  <h1>tukuyomi</h1>
-  <div class="tagline">${cover_tagline}</div>
-  <div class="subtitle">${subtitle}</div>
-  <div class="meta">
-    ${meta_version}<br/>
-    ${TODAY}
-  </div>
-</section>
-EOF
-)
+  cover_html="<section class=\"cover\"><img src=\"cover.jpg\" alt=\"${title}\"/></section>"
 
   echo "[1/3][$lang] pandoc: combining Markdown into a single HTML5"
 

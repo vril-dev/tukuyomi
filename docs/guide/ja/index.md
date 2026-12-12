@@ -1,10 +1,10 @@
 ---
 title: "tukuyomi 運用ガイド"
-subtitle: "Coraza + CRS WAF を中核とする application-edge control plane の導入と運用"
+subtitle: "IoT／Edge WAF ゲートウェイの導入と運用"
 language: ja
 audience: "tukuyomi を導入・運用するエンジニア（インフラ／SRE／プラットフォーム担当）"
-version: "1.3.0 ベース"
-build: "pandoc → HTML → Chrome headless で PDF 化、pandoc で EPUB 化"
+version: "v1.x 系"
+build: "Chrome headless で表紙の画像、pandoc → HTML → Chrome headless で PDF 化、pandoc で EPUB 化"
 ---
 
 # tukuyomi 運用ガイド（日本語版）
@@ -109,7 +109,7 @@ build: "pandoc → HTML → Chrome headless で PDF 化、pandoc で EPUB 化"
 ### 第VII部　性能と回帰検証
 
 - **第18章　ベンチマークと回帰マトリクス** — `make bench-proxy` / `make bench-waf` /
-  `make bench-full`、入力パラメータ、出力の正本、profile capture、
+  `make bench-full`、入力パラメータ、参照元となる出力ファイル、profile capture、
   閾値ポリシー、`make smoke` 系の役割と保証マトリクス、推奨する確認段階、
   リリースバイナリの smoke。
   （source: benchmark-baseline.ja.md, regression-matrix.ja.md, release-binary-smoke.ja.md）
@@ -157,7 +157,12 @@ books/tukuyomi/
 - ビルドスクリプトは `make guide-pdf` または `docs/guide/build-pdf.sh ja`。
 - EPUB: 同じ章ファイルから pandoc で EPUB 3 を直接出力し、`docs/guide/epub.css` を
   当てる。本文は読書アプリの画面と文字の設定に合わせて折り返し、フォントは埋め込まない。
-  扉にはタイトル・サブタイトル（ベースのバージョンを含む）・作成日を出し、表紙の画像は
-  付けない。ビルドスクリプトは `make guide-epub` または `docs/guide/build-epub.sh ja`。
+  扉にはタイトル・サブタイトル（ベースのバージョンを含む）・作成日を出し、表紙の画像を
+  付ける。ビルドスクリプトは `make guide-epub` または `docs/guide/build-epub.sh ja`。
+- 表紙: `docs/guide/cover/background.jpg` の絵に、書名・サブタイトル・ベースの
+  バージョン・作成日を重ねて、`docs/guide/lib/guide_cover.sh` が Chrome headless で
+  画像にする。PDF は A4 の縦横比の画像を 1 ページ目の全面に置き、EPUB は pandoc の
+  `cover-image` で表紙に付ける。
 - 章の順番と、タイトル・サブタイトル・バージョンの表記は `docs/guide/lib/guide_book.sh`
-  に置き、PDF と EPUB のビルドで共通にする。
+  に置き、PDF と EPUB のビルドで共通にする。表紙の描き方は `docs/guide/lib/guide_cover.sh`、
+  EPUB の書き出しと画像の確認は `docs/guide/lib/guide_epub.sh` に置く。

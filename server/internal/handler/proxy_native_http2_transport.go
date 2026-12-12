@@ -19,24 +19,25 @@ import (
 
 	"tukuyomi/internal/proxybuffer"
 
+	"golang.org/x/net/http/httpguts"
 	"golang.org/x/net/http2"
 	"golang.org/x/net/http2/hpack"
 )
 
 const (
-	nativeHTTP2InitialWindowSize    int64  = 65535
-	nativeHTTP2DefaultMaxFrameSize  uint32 = 16384
-	nativeHTTP2MaxFrameSizeLimit    uint32 = 1<<24 - 1
-	nativeHTTP2DefaultMaxConcurrent uint32 = 100
-	nativeHTTP2LocalMaxConcurrent   uint32 = 256
-	nativeHTTP2MaxHeaderListBytes   uint32 = 1 << 20
-	nativeHTTP2BodyEventBuffer             = 32
-	nativeHTTP2WriteQueueBuffer            = 128
-	nativeHTTP2DefaultSettingsWait         = 5 * time.Second
-	nativeHTTP2PingWait                    = 5 * time.Second
-	nativeHTTP2RapidResetWindow            = 1 * time.Second
-	nativeHTTP2RapidResetLimit             = 64
-	nativeHTTP2MaxGoAwayDebugBytes         = 1024
+	nativeHTTP2InitialWindowSize     int64  = 65535
+	nativeHTTP2DefaultMaxFrameSize   uint32 = 16384
+	nativeHTTP2MaxFrameSizeLimit     uint32 = 1<<24 - 1
+	nativeHTTP2DefaultMaxConcurrent  uint32 = 100
+	nativeHTTP2LocalMaxConcurrent    uint32 = 256
+	nativeHTTP2MaxHeaderListBytes    uint32 = 1 << 20
+	nativeHTTP2WriteQueueBuffer             = 128
+	nativeHTTP2DefaultSettingsWait          = 5 * time.Second
+	nativeHTTP2PingWait                     = 5 * time.Second
+	nativeHTTP2RapidResetWindow             = 1 * time.Second
+	nativeHTTP2RapidResetLimit              = 64
+	nativeHTTP2MaxGoAwayDebugBytes          = 1024
+	nativeHTTP2MaxUnprocessedRetries        = 3
 )
 
 var (
@@ -125,7 +126,7 @@ func (t *nativeHTTP2Transport) RoundTrip(req *http.Request) (*http.Response, err
 		if t.fallbackH1 != nil {
 			return t.fallbackH1.RoundTrip(req)
 		}
-		return nil, fmt.Errorf("native http2 transport does not support HTTP/1.1 Upgrade for h2c upstreams")
+		return nil, nativeRequestBuildError{Err: fmt.Errorf("native http2 transport does not support HTTP/1.1 Upgrade for h2c upstreams")}
 	}
 	scheme := strings.ToLower(strings.TrimSpace(req.URL.Scheme))
 	switch t.mode {
@@ -153,14 +154,53 @@ func (t *nativeHTTP2Transport) RoundTrip(req *http.Request) (*http.Response, err
 		serverName: nativeHTTP1ServerName(t.tlsConfig, req.URL.Hostname()),
 		mode:       t.mode,
 	}
-	st, err := t.acquireStream(req.Context(), key, req.URL.Hostname(), req)
-	if errors.Is(err, errNativeHTTP2UseHTTP1Fallback) && t.fallbackH1 != nil {
-		return t.fallbackH1.RoundTrip(req)
+	for attempt := 0; ; attempt++ {
+		st, err := t.acquireStream(req.Context(), key, req.URL.Hostname(), req)
+		if errors.Is(err, errNativeHTTP2UseHTTP1Fallback) && t.fallbackH1 != nil {
+			return t.fallbackH1.RoundTrip(req)
+		}
+		if err != nil {
+			return nil, err
+		}
+		resp, err := st.session.roundTrip(req, st)
+		if err == nil || attempt >= nativeHTTP2MaxUnprocessedRetries || !nativeHTTP2RequestUnprocessed(err) {
+			return resp, err
+		}
+		again := nativeHTTP2RequestAgain(req)
+		if again == nil {
+			return nil, err
+		}
+		req = again
 	}
-	if err != nil {
-		return nil, err
+}
+
+// nativeHTTP2RequestUnprocessed reports whether the upstream said that it did
+// not process the request, which makes any method safe to send again (RFC 9113
+// section 8.7). Upstreams do this when they retire a connection.
+func nativeHTTP2RequestUnprocessed(err error) bool {
+	var streamErr nativeHTTP2StreamError
+	return errors.As(err, &streamErr) && (streamErr.Unprocessed || streamErr.Code == http2.ErrCodeRefusedStream)
+}
+
+// nativeHTTP2RequestAgain returns req for another attempt, or nil when its
+// body may have been read and cannot be read again.
+func nativeHTTP2RequestAgain(req *http.Request) *http.Request {
+	again := new(http.Request)
+	*again = *req
+	switch {
+	case !nativeHTTP2RequestHasBody(req):
+	case req.GetBody != nil:
+		body, err := req.GetBody()
+		if err != nil {
+			return nil
+		}
+		again.Body = body
+	case proxyRequestKnownBodyless(req):
+		again.Body = http.NoBody
+	default:
+		return nil
 	}
-	return st.session.roundTrip(req, st)
+	return again
 }
 
 func (t *nativeHTTP2Transport) CloseIdleConnections() {
@@ -191,7 +231,7 @@ func (t *nativeHTTP2Transport) acquireStream(ctx context.Context, key nativeHTTP
 	}
 	for {
 		for _, s := range t.snapshotSessions(key) {
-			st, ok, err := s.tryOpenStream(req)
+			st, ok, err := s.openStream(ctx, req)
 			if err != nil {
 				return nil, err
 			}
@@ -213,9 +253,10 @@ func (t *nativeHTTP2Transport) acquireStream(ctx context.Context, key nativeHTTP
 				t.releaseSessionSlot(key)
 				continue
 			}
-			st, ok, err := s.tryOpenStream(req)
+			st, ok, err := s.openStream(ctx, req)
 			if err != nil {
-				s.closeWithError(err)
+				// The request is unusable, not the session, which other
+				// requests may already be using.
 				return nil, err
 			}
 			if !ok {
@@ -403,15 +444,19 @@ type nativeHTTP2Session struct {
 	wg        sync.WaitGroup
 
 	closeOnce sync.Once
-	hpackMu   sync.Mutex
-	hpackBuf  bytes.Buffer
-	hpackEnc  *hpack.Encoder
+	// openSem is held from taking a stream ID to queueing its HEADERS:
+	// the IDs must reach the upstream in increasing order.
+	openSem  chan struct{}
+	hpackMu  sync.Mutex
+	hpackBuf bytes.Buffer
+	hpackEnc *hpack.Encoder
 
 	settingsOnce sync.Once
 	settingsCh   chan struct{}
 	ackOnce      sync.Once
 	ackCh        chan struct{}
 	pingAckCh    chan [8]byte
+	probeCh      chan struct{}
 
 	mu                  sync.Mutex
 	streams             map[uint32]*nativeHTTP2Stream
@@ -435,7 +480,6 @@ type nativeHTTP2Session struct {
 }
 
 type nativeHTTP2Write struct {
-	ctx  context.Context
 	fn   func(*http2.Framer) error
 	done chan error
 }
@@ -458,6 +502,8 @@ func newNativeHTTP2Session(t *nativeHTTP2Transport, key nativeHTTP2ConnKey, conn
 		settingsCh:          make(chan struct{}),
 		ackCh:               make(chan struct{}),
 		pingAckCh:           make(chan [8]byte, 1),
+		probeCh:             make(chan struct{}, 1),
+		openSem:             make(chan struct{}, 1),
 		streams:             make(map[uint32]*nativeHTTP2Stream),
 		nextStreamID:        1,
 		remoteMaxStreams:    nativeHTTP2DefaultMaxConcurrent,
@@ -547,9 +593,7 @@ func (s *nativeHTTP2Session) writerLoop() {
 
 func (s *nativeHTTP2Session) readerLoop() {
 	defer s.wg.Done()
-	if s.transport.idleWait > 0 {
-		go s.keepAliveLoop(s.transport.idleWait)
-	}
+	go s.keepAliveLoop(s.transport.idleWait)
 	for {
 		s.applyReadDeadline()
 		frame, err := s.readFr.ReadFrame()
@@ -569,14 +613,21 @@ func (s *nativeHTTP2Session) readerLoop() {
 	}
 }
 
+// keepAliveLoop checks that the upstream still answers: every interval, if
+// there is one, and when a response timed out.
 func (s *nativeHTTP2Session) keepAliveLoop(interval time.Duration) {
-	ticker := time.NewTicker(interval)
-	defer ticker.Stop()
+	var tick <-chan time.Time
+	if interval > 0 {
+		ticker := time.NewTicker(interval)
+		defer ticker.Stop()
+		tick = ticker.C
+	}
 	for {
 		select {
 		case <-s.done:
 			return
-		case <-ticker.C:
+		case <-tick:
+		case <-s.probeCh:
 		}
 		var payload [8]byte
 		binaryTime := uint64(time.Now().UnixNano())
@@ -636,10 +687,19 @@ func (s *nativeHTTP2Session) handleFrame(frame http2.Frame) error {
 	case *http2.DataFrame:
 		return s.handleData(f)
 	case *http2.RSTStreamFrame:
-		if err := s.recordInboundRSTStream(time.Now()); err != nil {
-			return err
+		st := s.stream(f.StreamID)
+		if st == nil {
+			// Already finished here; the reset crossed it.
+			return nil
 		}
-		s.failStream(f.StreamID, nativeHTTP2StreamError{StreamID: f.StreamID, Code: f.ErrCode})
+		// An upstream that answered without reading the whole request sends
+		// NO_ERROR after its complete response (RFC 9113 section 8.1).
+		if !st.remoteClosedSeen() {
+			if err := s.recordInboundRSTStream(time.Now()); err != nil {
+				return err
+			}
+		}
+		s.releaseStream(st, nativeHTTP2StreamError{StreamID: f.StreamID, Code: f.ErrCode})
 		return nil
 	case *http2.PushPromiseFrame:
 		return fmt.Errorf("native http2 upstream sent forbidden PUSH_PROMISE")
@@ -738,7 +798,7 @@ func (s *nativeHTTP2Session) handleGoAway(f *http2.GoAwayFrame) error {
 	}
 	s.mu.Unlock()
 	for _, st := range failed {
-		s.releaseStream(st, nativeHTTP2StreamError{StreamID: st.id, Code: f.ErrCode})
+		s.releaseStream(st, nativeHTTP2StreamError{StreamID: st.id, Code: f.ErrCode, Unprocessed: true})
 	}
 	return nil
 }
@@ -780,7 +840,8 @@ func (s *nativeHTTP2Session) handleMetaHeaders(f *http2.MetaHeadersFrame) error 
 		if s.isUnopenedStream(f.StreamID) {
 			return fmt.Errorf("native http2 upstream HEADERS on idle stream %d", f.StreamID)
 		}
-		return fmt.Errorf("native http2 upstream HEADERS on closed stream %d", f.StreamID)
+		// Sent before the upstream saw that this stream ended here.
+		return nil
 	}
 	if !st.responseStarted() {
 		resp, informational, err := nativeHTTP2DecodeResponseHeaders(f, st.req)
@@ -805,7 +866,7 @@ func (s *nativeHTTP2Session) handleMetaHeaders(f *http2.MetaHeadersFrame) error 
 				return nil
 			}
 			st.markRemoteClosed()
-			st.sendBodyEvent(nativeHTTP2BodyEvent{eof: true})
+			st.body.end(nil)
 		}
 		st.queueResponse(resp)
 		return nil
@@ -842,7 +903,7 @@ func (s *nativeHTTP2Session) handleMetaHeaders(f *http2.MetaHeadersFrame) error 
 		return nil
 	}
 	st.markRemoteClosed()
-	st.sendBodyEvent(nativeHTTP2BodyEvent{eof: true})
+	st.body.end(nil)
 	return nil
 }
 
@@ -866,18 +927,13 @@ func (s *nativeHTTP2Session) nextReadTimeout() time.Duration {
 		return 0
 	}
 	s.mu.Lock()
-	streams := make([]*nativeHTTP2Stream, 0, len(s.streams))
-	for _, st := range s.streams {
-		streams = append(streams, st)
-	}
+	streams := len(s.streams)
 	s.mu.Unlock()
-	for _, st := range streams {
-		if !st.responseStarted() && s.transport.headerWait > 0 {
-			return s.transport.headerWait
-		}
-	}
-	if len(streams) > 0 && s.transport.idleWait > 0 {
-		return s.transport.idleWait
+	// keepAliveLoop pings every idleWait, so the answer is due after that.
+	// How long one response may take is up to roundTrip: a slow one must not
+	// end the others.
+	if streams > 0 && s.transport.idleWait > 0 {
+		return s.transport.idleWait + s.pingAckWait()
 	}
 	return 0
 }
@@ -913,67 +969,86 @@ func (s *nativeHTTP2Session) handleData(f *http2.DataFrame) error {
 	if f.StreamID%2 == 0 {
 		return fmt.Errorf("native http2 upstream DATA on even stream %d", f.StreamID)
 	}
-	st := s.stream(f.StreamID)
-	if st == nil {
-		if s.isUnopenedStream(f.StreamID) {
-			return fmt.Errorf("native http2 upstream DATA on idle stream %d", f.StreamID)
-		}
-		return fmt.Errorf("native http2 upstream DATA on closed stream %d", f.StreamID)
+	if st := s.stream(f.StreamID); st != nil {
+		s.handleStreamData(st, f)
+	} else if s.isUnopenedStream(f.StreamID) {
+		return fmt.Errorf("native http2 upstream DATA on idle stream %d", f.StreamID)
+	}
+	// Every DATA frame uses the connection window, also one for a stream that
+	// has ended here.
+	return s.writeWindowUpdate(0, f.Length)
+}
+
+func (s *nativeHTTP2Session) handleStreamData(st *nativeHTTP2Stream, f *http2.DataFrame) {
+	fail := func(code http2.ErrCode, err error) {
+		s.releaseStream(st, err)
+		s.resetStream(st.id, code)
 	}
 	if st.remoteClosedSeen() {
-		s.releaseStream(st, fmt.Errorf("native http2 DATA after remote close on stream %d", f.StreamID))
-		s.resetStream(f.StreamID, http2.ErrCodeProtocol)
-		return nil
+		fail(http2.ErrCodeProtocol, fmt.Errorf("native http2 DATA after remote close on stream %d", st.id))
+		return
 	}
 	if !st.responseStarted() {
-		s.releaseStream(st, fmt.Errorf("native http2 DATA before response headers on stream %d", f.StreamID))
-		s.resetStream(f.StreamID, http2.ErrCodeProtocol)
-		return nil
+		fail(http2.ErrCodeProtocol, fmt.Errorf("native http2 DATA before response headers on stream %d", st.id))
+		return
 	}
-	data := f.Data()
-	connWindowCredit := 0
-	var buf []byte
-	if len(data) > 0 {
+	if data := f.Data(); len(data) > 0 {
 		if err := st.acceptData(len(data)); err != nil {
-			s.releaseStream(st, err)
-			s.resetStream(f.StreamID, http2.ErrCodeProtocol)
-			return nil
+			fail(http2.ErrCodeProtocol, err)
+			return
 		}
-		buf = make([]byte, len(data))
-		copy(buf, data)
-		connWindowCredit = len(buf)
+		if !st.body.write(data) {
+			fail(http2.ErrCodeFlowControl, fmt.Errorf("native http2 upstream exceeded the flow-control window of stream %d", st.id))
+			return
+		}
 	}
 	if f.StreamEnded() {
 		if err := st.validateEndStream(); err != nil {
-			s.releaseStream(st, err)
-			s.resetStream(f.StreamID, http2.ErrCodeProtocol)
-			return nil
+			fail(http2.ErrCodeProtocol, err)
+			return
 		}
-	}
-	if len(buf) > 0 {
-		if !st.sendBodyEvent(nativeHTTP2BodyEvent{data: buf}) {
-			return nil
-		}
-	}
-	if f.StreamEnded() {
 		st.markRemoteClosed()
-		st.sendBodyEvent(nativeHTTP2BodyEvent{eof: true})
+		st.body.end(nil)
 	}
-	if connWindowCredit > 0 {
-		if err := s.writeWindowUpdate(0, uint32(connWindowCredit)); err != nil {
-			return err
+}
+
+// openStream takes the next stream ID and queues the request HEADERS. Only
+// queueing is ordered: roundTrip waits for the write.
+func (s *nativeHTTP2Session) openStream(ctx context.Context, req *http.Request) (*nativeHTTP2Stream, bool, error) {
+	select {
+	case s.openSem <- struct{}{}:
+	case <-ctx.Done():
+		return nil, false, ctx.Err()
+	case <-s.done:
+		return nil, false, nil
+	}
+	defer func() { <-s.openSem }()
+	st, ok, err := s.tryOpenStream(req)
+	if err != nil || !ok {
+		return nil, false, err
+	}
+	st.headersWritten, err = s.queueFrame(ctx, s.headerBlockWriter(st.id, st.requestFields, !nativeHTTP2RequestHasBody(req)))
+	if err != nil {
+		s.releaseStream(st, err)
+		if ctx.Err() == nil {
+			err = nil // the session ended before the request was sent: use another
 		}
+		return nil, false, err
 	}
-	return nil
+	return st, true, nil
+}
+
+func nativeHTTP2RequestHasBody(req *http.Request) bool {
+	return req.Body != nil && req.Body != http.NoBody
 }
 
 func (s *nativeHTTP2Session) tryOpenStream(req *http.Request) (*nativeHTTP2Stream, bool, error) {
 	fields, err := nativeHTTP2RequestHeaderFields(req)
 	if err != nil {
-		return nil, false, err
+		return nil, false, nativeRequestBuildError{Err: err}
 	}
 	if err := s.validateOutboundHeaderList(fields); err != nil {
-		return nil, false, err
+		return nil, false, nativeRequestBuildError{Err: err}
 	}
 	s.mu.Lock()
 	if s.closed || !s.reusable || s.nextStreamID > (1<<31-1) {
@@ -987,15 +1062,15 @@ func (s *nativeHTTP2Session) tryOpenStream(req *http.Request) (*nativeHTTP2Strea
 	id := s.nextStreamID
 	s.nextStreamID += 2
 	st := &nativeHTTP2Stream{
-		session:    s,
-		id:         id,
-		req:        req,
-		state:      nativeHTTP2StreamOpen,
-		sendWindow: s.remoteInitialWindow,
-		responseCh: make(chan *http.Response, 1),
-		errCh:      make(chan error, 1),
-		bodyCh:     make(chan nativeHTTP2BodyEvent, nativeHTTP2BodyEventBuffer),
-		done:       make(chan struct{}),
+		session:       s,
+		id:            id,
+		req:           req,
+		requestFields: fields,
+		state:         nativeHTTP2StreamOpen,
+		sendWindow:    s.remoteInitialWindow,
+		responseCh:    make(chan *http.Response, 1),
+		errCh:         make(chan error, 1),
+		done:          make(chan struct{}),
 	}
 	s.streams[id] = st
 	s.activeStreams++
@@ -1006,55 +1081,80 @@ func (s *nativeHTTP2Session) tryOpenStream(req *http.Request) (*nativeHTTP2Strea
 
 func (s *nativeHTTP2Session) roundTrip(req *http.Request, st *nativeHTTP2Stream) (*http.Response, error) {
 	ctx := req.Context()
-	hasBody := req.Body != nil && req.Body != http.NoBody
-	if err := s.sendRequestHeaders(ctx, st, !hasBody); err != nil {
-		s.releaseStream(st, err)
-		return nil, err
+	abort := func(code http2.ErrCode, err error) error {
+		if s.releaseStream(st, err) {
+			s.resetStream(st.id, code)
+		}
+		return err
 	}
-	bodyErrCh := make(chan error, 1)
-	if hasBody {
+	select {
+	case err := <-st.headersWritten:
+		if err != nil {
+			s.releaseStream(st, err)
+			return nil, err
+		}
+	case <-ctx.Done():
+		return nil, abort(http2.ErrCodeCancel, ctx.Err())
+	case <-s.done:
+		return nil, s.error()
+	}
+	bodySent := make(chan error, 1)
+	if nativeHTTP2RequestHasBody(req) {
 		go func() {
 			err := s.sendRequestBody(ctx, st, req)
 			if err != nil {
-				s.resetStream(st.id, http2.ErrCodeCancel)
-				if nativeHTTP2IsFlowControlWindowTimeout(err) {
-					s.closeWithError(err)
-				} else {
-					s.releaseStream(st, err)
-				}
+				_ = abort(http2.ErrCodeCancel, err)
 			}
-			bodyErrCh <- err
+			bodySent <- err
 		}()
 	} else {
-		bodyErrCh <- nil
+		st.markLocalClosed()
+		bodySent <- nil
 	}
+	// As net/http does, wait for the response headers only so long after the
+	// whole request was sent.
+	var headerTimeout <-chan time.Time
 	for {
 		select {
 		case resp := <-st.responseCh:
-			if resp != nil {
-				return nativeHTTP2ResponseForCaller(resp, st), nil
-			}
+			return nativeHTTP2ResponseForCaller(ctx, resp, st), nil
 		case err := <-st.errCh:
 			if err == nil {
 				err = errNativeHTTP2StreamClosed
 			}
 			return nil, err
-		case err := <-bodyErrCh:
-			if err != nil {
-				s.resetStream(st.id, http2.ErrCodeCancel)
-				s.releaseStream(st, err)
-				return nil, err
+		case err := <-bodySent:
+			bodySent = nil
+			if err == nil {
+				if wait := s.transport.headerWait; wait > 0 {
+					timer := time.NewTimer(wait)
+					defer timer.Stop()
+					headerTimeout = timer.C
+				}
+				continue
 			}
+			if st.responseQueuedForCaller() {
+				// The upstream answered before it had the whole request.
+				continue
+			}
+			// What ended the stream says more than the failed write.
+			if terminal := st.terminalError(); terminal != nil {
+				err = terminal
+			}
+			return nil, err
+		case <-headerTimeout:
+			if st.responseQueuedForCaller() {
+				headerTimeout = nil
+				continue
+			}
+			s.probe()
+			return nil, abort(http2.ErrCodeCancel, fmt.Errorf("native http2 timeout waiting %s for the response headers of stream %d", s.transport.headerWait, st.id))
 		case <-ctx.Done():
-			s.resetStream(st.id, http2.ErrCodeCancel)
-			s.releaseStream(st, ctx.Err())
-			return nil, ctx.Err()
+			return nil, abort(http2.ErrCodeCancel, ctx.Err())
 		case <-s.done:
 			select {
 			case resp := <-st.responseCh:
-				if resp != nil {
-					return nativeHTTP2ResponseForCaller(resp, st), nil
-				}
+				return nativeHTTP2ResponseForCaller(ctx, resp, st), nil
 			default:
 			}
 			return nil, s.error()
@@ -1062,43 +1162,47 @@ func (s *nativeHTTP2Session) roundTrip(req *http.Request, st *nativeHTTP2Stream)
 	}
 }
 
-func nativeHTTP2ResponseForCaller(resp *http.Response, st *nativeHTTP2Stream) *http.Response {
-	resp.Body = &nativeHTTP2ResponseBody{stream: st}
-	return resp
+// probe makes keepAliveLoop check the connection now.
+func (s *nativeHTTP2Session) probe() {
+	select {
+	case s.probeCh <- struct{}{}:
+	default:
+	}
 }
 
-func (s *nativeHTTP2Session) sendRequestHeaders(ctx context.Context, st *nativeHTTP2Stream, endStream bool) error {
-	block, err := s.encodeRequestHeaders(st.req)
-	if err != nil {
-		return err
-	}
-	if err := s.writeHeaderBlock(ctx, st.id, block, endStream); err != nil {
-		return err
-	}
-	if endStream {
-		st.markLocalClosed()
-	}
-	return nil
+func nativeHTTP2ResponseForCaller(ctx context.Context, resp *http.Response, st *nativeHTTP2Stream) *http.Response {
+	body := &nativeHTTP2ResponseBody{stream: st}
+	// The caller may be waiting for data when the request is cancelled.
+	body.stopContextWatch = context.AfterFunc(ctx, func() {
+		if st.session.releaseStream(st, ctx.Err()) {
+			st.session.resetStream(st.id, http2.ErrCodeCancel)
+		}
+	})
+	resp.Body = body
+	return resp
 }
 
 func (s *nativeHTTP2Session) sendRequestBody(ctx context.Context, st *nativeHTTP2Stream, req *http.Request) error {
 	defer req.Body.Close()
 	buf := proxybuffer.GetCopyBuffer()
-	defer proxybuffer.PutCopyBuffer(buf)
 	for {
 		n, readErr := req.Body.Read(buf)
 		if n > 0 {
 			if err := s.sendData(ctx, st, buf[:n], false); err != nil {
+				// A queued frame may still refer to buf, so it must not go
+				// back to the pool.
 				return err
 			}
 		}
 		if readErr != nil {
 			if readErr != io.EOF {
+				proxybuffer.PutCopyBuffer(buf)
 				return readErr
 			}
 			break
 		}
 	}
+	proxybuffer.PutCopyBuffer(buf)
 	trailer, err := nativeHTTP2RequestTrailerFields(req.Trailer)
 	if err != nil {
 		return err
@@ -1107,11 +1211,7 @@ func (s *nativeHTTP2Session) sendRequestBody(ctx context.Context, st *nativeHTTP
 		if err := s.validateOutboundHeaderList(trailer); err != nil {
 			return err
 		}
-		block, err := s.encodeHeaderFields(trailer)
-		if err != nil {
-			return err
-		}
-		if err := s.writeHeaderBlock(ctx, st.id, block, true); err != nil {
+		if err := s.writeFrame(ctx, s.headerBlockWriter(st.id, trailer, true)); err != nil {
 			return err
 		}
 	} else if err := s.sendData(ctx, st, nil, true); err != nil {
@@ -1119,17 +1219,6 @@ func (s *nativeHTTP2Session) sendRequestBody(ctx context.Context, st *nativeHTTP
 	}
 	st.markLocalClosed()
 	return nil
-}
-
-func (s *nativeHTTP2Session) encodeRequestHeaders(req *http.Request) ([]byte, error) {
-	fields, err := nativeHTTP2RequestHeaderFields(req)
-	if err != nil {
-		return nil, err
-	}
-	if err := s.validateOutboundHeaderList(fields); err != nil {
-		return nil, err
-	}
-	return s.encodeHeaderFields(fields)
 }
 
 func nativeHTTP2RequestHeaderFields(req *http.Request) ([]hpack.HeaderField, error) {
@@ -1143,6 +1232,11 @@ func nativeHTTP2RequestHeaderFields(req *http.Request) ([]hpack.HeaderField, err
 	if !nativeHTTP1SafeToken(method) {
 		return nil, fmt.Errorf("invalid request method %q", method)
 	}
+	if method == http.MethodConnect {
+		// CONNECT has no :scheme and :path (RFC 9113, section 8.5): an
+		// upstream resets a stream that has them.
+		return nil, fmt.Errorf("native http2 does not support CONNECT")
+	}
 	scheme := strings.ToLower(strings.TrimSpace(req.URL.Scheme))
 	if scheme != "http" && scheme != "https" {
 		return nil, fmt.Errorf("native http2 unsupported scheme %q", req.URL.Scheme)
@@ -1151,7 +1245,7 @@ func nativeHTTP2RequestHeaderFields(req *http.Request) ([]hpack.HeaderField, err
 	if authority == "" {
 		authority = strings.TrimSpace(req.URL.Host)
 	}
-	if authority == "" || strings.ContainsAny(authority, "\r\n\x00") {
+	if authority == "" || !httpguts.ValidHostHeader(authority) {
 		return nil, fmt.Errorf("invalid upstream :authority")
 	}
 	path := req.URL.RequestURI()
@@ -1297,9 +1391,16 @@ func (s *nativeHTTP2Session) maxHeaderListSize() uint32 {
 	return s.remoteMaxHeaderList
 }
 
-func (s *nativeHTTP2Session) writeHeaderBlock(ctx context.Context, streamID uint32, block []byte, endStream bool) error {
+// headerBlockWriter encodes fields when the frame is written: the upstream
+// decodes header blocks in the order it gets them, and each one depends on
+// those before it.
+func (s *nativeHTTP2Session) headerBlockWriter(streamID uint32, fields []hpack.HeaderField, endStream bool) func(*http2.Framer) error {
 	maxFrame := s.maxFrameSize()
-	return s.writeFrame(ctx, func(fr *http2.Framer) error {
+	return func(fr *http2.Framer) error {
+		block, err := s.encodeHeaderFields(fields)
+		if err != nil {
+			return err
+		}
 		first := block
 		if uint32(len(first)) > maxFrame {
 			first = block[:maxFrame]
@@ -1324,7 +1425,7 @@ func (s *nativeHTTP2Session) writeHeaderBlock(ctx context.Context, streamID uint
 			}
 		}
 		return nil
-	})
+	}
 }
 
 func (s *nativeHTTP2Session) sendData(ctx context.Context, st *nativeHTTP2Stream, data []byte, endStream bool) error {
@@ -1334,14 +1435,22 @@ func (s *nativeHTTP2Session) sendData(ctx context.Context, st *nativeHTTP2Stream
 			return err
 		}
 		part := data[:n]
-		if err := s.writeFrame(ctx, func(fr *http2.Framer) error {
+		written, err := s.queueFrame(ctx, func(fr *http2.Framer) error {
 			return fr.WriteData(st.id, false, part)
-		}); err != nil {
+		})
+		if err != nil {
+			s.refundConnSendWindow(n)
+			return err
+		}
+		if err := s.waitFrame(ctx, written); err != nil {
 			return err
 		}
 		data = data[n:]
 	}
 	if endStream {
+		if s.stream(st.id) != st {
+			return errNativeHTTP2StreamClosed
+		}
 		if err := s.writeFrame(ctx, func(fr *http2.Framer) error {
 			return fr.WriteData(st.id, true, nil)
 		}); err != nil {
@@ -1349,6 +1458,15 @@ func (s *nativeHTTP2Session) sendData(ctx context.Context, st *nativeHTTP2Stream
 		}
 	}
 	return nil
+}
+
+// refundConnSendWindow returns window that was reserved for a frame that was
+// not sent. Other streams need it.
+func (s *nativeHTTP2Session) refundConnSendWindow(n int) {
+	s.mu.Lock()
+	s.connSendWindow += int64(n)
+	s.notifyWindowLocked()
+	s.mu.Unlock()
 }
 
 func (s *nativeHTTP2Session) reserveSendWindow(ctx context.Context, st *nativeHTTP2Stream, want int) (int, error) {
@@ -1413,6 +1531,9 @@ func (s *nativeHTTP2Session) waitSendWindow(ctx context.Context, st *nativeHTTP2
 	case <-notify:
 		return nil
 	case <-timer.C:
+		// Only this request fails. Resetting its stream gives the upstream
+		// the chance to release the connection window that it holds.
+		s.probe()
 		return nativeHTTP2FlowControlWindowTimeoutError{Wait: wait}
 	case <-ctx.Done():
 		return ctx.Err()
@@ -1431,20 +1552,32 @@ func (s *nativeHTTP2Session) flowControlWait() time.Duration {
 }
 
 func (s *nativeHTTP2Session) writeFrame(ctx context.Context, fn func(*http2.Framer) error) error {
-	if ctx == nil {
-		ctx = context.Background()
+	written, err := s.queueFrame(ctx, fn)
+	if err != nil {
+		return err
 	}
-	done := make(chan error, 1)
-	req := nativeHTTP2Write{ctx: ctx, fn: fn, done: done}
+	return s.waitFrame(ctx, written)
+}
+
+// queueFrame hands fn to the writer, which runs the queued functions in order.
+// On an error fn never runs.
+func (s *nativeHTTP2Session) queueFrame(ctx context.Context, fn func(*http2.Framer) error) (<-chan error, error) {
+	written := make(chan error, 1)
 	select {
-	case s.writeCh <- req:
+	case s.writeCh <- nativeHTTP2Write{fn: fn, done: written}:
+		return written, nil
 	case <-ctx.Done():
-		return ctx.Err()
+		return nil, ctx.Err()
 	case <-s.done:
-		return s.error()
+		return nil, s.error()
 	}
+}
+
+// waitFrame waits until a queued function has run. After an error from ctx it
+// may still run.
+func (s *nativeHTTP2Session) waitFrame(ctx context.Context, written <-chan error) error {
 	select {
-	case err := <-done:
+	case err := <-written:
 		return err
 	case <-ctx.Done():
 		return ctx.Err()
@@ -1458,7 +1591,7 @@ func (s *nativeHTTP2Session) writeFrameBestEffort(fn func(*http2.Framer) error) 
 		return
 	}
 	select {
-	case s.writeCh <- nativeHTTP2Write{ctx: context.Background(), fn: fn}:
+	case s.writeCh <- nativeHTTP2Write{fn: fn}:
 	case <-s.done:
 	default:
 	}
@@ -1485,18 +1618,16 @@ func (s *nativeHTTP2Session) stream(id uint32) *nativeHTTP2Stream {
 	return s.streams[id]
 }
 
-func (s *nativeHTTP2Session) failStream(id uint32, err error) {
-	if st := s.stream(id); st != nil {
-		s.releaseStream(st, err)
-	}
-}
-
-func (s *nativeHTTP2Session) releaseStream(st *nativeHTTP2Stream, err error) {
+// releaseStream ends st here and reports whether it was still open. The
+// response body keeps the data it has; unless the response is complete, it
+// then fails with err.
+func (s *nativeHTTP2Session) releaseStream(st *nativeHTTP2Stream, err error) bool {
 	if st == nil {
-		return
+		return false
 	}
-	var closeDrainedSession bool
+	var released, closeDrainedSession bool
 	st.closeOnce.Do(func() {
+		released = true
 		responseQueued := st.responseQueuedForCaller()
 		st.setTerminalError(err)
 		st.markClosed()
@@ -1516,6 +1647,7 @@ func (s *nativeHTTP2Session) releaseStream(st *nativeHTTP2Stream, err error) {
 			default:
 			}
 		}
+		st.endBody(err)
 		close(st.done)
 		if s.transport != nil {
 			s.transport.signalWaiter(s.key)
@@ -1525,6 +1657,7 @@ func (s *nativeHTTP2Session) releaseStream(st *nativeHTTP2Stream, err error) {
 	if closeDrainedSession {
 		s.closeWithError(fmt.Errorf("native http2 upstream disabled concurrent streams"))
 	}
+	return released
 }
 
 func (s *nativeHTTP2Session) closeWithError(err error) {
@@ -1559,6 +1692,7 @@ func (s *nativeHTTP2Session) closeWithError(err error) {
 				default:
 				}
 			}
+			st.endBody(err)
 			st.closeOnce.Do(func() {
 				st.markClosed()
 				close(st.done)
@@ -1639,21 +1773,106 @@ type nativeHTTP2Stream struct {
 	terminalErr     error
 	responseQueued  bool
 
-	responseCh chan *http.Response
-	errCh      chan error
-	bodyCh     chan nativeHTTP2BodyEvent
-	done       chan struct{}
-	closeOnce  sync.Once
+	requestFields  []hpack.HeaderField
+	headersWritten <-chan error // set before roundTrip
+	responseCh     chan *http.Response
+	errCh          chan error
+	body           nativeHTTP2BodyBuffer
+	done           chan struct{}
+	closeOnce      sync.Once
 }
 
-type nativeHTTP2BodyEvent struct {
-	data []byte
-	eof  bool
+// nativeHTTP2BodyBuffer holds the response data the caller has not read yet.
+// The reader of the connection never waits for a caller: the stream window,
+// which only grows when the caller reads, limits what an upstream may send.
+type nativeHTTP2BodyBuffer struct {
+	mu     sync.Mutex
+	chunks [][]byte
+	size   int64
+	ended  bool
+	err    error         // after the data, when ended
+	wake   chan struct{} // set while the caller waits
+}
+
+const nativeHTTP2BodyChunkBytes = 1024
+
+// write copies p. It returns false when the upstream sent more than the window.
+func (b *nativeHTTP2BodyBuffer) write(p []byte) bool {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	if b.ended {
+		return true
+	}
+	if b.size+int64(len(p)) > nativeHTTP2InitialWindowSize {
+		return false
+	}
+	b.size += int64(len(p))
+	if last := len(b.chunks) - 1; last >= 0 && cap(b.chunks[last])-len(b.chunks[last]) >= len(p) {
+		b.chunks[last] = append(b.chunks[last], p...)
+	} else {
+		b.chunks = append(b.chunks, append(make([]byte, 0, max(len(p), nativeHTTP2BodyChunkBytes)), p...))
+	}
+	b.wakeLocked()
+	return true
+}
+
+// end marks the end of the body: complete when err is nil. Only the first call
+// counts.
+func (b *nativeHTTP2BodyBuffer) end(err error) {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	if !b.ended {
+		b.ended, b.err = true, err
+		b.wakeLocked()
+	}
+}
+
+func (b *nativeHTTP2BodyBuffer) wakeLocked() {
+	if b.wake != nil {
+		close(b.wake)
+		b.wake = nil
+	}
+}
+
+// next waits for data and returns it, or io.EOF or the error after the last.
+func (b *nativeHTTP2BodyBuffer) next() ([]byte, error) {
+	for {
+		b.mu.Lock()
+		if len(b.chunks) > 0 {
+			chunk := b.chunks[0]
+			b.chunks[0] = nil
+			b.chunks = b.chunks[1:]
+			b.mu.Unlock()
+			return chunk, nil
+		}
+		if b.ended {
+			err := b.err
+			b.mu.Unlock()
+			if err == nil {
+				err = io.EOF
+			}
+			return nil, err
+		}
+		if b.wake == nil {
+			b.wake = make(chan struct{})
+		}
+		wake := b.wake
+		b.mu.Unlock()
+		<-wake
+	}
+}
+
+// consumed makes room for n more bytes; the caller then tells the upstream.
+func (b *nativeHTTP2BodyBuffer) consumed(n int) {
+	b.mu.Lock()
+	b.size -= int64(n)
+	b.mu.Unlock()
 }
 
 type nativeHTTP2StreamError struct {
-	StreamID uint32
-	Code     http2.ErrCode
+	StreamID    uint32
+	Code        http2.ErrCode
+	Unprocessed bool // the last stream ID of a GOAWAY is lower
 }
 
 func (e nativeHTTP2StreamError) Error() string {
@@ -1675,11 +1894,6 @@ type nativeHTTP2FlowControlWindowTimeoutError struct {
 
 func (e nativeHTTP2FlowControlWindowTimeoutError) Error() string {
 	return fmt.Sprintf("native http2 flow-control window timeout after %s", e.Wait)
-}
-
-func nativeHTTP2IsFlowControlWindowTimeout(err error) bool {
-	var target nativeHTTP2FlowControlWindowTimeoutError
-	return errors.As(err, &target)
 }
 
 func (st *nativeHTTP2Stream) responseStarted() bool {
@@ -1722,10 +1936,7 @@ func (st *nativeHTTP2Stream) queueResponse(resp *http.Response) {
 	st.mu.Lock()
 	st.responseQueued = true
 	st.mu.Unlock()
-	select {
-	case st.responseCh <- resp:
-	case <-st.done:
-	}
+	st.responseCh <- resp // has room for the one final response
 }
 
 func (st *nativeHTTP2Stream) markLocalClosed() {
@@ -1792,15 +2003,19 @@ func (st *nativeHTTP2Stream) mergeTrailers(trailer http.Header) {
 	_ = st.markTrailers(trailer)
 }
 
-func (st *nativeHTTP2Stream) sendBodyEvent(ev nativeHTTP2BodyEvent) bool {
-	select {
-	case st.bodyCh <- ev:
-		return true
-	case <-st.done:
-		return false
-	case <-st.session.done:
-		return false
+// endBody ends the response body of a stream that closed. It changes nothing
+// when the response is already complete.
+func (st *nativeHTTP2Stream) endBody(err error) {
+	if err == nil {
+		err = errNativeHTTP2StreamClosed
 	}
+	st.body.end(err)
+}
+
+func (st *nativeHTTP2Stream) localClosedSeen() bool {
+	st.mu.Lock()
+	defer st.mu.Unlock()
+	return st.localClosed
 }
 
 func (st *nativeHTTP2Stream) acceptData(n int) error {
@@ -1845,43 +2060,36 @@ func (st *nativeHTTP2Stream) terminalError() error {
 }
 
 type nativeHTTP2ResponseBody struct {
-	stream *nativeHTTP2Stream
-	buf    []byte
-	eof    bool
-	once   sync.Once
+	stream           *nativeHTTP2Stream
+	stopContextWatch func() bool
+	buf              []byte
+	err              error // after buf
+	once             sync.Once
 }
 
 func (b *nativeHTTP2ResponseBody) Read(p []byte) (int, error) {
 	if b == nil || b.stream == nil {
 		return 0, io.EOF
 	}
-	for len(b.buf) == 0 {
-		if b.eof {
-			return 0, io.EOF
+	if len(p) == 0 {
+		return 0, nil
+	}
+	if len(b.buf) == 0 && b.err == nil {
+		b.buf, b.err = b.stream.body.next()
+		if b.err != nil {
+			b.finish(http2.ErrCodeNo)
 		}
-		select {
-		case ev := <-b.stream.bodyCh:
-			if len(ev.data) > 0 {
-				b.buf = ev.data
-				break
-			}
-			if ev.eof {
-				b.eof = true
-				b.stream.session.releaseStream(b.stream, nil)
-				return 0, io.EOF
-			}
-		case <-b.stream.done:
-			if err := b.stream.terminalError(); err != nil {
-				return 0, err
-			}
-			return 0, io.EOF
-		}
+	}
+	if len(b.buf) == 0 {
+		return 0, b.err
 	}
 	n := copy(p, b.buf)
 	b.buf = b.buf[n:]
-	if err := b.stream.session.writeWindowUpdate(b.stream.id, uint32(n)); err != nil {
-		b.stream.session.releaseStream(b.stream, err)
-		return n, err
+	b.stream.body.consumed(n)
+	if !b.stream.remoteClosedSeen() {
+		// If this fails the connection has ended, and so has the body: the
+		// data that is already here comes first.
+		_ = b.stream.session.writeWindowUpdate(b.stream.id, uint32(n))
 	}
 	return n, nil
 }
@@ -1890,13 +2098,23 @@ func (b *nativeHTTP2ResponseBody) Close() error {
 	if b == nil || b.stream == nil {
 		return nil
 	}
-	b.once.Do(func() {
-		if !b.eof {
-			b.stream.session.resetStream(b.stream.id, http2.ErrCodeCancel)
-		}
-		b.stream.session.releaseStream(b.stream, nil)
-	})
+	b.finish(http2.ErrCodeCancel)
 	return nil
+}
+
+// finish ends the stream. The upstream is told with code unless both sides
+// are done: it may still send the response, or wait for the request body.
+func (b *nativeHTTP2ResponseBody) finish(code http2.ErrCode) {
+	b.once.Do(func() {
+		if b.stopContextWatch != nil {
+			b.stopContextWatch()
+		}
+		st := b.stream
+		done := st.remoteClosedSeen() && st.localClosedSeen()
+		if st.session.releaseStream(st, nil) && !done {
+			st.session.resetStream(st.id, code)
+		}
+	})
 }
 
 func nativeHTTP2DecodeResponseHeaders(f *http2.MetaHeadersFrame, req *http.Request) (*http.Response, bool, error) {

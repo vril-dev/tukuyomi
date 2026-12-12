@@ -351,6 +351,11 @@ buffer する upstream の response（`max_response_buffer_bytes` が `0` より
 途中で打ち切り（HTTP/1 は connection を閉じ、HTTP/2・HTTP/3 は stream を
 reset）、client が途中で切断した response と同じく cache に保存しない。
 
+upstream へ送る形に組み立てられない request は送信せず、passive health と
+circuit breaker で upstream の failure に数えない。client が送った method、
+query、`Host`、trailer の名前が原因なら `400` を返し、retry しない。それ以外は
+上の 3 通りで応答するので、route と upstream の設定を確認する。
+
 routing model:
 
 - `routes[]` は `priority` 昇順で **first-match**

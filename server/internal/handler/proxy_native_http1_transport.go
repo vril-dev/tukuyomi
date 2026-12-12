@@ -533,7 +533,7 @@ func nativeHTTP1WriteRequestBuffered(bw *bufio.Writer, req *http.Request) error 
 	}
 	plan, err := nativeHTTP1PrepareRequestWrite(req)
 	if err != nil {
-		return err
+		return nativeRequestBuildError{Err: err}
 	}
 	if _, err := bw.WriteString(plan.method); err != nil {
 		return err
@@ -631,6 +631,25 @@ type nativeHTTP1RequestWritePlan struct {
 	useChunked    bool
 	writeClose    bool
 	contentLength int64
+}
+
+// nativeRequestBuildError is a request that a native transport cannot write
+// for the upstream. Nothing of it was sent, so the upstream did not fail.
+type nativeRequestBuildError struct {
+	Err error
+}
+
+func (e nativeRequestBuildError) Error() string {
+	return e.Err.Error()
+}
+
+func (e nativeRequestBuildError) Unwrap() error {
+	return e.Err
+}
+
+func isNativeRequestBuildError(err error) bool {
+	var target nativeRequestBuildError
+	return errors.As(err, &target)
 }
 
 func nativeHTTP1PrepareRequestWrite(req *http.Request) (nativeHTTP1RequestWritePlan, error) {

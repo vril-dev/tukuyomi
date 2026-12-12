@@ -12,6 +12,7 @@ import (
 	"net/http/httptest"
 	"reflect"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -1065,5 +1066,147 @@ func TestNativeHTTP1HeaderCountOnKeepAliveRequest(t *testing.T) {
 	}
 	if _, err := br.ReadByte(); err != io.EOF {
 		t.Fatalf("after the rejection: %v, want EOF", err)
+	}
+}
+
+// A transport may still be sending the request body when the handler returns.
+// It must not read what follows on the connection, or, as the buffered reader
+// is reused, what another client sends.
+func TestNativeHTTP1BodyReadsEndWithTheHandler(t *testing.T) {
+	var foreign atomic.Int32
+	var readers sync.WaitGroup
+	srv, addr := nativeHTTP1StartConfiguredTestServer(t, &nativeHTTP1Server{Handler: http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		body, own := r.Body, r.URL.Path[1]
+		readers.Add(1)
+		go func() {
+			defer readers.Done()
+			buf := make([]byte, 64)
+			for {
+				n, err := body.Read(buf)
+				for _, c := range buf[:n] {
+					if c != own {
+						foreign.Add(1)
+					}
+				}
+				if err != nil {
+					return
+				}
+				time.Sleep(50 * time.Microsecond)
+			}
+		}()
+		w.WriteHeader(http.StatusNoContent)
+	})})
+	defer srv.Close()
+
+	var clients sync.WaitGroup
+	for c := byte('a'); c < 'i'; c++ {
+		clients.Add(1)
+		go func() {
+			defer clients.Done()
+			body := strings.Repeat(string(c), 3000)
+			for range 20 {
+				conn, err := net.Dial("tcp", addr)
+				if err != nil {
+					t.Errorf("Dial: %v", err)
+					return
+				}
+				_ = conn.SetDeadline(time.Now().Add(5 * time.Second))
+				br := bufio.NewReader(conn)
+				for range 3 {
+					_, _ = fmt.Fprintf(conn, "POST /%c HTTP/1.1\r\nHost: example.com\r\nContent-Length: %d\r\n\r\n%s", c, len(body), body)
+					resp, err := http.ReadResponse(br, nil)
+					if err != nil || resp.StatusCode != http.StatusNoContent {
+						t.Errorf("response=%v err=%v want 204", resp, err)
+						break
+					}
+					if resp.Close {
+						break
+					}
+				}
+				_ = conn.Close()
+			}
+		}()
+	}
+	clients.Wait()
+	readers.Wait()
+	if n := foreign.Load(); n != 0 {
+		t.Fatalf("body readers got %d bytes of other messages", n)
+	}
+}
+
+// A reader that waits for a client which sends slowly must not hold up the
+// response, and the connection is not used again.
+func TestNativeHTTP1InterruptsBodyReadAfterHandler(t *testing.T) {
+	readErr := make(chan error, 1)
+	srv, addr := nativeHTTP1StartConfiguredTestServer(t, &nativeHTTP1Server{Handler: http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		started := make(chan struct{})
+		go func() {
+			buf := make([]byte, 8)
+			_, _ = io.ReadFull(r.Body, buf[:5])
+			close(started)
+			_, err := r.Body.Read(buf)
+			readErr <- err
+		}()
+		<-started
+		w.WriteHeader(http.StatusUnauthorized)
+	})})
+	defer srv.Close()
+
+	conn, err := net.Dial("tcp", addr)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer conn.Close()
+	_ = conn.SetDeadline(time.Now().Add(5 * time.Second))
+	_, _ = io.WriteString(conn, "POST / HTTP/1.1\r\nHost: example.com\r\nContent-Length: 1000\r\n\r\nhello")
+	br := bufio.NewReader(conn)
+	start := time.Now()
+	resp, err := http.ReadResponse(br, nil)
+	if err != nil || resp.StatusCode != http.StatusUnauthorized {
+		t.Fatalf("response=%v err=%v want 401", resp, err)
+	}
+	if err := <-readErr; err == nil {
+		t.Fatal("the late body read succeeded")
+	}
+	if waited := time.Since(start); waited > 2*time.Second {
+		t.Fatalf("the response took %v", waited)
+	}
+	if _, err := io.Copy(io.Discard, resp.Body); err != nil {
+		t.Fatalf("response body: %v", err)
+	}
+	if b, err := br.ReadByte(); err == nil {
+		t.Fatalf("got %q after the response; the connection must close in the middle of a request body", b)
+	}
+}
+
+// The first read of the body writes "100 Continue". A transport does that read
+// while the handler may already write the response.
+func TestNativeHTTP1ContinueDoesNotMixWithTheResponse(t *testing.T) {
+	srv, addr := nativeHTTP1StartConfiguredTestServer(t, &nativeHTTP1Server{Handler: http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		go func() { _, _ = r.Body.Read(make([]byte, 8)) }()
+		w.Header().Set("Content-Length", "6")
+		w.WriteHeader(http.StatusUnauthorized)
+		_, _ = io.WriteString(w, "denied")
+	})})
+	defer srv.Close()
+	for range 200 {
+		conn, err := net.Dial("tcp", addr)
+		if err != nil {
+			t.Fatal(err)
+		}
+		_ = conn.SetDeadline(time.Now().Add(5 * time.Second))
+		_, _ = io.WriteString(conn, "POST / HTTP/1.1\r\nHost: example.com\r\nExpect: 100-continue\r\nContent-Length: 5\r\n\r\n")
+		br := bufio.NewReader(conn)
+		resp, err := http.ReadResponse(br, nil)
+		if err == nil && resp.StatusCode == http.StatusContinue {
+			resp, err = http.ReadResponse(br, nil)
+		}
+		if err != nil || resp.StatusCode != http.StatusUnauthorized {
+			t.Fatalf("response=%v err=%v want 401", resp, err)
+		}
+		if body, err := io.ReadAll(resp.Body); err != nil || string(body) != "denied" {
+			t.Fatalf("body=%q err=%v", body, err)
+		}
+		_ = conn.Close()
 	}
 }

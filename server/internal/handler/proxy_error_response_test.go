@@ -583,6 +583,7 @@ func TestProxyUnsendableRequestIsNotChargedToUpstream(t *testing.T) {
 	upstream := &http.Server{
 		Handler: h2c.NewHandler(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 			upstreamHits.Add(1)
+			_, _ = io.Copy(io.Discard, r.Body)
 			if failUpstream.Load() {
 				panic(http.ErrAbortHandler) // no response
 			}
@@ -661,6 +662,10 @@ func TestProxyUnsendableRequestIsNotChargedToUpstream(t *testing.T) {
 	}{
 		{"space in Host", []string{http1, http2Only}, overHTTP1("GET / HTTP/1.1\r\nHost: a b\r\n\r\n"), http.StatusBadRequest, false},
 		{"tab in Host", []string{http1, http2Only}, overHTTP1("GET / HTTP/1.1\r\nHost: a\tb\r\n\r\n"), http.StatusBadRequest, false},
+		// An HTTP/2 upstream resets the stream for these; HTTP/1 sends them.
+		{"slash in Host", []string{http2Only}, overHTTP1("GET / HTTP/1.1\r\nHost: a/b\r\n\r\n"), http.StatusBadRequest, false},
+		{"user information in Host", []string{http2Only}, overHTTP1("GET / HTTP/1.1\r\nHost: u@example.com\r\n\r\n"), http.StatusBadRequest, false},
+		{"non-ASCII Host", []string{http2Only}, overHTTP1("GET / HTTP/1.1\r\nHost: \xe6\x97\xa5.example\r\n\r\n"), http.StatusBadRequest, false},
 		{"space in query", []string{http1}, overHTTP2(func(r *http.Request) { r.URL.RawQuery = "a b" }), http.StatusBadRequest, false},
 		{"space in trailer name", []string{http1, http2Only}, overHTTP2(func(r *http.Request) { r.Header["Trailer"] = []string{"a b"} }), http.StatusBadRequest, false},
 		// Usable requests that this upstream's protocol or limits refuse.

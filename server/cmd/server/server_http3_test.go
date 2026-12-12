@@ -490,6 +490,7 @@ func TestHTTP3RequestWithHostFieldReachesHTTP2Upstream(t *testing.T) {
 	}
 	upstreamHost := make(chan string, 1)
 	upstreamSrv := &http.Server{Handler: h2c.NewHandler(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_, _ = io.Copy(io.Discard, r.Body)
 		upstreamHost <- r.Proto + " " + r.Host
 		w.WriteHeader(http.StatusNoContent)
 	}), &http2.Server{})}

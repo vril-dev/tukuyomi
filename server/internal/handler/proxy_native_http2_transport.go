@@ -19,6 +19,7 @@ import (
 
 	"tukuyomi/internal/proxybuffer"
 
+	"golang.org/x/net/http/httpguts"
 	"golang.org/x/net/http2"
 	"golang.org/x/net/http2/hpack"
 )
@@ -1157,7 +1158,7 @@ func nativeHTTP2RequestHeaderFields(req *http.Request) ([]hpack.HeaderField, err
 	if authority == "" {
 		authority = strings.TrimSpace(req.URL.Host)
 	}
-	if authority == "" || strings.ContainsAny(authority, "\r\n\x00 \t") {
+	if authority == "" || !httpguts.ValidHostHeader(authority) {
 		return nil, fmt.Errorf("invalid upstream :authority")
 	}
 	path := req.URL.RequestURI()

@@ -20,6 +20,7 @@ import (
 	"time"
 
 	"github.com/gin-gonic/gin"
+	"golang.org/x/net/http/httpguts"
 
 	"tukuyomi/internal/bottelemetry"
 	"tukuyomi/internal/bypassconf"
@@ -190,6 +191,9 @@ func proxyClientRequestBuildError(req *http.Request, err error) error {
 	classification, ok := proxyRouteClassificationFromContext(req.Context())
 	if !ok {
 		return nil
+	}
+	if !httpguts.ValidHostHeader(classification.OriginalHost) {
+		return err
 	}
 	if _, clientErr := nativeHTTP1PrepareRequestWrite(&http.Request{
 		Method:  req.Method,

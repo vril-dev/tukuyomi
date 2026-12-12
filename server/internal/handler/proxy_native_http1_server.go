@@ -301,6 +301,13 @@ func (s *nativeHTTP1Server) serveConn(baseCtx context.Context, conn net.Conn, tl
 			nativeHTTP1ReleaseServerReader(br)
 		}
 	}()
+	var body *nativeHTTP1ServerRequestBody
+	// Also after a panic: br is reused for other connections.
+	defer func() {
+		if !sc.isHijacked() {
+			body.endHandler(conn)
+		}
+	}()
 	reused := false
 	for {
 		if s.isClosing() {
@@ -330,7 +337,7 @@ func (s *nativeHTTP1Server) serveConn(baseCtx context.Context, conn net.Conn, tl
 					}
 					nativeHTTP1WriteParseError(conn, err)
 					if nativeHTTP1IsHeaderLimitError(err) {
-						nativeHTTP1DrainAfterHeaderLimit(conn, br)
+						nativeHTTP1DrainBeforeClose(conn, br)
 					}
 				}
 			}
@@ -346,12 +353,12 @@ func (s *nativeHTTP1Server) serveConn(baseCtx context.Context, conn net.Conn, tl
 			_ = conn.SetWriteDeadline(time.Time{})
 		}
 		var rw *nativeHTTP1ResponseWriter
-		body := &nativeHTTP1ServerRequestBody{
+		body = &nativeHTTP1ServerRequestBody{
 			ReadCloser:     req.Body,
 			expectContinue: strings.EqualFold(strings.TrimSpace(req.Header.Get("Expect")), "100-continue"),
-			sendContinue: func() error {
+			sendContinue: func() (bool, error) {
 				if rw == nil {
-					return nil
+					return false, nil
 				}
 				return rw.writeBareContinue()
 			},
@@ -366,9 +373,19 @@ func (s *nativeHTTP1Server) serveConn(baseCtx context.Context, conn net.Conn, tl
 			}
 		})
 		s.Handler.ServeHTTP(rw, req)
+		bodyInterrupted := !rw.isHijacked() && !body.endHandler(conn)
 		if reqState.ResponseAborted && !rw.isHijacked() {
 			// Close without the final chunk, so the client does not take
 			// the response as complete.
+			return
+		}
+		if bodyInterrupted {
+			// The reader may have stopped inside the framing of the body, so
+			// the next request cannot be found.
+			rw.closeAfter = true
+			if err := rw.finish(); err == nil {
+				nativeHTTP1DrainBeforeClose(conn, br)
+			}
 			return
 		}
 		if !rw.isHijacked() && !nativeHTTP1DrainUnreadRequestBody(body, nativeHTTP1MaxUnreadRequestBodyDrainBytes) {
@@ -587,6 +604,11 @@ type nativeHTTP1ResponseWriter struct {
 	trailers      []string
 	sentHeaders   map[string]struct{}
 	hijacked      bool
+
+	// The first read of the body writes "100 Continue", and a transport may
+	// do that read while the handler writes the response.
+	continueMu     sync.Mutex
+	continueClosed bool
 }
 
 var (
@@ -825,6 +847,7 @@ func (w *nativeHTTP1ResponseWriter) Hijack() (net.Conn, *bufio.ReadWriter, error
 	if w.conn == nil || w.br == nil {
 		return nil, nil, http.ErrNotSupported
 	}
+	w.closeContinue()
 	w.hijacked = true
 	if w.onHijack != nil {
 		w.onHijack()
@@ -856,7 +879,15 @@ func (c *nativeHTTP1HijackedConn) Close() error {
 	return err
 }
 
+// closeContinue ends the time in which "100 Continue" may be written.
+func (w *nativeHTTP1ResponseWriter) closeContinue() {
+	w.continueMu.Lock()
+	w.continueClosed = true
+	w.continueMu.Unlock()
+}
+
 func (w *nativeHTTP1ResponseWriter) writeHeader(status int) error {
+	w.closeContinue()
 	w.status = status
 	w.wroteHeader = true
 	w.trailers = nativeHTTP1ResponseTrailerNames(w.header, w.scrubbedHeaders)
@@ -952,16 +983,25 @@ func (w *nativeHTTP1ResponseWriter) writeInformationalHeader(status int) error {
 		}
 	}
 	out.WriteString("\r\n")
+	w.continueMu.Lock()
+	defer w.continueMu.Unlock()
 	_, err := w.conn.Write(out.Bytes())
 	return err
 }
 
-func (w *nativeHTTP1ResponseWriter) writeBareContinue() error {
-	if w == nil || w.hijacked || w.closed || w.wroteHeader {
-		return nil
+// writeBareContinue reports whether it wrote "100 Continue". It does not once
+// the response has started.
+func (w *nativeHTTP1ResponseWriter) writeBareContinue() (bool, error) {
+	if w == nil {
+		return false, nil
+	}
+	w.continueMu.Lock()
+	defer w.continueMu.Unlock()
+	if w.continueClosed {
+		return false, nil
 	}
 	_, err := io.WriteString(w.conn, "HTTP/1.1 100 Continue\r\n\r\n")
-	return err
+	return err == nil, err
 }
 
 var nativeHTTP1CRLFBytes = []byte("\r\n")
@@ -1205,10 +1245,10 @@ func nativeHTTP1IsHeaderLimitError(err error) bool {
 		errors.Is(err, errNativeHTTP1HeaderFieldsTooMany)
 }
 
-// nativeHTTP1DrainAfterHeaderLimit reads and discards what the client is still
-// sending after a header limit rejection, so that closing the connection does
-// not reset it before the client has read the response.
-func nativeHTTP1DrainAfterHeaderLimit(conn net.Conn, br *bufio.Reader) {
+// nativeHTTP1DrainBeforeClose reads and discards what the client is still
+// sending after an early response, so that closing the connection does not
+// reset it before the client has read the response.
+func nativeHTTP1DrainBeforeClose(conn net.Conn, br *bufio.Reader) {
 	_ = conn.SetReadDeadline(time.Now().Add(500 * time.Millisecond))
 	_, _ = io.CopyN(io.Discard, br, nativeHTTP1MaxUnreadRequestBodyDrainBytes)
 }
@@ -1218,29 +1258,48 @@ func nativeHTTP1WriteRequestTimeout(conn net.Conn) {
 	_, _ = fmt.Fprintf(conn, "HTTP/1.1 408 Request Timeout\r\nConnection: close\r\nContent-Length: %d\r\nContent-Type: text/plain; charset=utf-8\r\n\r\n%s", len(body), body)
 }
 
+// nativeHTTP1ServerRequestBody is the request body a handler reads. It reads
+// the buffered reader of the connection, which the next request, and later
+// other connections, use too. A transport may still be sending the body when
+// the handler returns (the upstream can answer before it has read it all), so
+// the server calls endHandler before it touches that reader again.
 type nativeHTTP1ServerRequestBody struct {
 	io.ReadCloser
+	mu             sync.Mutex // held while reading
+	handlerDone    atomic.Bool
 	timeout        atomic.Bool
-	readStarted    atomic.Bool
 	expectContinue bool
 	continueOnce   sync.Once
-	sendContinue   func() error
+	sendContinue   func() (bool, error)
+	continueSent   bool
 	continueErr    error
 }
+
+// nativeHTTP1BodyReaderWait is how long endHandler lets a read finish before
+// it interrupts the read.
+const nativeHTTP1BodyReaderWait = 5 * time.Millisecond
 
 func (b *nativeHTTP1ServerRequestBody) Read(p []byte) (int, error) {
 	if b == nil || b.ReadCloser == nil {
 		return 0, io.EOF
 	}
-	b.readStarted.Store(true)
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	if b.handlerDone.Load() {
+		return 0, http.ErrBodyReadAfterClose
+	}
 	if b.expectContinue && b.sendContinue != nil {
 		b.continueOnce.Do(func() {
-			b.continueErr = b.sendContinue()
+			b.continueSent, b.continueErr = b.sendContinue()
 		})
 		if b.continueErr != nil {
 			return 0, b.continueErr
 		}
 	}
+	return b.readConn(p)
+}
+
+func (b *nativeHTTP1ServerRequestBody) readConn(p []byte) (int, error) {
 	n, err := b.ReadCloser.Read(p)
 	if nativeHTTP1IsTimeoutError(err) {
 		b.timeout.Store(true)
@@ -1248,17 +1307,32 @@ func (b *nativeHTTP1ServerRequestBody) Read(p []byte) (int, error) {
 	return n, err
 }
 
+// endHandler makes later reads fail and waits for a read in progress. It
+// returns false when that read had to be interrupted: the connection is then
+// at an unknown place in the body.
+func (b *nativeHTTP1ServerRequestBody) endHandler(conn net.Conn) bool {
+	if b == nil || b.handlerDone.Swap(true) {
+		return true
+	}
+	interrupt := time.AfterFunc(nativeHTTP1BodyReaderWait, func() {
+		_ = conn.SetReadDeadline(time.Unix(1, 0))
+	})
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return interrupt.Stop()
+}
+
 func nativeHTTP1DrainUnreadRequestBody(body *nativeHTTP1ServerRequestBody, maxBytes int64) bool {
 	if body == nil || body.ReadCloser == nil {
 		return true
 	}
-	if body.expectContinue && !body.readStarted.Load() {
+	if body.expectContinue && !body.continueSent {
 		return false
 	}
 	if maxBytes < 0 {
 		maxBytes = 0
 	}
-	lr := &io.LimitedReader{R: body, N: maxBytes + 1}
+	lr := &io.LimitedReader{R: readerFunc(body.readConn), N: maxBytes + 1}
 	_, err := io.Copy(io.Discard, lr)
 	_ = body.Close()
 	if body.timedOut() {
@@ -1269,6 +1343,10 @@ func nativeHTTP1DrainUnreadRequestBody(body *nativeHTTP1ServerRequestBody, maxBy
 	}
 	return lr.N > 0
 }
+
+type readerFunc func([]byte) (int, error)
+
+func (f readerFunc) Read(p []byte) (int, error) { return f(p) }
 
 func (b *nativeHTTP1ServerRequestBody) timedOut() bool {
 	return b != nil && b.timeout.Load()

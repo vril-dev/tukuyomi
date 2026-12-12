@@ -15,7 +15,10 @@ import (
 	"testing"
 	"time"
 
+	"github.com/quic-go/quic-go"
 	"github.com/quic-go/quic-go/http3"
+	"golang.org/x/net/http2"
+	"golang.org/x/net/http2/h2c"
 
 	"tukuyomi/internal/config"
 	"tukuyomi/internal/handler"
@@ -447,5 +450,149 @@ func TestHTTP3AbortsStreamedResponseWithShortUpstreamBody(t *testing.T) {
 			t.Fatalf("read a complete %d byte body over HTTP/3 for a cut upstream response", len(body))
 		}
 		return
+	}
+}
+
+// http3FieldSection encodes fields as a QPACK field section of literal field
+// lines with literal names (RFC 9204, section 4.5.6).
+func http3FieldSection(fields [][2]string) []byte {
+	appendString := func(b []byte, first byte, prefixBits int, v string) []byte {
+		n, limit := len(v), 1<<prefixBits-1
+		if n < limit {
+			b = append(b, first|byte(n))
+		} else {
+			b = append(b, first|byte(limit))
+			for n -= limit; n >= 128; n /= 128 {
+				b = append(b, byte(n%128)|0x80)
+			}
+			b = append(b, byte(n))
+		}
+		return append(b, v...)
+	}
+	section := []byte{0, 0} // no dynamic table
+	for _, f := range fields {
+		section = appendString(section, 0x20, 3, f[0])
+		section = appendString(section, 0, 7, f[1])
+	}
+	return section
+}
+
+// quic-go keeps a Host field next to :authority in the request header. The
+// request must reach an HTTP/2 upstream like the same request over HTTP/2.
+func TestHTTP3RequestWithHostFieldReachesHTTP2Upstream(t *testing.T) {
+	restore := setServerTLSGlobalsForTest(t)
+	defer restore()
+	serverruntime.ResetHTTP3Status()
+
+	upstream, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	upstreamHost := make(chan string, 1)
+	upstreamSrv := &http.Server{Handler: h2c.NewHandler(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_, _ = io.Copy(io.Discard, r.Body)
+		upstreamHost <- r.Proto + " " + r.Host
+		w.WriteHeader(http.StatusNoContent)
+	}), &http2.Server{})}
+	go func() { _ = upstreamSrv.Serve(upstream) }()
+	defer upstreamSrv.Close()
+
+	proxyCfgPath := filepath.Join(t.TempDir(), "proxy.json")
+	if err := os.WriteFile(proxyCfgPath, []byte(`{
+  "upstreams": [{"name": "primary", "url": "http://`+upstream.Addr().String()+`", "weight": 1, "enabled": true, "http2_mode": "h2c_prior_knowledge"}],
+  "default_route": {"name": "fallback", "action": {"upstream": "primary"}},
+  "passive_health_enabled": true,
+  "passive_failure_threshold": 1,
+  "circuit_breaker_enabled": true,
+  "circuit_breaker_open_sec": 30
+}`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := handler.InitProxyRuntime(proxyCfgPath, 8); err != nil {
+		t.Fatalf("InitProxyRuntime: %v", err)
+	}
+
+	certFile, keyFile := writeServerTLSFiles(t, []string{"127.0.0.1", "localhost"})
+	tlsConfig, err := config.BuildServerTLSConfig(certFile, keyFile, "tls1.2")
+	if err != nil {
+		t.Fatalf("BuildServerTLSConfig: %v", err)
+	}
+	config.ServerTLSEnabled = true
+	config.ServerHTTP3Enabled = true
+	config.ServerHTTP3AltSvcMaxAgeSec = 86400
+	config.ServerMaxHeaderBytes = 1 << 20
+	config.ServerIdleTimeout = 30 * time.Second
+
+	var addr string
+	var http3Lifecycle *managedServerLifecycle
+	for attempt := 1; ; attempt++ {
+		addr = net.JoinHostPort("127.0.0.1", reserveLocalUDPPort(t))
+		config.ListenAddr = addr
+		http3Srv, _, err := buildManagedServerHTTP3ServerForAddr(addr, tlsConfig, http.HandlerFunc(handler.ServeProxyHTTP))
+		if err != nil {
+			t.Fatalf("buildManagedServerHTTP3ServerForAddr: %v", err)
+		}
+		http3Lifecycle = newManagedServerLifecycle(2 * time.Second)
+		err = runHTTP3Server(http3Lifecycle, nil, http3Srv)
+		if err == nil {
+			break
+		}
+		if attempt >= 5 || !strings.Contains(err.Error(), "address already in use") {
+			t.Fatalf("runHTTP3Server: %v", err)
+		}
+	}
+	defer func() { _ = http3Lifecycle.shutdown() }()
+
+	// The http3 client does not send a Host field, so write the request frames.
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	conn, err := quic.DialAddr(ctx, addr, &tls.Config{InsecureSkipVerify: true, NextProtos: []string{"h3"}}, nil)
+	if err != nil {
+		t.Fatalf("DialAddr: %v", err)
+	}
+	defer func() { _ = conn.CloseWithError(0, "") }()
+	control, err := conn.OpenUniStream()
+	if err != nil {
+		t.Fatalf("OpenUniStream: %v", err)
+	}
+	if _, err := control.Write([]byte{0, 4, 0}); err != nil { // control stream, empty SETTINGS
+		t.Fatalf("write SETTINGS: %v", err)
+	}
+	for _, tc := range []struct {
+		name   string
+		fields [][2]string
+	}{
+		{"authority only", [][2]string{{":method", "GET"}, {":scheme", "https"}, {":authority", "app.example"}, {":path", "/"}}},
+		{"authority and host", [][2]string{{":method", "GET"}, {":scheme", "https"}, {":authority", "app.example"}, {":path", "/"}, {"host", "app.example"}}},
+		{"host only", [][2]string{{":method", "GET"}, {":scheme", "https"}, {":path", "/"}, {"host", "app.example"}}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			stream, err := conn.OpenStreamSync(ctx)
+			if err != nil {
+				t.Fatalf("OpenStreamSync: %v", err)
+			}
+			_ = stream.SetDeadline(time.Now().Add(5 * time.Second))
+			section := http3FieldSection(tc.fields)
+			frame := append([]byte{1, 0x40 | byte(len(section)>>8), byte(len(section))}, section...)
+			if _, err := stream.Write(frame); err != nil {
+				t.Fatalf("write HEADERS: %v", err)
+			}
+			_ = stream.Close()
+			if _, err := io.ReadAll(stream); err != nil {
+				t.Fatalf("read response: %v", err)
+			}
+			select {
+			case got := <-upstreamHost:
+				if got != "HTTP/2.0 app.example" {
+					t.Fatalf("upstream got %q want HTTP/2.0 app.example", got)
+				}
+			default:
+				t.Fatal("the request did not reach the upstream")
+			}
+			_, _, _, health, _ := handler.ProxyRulesSnapshot()
+			if len(health.Backends) != 1 || health.Backends[0].PassiveFailures != 0 || health.Backends[0].CircuitState == "open" {
+				t.Fatalf("backend health=%+v want one backend without failures", health.Backends)
+			}
+		})
 	}
 }

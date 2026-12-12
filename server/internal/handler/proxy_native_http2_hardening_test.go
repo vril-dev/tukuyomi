@@ -261,10 +261,9 @@ func FuzzNativeHTTP2StreamState(f *testing.F) {
 			script = script[:1024]
 		}
 		st := &nativeHTTP2Stream{
-			id:     1,
-			req:    httptest.NewRequest(http.MethodGet, "http://backend.example/", nil),
-			done:   make(chan struct{}),
-			bodyCh: make(chan nativeHTTP2BodyEvent, nativeHTTP2BodyEventBuffer),
+			id:   1,
+			req:  httptest.NewRequest(http.MethodGet, "http://backend.example/", nil),
+			done: make(chan struct{}),
 		}
 		for i := 0; i < len(script); i++ {
 			switch script[i] % 6 {

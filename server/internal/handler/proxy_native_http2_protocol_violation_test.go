@@ -31,7 +31,6 @@ func TestNativeHTTP2ProtocolViolation(t *testing.T) {
 			state:   nativeHTTP2StreamHalfClosedRemote,
 			done:    make(chan struct{}),
 			errCh:   make(chan error, 1),
-			bodyCh:  make(chan nativeHTTP2BodyEvent, 1),
 		}
 		st.markResponseStarted(&http.Response{StatusCode: http.StatusOK, Request: st.req})
 		st.markRemoteClosed()
@@ -66,7 +65,6 @@ func TestNativeHTTP2ProtocolViolation(t *testing.T) {
 			state:   nativeHTTP2StreamHalfClosedRemote,
 			done:    make(chan struct{}),
 			errCh:   make(chan error, 1),
-			bodyCh:  make(chan nativeHTTP2BodyEvent, 1),
 		}
 		st.markResponseStarted(&http.Response{StatusCode: http.StatusOK, Request: st.req})
 		if err := st.markTrailers(http.Header{"X-Trailer": []string{"one"}}); err != nil {

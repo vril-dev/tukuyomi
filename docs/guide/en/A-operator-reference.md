@@ -379,6 +379,12 @@ of a chunked body, is an upstream failure. A streamed one is aborted
 (HTTP/1 closes the connection, HTTP/2 and HTTP/3 reset the stream) and,
 like a response the client disconnects from, is not cached.
 
+A request that tukuyomi cannot write for the upstream is never sent and
+does not count against the upstream for passive health or the circuit
+breaker. If the method, query, `Host` or trailer names from the client
+are the cause, the answer is `400` without a retry. Otherwise it is one
+of the three patterns above: check the route and upstream settings.
+
 Routing model:
 
 - `routes[]` is **first-match in ascending `priority` order**.

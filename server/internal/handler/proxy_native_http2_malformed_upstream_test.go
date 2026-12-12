@@ -86,7 +86,9 @@ func TestNativeHTTP2MalformedUpstream(t *testing.T) {
 			_ = fr.WriteData(streamID, true, []byte("late"))
 		})
 		err := nativeHTTP2MalformedRoundTripError(t, rawURL, func(rt *nativeHTTP2Transport) {
+			// The upstream answers neither with data nor to a ping.
 			rt.idleWait = 50 * time.Millisecond
+			rt.pingWait = 20 * time.Millisecond
 		}, func(resp *http.Response) error {
 			_, err := io.ReadAll(resp.Body)
 			return err
@@ -110,6 +112,7 @@ func TestNativeHTTP2MalformedUpstream(t *testing.T) {
 		body := bytes.Repeat([]byte("x"), int(nativeHTTP2InitialWindowSize)+8192)
 		err := nativeHTTP2MalformedRoundTripError(t, rawURL, func(rt *nativeHTTP2Transport) {
 			rt.headerWait = 50 * time.Millisecond
+			rt.pingWait = 50 * time.Millisecond // the upstream does not answer pings
 		}, func(req *http.Request) {
 			req.Method = http.MethodPost
 			req.Body = io.NopCloser(bytes.NewReader(body))

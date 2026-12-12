@@ -125,7 +125,7 @@ func (t *nativeHTTP2Transport) RoundTrip(req *http.Request) (*http.Response, err
 		if t.fallbackH1 != nil {
 			return t.fallbackH1.RoundTrip(req)
 		}
-		return nil, fmt.Errorf("native http2 transport does not support HTTP/1.1 Upgrade for h2c upstreams")
+		return nil, nativeRequestBuildError{Err: fmt.Errorf("native http2 transport does not support HTTP/1.1 Upgrade for h2c upstreams")}
 	}
 	scheme := strings.ToLower(strings.TrimSpace(req.URL.Scheme))
 	switch t.mode {
@@ -215,7 +215,8 @@ func (t *nativeHTTP2Transport) acquireStream(ctx context.Context, key nativeHTTP
 			}
 			st, ok, err := s.tryOpenStream(req)
 			if err != nil {
-				s.closeWithError(err)
+				// The request is unusable, not the session, which other
+				// requests may already be using.
 				return nil, err
 			}
 			if !ok {
@@ -970,10 +971,10 @@ func (s *nativeHTTP2Session) handleData(f *http2.DataFrame) error {
 func (s *nativeHTTP2Session) tryOpenStream(req *http.Request) (*nativeHTTP2Stream, bool, error) {
 	fields, err := nativeHTTP2RequestHeaderFields(req)
 	if err != nil {
-		return nil, false, err
+		return nil, false, nativeRequestBuildError{Err: err}
 	}
 	if err := s.validateOutboundHeaderList(fields); err != nil {
-		return nil, false, err
+		return nil, false, nativeRequestBuildError{Err: err}
 	}
 	s.mu.Lock()
 	if s.closed || !s.reusable || s.nextStreamID > (1<<31-1) {
@@ -1124,10 +1125,10 @@ func (s *nativeHTTP2Session) sendRequestBody(ctx context.Context, st *nativeHTTP
 func (s *nativeHTTP2Session) encodeRequestHeaders(req *http.Request) ([]byte, error) {
 	fields, err := nativeHTTP2RequestHeaderFields(req)
 	if err != nil {
-		return nil, err
+		return nil, nativeRequestBuildError{Err: err}
 	}
 	if err := s.validateOutboundHeaderList(fields); err != nil {
-		return nil, err
+		return nil, nativeRequestBuildError{Err: err}
 	}
 	return s.encodeHeaderFields(fields)
 }
@@ -1143,6 +1144,11 @@ func nativeHTTP2RequestHeaderFields(req *http.Request) ([]hpack.HeaderField, err
 	if !nativeHTTP1SafeToken(method) {
 		return nil, fmt.Errorf("invalid request method %q", method)
 	}
+	if method == http.MethodConnect {
+		// CONNECT has no :scheme and :path (RFC 9113, section 8.5): an
+		// upstream resets a stream that has them.
+		return nil, fmt.Errorf("native http2 does not support CONNECT")
+	}
 	scheme := strings.ToLower(strings.TrimSpace(req.URL.Scheme))
 	if scheme != "http" && scheme != "https" {
 		return nil, fmt.Errorf("native http2 unsupported scheme %q", req.URL.Scheme)
@@ -1151,7 +1157,7 @@ func nativeHTTP2RequestHeaderFields(req *http.Request) ([]hpack.HeaderField, err
 	if authority == "" {
 		authority = strings.TrimSpace(req.URL.Host)
 	}
-	if authority == "" || strings.ContainsAny(authority, "\r\n\x00") {
+	if authority == "" || strings.ContainsAny(authority, "\r\n\x00 \t") {
 		return nil, fmt.Errorf("invalid upstream :authority")
 	}
 	path := req.URL.RequestURI()

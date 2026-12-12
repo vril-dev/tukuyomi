@@ -18,6 +18,7 @@ import (
 
 	"github.com/gin-gonic/gin"
 	"golang.org/x/net/http2"
+	"golang.org/x/net/http2/h2c"
 
 	"tukuyomi/internal/config"
 )
@@ -559,6 +560,179 @@ func TestProxyClientUploadCutIsNotChargedToUpstream(t *testing.T) {
 					t.Fatalf("after an upstream failure: passive failures=%d want 1", failures)
 				}
 			})
+		}
+	}
+}
+
+// A request that cannot be written for the upstream never reaches it, so it
+// is not an upstream failure, whether the client or the configuration made it
+// unusable: the upstream keeps a clean passive health record, the circuit
+// stays closed, and other requests are served. The client's own mistakes get
+// 400 without a retry; the rest stays 502. An upstream that fails a request is
+// still counted.
+func TestProxyUnsendableRequestIsNotChargedToUpstream(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+	initConfigDBStoreForTest(t)
+	var failUpstream atomic.Bool
+	var upstreamHits atomic.Int32
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	// Serves HTTP/1.1 and cleartext HTTP/2 on one port.
+	upstream := &http.Server{
+		Handler: h2c.NewHandler(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			upstreamHits.Add(1)
+			if failUpstream.Load() {
+				panic(http.ErrAbortHandler) // no response
+			}
+			_, _ = io.WriteString(w, "ok")
+		}), &http2.Server{}),
+		MaxHeaderBytes: 8 << 10,
+	}
+	go func() { _ = upstream.Serve(ln) }()
+	defer upstream.Close()
+
+	proxyConfig := func(mode, action string) string {
+		upstreamFields := `"url": ` + strconv.Quote("http://"+ln.Addr().String()) + `, "weight": 1, "enabled": true, "http2_mode": ` + strconv.Quote(mode)
+		return `{
+  "upstreams": [
+    { "name": "a", ` + upstreamFields + ` },
+    { "name": "b", ` + upstreamFields + ` }
+  ],
+  "backend_pools": [{ "name": "origin", "members": ["a", "b"] }],
+  "routes": [
+    { "name": "bad-header", "match": {"path": {"type": "exact", "value": "/bad-header"}},
+      "action": {` + action + `, "request_headers": {"set": {"X-Token": "a\nb"}}} },
+    { "name": "bad-host", "match": {"path": {"type": "exact", "value": "/bad-host"}},
+      "action": {` + action + `, "host_rewrite": "a?b c"} }
+  ],
+  "default_route": {"name": "fallback", "action": {` + action + `}},
+  "retry_attempts": 1,
+  "passive_health_enabled": true,
+  "passive_failure_threshold": 1,
+  "circuit_breaker_enabled": true,
+  "circuit_breaker_open_sec": 30
+}`
+	}
+	overHTTP1 := func(raw string) func(*testing.T, string, string) int {
+		return func(t *testing.T, addr, _ string) int {
+			t.Helper()
+			conn, err := net.Dial("tcp", addr)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer conn.Close()
+			_ = conn.SetDeadline(time.Now().Add(3 * time.Second))
+			_, _ = io.WriteString(conn, raw)
+			resp, err := http.ReadResponse(bufio.NewReader(conn), nil)
+			if err != nil {
+				t.Fatalf("ReadResponse: %v", err)
+			}
+			_ = resp.Body.Close()
+			return resp.StatusCode
+		}
+	}
+	// The HTTP/1 server rejects these itself; the HTTP/2 server does not.
+	overHTTP2 := func(mutate func(*http.Request)) func(*testing.T, string, string) int {
+		return func(t *testing.T, _, tlsAddr string) int {
+			t.Helper()
+			tr := &http2.Transport{TLSClientConfig: &tls.Config{InsecureSkipVerify: true}}
+			defer tr.CloseIdleConnections()
+			req, _ := http.NewRequest(http.MethodGet, "https://"+tlsAddr+"/", nil)
+			mutate(req)
+			resp, err := tr.RoundTrip(req)
+			if err != nil {
+				t.Fatalf("RoundTrip: %v", err)
+			}
+			_ = resp.Body.Close()
+			return resp.StatusCode
+		}
+	}
+	plain := overHTTP1("GET / HTTP/1.1\r\nHost: example.com\r\n\r\n")
+
+	const http1, http2Only = proxyHTTP2ModeDefault, proxyHTTP2ModeH2C
+	cases := []struct {
+		name       string
+		modes      []string
+		send       func(*testing.T, string, string) int
+		wantStatus int
+		retried    bool // by the next target of a pool
+	}{
+		{"space in Host", []string{http1, http2Only}, overHTTP1("GET / HTTP/1.1\r\nHost: a b\r\n\r\n"), http.StatusBadRequest, false},
+		{"tab in Host", []string{http1, http2Only}, overHTTP1("GET / HTTP/1.1\r\nHost: a\tb\r\n\r\n"), http.StatusBadRequest, false},
+		{"space in query", []string{http1}, overHTTP2(func(r *http.Request) { r.URL.RawQuery = "a b" }), http.StatusBadRequest, false},
+		{"space in trailer name", []string{http1, http2Only}, overHTTP2(func(r *http.Request) { r.Header["Trailer"] = []string{"a b"} }), http.StatusBadRequest, false},
+		// Usable requests that this upstream's protocol or limits refuse.
+		{"Proxy-Connection", []string{http2Only}, overHTTP1("GET / HTTP/1.1\r\nHost: example.com\r\nProxy-Connection: keep-alive\r\n\r\n"), http.StatusBadGateway, true},
+		{"CONNECT", []string{http2Only}, overHTTP1("CONNECT example.com:443 HTTP/1.1\r\nHost: example.com:443\r\n\r\n"), http.StatusBadGateway, false}, // not a method to retry
+		{"Upgrade", []string{http2Only}, overHTTP1("GET / HTTP/1.1\r\nHost: example.com\r\nConnection: Upgrade\r\nUpgrade: websocket\r\n\r\n"), http.StatusBadGateway, true},
+		{"headers over the upstream limit", []string{http2Only}, overHTTP1("GET / HTTP/1.1\r\nHost: example.com\r\nX-Big: " + strings.Repeat("a", 16<<10) + "\r\n\r\n"), http.StatusBadGateway, true},
+		// The configuration, not the client, makes these unusable.
+		{"configured header value", []string{http1, http2Only}, overHTTP1("GET /bad-header HTTP/1.1\r\nHost: example.com\r\n\r\n"), http.StatusBadGateway, true},
+		{"configured host rewrite", []string{http1, http2Only}, overHTTP1("GET /bad-host HTTP/1.1\r\nHost: example.com\r\n\r\n"), http.StatusBadGateway, true},
+	}
+	cert := nativeHTTP1TestCertificate(t)
+	// One target takes the single-target path of the transport, a pool the
+	// path that walks the ordered targets.
+	for targetName, target := range map[string]struct {
+		action   string
+		attempts uint64
+	}{
+		"single upstream": {`"upstream": "a"`, 1},
+		"backend pool":    {`"backend_pool": "origin"`, 2},
+	} {
+		for _, tc := range cases {
+			for _, mode := range tc.modes {
+				t.Run(targetName+"/"+tc.name+"/"+mode, func(t *testing.T) {
+					failUpstream.Store(false)
+					upstreamHits.Store(0)
+					raw := proxyConfig(mode, target.action)
+					importProxyRuntimeDBForTest(t, raw)
+					initProxyRuntimeForShortBodyTest(t, raw)
+					r := gin.New()
+					r.NoRoute(ProxyHandler)
+					srv, addr := nativeHTTP1StartConfiguredTestServer(t, &nativeHTTP1Server{Handler: r})
+					defer srv.Close()
+					tlsSrv, tlsAddr := nativeHTTP1StartConfiguredTLSHTTP2Server(t, &nativeHTTP1Server{Handler: r}, &tls.Config{Certificates: []tls.Certificate{cert}})
+					defer tlsSrv.Close()
+
+					if got := tc.send(t, addr, tlsAddr); got != tc.wantStatus {
+						t.Fatalf("unsendable request: status=%d want %d", got, tc.wantStatus)
+					}
+					if hits := upstreamHits.Load(); hits != 0 {
+						t.Fatalf("the upstream got %d requests, want none", hits)
+					}
+					if failures, open := proxyBackendHealthForTest(t); failures != 0 || open {
+						t.Fatalf("after an unsendable request: passive failures=%d open circuit=%v, want 0 and none", failures, open)
+					}
+					wantAttempts := uint64(1)
+					if tc.retried {
+						wantAttempts = target.attempts
+					}
+					var attempts, transportErrors uint64
+					for _, u := range ProxyTransportMetricsSnapshot().Upstreams {
+						attempts += u.RequestsTotal
+						transportErrors += u.ErrorsTransportTotal
+					}
+					if attempts != wantAttempts {
+						t.Fatalf("attempts=%d want %d", attempts, wantAttempts)
+					}
+					if tc.wantStatus == http.StatusBadRequest && transportErrors != 0 {
+						t.Fatalf("transport errors=%d want 0", transportErrors)
+					}
+					if got := plain(t, addr, tlsAddr); got != http.StatusOK {
+						t.Fatalf("next request: status=%d want 200", got)
+					}
+					failUpstream.Store(true)
+					if got := plain(t, addr, tlsAddr); got != http.StatusBadGateway {
+						t.Fatalf("failing upstream: status=%d want 502", got)
+					}
+					if failures, _ := proxyBackendHealthForTest(t); failures != int(target.attempts) {
+						t.Fatalf("after an upstream failure: passive failures=%d want %d", failures, target.attempts)
+					}
+				})
+			}
 		}
 	}
 }

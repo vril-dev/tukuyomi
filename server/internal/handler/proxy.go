@@ -179,6 +179,38 @@ func writeProxyRequestBodyReadError(w http.ResponseWriter, r *http.Request, err 
 	_ = json.NewEncoder(w).Encode(map[string]any{"error": err.Error()})
 }
 
+// proxyClientRequestBuildError returns err when a transport could not write
+// the request because of the method, query, Host or trailer names the client
+// sent. Header fields are checked when a request is read, so other build
+// errors come from the configuration or from what the upstream accepts.
+func proxyClientRequestBuildError(req *http.Request, err error) error {
+	if req == nil || req.URL == nil || !isNativeRequestBuildError(err) {
+		return nil
+	}
+	classification, ok := proxyRouteClassificationFromContext(req.Context())
+	if !ok {
+		return nil
+	}
+	if _, clientErr := nativeHTTP1PrepareRequestWrite(&http.Request{
+		Method:  req.Method,
+		URL:     &url.URL{Host: req.URL.Host, Path: "/", RawQuery: classification.OriginalQuery},
+		Host:    classification.OriginalHost,
+		Trailer: req.Trailer,
+	}); clientErr == nil {
+		return nil
+	}
+	return err
+}
+
+// writeProxyClientRequestBuildError answers a request that the client made
+// unusable for every upstream, as writeProxyRequestBodyReadError does.
+func writeProxyClientRequestBuildError(w http.ResponseWriter, r *http.Request, err error) {
+	log.Printf("[PROXY][INFO] tukuyomi_proxy request cannot be forwarded method=%s path=%s err=%v", r.Method, r.URL.Path, err)
+	w.Header().Set("Content-Type", "application/json; charset=utf-8")
+	w.WriteHeader(http.StatusBadRequest)
+	_ = json.NewEncoder(w).Encode(map[string]any{"error": err.Error()})
+}
+
 func ensureProxyRequestContextState(req *http.Request) (*http.Request, *proxyRequestContextState) {
 	if req == nil {
 		return nil, nil

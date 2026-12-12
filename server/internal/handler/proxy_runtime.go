@@ -2604,9 +2604,10 @@ func (d *dynamicProxyTransport) RoundTrip(req *http.Request) (*http.Response, er
 		if metrics != nil {
 			metrics.RecordAttempt(candidate.Name, candidate.Target, candidate.Managed, time.Since(attemptStarted))
 		}
-		if err != nil && proxyRequestBodyReadError(req) != nil {
-			// The client did not finish its body: not the upstream's
-			// failure, and not worth another attempt.
+		if err != nil && (proxyRequestBodyReadError(req) != nil || proxyClientRequestBuildError(req, err) != nil) {
+			// The client did not finish its body, or sent a request that
+			// cannot be forwarded: not the upstream's failure, and not
+			// worth another attempt.
 			if tracker != nil && candidate.Key != "" {
 				tracker.ReleaseTarget(candidate.Key)
 			}
@@ -2618,7 +2619,9 @@ func (d *dynamicProxyTransport) RoundTrip(req *http.Request) (*http.Response, er
 		}
 		if err != nil {
 			if tracker != nil && candidate.Key != "" {
-				tracker.RecordPassiveFailure(candidate.Key, 0, err)
+				if !isNativeRequestBuildError(err) {
+					tracker.RecordPassiveFailure(candidate.Key, 0, err)
+				}
 				tracker.ReleaseTarget(candidate.Key)
 			}
 			if metrics != nil {
@@ -2756,8 +2759,9 @@ func roundTripSingleProxyTargetFast(req *http.Request, candidate proxyRouteTarge
 	if metrics != nil {
 		metrics.RecordAttempt(candidate.Name, candidate.Target, candidate.Managed, time.Since(attemptStarted))
 	}
-	if err != nil && proxyRequestBodyReadError(req) != nil {
-		// The client did not finish its body: not the upstream's failure.
+	if err != nil && (proxyRequestBodyReadError(req) != nil || proxyClientRequestBuildError(req, err) != nil) {
+		// The client did not finish its body, or sent a request that cannot
+		// be forwarded: not the upstream's failure.
 		if tracker != nil && candidate.Key != "" {
 			tracker.ReleaseTarget(candidate.Key)
 		}
@@ -2765,7 +2769,9 @@ func roundTripSingleProxyTargetFast(req *http.Request, candidate proxyRouteTarge
 	}
 	if err != nil {
 		if tracker != nil && candidate.Key != "" {
-			tracker.RecordPassiveFailure(candidate.Key, 0, err)
+			if !isNativeRequestBuildError(err) {
+				tracker.RecordPassiveFailure(candidate.Key, 0, err)
+			}
 			tracker.ReleaseTarget(candidate.Key)
 		}
 		if metrics != nil {

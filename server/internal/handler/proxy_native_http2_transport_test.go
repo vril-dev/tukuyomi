@@ -11,6 +11,7 @@ import (
 	"net/url"
 	"strconv"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -566,6 +567,8 @@ func TestNativeHTTP2RequestHeaderListSizeRejectsBeforeStreamID(t *testing.T) {
 		}
 		t.Fatalf("oversized RoundTrip err=%v want header list size rejection", err)
 	}
+	// The session stays usable after a request that was not sent.
+	rt.CloseIdleConnections()
 
 	req, err = http.NewRequest(http.MethodGet, "http://"+ln.Addr().String()+"/small", nil)
 	if err != nil {
@@ -586,6 +589,55 @@ func TestNativeHTTP2RequestHeaderListSizeRejectsBeforeStreamID(t *testing.T) {
 		}
 	case <-time.After(2 * time.Second):
 		t.Fatal("upstream did not receive small request")
+	}
+}
+
+// A request that cannot be sent must not close the session: other requests
+// may already be using it, and would fail with this request's error.
+func TestNativeHTTP2UnsendableRequestKeepsSession(t *testing.T) {
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatalf("listen: %v", err)
+	}
+	var conns atomic.Int32
+	srv := &http.Server{
+		Handler: h2c.NewHandler(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			w.WriteHeader(http.StatusNoContent)
+		}), &http2.Server{}),
+		ConnState: func(_ net.Conn, state http.ConnState) {
+			if state == http.StateNew {
+				conns.Add(1)
+			}
+		},
+	}
+	go func() { _ = srv.Serve(ln) }()
+	t.Cleanup(func() { _ = srv.Close() })
+	rt, err := buildProxyNativeHTTP2Transport(normalizeProxyRulesConfig(ProxyRulesConfig{}), proxyTransportProfile{}, proxyHTTP2ModeH2C)
+	if err != nil {
+		t.Fatalf("buildProxyNativeHTTP2Transport: %v", err)
+	}
+	defer rt.CloseIdleConnections()
+
+	for _, host := range []string{"a b", "example.com"} {
+		req, err := http.NewRequest(http.MethodGet, "http://"+ln.Addr().String()+"/", nil)
+		if err != nil {
+			t.Fatalf("NewRequest: %v", err)
+		}
+		req.Host = host
+		resp, err := rt.RoundTrip(req)
+		if host == "a b" {
+			if !isNativeRequestBuildError(err) {
+				t.Fatalf("unsendable RoundTrip err=%v want a request build error", err)
+			}
+			continue
+		}
+		if err != nil {
+			t.Fatalf("RoundTrip: %v", err)
+		}
+		_ = resp.Body.Close()
+	}
+	if got := conns.Load(); got != 1 {
+		t.Fatalf("upstream connections=%d want 1", got)
 	}
 }
 
@@ -941,6 +993,8 @@ func nativeHTTP2AssertInvalidRequestDoesNotWriteHeaders(t *testing.T, mutate fun
 		}
 		t.Fatalf("invalid RoundTrip err=%v want %q", err, wantErr)
 	}
+	// The session stays usable after a request that was not sent.
+	rt.CloseIdleConnections()
 	select {
 	case <-invalidConnDone:
 	case <-time.After(2 * time.Second):

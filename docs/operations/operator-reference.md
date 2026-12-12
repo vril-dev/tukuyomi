@@ -339,6 +339,8 @@ Upstream failure response behavior:
 
 An upstream response whose body ends before its declared `Content-Length`, or before the end of a chunked body, is an upstream failure when the response is buffered (`max_response_buffer_bytes` above `0`), and is answered as above. When the response is streamed, the client already has the status, so tukuyomi aborts the response instead: HTTP/1 closes the connection before the end of the body, and HTTP/2 and HTTP/3 reset the stream. A response aborted this way, or one the client disconnects from, is not stored in the response cache.
 
+A request that tukuyomi cannot write for the upstream is never sent, so it is not counted against the upstream for passive health and the circuit breaker. When the method, query, `Host` or trailer names sent by the client are the cause, tukuyomi answers `400` and does not retry. Otherwise it answers as above: check the route (`host_rewrite`, `request_headers`), the query in the upstream URL, and, for HTTP/2 upstreams, whether the request uses `CONNECT` or HTTP/1.1 `Upgrade`, or exceeds the header list size the upstream accepts.
+
 Routing model:
 
 - `routes[]` are evaluated in ascending `priority` order with first-match semantics.

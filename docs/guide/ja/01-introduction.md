@@ -67,7 +67,7 @@ Node アプリなど、自分が運用しているアプリケーションのす
 ### control plane
 
 `control plane` は、tukuyomi のもう 1 つの設計の柱です。tukuyomi は、ランタイム
-挙動の正本を **DB に集約** しています。
+挙動を決める設定を **DB に集約** し、正(SoT: source of truth)として保持します。
 
 - WAF / CRS のルール資産（`waf_rule_assets`）
 - proxy ルートと transport 設定（`proxy_*`）
@@ -128,11 +128,11 @@ device identity をローカルで生成し、Center が発行した enrollment 
 このモードは Web/VPS 配備では基本的に OFF にしておき、IoT / Edge 配備のときだけ
 ON にする optional な機能です。詳細は第16章で扱います。
 
-## 1.4　設定の正本 ── DB と JSON の役割分担
+## 1.4　設定はどこを正とするか ── DB と JSON の役割分担
 
 第1章の最後に、tukuyomi の運用全体を貫く重要なルールを 1 つだけ確認しておきます。
 
-> **ランタイム挙動の正本は DB。JSON ファイルは空 DB 向け seed と import/export
+> **ランタイム挙動の正となるのは DB。JSON ファイルは空 DB 向け seed と import/export
 > 素材であり、runtime authority ではない。**
 
 具体的には、tukuyomi の設定材料は次のように分かれています。
@@ -157,7 +157,7 @@ ON にする optional な機能です。詳細は第16章で扱います。
 
 1. **本番起動後に runtime が読むのは DB であって JSON ではない**。`make crs-install`
    や `make db-import` は、必要な rule asset と config を DB へ取り込み、
-   そのあとは DB が正本になります。
+   そのあとは DB が正となります。
 2. **JSON ファイル群は import / export の I/O 専用**。新しい host を立てるときに
    seed として撒く、別の host から状態を持ってくる、運用変更を git で扱う、と
    いった用途に使います。
@@ -167,7 +167,7 @@ ON にする optional な機能です。詳細は第16章で扱います。
 
 ## 1.5　次章への橋渡し
 
-ここまでで、tukuyomi が **「アプリケーション直前の edge を、DB を正本とした
+ここまでで、tukuyomi が **「アプリケーション直前の edge を、DB を正とした
 control plane として 1 バイナリに束ねた製品」** であることを共有できました。
 
 第2章では、いきなり本番構成を組む前に、ローカルマシンで preview を起動し、

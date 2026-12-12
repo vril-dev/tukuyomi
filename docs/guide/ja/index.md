@@ -109,7 +109,7 @@ build: "Chrome headless で表紙の画像、pandoc → HTML → Chrome headless
 ### 第VII部　性能と回帰検証
 
 - **第18章　ベンチマークと回帰マトリクス** — `make bench-proxy` / `make bench-waf` /
-  `make bench-full`、入力パラメータ、出力の正本、profile capture、
+  `make bench-full`、入力パラメータ、参照元となる出力ファイル、profile capture、
   閾値ポリシー、`make smoke` 系の役割と保証マトリクス、推奨する確認段階、
   リリースバイナリの smoke。
   （source: benchmark-baseline.ja.md, regression-matrix.ja.md, release-binary-smoke.ja.md）

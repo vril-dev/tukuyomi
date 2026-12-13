@@ -34,6 +34,7 @@ import (
 	"tukuyomi/internal/edgeartifactbundle"
 	"tukuyomi/internal/edgeconfigsnapshot"
 	"tukuyomi/internal/handler"
+	"tukuyomi/internal/pgtest"
 	"tukuyomi/internal/runtimeartifactbundle"
 )
 
@@ -243,7 +244,8 @@ func TestCenterLoginFlowUsesIsolatedAdminCookies(t *testing.T) {
 	restore := configureCenterAuthTest(t)
 	defer restore()
 
-	if err := handler.InitLogsStatsStoreWithBackend("db", "sqlite", config.DBPath, "", 32); err != nil {
+	driver, dsn := pgtest.Store(t)
+	if err := handler.InitLogsStatsStoreWithBackend("db", driver, config.DBPath, dsn, 32); err != nil {
 		t.Fatalf("InitLogsStatsStoreWithBackend: %v", err)
 	}
 	defer handler.InitLogsStatsStore(false, "", 0)
@@ -341,7 +343,8 @@ func TestCenterAuthIgnoresGlobalAuthDisable(t *testing.T) {
 	restore := configureCenterAuthTest(t)
 	defer restore()
 
-	if err := handler.InitLogsStatsStoreWithBackend("db", "sqlite", config.DBPath, "", 32); err != nil {
+	driver, dsn := pgtest.Store(t)
+	if err := handler.InitLogsStatsStoreWithBackend("db", driver, config.DBPath, dsn, 32); err != nil {
 		t.Fatalf("InitLogsStatsStoreWithBackend: %v", err)
 	}
 	defer handler.InitLogsStatsStore(false, "", 0)
@@ -392,7 +395,8 @@ func TestCenterMFAUsesManagementAPIAndCenterCookies(t *testing.T) {
 	restore := configureCenterAuthTest(t)
 	defer restore()
 
-	if err := handler.InitLogsStatsStoreWithBackend("db", "sqlite", config.DBPath, "", 32); err != nil {
+	driver, dsn := pgtest.Store(t)
+	if err := handler.InitLogsStatsStoreWithBackend("db", driver, config.DBPath, dsn, 32); err != nil {
 		t.Fatalf("InitLogsStatsStoreWithBackend: %v", err)
 	}
 	defer handler.InitLogsStatsStore(false, "", 0)
@@ -574,7 +578,8 @@ func TestCenterMFAUsesManagementAPIAndCenterCookies(t *testing.T) {
 func TestBootstrapApprovedDeviceCreatesApprovedDeviceAndRejectsTrustChange(t *testing.T) {
 	restore := configureCenterAuthTest(t)
 	defer restore()
-	if err := handler.InitLogsStatsStoreWithBackend("db", "sqlite", config.DBPath, "", 32); err != nil {
+	driver, dsn := pgtest.Store(t)
+	if err := handler.InitLogsStatsStoreWithBackend("db", driver, config.DBPath, dsn, 32); err != nil {
 		t.Fatalf("InitLogsStatsStoreWithBackend: %v", err)
 	}
 	defer handler.InitLogsStatsStore(false, "", 0)
@@ -679,7 +684,8 @@ func TestCenterSettingsEndpoint(t *testing.T) {
 	config.RemoteSSHMaxSessionsTotal = config.DefaultRemoteSSHMaxSessionsTotal
 	config.RemoteSSHMaxSessionsPerDevice = config.DefaultRemoteSSHMaxSessionsPerDevice
 
-	if err := handler.InitLogsStatsStoreWithBackend("db", "sqlite", config.DBPath, "", 45); err != nil {
+	driver, dsn := pgtest.Store(t)
+	if err := handler.InitLogsStatsStoreWithBackend("db", driver, config.DBPath, dsn, 45); err != nil {
 		t.Fatalf("InitLogsStatsStoreWithBackend: %v", err)
 	}
 	defer handler.InitLogsStatsStore(false, "", 0)
@@ -973,7 +979,8 @@ func TestCenterRuntimeBuildStoresArtifactAndAssignsDevice(t *testing.T) {
 	restoreBuilder := replaceRuntimeBuildRunnerForTest(fakeRuntimeBuildRunner{})
 	defer restoreBuilder()
 
-	if err := handler.InitLogsStatsStoreWithBackend("db", "sqlite", config.DBPath, "", 32); err != nil {
+	driver, dsn := pgtest.Store(t)
+	if err := handler.InitLogsStatsStoreWithBackend("db", driver, config.DBPath, dsn, 32); err != nil {
 		t.Fatalf("InitLogsStatsStoreWithBackend: %v", err)
 	}
 	defer handler.InitLogsStatsStore(false, "", 0)
@@ -1138,7 +1145,8 @@ func TestStoreRuntimeArtifactBundleIsIdempotentForSameRevision(t *testing.T) {
 	restore := configureCenterAuthTest(t)
 	defer restore()
 
-	if err := handler.InitLogsStatsStoreWithBackend("db", "sqlite", config.DBPath, "", 32); err != nil {
+	driver, dsn := pgtest.Store(t)
+	if err := handler.InitLogsStatsStoreWithBackend("db", driver, config.DBPath, dsn, 32); err != nil {
 		t.Fatalf("InitLogsStatsStoreWithBackend: %v", err)
 	}
 	defer handler.InitLogsStatsStore(false, "", 0)
@@ -1176,7 +1184,8 @@ func TestRuntimeArtifactPayloadUsesFileStorageAndMigratesLegacyBlob(t *testing.T
 	restore := configureCenterAuthTest(t)
 	defer restore()
 
-	if err := handler.InitLogsStatsStoreWithBackend("db", "sqlite", config.DBPath, "", 32); err != nil {
+	driver, dsn := pgtest.Store(t)
+	if err := handler.InitLogsStatsStoreWithBackend("db", driver, config.DBPath, dsn, 32); err != nil {
 		t.Fatalf("InitLogsStatsStoreWithBackend: %v", err)
 	}
 	defer handler.InitLogsStatsStore(false, "", 0)
@@ -1260,7 +1269,11 @@ UPDATE center_devices
 
 	removeCenterPayloadFile(centerPayloadRuntimeArtifacts, stored.ArtifactRevision, centerPayloadRuntimeArtifactExt)
 	if err := withCenterDB(context.Background(), func(db *sql.DB, driver string) error {
-		if _, err := db.ExecContext(context.Background(), `ALTER TABLE center_runtime_artifacts ADD COLUMN artifact_blob BLOB`); err != nil {
+		columnType := "BLOB"
+		if driver == "pgsql" {
+			columnType = "BYTEA"
+		}
+		if _, err := db.ExecContext(context.Background(), `ALTER TABLE center_runtime_artifacts ADD COLUMN artifact_blob `+columnType); err != nil {
 			return err
 		}
 		_, err := db.ExecContext(context.Background(), `
@@ -1297,7 +1310,8 @@ func TestCenterProxyRuleAssignmentQueue(t *testing.T) {
 	restore := configureCenterAuthTest(t)
 	defer restore()
 
-	if err := handler.InitLogsStatsStoreWithBackend("db", "sqlite", config.DBPath, "", 32); err != nil {
+	driver, dsn := pgtest.Store(t)
+	if err := handler.InitLogsStatsStoreWithBackend("db", driver, config.DBPath, dsn, 32); err != nil {
 		t.Fatalf("InitLogsStatsStoreWithBackend: %v", err)
 	}
 	defer handler.InitLogsStatsStore(false, "", 0)
@@ -1407,7 +1421,8 @@ func TestCenterWAFRuleAssignmentQueue(t *testing.T) {
 	restore := configureCenterAuthTest(t)
 	defer restore()
 
-	if err := handler.InitLogsStatsStoreWithBackend("db", "sqlite", config.DBPath, "", 32); err != nil {
+	driver, dsn := pgtest.Store(t)
+	if err := handler.InitLogsStatsStoreWithBackend("db", driver, config.DBPath, dsn, 32); err != nil {
 		t.Fatalf("InitLogsStatsStoreWithBackend: %v", err)
 	}
 	defer handler.InitLogsStatsStore(false, "", 0)
@@ -1631,7 +1646,8 @@ func TestCenterWAFRuleArtifactUploadRequiredForMissingBundle(t *testing.T) {
 	restore := configureCenterAuthTest(t)
 	defer restore()
 
-	if err := handler.InitLogsStatsStoreWithBackend("db", "sqlite", config.DBPath, "", 32); err != nil {
+	driver, dsn := pgtest.Store(t)
+	if err := handler.InitLogsStatsStoreWithBackend("db", driver, config.DBPath, dsn, 32); err != nil {
 		t.Fatalf("InitLogsStatsStoreWithBackend: %v", err)
 	}
 	defer handler.InitLogsStatsStore(false, "", 0)
@@ -1736,7 +1752,8 @@ func TestCenterWAFRuleBundleImportZipPreservesLogicalPaths(t *testing.T) {
 	restore := configureCenterAuthTest(t)
 	defer restore()
 
-	if err := handler.InitLogsStatsStoreWithBackend("db", "sqlite", config.DBPath, "", 32); err != nil {
+	driver, dsn := pgtest.Store(t)
+	if err := handler.InitLogsStatsStoreWithBackend("db", driver, config.DBPath, dsn, 32); err != nil {
 		t.Fatalf("InitLogsStatsStoreWithBackend: %v", err)
 	}
 	defer handler.InitLogsStatsStore(false, "", 0)
@@ -1883,7 +1900,8 @@ func TestStoreRuleArtifactBundlePromotesGatewayDuplicateToCenter(t *testing.T) {
 	restore := configureCenterAuthTest(t)
 	defer restore()
 
-	if err := handler.InitLogsStatsStoreWithBackend("db", "sqlite", config.DBPath, "", 32); err != nil {
+	driver, dsn := pgtest.Store(t)
+	if err := handler.InitLogsStatsStoreWithBackend("db", driver, config.DBPath, dsn, 32); err != nil {
 		t.Fatalf("InitLogsStatsStoreWithBackend: %v", err)
 	}
 	defer handler.InitLogsStatsStore(false, "", 0)
@@ -1961,7 +1979,8 @@ func TestCenterDeviceEnrollmentApprovalFlow(t *testing.T) {
 	restore := configureCenterAuthTest(t)
 	defer restore()
 
-	if err := handler.InitLogsStatsStoreWithBackend("db", "sqlite", config.DBPath, "", 32); err != nil {
+	driver, dsn := pgtest.Store(t)
+	if err := handler.InitLogsStatsStoreWithBackend("db", driver, config.DBPath, dsn, 32); err != nil {
 		t.Fatalf("InitLogsStatsStoreWithBackend: %v", err)
 	}
 	defer handler.InitLogsStatsStore(false, "", 0)
@@ -2802,7 +2821,8 @@ func TestCenterDeviceRevokeApprovalFlow(t *testing.T) {
 	restore := configureCenterAuthTest(t)
 	defer restore()
 
-	if err := handler.InitLogsStatsStoreWithBackend("db", "sqlite", config.DBPath, "", 32); err != nil {
+	driver, dsn := pgtest.Store(t)
+	if err := handler.InitLogsStatsStoreWithBackend("db", driver, config.DBPath, dsn, 32); err != nil {
 		t.Fatalf("InitLogsStatsStoreWithBackend: %v", err)
 	}
 	defer handler.InitLogsStatsStore(false, "", 0)
@@ -2987,7 +3007,8 @@ func TestCenterAccountManagementFlow(t *testing.T) {
 	restore := configureCenterAuthTest(t)
 	defer restore()
 
-	if err := handler.InitLogsStatsStoreWithBackend("db", "sqlite", config.DBPath, "", 32); err != nil {
+	driver, dsn := pgtest.Store(t)
+	if err := handler.InitLogsStatsStoreWithBackend("db", driver, config.DBPath, dsn, 32); err != nil {
 		t.Fatalf("InitLogsStatsStoreWithBackend: %v", err)
 	}
 	defer handler.InitLogsStatsStore(false, "", 0)

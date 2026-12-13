@@ -78,6 +78,9 @@ func repairEmbeddedDBSchemaCompatibility(db *sql.DB, driver string) error {
 	if err := repairAppDeployPackageFilesRootIDColumn(db, driver); err != nil {
 		return err
 	}
+	if err := repairRuntimeAssignmentArtifactForeignKey(db, driver); err != nil {
+		return err
+	}
 	return nil
 }
 
@@ -151,6 +154,34 @@ func repairAppDeployPackageFilesRootIDColumn(db *sql.DB, driver string) error {
 		if _, err := db.Exec(statement); err != nil {
 			return fmt.Errorf("repair %s.%s column: %w", tableName, columnName, err)
 		}
+	}
+	return nil
+}
+
+// repairRuntimeAssignmentArtifactForeignKey drops the foreign key that
+// migration 000028 meant to drop on PostgreSQL. The migration names it in full,
+// but PostgreSQL had shortened the name to 63 characters. A removal assignment
+// has no artifact revision, so the key refuses it.
+func repairRuntimeAssignmentArtifactForeignKey(db *sql.DB, driver string) error {
+	if driver != logStatsDBDriverPostgres {
+		return nil
+	}
+	const tableName = "center_device_runtime_assignments"
+	const constraintName = "center_device_runtime_assignment_desired_artifact_revision_fkey"
+	var count int
+	if err := db.QueryRow(`
+SELECT COUNT(*)
+  FROM information_schema.table_constraints
+ WHERE table_schema = current_schema()
+   AND table_name = $1
+   AND constraint_name = $2`, tableName, constraintName).Scan(&count); err != nil {
+		return fmt.Errorf("inspect %s.%s constraint: %w", tableName, constraintName, err)
+	}
+	if count == 0 {
+		return nil
+	}
+	if _, err := db.Exec(`ALTER TABLE ` + tableName + ` DROP CONSTRAINT IF EXISTS ` + constraintName); err != nil {
+		return fmt.Errorf("repair %s.%s constraint: %w", tableName, constraintName, err)
 	}
 	return nil
 }

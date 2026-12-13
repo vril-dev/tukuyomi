@@ -19,6 +19,7 @@ import (
 
 	"tukuyomi/internal/config"
 	"tukuyomi/internal/handler"
+	"tukuyomi/internal/pgtest"
 )
 
 func TestDeviceUploadBodyHashMatchesGatewayVector(t *testing.T) {
@@ -156,7 +157,8 @@ func newDeviceUploadSignatureTestRouter(t *testing.T, requireHeaders bool) (http
 	gin.SetMode(gin.TestMode)
 	restore := configureCenterAuthTest(t)
 	t.Cleanup(restore)
-	if err := handler.InitLogsStatsStoreWithBackend("db", "sqlite", config.DBPath, "", 32); err != nil {
+	driver, dsn := pgtest.Store(t)
+	if err := handler.InitLogsStatsStoreWithBackend("db", driver, config.DBPath, dsn, 32); err != nil {
 		t.Fatalf("InitLogsStatsStoreWithBackend: %v", err)
 	}
 	t.Cleanup(func() { handler.InitLogsStatsStore(false, "", 0) })

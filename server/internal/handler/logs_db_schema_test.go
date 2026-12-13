@@ -4,6 +4,8 @@ import (
 	"database/sql"
 	"path/filepath"
 	"testing"
+
+	"tukuyomi/internal/pgtest"
 )
 
 const latestSchemaMigrationVersionForTest = 47
@@ -366,6 +368,63 @@ func TestMigrateLogsStatsStoreWithBackendSQLiteRepairsAppDeployPackageFileRootID
 	}
 	if count != 1 {
 		t.Fatalf("root_id column count=%d want 1", count)
+	}
+}
+
+// Migration 000028 leaves the foreign key behind on PostgreSQL, so a migrated
+// database has it until the repair drops it.
+func TestMigrateLogsStatsStoreWithBackendPostgresRepairsRuntimeAssignmentForeignKey(t *testing.T) {
+	driver, dsn := pgtest.Store(t)
+	if driver != logStatsDBDriverPostgres {
+		t.Skip(pgtest.DSNEnv + " is not set")
+	}
+	if err := MigrateLogsStatsStoreWithBackend("db", driver, "", dsn); err != nil {
+		t.Fatalf("initial migrate postgres: %v", err)
+	}
+	db, err := sql.Open("pgx", dsn)
+	if err != nil {
+		t.Fatalf("open postgres: %v", err)
+	}
+	defer db.Close()
+	foreignKeys := func() int {
+		t.Helper()
+		var count int
+		if err := db.QueryRow(`
+SELECT COUNT(*)
+  FROM pg_constraint c
+  JOIN pg_attribute a ON a.attrelid = c.conrelid AND a.attnum = ANY (c.conkey)
+ WHERE c.contype = 'f'
+   AND c.conrelid = 'center_device_runtime_assignments'::regclass
+   AND a.attname = 'desired_artifact_revision'`).Scan(&count); err != nil {
+			t.Fatalf("count foreign keys: %v", err)
+		}
+		return count
+	}
+	if got := foreignKeys(); got != 0 {
+		t.Fatalf("foreign keys after the first migration=%d want 0", got)
+	}
+
+	// PostgreSQL shortens the name it gives this key the way it did in 000026.
+	if _, err := db.Exec(`
+ALTER TABLE center_device_runtime_assignments
+  ADD FOREIGN KEY (desired_artifact_revision) REFERENCES center_runtime_artifacts(artifact_revision)`); err != nil {
+		t.Fatalf("restore the key of v1.7.0: %v", err)
+	}
+	if got := foreignKeys(); got != 1 {
+		t.Fatalf("restored foreign keys=%d want 1", got)
+	}
+	if err := MigrateLogsStatsStoreWithBackend("db", driver, "", dsn); err != nil {
+		t.Fatalf("migrate postgres again: %v", err)
+	}
+	if got := foreignKeys(); got != 0 {
+		t.Fatalf("foreign keys after the repair=%d want 0", got)
+	}
+	var version int
+	if err := db.QueryRow(`SELECT version FROM schema_migrations`).Scan(&version); err != nil {
+		t.Fatalf("read version: %v", err)
+	}
+	if version != latestSchemaMigrationVersionForTest {
+		t.Fatalf("migration version=%d want %d", version, latestSchemaMigrationVersionForTest)
 	}
 }
 

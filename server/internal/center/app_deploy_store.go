@@ -487,18 +487,18 @@ func StoreAppDeployPackage(ctx context.Context, in AppDeployPackageImport) (AppD
 				return err
 			}
 		}
+		// Look first: PostgreSQL refuses every later statement of a
+		// transaction in which an insert hit a duplicate.
+		existing, found, err := loadAppDeployPackageTx(ctx, tx, driver, packageRevision)
+		if err != nil {
+			return err
+		}
+		if found && existing.PackageHash == out.PackageHash && existing.DeviceID == out.DeviceID && existing.AppID == out.AppID {
+			out = existing
+			created = false
+			return tx.Commit()
+		}
 		if err := insertAppDeployPackageTx(ctx, tx, driver, out, manifestJSON, rootsJSON); err != nil {
-			if isUniqueConstraintError(err) {
-				existing, found, loadErr := loadAppDeployPackageTx(ctx, tx, driver, packageRevision)
-				if loadErr != nil {
-					return loadErr
-				}
-				if found && existing.PackageHash == out.PackageHash && existing.DeviceID == out.DeviceID && existing.AppID == out.AppID {
-					out = existing
-					created = false
-					return tx.Commit()
-				}
-			}
 			return err
 		}
 		for _, file := range files {

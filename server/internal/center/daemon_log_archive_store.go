@@ -95,18 +95,18 @@ func StoreDaemonLogArchive(ctx context.Context, in DaemonLogArchiveImport) (Daem
 		if device.Status != DeviceStatusApproved {
 			return ErrAppDeployIncompatible
 		}
+		// Look first: PostgreSQL refuses every later statement of a
+		// transaction in which an insert hit a duplicate.
+		existing, found, err := loadDaemonLogArchiveForDeviceTx(ctx, tx, driver, normalized.DeviceID, out.ArchiveRevision)
+		if err != nil {
+			return err
+		}
+		if found && existing.AppID == out.AppID && existing.ArchiveHash == out.ArchiveHash {
+			out = existing
+			created = false
+			return tx.Commit()
+		}
 		if err := insertDaemonLogArchiveTx(ctx, tx, driver, out); err != nil {
-			if isUniqueConstraintError(err) {
-				existing, found, loadErr := loadDaemonLogArchiveForDeviceTx(ctx, tx, driver, normalized.DeviceID, out.ArchiveRevision)
-				if loadErr != nil {
-					return loadErr
-				}
-				if found && existing.AppID == out.AppID && existing.ArchiveHash == out.ArchiveHash {
-					out = existing
-					created = false
-					return tx.Commit()
-				}
-			}
 			return err
 		}
 		return tx.Commit()

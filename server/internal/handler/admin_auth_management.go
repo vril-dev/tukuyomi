@@ -567,11 +567,12 @@ func (s *wafEventStore) changeAdminUserPassword(userID int64, passwordHash strin
 	}
 	_, err := s.exec(
 		`UPDATE admin_users
-		    SET password_hash = ?, password_algo = 'argon2id', must_change_password = 0,
+		    SET password_hash = ?, password_algo = 'argon2id', must_change_password = ?,
 		        session_version = session_version + 1,
 		        updated_at_unix = ?, updated_at = ?
 		  WHERE user_id = ? AND disabled_at_unix IS NULL`,
 		passwordHash,
+		s.boolColumn(false),
 		now.Unix(),
 		now.Format(time.RFC3339Nano),
 		userID,
@@ -1875,7 +1876,7 @@ func (s *wafEventStore) recordAdminAuthAudit(eventType string, user adminUserRec
 		username,
 		authKind,
 		nullableStringValue(credentialID),
-		boolToDB(success),
+		s.boolColumn(success),
 		nullableStringValue(strings.TrimSpace(ip)),
 		nullableStringValue(strings.TrimSpace(userAgent)),
 		string(rawMetadata),

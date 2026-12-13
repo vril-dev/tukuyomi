@@ -21,6 +21,15 @@ func boolToDB(v bool) int {
 	return 0
 }
 
+// boolColumn is the value for a column that PostgreSQL defines as BOOLEAN.
+// PostgreSQL refuses an integer there; SQLite and MySQL store 0 or 1.
+func (s *wafEventStore) boolColumn(v bool) any {
+	if s.dbDriver == logStatsDBDriverPostgres {
+		return v
+	}
+	return boolToDB(v)
+}
+
 func boolFromDB(v int) bool {
 	return v != 0
 }

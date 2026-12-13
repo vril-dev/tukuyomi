@@ -7,11 +7,9 @@ import (
 	"encoding/base64"
 	"encoding/json"
 	"errors"
-	"fmt"
 	"mime/multipart"
 	"net/http"
 	"net/http/httptest"
-	"net/url"
 	"os"
 	"strconv"
 	"strings"
@@ -26,6 +24,7 @@ import (
 	"tukuyomi/internal/edgeconfigsnapshot"
 	"tukuyomi/internal/handler"
 	"tukuyomi/internal/openapirules"
+	"tukuyomi/internal/pgtest"
 )
 
 type openAPITestServer struct {
@@ -37,48 +36,12 @@ type openAPITestServer struct {
 	keyID    string
 }
 
-// newPostgresDatabaseForTest creates an empty database on the server of base,
-// a postgres:// URL, and returns its URL. WAF_TEST_PGSQL_DSN runs the rule set
-// tests on PostgreSQL instead of SQLite.
-func newPostgresDatabaseForTest(t *testing.T, base string) string {
-	t.Helper()
-	target, err := url.Parse(base)
-	if err != nil {
-		t.Fatalf("WAF_TEST_PGSQL_DSN: %v", err)
-	}
-	db, err := sql.Open("pgx", base)
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer db.Close()
-	name := fmt.Sprintf("openapi_rules_%d", time.Now().UnixNano())
-	if _, err := db.Exec("CREATE DATABASE " + name); err != nil {
-		t.Fatal(err)
-	}
-	t.Cleanup(func() {
-		db, err := sql.Open("pgx", base)
-		if err != nil {
-			t.Error(err)
-			return
-		}
-		defer db.Close()
-		if _, err := db.Exec("DROP DATABASE " + name + " WITH (FORCE)"); err != nil {
-			t.Error(err)
-		}
-	})
-	target.Path = "/" + name
-	return target.String()
-}
-
 func newOpenAPITestServer(t *testing.T) *openAPITestServer {
 	t.Helper()
 	gin.SetMode(gin.TestMode)
 	restore := configureCenterAuthTest(t)
 	t.Cleanup(restore)
-	driver, dsn := "sqlite", ""
-	if base := strings.TrimSpace(os.Getenv("WAF_TEST_PGSQL_DSN")); base != "" {
-		driver, dsn = "pgsql", newPostgresDatabaseForTest(t, base)
-	}
+	driver, dsn := pgtest.Store(t)
 	if err := handler.InitLogsStatsStoreWithBackend("db", driver, config.DBPath, dsn, 32); err != nil {
 		t.Fatalf("InitLogsStatsStoreWithBackend: %v", err)
 	}
@@ -240,6 +203,8 @@ func TestCenterOpenAPIRuleSetImportPreviewDeployAndRemove(t *testing.T) {
 	baseFiles := []edgeartifactbundle.RuleFile{
 		{Path: "rules/crs/crs-setup.conf", Kind: "crs_setup", Body: []byte("SecRuleEngine On\n")},
 		{Path: "rules/crs/rules/REQUEST-901-INITIALIZATION.conf", Kind: "crs_asset", Body: []byte("SecAction \"id:901000,phase:1,pass,nolog\"\n")},
+		// The CRS ships empty placeholder files.
+		{Path: "rules/crs/plugins/empty-after.conf", Kind: "crs_asset"},
 		{Path: "tukuyomi.conf", Kind: "base", Body: []byte("SecRequestBodyAccess On\n")},
 	}
 	s.reportBundle(baseFiles, 1000)

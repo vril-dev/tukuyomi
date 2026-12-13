@@ -16,6 +16,7 @@ import (
 
 	"tukuyomi/internal/config"
 	"tukuyomi/internal/handler"
+	"tukuyomi/internal/pgtest"
 )
 
 func TestRemoteSSHPolicyAndSessionLifecycle(t *testing.T) {
@@ -370,12 +371,19 @@ func TestRemoteSSHCenterSigningKeyRotation(t *testing.T) {
 func setupRemoteSSHStoreTest(t *testing.T) {
 	t.Helper()
 	dbPath := filepath.Join(t.TempDir(), "center.db")
-	if err := handler.InitLogsStatsStoreWithBackend("db", "sqlite", dbPath, "", 0); err != nil {
+	driver, dsn := pgtest.Store(t)
+	if err := handler.InitLogsStatsStoreWithBackend("db", driver, dbPath, dsn, 0); err != nil {
 		t.Fatalf("InitLogsStatsStoreWithBackend: %v", err)
 	}
 	t.Cleanup(func() {
 		_ = handler.InitLogsStatsStore(false, "", 0)
 	})
+	// PostgreSQL checks that the user these tests act as exists.
+	t.Setenv(handler.AdminBootstrapUsernameEnv, "owner")
+	t.Setenv(handler.AdminBootstrapPasswordEnv, "remote-ssh-test-password")
+	if _, err := handler.EnsureAdminBootstrapOwnerFromEnv(); err != nil {
+		t.Fatalf("EnsureAdminBootstrapOwnerFromEnv: %v", err)
+	}
 	oldCenterEnabled := config.RemoteSSHCenterEnabled
 	oldMaxTTL := config.RemoteSSHMaxTTL
 	oldMaxTotal := config.RemoteSSHMaxSessionsTotal

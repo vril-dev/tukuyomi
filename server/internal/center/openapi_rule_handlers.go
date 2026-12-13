@@ -256,6 +256,8 @@ func respondOpenAPIRuleError(c *gin.Context, err error) {
 		c.JSON(http.StatusConflict, gin.H{"error": "the OpenAPI rule set is deployed; remove it from every device first"})
 	case errors.Is(err, ErrOpenAPIRuleSetNoCurrentRules):
 		c.JSON(http.StatusConflict, gin.H{"error": "the device's current WAF rules have not reached Center yet; wait for the device to report them"})
+	case errors.Is(err, ErrOpenAPIRuleSetRequestPending):
+		c.JSON(http.StatusConflict, gin.H{"error": "the device has a WAF rule request that it has not applied yet; wait for it, or cancel it on the device's WAF Rules page"})
 	case errors.Is(err, ErrOpenAPIRuleSetIDRangeInUse):
 		c.JSON(http.StatusConflict, gin.H{"error": err.Error()})
 	case errors.Is(err, ErrWAFRuleAssignmentDispatched):

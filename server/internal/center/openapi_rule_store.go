@@ -2,7 +2,9 @@ package center
 
 import (
 	"context"
+	"crypto/sha256"
 	"database/sql"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -31,6 +33,7 @@ var (
 	ErrOpenAPIRuleSetDeployed       = errors.New("openapi rule set is deployed to devices")
 	ErrOpenAPIRuleSetNoCurrentRules = errors.New("the device's current WAF rule bundle is not in Center yet")
 	ErrOpenAPIRuleSetIDRangeInUse   = errors.New("another OpenAPI rule set on the device uses the same rule IDs")
+	ErrOpenAPIRuleSetRequestPending = errors.New("the device has a WAF rule request that it has not applied yet")
 )
 
 // OpenAPIRuleSetInputError carries a message about the uploaded description
@@ -110,6 +113,14 @@ type OpenAPIRuleSetRevisionSummary struct {
 	CreatedAtUnix int64  `json:"created_at_unix"`
 }
 
+// Deployment states, read from what the device reports.
+const (
+	OpenAPIDeploymentApplied  = "applied"
+	OpenAPIDeploymentPending  = "pending"
+	OpenAPIDeploymentFailed   = "failed"
+	OpenAPIDeploymentReplaced = "replaced"
+)
+
 type OpenAPIRuleSetDeployment struct {
 	RuleSetID      int64  `json:"rule_set_id"`
 	DeviceID       string `json:"device_id"`
@@ -118,6 +129,11 @@ type OpenAPIRuleSetDeployment struct {
 	Mode           string `json:"mode"`
 	DeployedBy     string `json:"deployed_by"`
 	DeployedAtUnix int64  `json:"deployed_at_unix"`
+	// State is applied when the device runs the deployed bundle, pending
+	// while the WAF rule request waits, failed when the device could not
+	// apply it, and replaced when the device runs other rules since.
+	State      string `json:"state"`
+	ApplyError string `json:"apply_error,omitempty"`
 }
 
 type OpenAPIRuleSetDetail struct {
@@ -398,7 +414,7 @@ func DeleteOpenAPIRuleSet(ctx context.Context, ruleSetID int64) error {
 		if _, err := loadOpenAPIRuleSetTx(ctx, tx, driver, ruleSetID); err != nil {
 			return err
 		}
-		deployments, err := listOpenAPIRuleSetDeploymentsTx(ctx, tx, driver, ruleSetID)
+		deployments, err := listOpenAPIRuleSetDeploymentsTx(ctx, tx, driver, ruleSetID, "")
 		if err != nil {
 			return err
 		}
@@ -443,20 +459,24 @@ func changeOpenAPIRuleSetOnDevice(ctx context.Context, in OpenAPIRuleSetDeploy, 
 	if in.DeployedAtUnix <= 0 {
 		in.DeployedAtUnix = time.Now().UTC().Unix()
 	}
+	// A new request would replace one the device has not applied yet, and
+	// it is built from the rules the device runs now, so the earlier
+	// request's changes would be lost. The deployment view also clears a
+	// request that the device has finished.
+	view, err := WAFRulesDeploymentForDevice(ctx, in.DeviceID)
+	if err != nil {
+		return OpenAPIRuleSetDeployResult{}, err
+	}
+	if view.Assignment != nil {
+		return OpenAPIRuleSetDeployResult{}, ErrOpenAPIRuleSetRequestPending
+	}
 
 	var (
 		set     OpenAPIRuleSetRecord
 		rev     OpenAPIRuleSetRevision
 		current []WAFRuleBundleFileRecord
 	)
-	err := withCenterDB(ctx, func(db *sql.DB, driver string) error {
-		var device DeviceRecord
-		if err := loadDeviceByIDTx(ctx, db, driver, in.DeviceID, &device); err != nil {
-			return err
-		}
-		if device.Status != DeviceStatusApproved {
-			return ErrDeviceStatusNotFound
-		}
+	err = withCenterDB(ctx, func(db *sql.DB, driver string) error {
 		var err error
 		set, err = loadOpenAPIRuleSetTx(ctx, db, driver, in.RuleSetID)
 		if err != nil {
@@ -833,7 +853,7 @@ SELECT mode, rule_count, warnings_json, source_sha256, ir_yaml
 		set.WarningCount = len(warnings)
 		set.SourceTitle, set.SourceVersion = irSourceTitle(irYAML)
 	}
-	deployments, err := listOpenAPIRuleSetDeploymentsTx(ctx, q, driver, ruleSetID)
+	deployments, err := listOpenAPIRuleSetDeploymentsTx(ctx, q, driver, ruleSetID, set.Name)
 	if err != nil {
 		return OpenAPIRuleSetRecord{}, err
 	}
@@ -853,7 +873,9 @@ func irSourceTitle(irYAML string) (string, string) {
 	return doc.Source.Title, doc.Source.Version
 }
 
-func listOpenAPIRuleSetDeploymentsTx(ctx context.Context, q queryerWithRows, driver string, ruleSetID int64) ([]OpenAPIRuleSetDeployment, error) {
+// listOpenAPIRuleSetDeploymentsTx lists where a rule set is deployed. With
+// the rule set's name it also reads each deployment's state.
+func listOpenAPIRuleSetDeploymentsTx(ctx context.Context, q queryerWithRows, driver string, ruleSetID int64, name string) ([]OpenAPIRuleSetDeployment, error) {
 	rows, err := q.QueryContext(ctx, `
 SELECT rule_set_id, device_id, revision_id, bundle_revision, mode, deployed_by, deployed_at_unix
   FROM center_openapi_rule_set_deployments
@@ -871,7 +893,69 @@ SELECT rule_set_id, device_id, revision_id, bundle_revision, mode, deployed_by, 
 		}
 		out = append(out, d)
 	}
-	return out, rows.Err()
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	rows.Close()
+	if name == "" {
+		return out, nil
+	}
+	for i := range out {
+		if err := fillOpenAPIDeploymentStateTx(ctx, q, driver, name, &out[i]); err != nil {
+			return nil, err
+		}
+	}
+	return out, nil
+}
+
+// fillOpenAPIDeploymentStateTx reads the deployment's state from what the
+// device reports. The device runs the deployment when its current bundle
+// holds the rule file of the deployed revision, which stays true when
+// another rule set is deployed to the device later.
+func fillOpenAPIDeploymentStateTx(ctx context.Context, q queryerWithRows, driver, name string, d *OpenAPIRuleSetDeployment) error {
+	snapshot, found, err := latestWAFRuleSnapshotTx(ctx, q, driver, d.DeviceID)
+	if err != nil {
+		return err
+	}
+	if found && snapshot.BundleRevision == d.BundleRevision {
+		d.State = OpenAPIDeploymentApplied
+		return nil
+	}
+	if found && hex64Pattern.MatchString(snapshot.BundleRevision) {
+		var conf string
+		err := q.QueryRowContext(ctx, `
+SELECT conf_text FROM center_openapi_rule_set_revisions WHERE revision_id = `+placeholder(driver, 1), d.RevisionID).Scan(&conf)
+		if err != nil && !errors.Is(err, sql.ErrNoRows) {
+			return err
+		}
+		files, err := listWAFRuleBundleFilesTx(ctx, q, driver, d.DeviceID, snapshot.BundleRevision, false)
+		if err != nil {
+			return err
+		}
+		sum := sha256.Sum256([]byte(conf))
+		want := hex.EncodeToString(sum[:])
+		for _, f := range files {
+			if owner, ok := openAPIRuleFileOwner(f.Path); ok && owner == name && strings.HasSuffix(f.Path, ".conf") && f.SHA256 == want {
+				d.State = OpenAPIDeploymentApplied
+				return nil
+			}
+		}
+	}
+	if status, found, err := loadWAFRuleApplyStatusTx(ctx, q, driver, d.DeviceID); err != nil {
+		return err
+	} else if found && status.DesiredBundleRevision == d.BundleRevision && (status.ApplyState == "failed" || status.ApplyState == "blocked") {
+		d.State = OpenAPIDeploymentFailed
+		d.ApplyError = status.ApplyError
+		return nil
+	}
+	if assignment, found, err := loadWAFRuleAssignmentTx(ctx, q, driver, d.DeviceID); err != nil {
+		return err
+	} else if found && assignment.BundleRevision == d.BundleRevision {
+		d.State = OpenAPIDeploymentPending
+		return nil
+	}
+	d.State = OpenAPIDeploymentReplaced
+	return nil
 }
 
 func loadOpenAPIRuleSetCurrentRevisionTx(ctx context.Context, q queryerWithRows, driver string, ruleSetID int64) (OpenAPIRuleSetRevision, error) {

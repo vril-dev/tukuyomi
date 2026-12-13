@@ -125,6 +125,30 @@ func (s *openAPITestServer) reportBundleRevision(revision string, at int64) {
 	if got := s.reportBundle(rules, at); got != revision {
 		s.t.Fatalf("re-reported bundle %s, want %s", got, revision)
 	}
+	if err := UpsertWAFRuleApplyStatus(context.Background(), WAFRuleApplyStatusRecord{
+		DeviceID:              s.deviceID,
+		DesiredBundleRevision: revision,
+		LocalBundleRevision:   revision,
+		ApplyState:            "applied",
+		LastAttemptAtUnix:     at,
+		UpdatedAtUnix:         at,
+	}); err != nil {
+		s.t.Fatal(err)
+	}
+}
+
+func (s *openAPITestServer) deploymentState(setID int64) string {
+	s.t.Helper()
+	detail, err := LoadOpenAPIRuleSet(context.Background(), setID)
+	if err != nil {
+		s.t.Fatal(err)
+	}
+	for _, d := range detail.RuleSet.Deployments {
+		if d.DeviceID == s.deviceID {
+			return d.State
+		}
+	}
+	return ""
 }
 
 func (s *openAPITestServer) do(method, target, body, contentType string) *httptest.ResponseRecorder {
@@ -253,9 +277,21 @@ func TestCenterOpenAPIRuleSetImportPreviewDeployAndRemove(t *testing.T) {
 		}
 	}
 
+	// While the device has not applied the request, another deployment
+	// would drop it, so Center refuses.
+	if state := s.deploymentState(setID); state != OpenAPIDeploymentPending {
+		t.Fatalf("state before the device applies = %q", state)
+	}
+	if rec := s.do(http.MethodPost, base+"/deployments", `{"device_id":"`+s.deviceID+`"}`, "application/json"); rec.Code != http.StatusConflict {
+		t.Fatalf("deploy over a pending request: %d %s", rec.Code, rec.Body.String())
+	}
+
 	// Switch to enforce and deploy again after the device applied the
 	// detect rules: the generated files are replaced, not duplicated.
 	s.reportBundleRevision(deployed.Bundle.BundleRevision, 2000)
+	if state := s.deploymentState(setID); state != OpenAPIDeploymentApplied {
+		t.Fatalf("state after the device applied = %q", state)
+	}
 	detail = decodeOpenAPIDetail(t, s.do(http.MethodPost, base+"/mode", `{"mode":"enforce"}`, "application/json"))
 	if detail.Revision.Mode != "enforce" || !strings.Contains(detail.Revision.OverridesYAML, "# keep me") || !strings.Contains(detail.Revision.OverridesYAML, "unknown_endpoint: log") {
 		t.Fatalf("mode switch lost overrides:\n%s", detail.Revision.OverridesYAML)
@@ -283,8 +319,16 @@ func TestCenterOpenAPIRuleSetImportPreviewDeployAndRemove(t *testing.T) {
 		t.Fatalf("ID clash: %d %s", clash.Code, clash.Body.String())
 	}
 	decodeOpenAPIDetail(t, s.do(http.MethodPut, otherBase+"/overrides", `{"overrides_yaml":"policy:\n  rule_id_base: 70000\n"}`, "application/json"))
-	if rec := s.do(http.MethodPost, otherBase+"/deployments", `{"device_id":"`+s.deviceID+`"}`, "application/json"); rec.Code != http.StatusOK {
+	rec = s.do(http.MethodPost, otherBase+"/deployments", `{"device_id":"`+s.deviceID+`"}`, "application/json")
+	if rec.Code != http.StatusOK {
 		t.Fatalf("deploy with its own range: %d %s", rec.Code, rec.Body.String())
+	}
+	var both OpenAPIRuleSetDeployResult
+	_ = json.Unmarshal(rec.Body.Bytes(), &both)
+	s.reportBundleRevision(both.Bundle.BundleRevision, 4000)
+	// The device runs a bundle that holds both rule sets.
+	if state := s.deploymentState(setID); state != OpenAPIDeploymentApplied {
+		t.Fatalf("first rule set state after the second was deployed = %q", state)
 	}
 
 	// A deployed rule set cannot be deleted; remove it from the device first.

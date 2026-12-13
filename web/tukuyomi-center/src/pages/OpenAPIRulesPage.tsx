@@ -17,6 +17,8 @@ type OpenAPIRuleSetDeployment = {
   mode: string;
   deployed_by: string;
   deployed_at_unix: number;
+  state: string;
+  apply_error?: string;
 };
 
 type OpenAPIRuleSet = {
@@ -136,6 +138,19 @@ function changeLabel(kind: string, tx: (key: string) => string) {
       return tx("Mode changed");
     default:
       return kind || "-";
+  }
+}
+
+function deploymentStateClass(state: string) {
+  switch (state) {
+    case "applied":
+      return "status-pill apply-applied";
+    case "failed":
+      return "status-pill apply-failed";
+    case "pending":
+      return "status-pill apply-applying";
+    default:
+      return "status-pill";
   }
 }
 
@@ -672,7 +687,7 @@ export default function OpenAPIRulesPage() {
           <section className="device-detail-section">
             <h3>{tx("Deploy")}</h3>
             <p className="section-subtitle">
-              {tx("The rules are added to the device's current WAF rules and sent as a WAF rule request. Start in detect mode, watch the logs, then switch to enforce and deploy again.")}
+              {tx("The rules are added to the device's current WAF rules and sent as a WAF rule request. Start in detect mode, watch the logs, then switch to enforce and deploy again. A device with a WAF rule request it has not applied yet takes no new one.")}
             </p>
             <div className="inline-actions">
               {revision.mode === "detect" ? (
@@ -714,9 +729,9 @@ export default function OpenAPIRulesPage() {
                   <tr>
                     <th>{tx("Actions")}</th>
                     <th>{tx("Device")}</th>
+                    <th>{tx("State")}</th>
                     <th>{tx("Revision")}</th>
                     <th>{tx("Mode")}</th>
-                    <th>{tx("Bundle")}</th>
                     <th>{tx("Deployed")}</th>
                   </tr>
                 </thead>
@@ -740,9 +755,12 @@ export default function OpenAPIRulesPage() {
                           </div>
                         </td>
                         <td>{deployment.device_id}</td>
+                        <td title={deployment.bundle_revision}>
+                          <span className={deploymentStateClass(deployment.state)}>{tx(deployment.state === "replaced" ? "replaced by other rules" : deployment.state)}</span>
+                          {deployment.apply_error ? <span className="table-subvalue">{deployment.apply_error}</span> : null}
+                        </td>
                         <td>{deployment.revision_id}</td>
                         <td>{tx(deployment.mode)}</td>
-                        <td title={deployment.bundle_revision}>{compactHash(deployment.bundle_revision)}</td>
                         <td>
                           {formatUnix(deployment.deployed_at_unix, locale)}
                           {deployment.deployed_by ? <span className="table-subvalue">{deployment.deployed_by}</span> : null}

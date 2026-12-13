@@ -29,7 +29,9 @@ import (
 	"tukuyomi/internal/bypassconf"
 	"tukuyomi/internal/config"
 	"tukuyomi/internal/edgeartifactbundle"
+	"tukuyomi/internal/openapirules"
 	"tukuyomi/internal/runtimeartifactbundle"
+	"tukuyomi/internal/waf"
 )
 
 func TestPostEdgeDeviceEnrollmentCreatesIdentityAndSendsSignedRequest(t *testing.T) {
@@ -1563,6 +1565,100 @@ func TestApplyEdgeWAFRuleArtifactBundleWritesDBAndReloads(t *testing.T) {
 	}
 	if currentRevision != parsed.Revision {
 		t.Fatalf("current revision=%s want=%s", currentRevision, parsed.Revision)
+	}
+}
+
+// TestApplyEdgeWAFRuleArtifactBundleWithOpenAPIRules applies a bundle laid
+// out the way Center deploys OpenAPI rules: the rule file in the CRS rules
+// directory and the body schema elsewhere in the asset tree, both as CRS
+// assets. The Gateway must keep the revision Center computed and load the
+// rules before the CRS.
+func TestApplyEdgeWAFRuleArtifactBundleWithOpenAPIRules(t *testing.T) {
+	restoreRules := saveRulesFileConfigForTest()
+	defer restoreRules()
+
+	tmp := t.TempDir()
+	t.Setenv("WAF_RULE_ASSET_FS_ROOT", tmp)
+	config.RulesFile = config.DefaultBaseRuleAssetPath
+	config.CRSEnable = true
+	config.CRSSetupFile = "rules/crs/crs-setup.conf"
+	config.CRSRulesDir = "rules/crs/rules"
+	config.CRSDisabledFile = ""
+
+	dbPath := filepath.Join(tmp, "edge-waf-openapi.db")
+	if err := InitLogsStatsStoreWithBackend("db", "sqlite", dbPath, "", 32); err != nil {
+		t.Fatalf("InitLogsStatsStoreWithBackend: %v", err)
+	}
+	defer InitLogsStatsStore(false, "", 0)
+
+	store := getLogsStatsStore()
+	if store == nil {
+		t.Fatal("store is nil")
+	}
+	if _, _, err := store.writeWAFRuleAssetsVersion("", []wafRuleAssetVersion{
+		{Path: config.DefaultBaseRuleAssetPath, Kind: wafRuleAssetKindBase, Raw: []byte("SecRuleEngine On\n")},
+		{Path: "rules/crs/crs-setup.conf", Kind: wafRuleAssetKindCRSSetup, Raw: []byte("SecDefaultAction \"phase:2,log,auditlog,pass\"\n")},
+		{Path: "rules/crs/rules/REQUEST-901-INITIALIZATION.conf", Kind: wafRuleAssetKindCRSAsset, Raw: []byte("SecAction \"id:901000,phase:1,pass,nolog\"\n")},
+	}, configVersionSourceImport, "test", "test WAF apply seed", 0); err != nil {
+		t.Fatalf("writeWAFRuleAssetsVersion seed: %v", err)
+	}
+
+	spec, err := os.ReadFile("../openapirules/testdata/device-api.yaml")
+	if err != nil {
+		t.Fatal(err)
+	}
+	out, err := openapirules.Generate(openapirules.Input{
+		Files:     []openapirules.File{{Path: "device-api.yaml", Data: spec}},
+		Overrides: []byte("policy:\n  mode: enforce\n"),
+		Options:   openapirules.Options{AssetDir: "rules/tukuyomi-openapi/device-api"},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	files := []edgeartifactbundle.RuleFile{
+		{Path: config.DefaultBaseRuleAssetPath, Kind: wafRuleAssetKindBase, Body: []byte("SecRuleEngine On\n")},
+		{Path: "rules/crs/crs-setup.conf", Kind: wafRuleAssetKindCRSSetup, Body: []byte("SecDefaultAction \"phase:2,log,auditlog,pass\"\n")},
+		{Path: "rules/crs/rules/REQUEST-901-INITIALIZATION.conf", Kind: wafRuleAssetKindCRSAsset, Body: []byte("SecAction \"id:901000,phase:1,pass,nolog\"\n")},
+		{Path: "rules/crs/rules/" + openapirules.CRSRuleFileName("device-api"), Kind: wafRuleAssetKindCRSAsset, Body: out.Conf},
+	}
+	for _, schema := range out.Schemas {
+		files = append(files, edgeartifactbundle.RuleFile{Path: schema.Path, Kind: wafRuleAssetKindCRSAsset, Body: schema.Data})
+	}
+	for i := range files {
+		files[i].ETag = bypassconf.ComputeETag(files[i].Body)
+	}
+	built, err := edgeartifactbundle.BuildBundle(files, time.Unix(2000, 0).UTC())
+	if err != nil {
+		t.Fatalf("BuildBundle: %v", err)
+	}
+	parsed, err := edgeartifactbundle.Parse(built.Compressed)
+	if err != nil {
+		t.Fatalf("Parse: %v", err)
+	}
+	if err := applyEdgeWAFRuleArtifactBundle(parsed); err != nil {
+		t.Fatalf("applyEdgeWAFRuleArtifactBundle: %v", err)
+	}
+	currentRevision, err := currentEdgeWAFRuleBundleRevision()
+	if err != nil {
+		t.Fatalf("currentEdgeWAFRuleBundleRevision: %v", err)
+	}
+	if currentRevision != parsed.Revision {
+		t.Fatalf("current revision=%s want=%s", currentRevision, parsed.Revision)
+	}
+
+	engine := waf.GetBaseEngine()
+	if engine == nil {
+		t.Fatal("no WAF engine after the apply")
+	}
+	req := httptest.NewRequest(http.MethodGet, "http://device.example.com/api/v1/users/abc", nil)
+	req.Header.Set("X-Api-Key", "k")
+	req.Header.Set("X-Device-Id", "123e4567-e89b-12d3-a456-426614174000")
+	decision, err := engine.InspectRequest(req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if decision.Interruption == nil || decision.Interruption.Status != http.StatusBadRequest {
+		t.Fatalf("decision = %+v, want a 400 from the OpenAPI rules", decision.Interruption)
 	}
 }
 

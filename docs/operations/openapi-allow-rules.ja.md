@@ -1,15 +1,15 @@
 # OpenAPI 許可ルール
 
-Center は、OpenAPI の仕様書から許可リスト型の WAF ルールを作れます。仕様書にあるパスとメソッドへの要求には、宣言どおりのパラメータが宣言どおりの型で付いていることを求め、API のベースパスの下にある未定義のエンドポイントへの要求は拒否します。ルールは Center で作り、既存の WAF rule bundle に入れて Gateway へ送ります。Gateway に OpenAPI のパーサは要らず、Gateway 側の変更もありません。
+Center は、OpenAPI の仕様書から許可リスト型の WAF ルールを作れます。仕様書にあるパスとメソッドへの要求には、宣言どおりのパラメーターが宣言どおりの型で付いていることを求め、API のベースパスの下にある未定義のエンドポイントへの要求は拒否します。ルールは Center で作り、既存の WAF rule bundle に入れて Gateway へ送ります。Gateway に OpenAPI のパーサは要らず、Gateway 側の変更もありません。
 
-生成したルールは OWASP CRS より前に動きます。`allow` は使わないので、ルールを通った要求も CRS が続けて検査します。CRS の検査から外すのは、整数や UUID のように、値の文字種が決まっていると確かめられたパラメータだけです。
+生成したルールは OWASP CRS より前に動きます。`allow` は使わないので、ルールを通った要求も CRS が続けて検査します。CRS の検査から外すのは、整数や UUID のように、値の文字種が決まっていると確かめられたパラメーターだけです。
 
 ## 操作の流れ
 
 Center の左のメニューで **OpenAPI Rules** を開きます。
 
 1. **取り込む。** ルールセットに名前を付け、仕様書（YAML か JSON）を、`$ref` で参照しているファイルと一緒にアップロードします。Swagger 2.0 は OpenAPI 3 に変換して読みます。URL への参照は取りに行きません。同じ名前で取り込み直すと、新しいリビジョンとして追加し、上書き設定とルール ID を引き継ぎます。
-2. **点検する。** 警告の一覧に、仕様書の緩すぎる箇所や、ルールにできない箇所が出ます。たとえば、`maxLength` の無い文字列、サイズの上限が無いボディ、宣言していないプロパティを受け付けるオブジェクト、Go の RE2 で動かせない pattern、対応していないパラメータの形式です。仕様書を直すか、上書き設定で制限を決めます。
+2. **点検する。** 警告の一覧に、仕様書の緩すぎる箇所や、ルールにできない箇所が出ます。たとえば、`maxLength` の無い文字列、サイズの上限が無いボディ、宣言していないプロパティを受け付けるオブジェクト、Go の RE2 で動かせない `pattern`、対応していないパラメーターの形式です。仕様書を直すか、上書き設定で制限を決めます。
 3. **プレビューを見る。** 生成したルールファイルの全文、前のリビジョンとの差分、中間表現（IR）、リクエストボディ用の JSON Schema、ロックファイルを確かめます。リビジョンごとにルールの数も出ます。
 4. **detect で配布する。** デバイスを選んで配布します。Center は、デバイスの今の WAF rule bundle にルールファイルとスキーマを加え、デバイスの **WAF Rules** 画面と同じ WAF rule 要求をキューに入れます。detect では、どの検査も記録だけして通します。配布の一覧には、デバイスが配布したルールで動いているか（適用済み）、要求を待っているか（待機中）、適用できなかったか（失敗）、その後ほかのルールに変わったか（ほかのルールに置き換え済み）が出ます。まだ適用していない要求があるデバイスには、新しい要求を送れません。新しい要求は前の要求を含まずに作られるためです。適用を待つか、デバイスの **WAF Rules** 画面で要求を取り消してください。
 5. **様子を見る。** 違反は WAF のログに、タグ `tukuyomi/openapi`、`OpenAPI:` で始まるメッセージ、ルール ID 付きで出ます。誤検知は、仕様書か上書き設定を直します。
@@ -29,22 +29,22 @@ Center の左のメニューで **OpenAPI Rules** を開きます。
 | メソッド | `REQUEST_METHOD` に `@streq`（GET で HEAD も受けるときは `@rx`） | パスは合うがメソッドが合わないとき `405` |
 | スコープの下で、どのパスにも合わない | `REQUEST_FILENAME` に `@rx` | `404` |
 | `integer`、`number`、`boolean`、`enum`、対応している `format` | 値に `@rx` | `400` |
-| `pattern` | その pattern で `@rx` | `400` |
+| `pattern` | その `pattern` で `@rx` | `400` |
 | 整数の `minimum` と `maximum` | `@lt` と `@gt` | `400` |
 | 文字列の `maxLength` と `minLength` | `t:length` で調べ、そのあと `@rx` で文字数を数える | `400` |
-| 必須の query、ヘッダー、cookie | `&ARGS_GET:x`、`&REQUEST_HEADERS:x`、`&REQUEST_COOKIES:x` が `@eq 0` | `400` |
-| 宣言していない query | `ARGS_GET_NAMES` に `@rx` | `400` |
-| 配列でない query が 2 回以上 | `&ARGS_GET:x` が `@gt 1` | `400` |
-| 配列の query（`form`、explode） | 値を一つずつ検査し、個数を `maxItems` で検査 | `400` |
+| 必須のクエリパラメーター、ヘッダー、クッキー | `&ARGS_GET:x`、`&REQUEST_HEADERS:x`、`&REQUEST_COOKIES:x` が `@eq 0` | `400` |
+| 宣言していないクエリパラメーター | `ARGS_GET_NAMES` に `@rx` | `400` |
+| 配列でないクエリパラメーターが 2 回以上 | `&ARGS_GET:x` が `@gt 1` | `400` |
+| 配列のクエリパラメーター（`form`、`explode: true`） | 値を一つずつ検査し、個数を `maxItems` で検査 | `400` |
 | `requestBody.required` | `Content-Length` が無いか `0` で、`Transfer-Encoding` も無く、WAF にボディが届いていない | `400` |
 | リクエストボディのメディアタイプ | `REQUEST_HEADERS:Content-Type` に `@rx` | `415` |
 | リクエストボディのサイズ | `REQUEST_HEADERS:Content-Length`、`REQUEST_BODY_LENGTH`、`TX:json_request_body` の長さ | `413` |
 | 解析できない JSON ボディ | `REQBODY_ERROR` | `400` |
 | JSON ボディのスキーマ | `TX:json_request_body` に `@validateSchema` | `400` |
-| `application/x-www-form-urlencoded` のフィールド | `ARGS_POST:x` に query と同じ検査 | `400` |
-| `apiKey` と `http` の `security` | ヘッダー、query、cookie があるか | `400` |
+| `application/x-www-form-urlencoded` のフィールド | `ARGS_POST:x` にクエリパラメーターと同じ検査 | `400` |
+| `apiKey` と `http` の `security` | ヘッダー、クエリパラメーター、クッキーがあるか | `400` |
 
-認証情報の中身の検証はアプリケーションの役目で、ルールは有無だけを見ます。名前が `Accept`、`Content-Type`、`Authorization` のヘッダーパラメータは、OpenAPI の定めどおり無視します。宣言していないヘッダーは拒否しません。プロキシやクライアントが独自のヘッダーを足すためです。
+認証情報の中身の検証はアプリケーションの役目で、ルールは有無だけを見ます。名前が `Accept`、`Content-Type`、`Authorization` のヘッダーパラメーターは、OpenAPI の定めどおり無視します。宣言していないヘッダーは拒否しません。プロキシやクライアントが独自のヘッダーを足すためです。
 
 `maxLength` の無い文字列には `policy.default_max_length`（1000）を、リクエストボディには `policy.default_max_body_bytes`（8192）を当てます。OpenAPI にはボディのサイズを書く欄が無いためです。どちらも警告に出ます。
 
@@ -67,18 +67,18 @@ detect では、enforce と同じルールを、`deny,status:NNN` を `pass,log`
 
 ## CRS の検査から外すもの
 
-操作の検査をすべて通ったあと、値の文字種が決まっていると確かめられたパラメータを、`ctl:ruleRemoveTargetByTag` で CRS のルールから外します。対象は `integer`、`number`、`boolean`、`enum` と、format が `uuid`、`date`、`date-time`、`ipv4`、`ipv6` の文字列です。自由な文字列は、これまでどおり CRS が検査します。タグは `policy.crs_exclusion_tags`（既定は、CRS のどのルールにも付いている `OWASP_CRS`）で決めます。
+操作の検査をすべて通ったあと、値の文字種が決まっていると確かめられたパラメーターを、`ctl:ruleRemoveTargetByTag` で CRS のルールから外します。対象は `integer`、`number`、`boolean`、`enum` と、`format` が `uuid`、`date`、`date-time`、`ipv4`、`ipv6` の文字列です。自由な文字列は、これまでどおり CRS が検査します。タグは `policy.crs_exclusion_tags`（既定は、CRS のどのルールにも付いている `OWASP_CRS`）で決めます。
 
-`ARGS:名前` は、同じ名前の query、パスパラメータ、フォームのフィールドをまとめて指します。そのため、同じ名前で検査されない値が届かないときだけ、外す指定を書きます。
+`ARGS:名前` は、同じ名前のクエリパラメーター、パスパラメーター、フォームのフィールドをまとめて指します。そのため、同じ名前で検査されない値が届かないときだけ、外す指定を書きます。
 
-- その操作で、宣言していない query を検査している。
+- その操作で、宣言していないクエリパラメーターを検査している。
 - その操作が、フォーム、multipart、そのほかの JSON でないボディを受け付けない。
-- その操作で、同じ名前のパラメータがすべて文字種の決まった型である。
+- その操作で、同じ名前のパラメーターがすべて文字種の決まった型である。
 - 要求に同じ名前のフォームのフィールドが無く、その操作の検査が一つも失敗していない。detect では失敗した検査でも要求を通すので、この条件で CRS の検査を残します。
 
 ## 上書き設定
 
-上書き設定は、ルールセットと一緒に保存する YAML ファイルです。仕様書ではなく IR を変えるので、仕様書を新しくしても消えません。知らない項目は誤りとして扱います。仕様書から消えた操作やパラメータを指す上書きは、警告に出ます。
+上書き設定は、ルールセットと一緒に保存する YAML ファイルです。仕様書ではなく IR を変えるので、仕様書を新しくしても消えません。知らない項目は誤りとして扱います。仕様書から消えた操作やパラメーターを指す上書きは、警告に出ます。
 
 ```yaml
 policy:
@@ -111,7 +111,7 @@ operations:
       validate_schema: false  # JSON Schema の検査をやめる
 ```
 
-パラメータの上書きでは、`required`、`format`、`enum`、`min_length`、`min`、`max` も使えます。配列のパラメータでは、値の設定は要素に当たります。
+パラメーターの上書きでは、`required`、`format`、`enum`、`min_length`、`min`、`max` も使えます。配列のパラメーターでは、値の設定は要素に当たります。
 
 ## ルール ID とロックファイル
 
@@ -140,16 +140,16 @@ Center は、生成したルールが Coraza に読み込めることを確か�
 | 挙動 | ルールでの扱い |
 | --- | --- |
 | `@restpath` は前後を固定しない正規表現を作るので、`/users/{id}` が `/x/users/1/y` にも合う | 引数の先頭に `\A`、末尾に `\z` を付ける |
-| `@restpath` はプレースホルダーの値を `ARGS_PATH` に入れる | パスパラメータの検査に使う |
-| `{device-id}` のようなプレースホルダーは正規表現のグループ名にできず、コンパイルに失敗する | そのパラメータは名前を変え（`device_id`）、`PATH_PARAM_RENAMED` として知らせる |
+| `@restpath` はプレースホルダーの値を `ARGS_PATH` に入れる | パスパラメーターの検査に使う |
+| `{device-id}` のようなプレースホルダーは正規表現のグループ名にできず、コンパイルに失敗する | そのパラメーターは名前を変え（`device_id`）、`PATH_PARAM_RENAMED` として知らせる |
 | `@restpath` は固定の文字をエスケープしない | パスのドットなどのメタ文字はエスケープする |
-| `@rx` は `(?sm)` を付けるので、`^` と `$` が改行ごとに合う | 値の検査は `\A` と `\z` を使う。仕様書の pattern は `(?-sm)` を付けて動かす |
+| `@rx` は `(?sm)` を付けるので、`^` と `$` が改行ごとに合う | 値の検査は `\A` と `\z` を使う。仕様書の `pattern` は `(?-sm)` を付けて動かす |
 | `t:length` はバイト数を数え、`maxLength` は文字数を数える | まずバイト数を調べ、上限を超えた値だけ `@rx` で文字数を数える。RE2 の上限の 1000 文字を超える長さは、上限の 4 倍のバイト数で調べる（`LENGTH_IN_BYTES`） |
 | JSON のボディプロセッサでは `REQUEST_BODY_LENGTH` が `0` のまま | サイズの検査で `Content-Length` と `TX:json_request_body` の長さも見る |
 | `@validateSchema` はボディを `TX:json_request_body` から読み、違反のときに真を返す。解析できないボディでは何も返さない | 違反でルールが合う向きで書く。解析できないボディは、`REQBODY_ERROR` を見る別のルールで拒否する |
 | `REQUEST_FILENAME` は `//` や `/./` をそのまま持つ | パスのルールに `t:normalisePath` を付ける |
 | `ARGS:id` を `ctl:ruleRemoveTargetByTag` で外すと `ARGS:ID` も外れる | フォームのフィールドを CRS に残すための検査は、大文字と小文字を区別しない |
-| `@validateSchema` は `format` を注記として扱い、検査しない | 対応している format は、スキーマに `pattern` として足す |
+| `@validateSchema` は `format` を注記として扱い、検査しない | 対応している `format` は、スキーマに `pattern` として足す |
 | `@validateSchema` はスキーマファイルを、ルールアセットから相対パスでしか読めない | ルールは `rules/tukuyomi-openapi/<名前>/schemas/...` を指す |
 
 これらの挙動は `server/internal/openapirules/coraza_behavior_test.go` の試験で固定しています。Coraza を上げて挙動が変われば、試験が失敗します。
@@ -157,9 +157,9 @@ Center は、生成したルールが Coraza に読み込めることを確か�
 ## 制限
 
 - multipart、XML、そのほかの JSON でないボディは、メディアタイプとサイズだけを検査します（`BODY_NOT_VALIDATED`）。
-- `oauth2`、`openIdConnect`、`mutualTLS` の security と、複数の認証情報をそろえる必要がある選択肢は検査しません（`SECURITY_NOT_CHECKED`）。
-- `deepObject` と explode のオブジェクトの query は名前を列挙できないので、その操作では宣言していない query を検査しません。
-- ヘッダー、パス、cookie の配列と、explode の `form` でない query の配列は、一つの文字列として検査します。
+- `oauth2`、`openIdConnect`、`mutualTLS` の `security` と、複数の認証情報をそろえる必要がある選択肢は検査しません（`SECURITY_NOT_CHECKED`）。
+- `deepObject` と、`explode: true` のオブジェクトのクエリパラメーターは名前を列挙できないので、その操作では宣言していないクエリパラメーターを検査しません。
+- ヘッダー、パス、クッキーの配列と、`explode: true` の `form` でないクエリパラメーターの配列は、一つの文字列として検査します。
 - 小数を取る `number` の範囲は検査しません。Coraza の `@lt` と `@gt` が整数で比べるためです。
 - パスや操作に書いた `servers` は無視します。
 - Center はルールセットをデータベースに保存します。Center の WAF rule 配布と同じく、SQLite と PostgreSQL で動きます。
@@ -172,21 +172,21 @@ Center は、生成したルールが Coraza に読み込めることを確か�
 | `NO_MAX_LENGTH` | 文字列に `maxLength` が無く、既定値を当てた |
 | `NO_MAX_BODY_BYTES` | ボディのサイズに既定値を当てた |
 | `LENGTH_IN_BYTES` | 1000 を超える長さをバイト数で検査する |
-| `PATTERN_NOT_RE2` | pattern を RE2 で動かせず、検査しない |
-| `UNKNOWN_FORMAT` | その format は検査しない |
+| `PATTERN_NOT_RE2` | `pattern` を RE2 で動かせず、検査しない |
+| `UNKNOWN_FORMAT` | その `format` は検査しない |
 | `UNTYPED_PARAM` | 型が一つに決まらず、文字列として検査する |
 | `OPEN_OBJECT` | 宣言していないプロパティを受け付けるオブジェクト |
 | `NUMBER_RANGE_NOT_ENFORCED` | 小数の範囲は検査しない |
-| `UNSUPPORTED_PARAM_STYLE` | パラメータの形式に対応しておらず、文字列として検査するか、検査しない |
+| `UNSUPPORTED_PARAM_STYLE` | パラメーターの形式に対応しておらず、文字列として検査するか、検査しない |
 | `UNSUPPORTED_PARAM_NAME` | 名前にルールで扱えない文字がある |
 | `UNSUPPORTED_PATH` | パスやメソッドをルールにできず、対象から外した |
 | `BODY_NOT_VALIDATED` | そのボディはメディアタイプとサイズだけを検査する |
-| `SECURITY_NOT_CHECKED` | security の要件を検査しない |
+| `SECURITY_NOT_CHECKED` | `security` の要件を検査しない |
 | `MULTIPLE_SERVER_PATHS` | サーバーのパスが複数あり、最初のものをスコープにした |
 | `SERVER_VARIABLE` | サーバー URL の変数に既定値を使った |
-| `SERVERS_IGNORED` | パスや操作の servers を無視した |
+| `SERVERS_IGNORED` | パスや操作の `servers` を無視した |
 | `SCOPE_IS_ROOT` | スコープがサイト全体になっている |
-| `PATH_PARAM_RENAMED` | パスパラメータの名前をルールの中で変えた |
+| `PATH_PARAM_RENAMED` | パスパラメーターの名前をルールの中で変えた |
 | `OVERRIDE_UNMATCHED` | 上書き設定が、仕様書に無いものを指している |
 | `RULE_ID_OVERFLOW` | 一部の ID を予備の範囲から割り当てた |
 | `LOCK_RESET` | `rule_id_base` が変わり、すべてのルールに新しい ID を割り当てた |

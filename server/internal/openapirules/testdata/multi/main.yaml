@@ -1,0 +1,24 @@
+openapi: 3.0.3
+info:
+  title: split-api
+  version: "1"
+servers:
+  - url: /svc
+paths:
+  /items/{itemId}:
+    get:
+      parameters:
+        - $ref: "common/params.yaml#/components/parameters/ItemId"
+      responses:
+        "200":
+          description: ok
+    patch:
+      requestBody:
+        required: true
+        content:
+          application/merge-patch+json:
+            schema:
+              $ref: "common/schemas.yaml#/components/schemas/ItemPatch"
+      responses:
+        "204":
+          description: ok

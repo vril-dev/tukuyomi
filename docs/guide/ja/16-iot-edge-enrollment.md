@@ -146,6 +146,11 @@ baseline adoption が読み取る採用元は、Gateway ローカルの相対パ
 
 この機能は Center 側の `TUKUYOMI_CENTER_EXPERIMENTAL_APP_DEPLOY_ENABLED` で保護されています。中核となる Gateway / Center 登録経路を変えずに、運用画面から試験機能だけを外せるようにするためです。
 
+Center の左メニューの `OpenAPI Rules`（デバイスの配下ではありません）では、OpenAPI の仕様書から許可リスト型の WAF ルールを作れます。
+Center がルールファイルとリクエストボディ用の JSON Schema を作り、デバイスの今の WAF rule bundle に加えて、`WAF Rules` 画面と同じ WAF rule 要求をキューに入れます。
+まず detect で配布してログを確かめ、enforce に切り替えてから配布し直します。
+検査の内容、上書き設定、ルール ID の割り当ては `docs/operations/openapi-allow-rules.ja.md` にまとめています。
+
 ### 16.3.4　署名付きのアップロードと更新の順番
 
 設定スナップショット、ルールの artifact、アプリ配布の baseline、daemon のログアーカイブは、Gateway から Center への大きなアップロードです。1.6.7 から Gateway は、これらに **JSON の本文だけでなくリクエストヘッダーでも署名** します。Center は、**本文を読む前に** デバイスとその承認を確かめられます。Gateway と Center の間にリバースプロキシを置く場合は、`X-Tukuyomi-*` のリクエストヘッダーを変更せずに通してください。`center-protected` のルートは、そのまま通します。

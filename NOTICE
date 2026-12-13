@@ -3,6 +3,7 @@ tukuyomi includes third-party open source software.
 Key dependencies and their license families include:
 
 - github.com/corazawaf/coraza/v3          Apache License 2.0
+- github.com/getkin/kin-openapi           MIT License
 - github.com/gin-gonic/gin                MIT License
 - github.com/quic-go/quic-go              MIT License
 - go.opentelemetry.io/otel                Apache License 2.0

@@ -211,6 +211,14 @@ The feature is guarded by
 it can be removed from the operator surface without changing the core
 Gateway / Center enrollment path.
 
+`OpenAPI Rules`, in the main Center navigation rather than under a device,
+turns an OpenAPI description into allow-list WAF rules. Center generates the
+rule file and the JSON Schemas for request bodies, adds them to a device's
+current WAF rule bundle, and queues the same WAF rule request as the
+`WAF Rules` page. Start in detect mode, watch the logs, then switch to
+enforce and deploy again. The checks, the overrides and the rule ID layout
+are described in `docs/operations/openapi-allow-rules.md`.
+
 ### 16.3.4 Signed uploads and the upgrade order
 
 Configuration snapshots, rule artifacts, app deployment baselines, and

@@ -352,6 +352,7 @@ func registerCenterAPI(r *gin.Engine, runtimeCfg RuntimeConfig) {
 				apiBase + "/devices",
 				apiBase + "/devices/enrollments",
 				apiBase + "/enrollment-tokens",
+				apiBase + "/openapi-rule-sets",
 			},
 		})
 	})
@@ -385,6 +386,7 @@ func registerCenterAPI(r *gin.Engine, runtimeCfg RuntimeConfig) {
 	api.POST("/auth/mfa/recovery-codes/regenerate", passwordChecks, handler.PostAdminMFARecoveryCodesRegenerate)
 	api.POST("/auth/mfa/disable", passwordChecks, handler.PostAdminMFADisable)
 	registerCenterDeviceAdminRoutes(api, runtimeCfg)
+	registerCenterOpenAPIRuleRoutes(api)
 }
 
 func normalizeBasePath(raw, fallback string) (string, error) {

@@ -21,6 +21,7 @@ It is designed for operators who want one product to cover:
 - built-in admin UI/API
 - optional static hosting, PHP-FPM, and scheduled jobs
 - optional IoT / Edge device identity enrollment with Center approval
+- optional allow-list WAF rules generated in Center from OpenAPI descriptions
 - single-binary or Docker deployment
 
 ## IoT / Edge Device Enrollment

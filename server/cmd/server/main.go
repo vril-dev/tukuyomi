@@ -69,6 +69,8 @@ func runMain(args []string) {
 		runBootstrapCenterProtectedCenterCommand(cmd.args)
 	case serverCommandRemoteSSH:
 		runRemoteSSHCommand(cmd.args)
+	case serverCommandOpenAPIRules:
+		runOpenAPIRulesCommand(cmd.args)
 	case serverCommandSupervisor:
 		if err := runSupervisorServer(); err != nil {
 			log.Fatalf("[SUPERVISOR][FATAL] %v", err)

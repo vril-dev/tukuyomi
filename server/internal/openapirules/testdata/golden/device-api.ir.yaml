@@ -1,0 +1,199 @@
+# Intermediate representation. Change it through the overrides.
+# source sha256: 02ce9c1f314c8c01d47bdefe0d2934a1fc794183958f320b9a9e148aa3e590aa
+# generator: tukuyomi-openapi-rules/1
+# mode: detect
+ir_version: 1
+source:
+  format: openapi3
+  title: device-api
+  version: 1.2.0
+  sha256: 02ce9c1f314c8c01d47bdefe0d2934a1fc794183958f320b9a9e148aa3e590aa
+policy:
+  mode: detect
+  unknown_endpoint: deny
+  unknown_method: deny
+  unknown_query_param: deny
+  default_max_length: 1000
+  default_max_body_bytes: 8192
+  trailing_slash: strict
+  allow_head_for_get: true
+  rule_id_base: 60000
+  crs_exclusion_tags:
+    - OWASP_CRS
+scope_prefix: /api/v1
+operations:
+  - key: PUT /devices/{device-id}/settings
+    operation_id: putSettings
+    method: PUT
+    path: /devices/{device-id}/settings
+    specificity: 2
+    enforce: inherit
+    params:
+      - in: path
+        name: device-id
+        required: true
+        key: device_id
+        type: string
+        format: uuid
+      - in: query
+        name: mode
+        required: true
+        type: string
+        enum:
+          - eco
+          - normal
+          - boost
+    body:
+      required: false
+      content_types:
+        - application/x-www-form-urlencoded
+      max_bytes: 8192
+      form_fields:
+        - in: form
+          name: interval
+          required: true
+          type: integer
+          min: 1
+          max: 3600
+        - in: form
+          name: label
+          required: false
+          type: string
+          max_length: 1000
+      form_closed: true
+    security:
+      - credentials:
+          - scheme: deviceKey
+            in: header
+            name: X-Api-Key
+  - key: GET /files/{name}.json
+    operation_id: getFile
+    method: GET
+    path: /files/{name}.json
+    specificity: 1
+    enforce: inherit
+    params:
+      - in: path
+        name: name
+        required: true
+        key: name
+        type: string
+        pattern: ^[A-Za-z0-9_-]+$
+        max_length: 32
+    body: null
+    security:
+      - credentials:
+          - scheme: deviceKey
+            in: header
+            name: X-Api-Key
+  - key: POST /users
+    operation_id: createUser
+    method: POST
+    path: /users
+    specificity: 1
+    enforce: inherit
+    body:
+      required: true
+      content_types:
+        - application/json
+      max_bytes: 8192
+      schema_file: schemas/createUser.json
+    security:
+      - credentials:
+          - scheme: deviceKey
+            in: header
+            name: X-Api-Key
+  - key: GET /users/me
+    operation_id: getMe
+    method: GET
+    path: /users/me
+    specificity: 2
+    enforce: inherit
+    body: null
+    security:
+      - credentials:
+          - scheme: deviceKey
+            in: header
+            name: X-Api-Key
+  - key: GET /users/{id}
+    operation_id: getUser
+    method: GET
+    path: /users/{id}
+    specificity: 1
+    enforce: inherit
+    params:
+      - in: path
+        name: id
+        required: true
+        key: id
+        type: integer
+        min: 1
+        max: 4294967295
+      - in: query
+        name: fields
+        required: false
+        type: string
+        pattern: ^[a-z,]+$
+        max_length: 64
+      - in: query
+        name: limit
+        required: false
+        type: integer
+        min: 1
+        max: 100
+      - in: header
+        name: X-Device-Id
+        required: true
+        type: string
+        format: uuid
+    body: null
+    security:
+      - credentials:
+          - scheme: deviceKey
+            in: header
+            name: X-Api-Key
+  - key: DELETE /users/{id}
+    operation_id: deleteUser
+    method: DELETE
+    path: /users/{id}
+    specificity: 1
+    enforce: inherit
+    params:
+      - in: path
+        name: id
+        required: true
+        key: id
+        type: integer
+        min: 1
+        max: 4294967295
+    body: null
+    security:
+      - credentials:
+          - scheme: deviceKey
+            in: header
+            name: X-Api-Key
+warnings:
+  - at: POST /users body
+    code: NO_MAX_BODY_BYTES
+    applied: 8192
+    message: OpenAPI has no body size limit; the default maximum body size is applied
+  - at: POST /users body.NewUser.name
+    code: NO_MAX_LENGTH
+    applied: 1000
+    message: no maxLength; the default maximum length is applied
+  - at: PUT /devices/{device-id}/settings body
+    code: NO_MAX_BODY_BYTES
+    applied: 8192
+    message: OpenAPI has no body size limit; the default maximum body size is applied
+  - at: PUT /devices/{device-id}/settings body.label
+    code: NO_MAX_LENGTH
+    applied: 1000
+    message: no maxLength; the default maximum length is applied
+  - at: PUT /devices/{device-id}/settings path.device-id
+    code: PATH_PARAM_RENAMED
+    message: the rule refers to the parameter as "device_id" because "device-id" cannot
+      name a group in a regular expression
+  - at: rules
+    code: RULE_ID_OVERFLOW
+    message: some rule IDs come from the overflow range because a path or operation
+      block is full

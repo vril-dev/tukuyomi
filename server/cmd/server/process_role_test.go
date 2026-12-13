@@ -40,6 +40,7 @@ func TestParseServerCommandRoles(t *testing.T) {
 		{name: "protected gateway bootstrap", args: []string{"tukuyomi", "bootstrap-center-protected-gateway", "--center-url", "http://127.0.0.1:9092"}, want: serverCommandBootstrapProtectedGateway},
 		{name: "protected center bootstrap", args: []string{"tukuyomi", "bootstrap-center-protected-center", "--in", "identity.json"}, want: serverCommandBootstrapProtectedCenter},
 		{name: "remote ssh", args: []string{"tukuyomi", "remote-ssh", "--center", "http://127.0.0.1:9092", "--device", "edge-1"}, want: serverCommandRemoteSSH},
+		{name: "openapi rules", args: []string{"tukuyomi", "openapi-rules", "-name", "device-api", "-out", "out", "openapi.yaml"}, want: serverCommandOpenAPIRules},
 	}
 
 	for _, tt := range tests {

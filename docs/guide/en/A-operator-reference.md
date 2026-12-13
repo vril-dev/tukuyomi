@@ -467,6 +467,8 @@ Request body inspection (since 1.6.0, applied after a restart):
 - `enforce` also answers `400` for unparseable bodies and for more than
   1000 arguments.
 - Rule IDs `1090200` to `1090299` are reserved for tukuyomi.
+- Rules generated from OpenAPI descriptions in Center use `60000` to
+  `69999` by default.
 
 ### A.3.3 Runtime backend operations
 

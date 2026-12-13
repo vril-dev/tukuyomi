@@ -20,6 +20,7 @@ Coraza + CRS WAF 搭載のリバースプロキシ／API Gateway
 - 組み込みの管理 UI／API
 - オプションの静的ホスティング／PHP-FPM／スケジュールジョブ
 - Center 承認付きのオプションの IoT／Edge デバイス識別子登録
+- Center で OpenAPI の仕様書から作る、オプションの許可リスト型 WAF ルール
 - シングルバイナリまたは Docker 配備
 
 ## IoT／Edge デバイス登録

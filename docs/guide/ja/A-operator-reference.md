@@ -431,6 +431,7 @@ request body の検査（1.6.0 から。再起動後に反映）:
   代わりに `413` を返す
 - `enforce` では、解析できない body と 1000 個を超える引数にも `400` を返す
 - rule ID `1090200`〜`1090299` は tukuyomi 用に予約
+- Center が OpenAPI の仕様書から作るルールは、既定で rule ID `60000`〜`69999` を使う
 
 ### A.3.3　Runtime Backend Operations
 

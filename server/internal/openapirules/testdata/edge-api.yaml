@@ -1,0 +1,110 @@
+openapi: 3.0.3
+info:
+  title: edge-api
+  version: "1"
+servers:
+  - url: https://device.example.com/api
+paths:
+  /items/{id}:
+    post:
+      parameters:
+        - name: id
+          in: path
+          required: true
+          schema:
+            type: integer
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/Item"
+      responses:
+        "200":
+          description: ok
+  /notes:
+    post:
+      requestBody:
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/Item"
+      responses:
+        "200":
+          description: ok
+  /uploads:
+    post:
+      requestBody:
+        required: true
+        content:
+          multipart/form-data:
+            schema:
+              type: object
+              properties:
+                file:
+                  type: string
+                  format: binary
+          application/octet-stream:
+            schema:
+              type: string
+              format: binary
+      responses:
+        "200":
+          description: ok
+  /forms:
+    post:
+      requestBody:
+        required: true
+        content:
+          application/x-www-form-urlencoded:
+            schema:
+              type: object
+              additionalProperties: false
+              required: [count]
+              properties:
+                count:
+                  type: integer
+      responses:
+        "200":
+          description: ok
+  /files/{name}:
+    get:
+      responses:
+        "200":
+          description: ok
+  /files/{name}:cancel:
+    post:
+      responses:
+        "200":
+          description: ok
+  /search:
+    get:
+      security:
+        - first: []
+        - second: []
+      parameters:
+        - name: id
+          in: query
+          schema:
+            type: integer
+      responses:
+        "200":
+          description: ok
+components:
+  securitySchemes:
+    first:
+      type: apiKey
+      in: header
+      name: X-First
+    second:
+      type: apiKey
+      in: header
+      name: X-Second
+  schemas:
+    Item:
+      type: object
+      additionalProperties: false
+      properties:
+        name:
+          type: string
+          maxLength: 8

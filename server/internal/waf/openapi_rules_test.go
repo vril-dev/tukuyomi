@@ -28,12 +28,17 @@ const (
 
 func generateOpenAPITestRules(t *testing.T, mode string) *openapirules.Output {
 	t.Helper()
-	spec, err := os.ReadFile("../openapirules/testdata/device-api.yaml")
+	return generateOpenAPITestRulesFrom(t, "device-api.yaml", mode)
+}
+
+func generateOpenAPITestRulesFrom(t *testing.T, file, mode string) *openapirules.Output {
+	t.Helper()
+	spec, err := os.ReadFile("../openapirules/testdata/" + file)
 	if err != nil {
 		t.Fatal(err)
 	}
 	out, err := openapirules.Generate(openapirules.Input{
-		Files:     []openapirules.File{{Path: "device-api.yaml", Data: spec}},
+		Files:     []openapirules.File{{Path: file, Data: spec}},
 		Overrides: []byte("policy:\n  mode: " + mode + "\n"),
 		Options:   openapirules.Options{AssetDir: oasTestAssetDir},
 	})
@@ -113,6 +118,7 @@ func (c oasCase) request() *http.Request {
 		// HTTP/2 and HTTP/3 requests may come without Content-Length and
 		// without Transfer-Encoding.
 		req.ContentLength = -1
+		req.Proto, req.ProtoMajor, req.ProtoMinor = "HTTP/2.0", 2, 0
 	}
 	return req
 }
@@ -145,6 +151,8 @@ func oasCases() []oasCase {
 		{name: "required body missing", method: http.MethodPost, target: "/api/v1/users", status: 400, check: "op POST /users | body | required"},
 		{name: "form body passes", method: http.MethodPut, target: "/api/v1/devices/" + oasTestDeviceID + "/settings?mode=eco", contentType: "application/x-www-form-urlencoded", body: "interval=10&label=x"},
 		{name: "form field of the wrong type", method: http.MethodPut, target: "/api/v1/devices/" + oasTestDeviceID + "/settings?mode=eco", contentType: "application/x-www-form-urlencoded", body: "interval=ten", status: 400, check: "op PUT /devices/{device-id}/settings | form form:interval | value"},
+		{name: "missing form field", method: http.MethodPut, target: "/api/v1/devices/" + oasTestDeviceID + "/settings?mode=eco", contentType: "application/x-www-form-urlencoded", body: "label=x", status: 400, check: "op PUT /devices/{device-id}/settings | form | required"},
+		{name: "JSON body without a content type", method: http.MethodPost, target: "/api/v1/users", body: user, status: 415, check: "op POST /users | body | content_type_missing"},
 		{name: "unknown form field", method: http.MethodPut, target: "/api/v1/devices/" + oasTestDeviceID + "/settings?mode=eco", contentType: "application/x-www-form-urlencoded", body: "interval=10&admin=1", status: 400, check: "op PUT /devices/{device-id}/settings | form | unknown"},
 		{name: "enum", method: http.MethodPut, target: "/api/v1/devices/" + oasTestDeviceID + "/settings?mode=turbo", contentType: "application/x-www-form-urlencoded", body: "interval=10", status: 400, check: "op PUT /devices/{device-id}/settings | query:mode | value"},
 		{name: "doubled slashes are normalised", target: "/api/v1//users/abc", status: 400, check: "op GET /users/{id} | path:id | value"},
@@ -320,5 +328,120 @@ func TestGeneratedOpenAPIBodyRulesFollowTheBodyMode(t *testing.T) {
 	}
 	if fmt.Sprint(d.RequestBody.DryRun.RuleID) != fmt.Sprint(lockIDs(t, out)["op POST /users | body | schema"]) {
 		t.Fatalf("dry run rule = %d", d.RequestBody.DryRun.RuleID)
+	}
+}
+
+// oasEdgeCase is a request to testdata/edge-api.yaml.
+type oasEdgeCase struct {
+	name        string
+	method      string
+	target      string
+	contentType string
+	body        string
+	header      string
+	// length is the Content-Length header; "" leaves it out.
+	length  string
+	chunked bool
+	http2   bool
+	status  int
+	check   string
+}
+
+func (c oasEdgeCase) request() *http.Request {
+	var req *http.Request
+	if c.body != "" {
+		req = httptest.NewRequest(c.method, "http://device.example.com"+c.target, strings.NewReader(c.body))
+	} else {
+		req = httptest.NewRequest(c.method, "http://device.example.com"+c.target, nil)
+	}
+	if c.contentType != "" {
+		req.Header.Set("Content-Type", c.contentType)
+	}
+	if c.header != "" {
+		req.Header.Set(c.header, "k")
+	}
+	if c.length != "" {
+		req.Header.Set("Content-Length", c.length)
+	} else if c.body != "" {
+		req.ContentLength = -1
+	}
+	if c.chunked {
+		req.TransferEncoding = []string{"chunked"}
+	}
+	if c.http2 {
+		req.Proto, req.ProtoMajor, req.ProtoMinor = "HTTP/2.0", 2, 0
+	}
+	return req
+}
+
+func multipartBody(size int) (contentType, body string) {
+	const boundary = "edge"
+	return "multipart/form-data; boundary=" + boundary,
+		"--" + boundary + "\r\nContent-Disposition: form-data; name=\"file\"; filename=\"a.bin\"\r\nContent-Type: application/octet-stream\r\n\r\n" +
+			strings.Repeat("a", size) + "\r\n--" + boundary + "--\r\n"
+}
+
+// TestGeneratedOpenAPIRulesEdgeCases covers bodies whose type, length or
+// presence the WAF cannot read from one header, paths that overlap inside a
+// segment, and the CRS exclusion next to chained checks.
+func TestGeneratedOpenAPIRulesEdgeCases(t *testing.T) {
+	const valid, invalid = `{"name":"ann"}`, `{"name":"ann","role":"admin"}`
+	multipartType, small := multipartBody(16)
+	_, large := multipartBody(12000)
+	cases := []struct {
+		bodyMode string
+		oasEdgeCase
+	}{
+		{"enforce", oasEdgeCase{name: "optional body without a content type", method: "POST", target: "/api/notes", body: invalid, length: "29", status: 415, check: "op POST /notes | body | content_type_missing"}},
+		{"enforce", oasEdgeCase{name: "optional chunked body without a content type", method: "POST", target: "/api/notes", body: invalid, chunked: true, status: 415, check: "op POST /notes | body | content_type_missing"}},
+		{"enforce", oasEdgeCase{name: "required HTTP/2 body without a content type", method: "POST", target: "/api/items/1", body: invalid, http2: true, status: 415, check: "op POST /items/{id} | body | content_type_missing"}},
+		{"enforce", oasEdgeCase{name: "optional body left out", method: "POST", target: "/api/notes"}},
+		{"enforce", oasEdgeCase{name: "optional body left out with a zero length", method: "POST", target: "/api/notes", length: "0"}},
+		{"enforce", oasEdgeCase{name: "required body left out", method: "POST", target: "/api/items/1", contentType: "application/json", status: 400, check: "op POST /items/{id} | body | required"}},
+		{"enforce", oasEdgeCase{name: "required body left out on HTTP/2", method: "POST", target: "/api/items/1", contentType: "application/json", length: "0", http2: true, status: 400, check: "op POST /items/{id} | body | required"}},
+		{"enforce", oasEdgeCase{name: "upload of a type the WAF does not read on HTTP/2", method: "POST", target: "/api/uploads", contentType: "application/octet-stream", body: "abc", http2: true}},
+		{"enforce", oasEdgeCase{name: "multipart upload on HTTP/2", method: "POST", target: "/api/uploads", contentType: multipartType, body: small, http2: true}},
+		{"enforce", oasEdgeCase{name: "large multipart upload without a length", method: "POST", target: "/api/uploads", contentType: multipartType, body: large, http2: true, status: 413, check: "op POST /uploads | body | size"}},
+		{"off", oasEdgeCase{name: "body inspection off, JSON on HTTP/2", method: "POST", target: "/api/items/1", contentType: "application/json", body: valid, http2: true}},
+		{"off", oasEdgeCase{name: "body inspection off, form", method: "POST", target: "/api/forms", contentType: "application/x-www-form-urlencoded", body: "count=1", length: "7"}},
+		{"enforce", oasEdgeCase{name: "longer fixed text in a segment wins", method: "POST", target: "/api/files/a:cancel"}},
+		{"enforce", oasEdgeCase{name: "shorter path still matches", method: "GET", target: "/api/files/a"}},
+		{"enforce", oasEdgeCase{name: "checked value next to a required body is left out of the CRS", method: "POST", target: "/api/items/42", contentType: "application/json", body: valid, length: "14"}},
+		{"enforce", oasEdgeCase{name: "checked value with the second credential is left out of the CRS", method: "GET", target: "/api/search?id=42", header: "X-Second"}},
+		{"enforce", oasEdgeCase{name: "neither credential", method: "GET", target: "/api/search?id=42", status: 400, check: "op GET /search | security"}},
+	}
+	enforce := generateOpenAPITestRulesFrom(t, "edge-api.yaml", openapirules.ModeEnforce)
+	detect := generateOpenAPITestRulesFrom(t, "edge-api.yaml", openapirules.ModeDetect)
+	engine, detectEngine := openAPITestEngine(t, enforce), openAPITestEngine(t, detect)
+	ids := lockIDs(t, enforce)
+	for _, c := range cases {
+		t.Run(c.name, func(t *testing.T) {
+			setRequestBodyPolicy(t, c.bodyMode, config.DefaultWAFRequestBodyInspectLimit, config.WAFRequestBodyOversizeInspectPrefix)
+			d, err := engine.InspectRequest(c.request())
+			if err != nil {
+				t.Fatal(err)
+			}
+			want := ids[c.check]
+			switch {
+			case c.status == 0 && d.Interruption != nil:
+				t.Fatalf("rejected by rule %d with %d", d.Interruption.RuleID, d.Interruption.Status)
+			case c.status != 0 && (want == 0 || d.Interruption == nil || d.Interruption.RuleID != want || d.Interruption.Status != c.status):
+				t.Fatalf("got %+v, want %d by %s (%d)", d.Interruption, c.status, c.check, want)
+			}
+
+			d, err = detectEngine.InspectRequest(c.request())
+			if err != nil {
+				t.Fatal(err)
+			}
+			if c.status == 0 {
+				if d.Interruption != nil || len(openAPIRuleIDs(d)) != 0 {
+					t.Fatalf("detect mode: got %+v, logged %v for a valid request", d.Interruption, openAPIRuleIDs(d))
+				}
+				return
+			}
+			if got := openAPIRuleIDs(d); len(got) == 0 || got[0] != want {
+				t.Fatalf("detect mode logged %v, want %s (%d) first", got, c.check, want)
+			}
+		})
 	}
 }

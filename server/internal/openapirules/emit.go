@@ -5,6 +5,7 @@ import (
 	"net/http"
 	"sort"
 	"strings"
+	"unicode/utf8"
 )
 
 // HTTP statuses of the generated checks.
@@ -51,7 +52,12 @@ func oneLine(s string) string {
 	}
 	out := b.String()
 	if len(out) > 200 {
-		out = out[:200]
+		// Cut between characters: PostgreSQL refuses broken UTF-8.
+		cut := 200
+		for !utf8.RuneStart(out[cut]) {
+			cut--
+		}
+		out = out[:cut]
 	}
 	return strings.TrimSpace(out)
 }
@@ -61,6 +67,19 @@ func oneLine(s string) string {
 // violation flag, so the CRS exclusion is skipped for a request that failed
 // a check.
 func (e *emitter) actions(id int, mode string, status int, msg string, transforms ...string) string {
+	return e.chainActions(id, mode, status, msg, transforms...) + "," + e.setViolation()
+}
+
+// setViolation is the action that marks the request as having failed a check.
+func (e *emitter) setViolation() string {
+	return "setvar:'" + e.violation + "=1'"
+}
+
+// chainActions builds the action list for the first rule of a chained check.
+// Coraza runs setvar as soon as the rule that carries it matches, before the
+// rest of the chain is evaluated, so the last rule of the chain has to set
+// the violation flag.
+func (e *emitter) chainActions(id int, mode string, status int, msg string, transforms ...string) string {
 	parts := []string{fmt.Sprintf("id:%d", id), "phase:2", "t:none"}
 	for _, t := range transforms {
 		parts = append(parts, "t:"+t)
@@ -74,7 +93,6 @@ func (e *emitter) actions(id int, mode string, status int, msg string, transform
 		"tag:'"+RuleTag+"'",
 		"msg:'OpenAPI: "+msg+"'",
 		"logdata:'%{MATCHED_VAR_NAME}'",
-		"setvar:'"+e.violation+"=1'",
 	)
 	return strings.Join(parts, ",")
 }
@@ -132,11 +150,17 @@ func (e *emitter) paths() []pathEntry {
 		}
 		entry.ops = append(entry.ops, op)
 	}
-	// More fixed segments first, so /users/me is tried before /users/{id}.
+	// More fixed segments first, so /users/me is tried before /users/{id},
+	// then more fixed text, so /files/{name}:cancel is tried before
+	// /files/{name}.
 	sort.SliceStable(order, func(i, j int) bool {
 		si, sj := specificity(order[i]), specificity(order[j])
 		if si != sj {
 			return si > sj
+		}
+		li, lj := literalLength(order[i]), literalLength(order[j])
+		if li != lj {
+			return li > lj
 		}
 		return order[i] < order[j]
 	})
@@ -356,22 +380,22 @@ func (o *opEmitter) security() error {
 	if err != nil {
 		return err
 	}
-	acts := o.actions(id, o.mode, statusBadRequest, "missing credentials")
+	const msg = "missing credentials"
 	if len(alts) == 1 {
 		vars := make([]string, 0, len(alts[0].Credentials))
 		for _, c := range alts[0].Credentials {
 			vars = append(vars, "&"+credentialVar(c))
 		}
-		o.rule(strings.Join(vars, "|"), "@eq 0", acts)
+		o.rule(strings.Join(vars, "|"), "@eq 0", o.actions(id, o.mode, statusBadRequest, msg))
 		return nil
 	}
 	// Several alternatives, each with one credential: reject only when
 	// every one of them is missing.
-	o.rule("&"+credentialVar(alts[0].Credentials[0]), "@eq 0", acts+",chain")
+	o.rule("&"+credentialVar(alts[0].Credentials[0]), "@eq 0", o.chainActions(id, o.mode, statusBadRequest, msg)+",chain")
 	for i := 1; i < len(alts); i++ {
-		tail := "t:none"
-		if i < len(alts)-1 {
-			tail += ",chain"
+		tail := "t:none,chain"
+		if i == len(alts)-1 {
+			tail = "t:none," + o.setViolation()
 		}
 		o.chained("&"+credentialVar(alts[i].Credentials[0]), "@eq 0", tail)
 	}
@@ -552,12 +576,12 @@ func (o *opEmitter) lengthChecks(p Param, v, key, label string, rule ValueRule) 
 		if err != nil {
 			return err
 		}
-		acts := o.actions(id, o.mode, statusBadRequest, label+" is too long", "length")
+		msg := label + " is too long"
 		if expr, ok := lengthRegex(0, n); ok {
-			o.rule(v, fmt.Sprintf("@gt %d", n), acts+",chain")
-			o.chained(v, "!@rx "+expr, "t:none")
+			o.rule(v, fmt.Sprintf("@gt %d", n), o.chainActions(id, o.mode, statusBadRequest, msg, "length")+",chain")
+			o.chained(v, "!@rx "+expr, "t:none,"+o.setViolation())
 		} else {
-			o.rule(v, fmt.Sprintf("@gt %d", n*4), acts)
+			o.rule(v, fmt.Sprintf("@gt %d", n*4), o.actions(id, o.mode, statusBadRequest, msg, "length"))
 			applied := n * 4
 			o.warnings = append(o.warnings, Warning{At: o.op.Key + " " + p.In + "." + p.Name, Code: WarnLengthInBytes, Applied: &applied, Message: "maxLength is above 1000, so the length is checked in bytes against four times the limit"})
 		}
@@ -610,14 +634,13 @@ func (o *opEmitter) body() error {
 		if err != nil {
 			return err
 		}
-		// HTTP/2 and HTTP/3 requests may carry a body without
-		// Content-Length, so a body that reached the WAF also counts.
-		o.rule("&REQUEST_HEADERS:Transfer-Encoding", "@eq 0", o.actions(id, o.mode, statusBadRequest, "request body is required")+",chain")
+		// The check rejects only when the request surely has no body:
+		// Content-Length is 0, or it is absent on HTTP/1. HTTP/2 and
+		// HTTP/3 may carry a body without Content-Length, and the WAF does
+		// not see bodies of types it cannot parse.
+		o.rule("&REQUEST_HEADERS:Transfer-Encoding", "@eq 0", o.chainActions(id, o.mode, statusBadRequest, "request body is required")+",chain")
 		o.chained("REQUEST_HEADERS:Content-Length|&REQUEST_HEADERS:Content-Length", "@eq 0", "t:none,chain")
-		o.chained("REQUEST_BODY_LENGTH", "@eq 0", "t:none,chain")
-		o.chained("&TX:json_request_body", "@eq 0", "t:none,chain")
-		o.chained("&ARGS_POST", "@eq 0", "t:none,chain")
-		o.chained("&FILES", "@eq 0", "t:none")
+		o.chained("&REQUEST_HEADERS:Content-Length|REQUEST_PROTOCOL", `@rx \A(?:1|HTTP/1\.[01])\z`, "t:none,"+o.setViolation())
 	}
 	if expr, ok := contentTypeRegex(b.ContentTypes); ok {
 		id, err := o.check("body | content_type")
@@ -625,14 +648,30 @@ func (o *opEmitter) body() error {
 			return err
 		}
 		o.rule("REQUEST_HEADERS:Content-Type", "!@rx "+expr, o.actions(id, o.mode, statusUnsupportedMedia, "unsupported content type", "lowercase"))
+		// Without Content-Type the WAF does not parse the body, so none of
+		// the checks below would see it.
+		if id, err = o.check("body | content_type_missing"); err != nil {
+			return err
+		}
+		const msg = "request body without a content type"
+		if b.Required {
+			o.rule("&REQUEST_HEADERS:Content-Type", "@eq 0", o.actions(id, o.mode, statusUnsupportedMedia, msg))
+		} else {
+			o.rule("&REQUEST_HEADERS:Content-Type", "@eq 0", o.chainActions(id, o.mode, statusUnsupportedMedia, msg)+",chain")
+			o.chained("REQUEST_HEADERS:Content-Length|&REQUEST_HEADERS:Transfer-Encoding", "!@eq 0", "t:none,"+o.setViolation())
+		}
 	}
 	if b.MaxBytes > 0 {
 		id, err := o.check("body | size")
 		if err != nil {
 			return err
 		}
-		o.rule("REQUEST_HEADERS:Content-Length|REQUEST_BODY_LENGTH", fmt.Sprintf("@gt %d", b.MaxBytes), o.actions(id, o.mode, statusTooLarge, "request body is too large"))
-		if hasJSON(b.ContentTypes) {
+		sizes := "REQUEST_HEADERS:Content-Length|REQUEST_BODY_LENGTH"
+		if hasMediaClass(b.ContentTypes, mediaMultipart) {
+			sizes += "|FILES_COMBINED_SIZE"
+		}
+		o.rule(sizes, fmt.Sprintf("@gt %d", b.MaxBytes), o.actions(id, o.mode, statusTooLarge, "request body is too large"))
+		if hasMediaClass(b.ContentTypes, mediaJSON) {
 			// The JSON body processor leaves REQUEST_BODY_LENGTH at 0, and
 			// a chunked body has no Content-Length.
 			id, err := o.check("body | size_json")
@@ -642,7 +681,7 @@ func (o *opEmitter) body() error {
 			o.rule("TX:json_request_body", fmt.Sprintf("@gt %d", b.MaxBytes), o.actions(id, o.mode, statusTooLarge, "request body is too large", "length"))
 		}
 	}
-	if hasJSON(b.ContentTypes) {
+	if hasMediaClass(b.ContentTypes, mediaJSON) {
 		// A JSON body that the WAF could not parse, including one cut at
 		// the inspection limit, cannot be checked against its schema or
 		// its size, so it is rejected.
@@ -662,9 +701,9 @@ func (o *opEmitter) body() error {
 	return o.formChecks()
 }
 
-func hasJSON(types []string) bool {
+func hasMediaClass(types []string, class int) bool {
 	for _, ct := range types {
-		if mediaClass(ct) == mediaJSON {
+		if mediaClass(ct) == class {
 			return true
 		}
 	}
@@ -706,7 +745,10 @@ func (o *opEmitter) formChecks() error {
 		if err != nil {
 			return err
 		}
-		o.rule(strings.Join(required, "|"), "@eq 0", o.actions(id, o.mode, statusBadRequest, "missing required form field"))
+		// With body inspection off, or on a route that skips it, the WAF
+		// sees no fields at all; only a form that it read can miss one.
+		o.rule("REQUEST_BODY_LENGTH", "!@eq 0", o.chainActions(id, o.mode, statusBadRequest, "missing required form field")+",chain")
+		o.chained(strings.Join(required, "|"), "@eq 0", "t:none,"+o.setViolation())
 	}
 	if b.FormClosed && o.ir.Policy.UnknownQueryParam != ActionPass {
 		id, err := o.check("form | unknown")

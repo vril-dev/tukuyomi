@@ -11,6 +11,7 @@ import (
 	"sort"
 	"strconv"
 	"strings"
+	"unicode/utf8"
 
 	"github.com/getkin/kin-openapi/openapi2"
 	"github.com/getkin/kin-openapi/openapi2conv"
@@ -140,6 +141,9 @@ func cleanSourcePath(raw string) (string, error) {
 	p := strings.ReplaceAll(strings.TrimSpace(raw), "\\", "/")
 	if p == "" {
 		return "", errors.New("a file has no name")
+	}
+	if !utf8.ValidString(p) {
+		return "", fmt.Errorf("%q: file name is not valid UTF-8", raw)
 	}
 	for _, r := range p {
 		if r < 0x20 || r == 0x7f {

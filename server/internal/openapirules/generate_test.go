@@ -10,6 +10,7 @@ import (
 	"regexp"
 	"strings"
 	"testing"
+	"unicode/utf8"
 )
 
 var updateGolden = flag.Bool("update", false, "rewrite the golden files in testdata/golden")
@@ -395,7 +396,7 @@ func TestExternalRefsResolveOnlyAgainstUploadedFiles(t *testing.T) {
 
 func TestFileNamesMustStayInsideTheUpload(t *testing.T) {
 	data := readTestFile(t, "device-api.yaml")
-	for _, name := range []string{"/etc/openapi.yaml", "../openapi.yaml", "a/../../openapi.yaml", "a\nb.yaml"} {
+	for _, name := range []string{"/etc/openapi.yaml", "../openapi.yaml", "a/../../openapi.yaml", "a\nb.yaml", "a\xff.yaml"} {
 		if _, err := Load([]File{{Path: name, Data: data}}, ""); err == nil {
 			t.Fatalf("file name %q accepted", name)
 		}
@@ -512,5 +513,49 @@ func TestSetOverridesModeKeepsTheRestOfTheFile(t *testing.T) {
 	empty, err := SetOverridesMode(nil, ModeEnforce)
 	if err != nil || strings.TrimSpace(string(empty)) != "policy:\n  mode: enforce" {
 		t.Fatalf("empty overrides: %q, %v", empty, err)
+	}
+}
+
+// TestRuleTooLongForAGatewayIsRefused checks that a rule longer than the line
+// Coraza can read fails the generation instead of cutting the rule file short.
+func TestRuleTooLongForAGatewayIsRefused(t *testing.T) {
+	spec := func(values int) []byte {
+		var enum []string
+		for i := range values {
+			enum = append(enum, fmt.Sprintf("value-number-%05d", i))
+		}
+		return []byte("openapi: 3.0.3\ninfo: {title: long, version: '1'}\nservers: [{url: /api}]\npaths:\n  /a:\n    get:\n      parameters:\n        - {name: q, in: query, schema: {type: string, enum: [" + strings.Join(enum, ", ") + "]}}\n      responses: {'200': {description: ok}}\n")
+	}
+	if _, err := Generate(Input{Files: []File{{Path: "a.yaml", Data: spec(3000)}}, Options: Options{AssetDir: testAssetDir}}); err != nil {
+		t.Fatalf("enum that fits: %v", err)
+	}
+	_, err := Generate(Input{Files: []File{{Path: "a.yaml", Data: spec(4000)}}, Options: Options{AssetDir: testAssetDir}})
+	if err == nil || !strings.Contains(err.Error(), "GET /a") {
+		t.Fatalf("err = %v, want one that names GET /a", err)
+	}
+}
+
+func TestLongTitlesAreCutBetweenCharacters(t *testing.T) {
+	for n := 50; n < 80; n++ {
+		title := strings.Repeat("月", n)
+		out, err := Generate(Input{
+			Files:   []File{{Path: "a.yaml", Data: []byte("openapi: 3.0.3\ninfo: {title: " + title + ", version: '1'}\nservers: [{url: /api}]\npaths:\n  /a:\n    get:\n      operationId: " + title + "\n      responses: {'200': {description: ok}}\n")}},
+			Options: Options{AssetDir: testAssetDir},
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if !utf8.Valid(out.Conf) {
+			t.Fatalf("title of %d characters: the rule file is not valid UTF-8", n)
+		}
+	}
+}
+
+func TestPathsWithMoreFixedTextComeFirst(t *testing.T) {
+	out := generateFromFile(t, "edge-api.yaml", nil, nil)
+	conf := string(out.Conf)
+	long, short := strings.Index(conf, "=== path /api/files/{name}:cancel ==="), strings.Index(conf, "=== path /api/files/{name} ===")
+	if long < 0 || short < 0 || long > short {
+		t.Fatalf("/files/{name}:cancel at %d, /files/{name} at %d", long, short)
 	}
 }

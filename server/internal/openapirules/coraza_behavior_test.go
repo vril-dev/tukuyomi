@@ -1,7 +1,9 @@
 package openapirules
 
 import (
+	"bufio"
 	"fmt"
+	"strings"
 	"testing"
 	"testing/fstest"
 
@@ -179,5 +181,45 @@ func TestCorazaNormalisePathCollapsesSegments(t *testing.T) {
 		if _, ok := probe(t, rules, nil, probeRequest{uri: u})[73]; !ok {
 			t.Fatalf("%s does not match /a/{id} after t:normalisePath", u)
 		}
+	}
+}
+
+// TestCorazaStopsReadingAtALongLine pins why checkLineLengths exists, and its
+// limit: the rule after the longest line that fits loads, and one more byte
+// drops it without an error.
+func TestCorazaStopsReadingAtALongLine(t *testing.T) {
+	rules := func(lineLength int) string {
+		const head, tail = `SecRule ARGS_GET:v "@rx \A`, `\z" "id:40,phase:2,pass,nolog"` + "\n"
+		return head + strings.Repeat("a", lineLength-len(head)-len(tail)) + tail + `SecAction "id:41,phase:2,pass,log"` + "\n"
+	}
+	longest := rules(bufio.MaxScanTokenSize)
+	if _, ok := probe(t, longest, nil, probeRequest{uri: "/"})[41]; !ok {
+		t.Fatal("the rule after the longest line that fits did not load")
+	}
+	if err := checkLineLengths(longest); err != nil {
+		t.Fatal(err)
+	}
+	tooLong := rules(bufio.MaxScanTokenSize + 1)
+	if _, ok := probe(t, tooLong, nil, probeRequest{uri: "/"})[41]; ok {
+		t.Fatal("Coraza now reads longer lines; checkLineLengths may be unnecessary")
+	}
+	if err := checkLineLengths(tooLong); err == nil {
+		t.Fatal("checkLineLengths accepted a line that Coraza cannot read")
+	}
+}
+
+func TestCorazaRunsSetvarBeforeTheChainMatches(t *testing.T) {
+	rules := `
+SecRule REQUEST_METHOD "@streq GET" "id:50,phase:2,pass,nolog,setvar:'tx.head=1',chain"
+    SecRule REQUEST_METHOD "@streq POST" "t:none,setvar:'tx.tail=1'"
+SecRule &TX:head "@eq 1" "id:51,phase:2,pass,log"
+SecRule &TX:tail "@eq 1" "id:52,phase:2,pass,log"
+`
+	got := probe(t, rules, nil, probeRequest{uri: "/"})
+	if _, ok := got[51]; !ok {
+		t.Fatal("setvar on the first rule of a chain now waits for the whole chain; it may move back there")
+	}
+	if _, ok := got[52]; ok {
+		t.Fatal("setvar on the last rule ran although the chain did not match")
 	}
 }

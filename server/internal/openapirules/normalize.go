@@ -42,6 +42,7 @@ var (
 	headerNamePattern = regexp.MustCompile(`^[A-Za-z0-9_-]{1,128}$`)
 	groupNamePattern  = regexp.MustCompile(`^[A-Za-z0-9_]{1,64}$`)
 	methodPattern     = regexp.MustCompile(`^[A-Z][A-Z0-9_-]{0,31}$`)
+	pathParamPattern  = regexp.MustCompile(`\{[^}]*\}`)
 )
 
 // Normalized is the result of the normalize stage: the IR and the JSON
@@ -268,6 +269,15 @@ func specificity(p string) int {
 		}
 	}
 	return count
+}
+
+// literalLength is the length of the path template without its parameters.
+func literalLength(p string) int {
+	n := len(p)
+	for _, m := range pathParamPattern.FindAllString(p, -1) {
+		n -= len(m)
+	}
+	return n
 }
 
 func sortedMethods(ops map[string]*openapi3.Operation) []string {

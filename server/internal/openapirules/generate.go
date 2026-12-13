@@ -1,6 +1,7 @@
 package openapirules
 
 import (
+	"bufio"
 	"bytes"
 	"encoding/json"
 	"fmt"
@@ -195,6 +196,9 @@ func sortWarnings(ws []Warning) {
 // system, the way a gateway loads them. It catches output that the gateway
 // would refuse.
 func Check(conf []byte, schemas []OutputFile) error {
+	if err := checkLineLengths(string(conf)); err != nil {
+		return err
+	}
 	root := fstest.MapFS{}
 	for _, s := range schemas {
 		root[s.Path] = &fstest.MapFile{Data: s.Data}
@@ -202,6 +206,24 @@ func Check(conf []byte, schemas []OutputFile) error {
 	cfg := coraza.NewWAFConfig().WithRootFS(fs.FS(root)).WithDirectives(string(conf))
 	_, err := coraza.NewWAF(cfg)
 	return err
+}
+
+// checkLineLengths refuses a rule that Coraza cannot read. Coraza reads rule
+// files with a bufio.Scanner and ignores its error, so at a longer line it
+// would silently stop: the rules after it would be missing, and a skipAfter
+// to a missing marker would also skip the CRS.
+func checkLineLengths(conf string) error {
+	at := "rules"
+	for line := range strings.Lines(conf) {
+		if strings.HasPrefix(line, "#") {
+			at = strings.Trim(line, "#-= \n")
+			continue
+		}
+		if len(line) > bufio.MaxScanTokenSize {
+			return fmt.Errorf("%s: a rule of %d bytes is longer than the %d bytes that a gateway can read; shorten the enum or the pattern", at, len(line), bufio.MaxScanTokenSize)
+		}
+	}
+	return nil
 }
 
 // CRSRuleFilePrefix starts the file name of a rule set's rules in the CRS

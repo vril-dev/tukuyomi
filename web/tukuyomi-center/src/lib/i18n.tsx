@@ -694,6 +694,7 @@ const JA_STRINGS: Record<string, string> = {
   "Save and generate": "保存して作り直す",
   "Overrides saved. The rules were generated again.": "上書き設定を保存し、ルールを作り直しました。",
   "Failed to save the overrides": "上書き設定の保存に失敗しました",
+  "Save the overrides first. They are not saved yet.": "上書き設定がまだ保存されていません。先に保存してください。",
   "The rules are added to the device's current WAF rules and sent as a WAF rule request. Start in detect mode, watch the logs, then switch to enforce and deploy again. A device with a WAF rule request it has not applied yet takes no new one.": "デバイスの今の WAF Rules にこのルールを加え、WAF rule 要求として送ります。まず detect で配布してログを見てから、enforce に切り替えて配布し直します。まだ適用していない WAF rule 要求があるデバイスには、新しい要求を送れません。",
   "Switch to enforce": "enforce に切り替える",
   "Switch back to detect": "detect に戻す",

@@ -252,6 +252,8 @@ func respondOpenAPIRuleError(c *gin.Context, err error) {
 		c.JSON(http.StatusNotFound, gin.H{"error": "WAF rule bundle not found"})
 	case errors.Is(err, ErrOpenAPIRuleSetExists):
 		c.JSON(http.StatusConflict, gin.H{"error": "an OpenAPI rule set with this name already exists"})
+	case errors.Is(err, ErrOpenAPIRuleSetChanged):
+		c.JSON(http.StatusConflict, gin.H{"error": "the OpenAPI rule set was changed at the same time; open it again and retry"})
 	case errors.Is(err, ErrOpenAPIRuleSetDeployed):
 		c.JSON(http.StatusConflict, gin.H{"error": "the OpenAPI rule set is deployed; remove it from every device first"})
 	case errors.Is(err, ErrOpenAPIRuleSetNoCurrentRules):

@@ -3,11 +3,15 @@ package center
 import (
 	"bytes"
 	"context"
+	"database/sql"
 	"encoding/base64"
 	"encoding/json"
+	"errors"
+	"fmt"
 	"mime/multipart"
 	"net/http"
 	"net/http/httptest"
+	"net/url"
 	"os"
 	"strconv"
 	"strings"
@@ -21,6 +25,7 @@ import (
 	"tukuyomi/internal/edgeartifactbundle"
 	"tukuyomi/internal/edgeconfigsnapshot"
 	"tukuyomi/internal/handler"
+	"tukuyomi/internal/openapirules"
 )
 
 type openAPITestServer struct {
@@ -32,12 +37,49 @@ type openAPITestServer struct {
 	keyID    string
 }
 
+// newPostgresDatabaseForTest creates an empty database on the server of base,
+// a postgres:// URL, and returns its URL. WAF_TEST_PGSQL_DSN runs the rule set
+// tests on PostgreSQL instead of SQLite.
+func newPostgresDatabaseForTest(t *testing.T, base string) string {
+	t.Helper()
+	target, err := url.Parse(base)
+	if err != nil {
+		t.Fatalf("WAF_TEST_PGSQL_DSN: %v", err)
+	}
+	db, err := sql.Open("pgx", base)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	name := fmt.Sprintf("openapi_rules_%d", time.Now().UnixNano())
+	if _, err := db.Exec("CREATE DATABASE " + name); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() {
+		db, err := sql.Open("pgx", base)
+		if err != nil {
+			t.Error(err)
+			return
+		}
+		defer db.Close()
+		if _, err := db.Exec("DROP DATABASE " + name + " WITH (FORCE)"); err != nil {
+			t.Error(err)
+		}
+	})
+	target.Path = "/" + name
+	return target.String()
+}
+
 func newOpenAPITestServer(t *testing.T) *openAPITestServer {
 	t.Helper()
 	gin.SetMode(gin.TestMode)
 	restore := configureCenterAuthTest(t)
 	t.Cleanup(restore)
-	if err := handler.InitLogsStatsStoreWithBackend("db", "sqlite", config.DBPath, "", 32); err != nil {
+	driver, dsn := "sqlite", ""
+	if base := strings.TrimSpace(os.Getenv("WAF_TEST_PGSQL_DSN")); base != "" {
+		driver, dsn = "pgsql", newPostgresDatabaseForTest(t, base)
+	}
+	if err := handler.InitLogsStatsStoreWithBackend("db", driver, config.DBPath, dsn, 32); err != nil {
 		t.Fatalf("InitLogsStatsStoreWithBackend: %v", err)
 	}
 	t.Cleanup(func() { handler.InitLogsStatsStore(false, "", 0) })
@@ -368,6 +410,67 @@ func TestCenterOpenAPIRuleSetWaitsForTheDeviceRules(t *testing.T) {
 	rec := s.do(http.MethodPost, "/center-api/openapi-rule-sets/"+strconv.FormatInt(detail.RuleSet.RuleSetID, 10)+"/deployments", `{"device_id":"`+s.deviceID+`"}`, "application/json")
 	if rec.Code != http.StatusConflict {
 		t.Fatalf("deploy without a reported bundle: %d %s", rec.Code, rec.Body.String())
+	}
+}
+
+// TestCenterOpenAPIRuleSetKeepsLongTitles checks that a title that the rule
+// file has to cut is stored; PostgreSQL refuses text cut inside a character.
+func TestCenterOpenAPIRuleSetKeepsLongTitles(t *testing.T) {
+	s := newOpenAPITestServer(t)
+	title := strings.Repeat("月", 70)
+	spec := "openapi: 3.0.3\ninfo: {title: " + title + ", version: '1'}\nservers: [{url: /api}]\npaths:\n  /a:\n    get: {responses: {'200': {description: ok}}}\n"
+	detail := decodeOpenAPIDetail(t, s.importSpec("long-title", map[string]string{"a.yaml": spec}, []string{"a.yaml"}))
+	if detail.RuleSet.SourceTitle != title {
+		t.Fatalf("title = %q", detail.RuleSet.SourceTitle)
+	}
+}
+
+func TestClampStringCutsBetweenCharacters(t *testing.T) {
+	for maxBytes, want := range map[int]string{3: "月", 4: "月", 5: "月", 6: "月月", 9: "月月月"} {
+		if got := clampString("月月月", maxBytes); got != want {
+			t.Fatalf("clampString at %d bytes = %q, want %q", maxBytes, got, want)
+		}
+	}
+	if got := clampString("abcdef", 4); got != "abcd" {
+		t.Fatalf("clampString = %q", got)
+	}
+}
+
+// TestCenterOpenAPIRuleSetRefusesAStaleRevision checks that a revision built
+// from one that is no longer current is not stored.
+func TestCenterOpenAPIRuleSetRefusesAStaleRevision(t *testing.T) {
+	s := newOpenAPITestServer(t)
+	spec, err := os.ReadFile("../openapirules/testdata/device-api.yaml")
+	if err != nil {
+		t.Fatal(err)
+	}
+	first := decodeOpenAPIDetail(t, s.importSpec("device-api", map[string]string{"a.yaml": string(spec)}, []string{"a.yaml"}))
+	setID := first.RuleSet.RuleSetID
+	if _, err := SetOpenAPIRuleSetMode(context.Background(), setID, "enforce", "other"); err != nil {
+		t.Fatal(err)
+	}
+	files := []openapirules.File{{Path: "a.yaml", Data: spec}}
+	out, err := generateOpenAPIRules("device-api", files, "a.yaml", "", first.Revision.LockYAML)
+	if err != nil {
+		t.Fatal(err)
+	}
+	err = withCenterDB(context.Background(), func(db *sql.DB, driver string) error {
+		tx, err := db.BeginTx(context.Background(), nil)
+		if err != nil {
+			return err
+		}
+		defer tx.Rollback()
+		if err := insertOpenAPIRuleSetRevisionTx(context.Background(), tx, driver, setID, first.Revision.RevisionID, OpenAPIRuleChangeOverrides, files, "a.yaml", "", out, "late", 1); err != nil {
+			return err
+		}
+		return tx.Commit()
+	})
+	if !errors.Is(err, ErrOpenAPIRuleSetChanged) {
+		t.Fatalf("err = %v, want ErrOpenAPIRuleSetChanged", err)
+	}
+	detail, err := LoadOpenAPIRuleSet(context.Background(), setID)
+	if err != nil || detail.Revision.Mode != "enforce" || len(detail.Revisions) != 2 {
+		t.Fatalf("current mode %q with %d revisions, err %v", detail.Revision.Mode, len(detail.Revisions), err)
 	}
 }
 

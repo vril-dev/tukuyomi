@@ -34,6 +34,7 @@ var (
 	ErrOpenAPIRuleSetNoCurrentRules = errors.New("the device's current WAF rule bundle is not in Center yet")
 	ErrOpenAPIRuleSetIDRangeInUse   = errors.New("another OpenAPI rule set on the device uses the same rule IDs")
 	ErrOpenAPIRuleSetRequestPending = errors.New("the device has a WAF rule request that it has not applied yet")
+	ErrOpenAPIRuleSetChanged        = errors.New("the OpenAPI rule set was changed at the same time")
 )
 
 // OpenAPIRuleSetInputError carries a message about the uploaded description
@@ -220,6 +221,7 @@ func ImportOpenAPIRuleSet(ctx context.Context, in OpenAPIRuleSetImport) (OpenAPI
 		}
 		defer tx.Rollback()
 		overrides, lock := "", ""
+		var baseRevisionID int64
 		id, found, err := findOpenAPIRuleSetByNameTx(ctx, tx, driver, name)
 		if err != nil {
 			return err
@@ -230,6 +232,7 @@ func ImportOpenAPIRuleSet(ctx context.Context, in OpenAPIRuleSetImport) (OpenAPI
 				return err
 			}
 			overrides, lock = current.OverridesYAML, current.LockYAML
+			baseRevisionID = current.RevisionID
 		}
 		out, err := generateOpenAPIRules(name, in.Files, in.MainFile, overrides, lock)
 		if err != nil {
@@ -244,7 +247,7 @@ func ImportOpenAPIRuleSet(ctx context.Context, in OpenAPIRuleSetImport) (OpenAPI
 				return err
 			}
 		}
-		if err := insertOpenAPIRuleSetRevisionTx(ctx, tx, driver, id, OpenAPIRuleChangeImport, in.Files, out.Main, overrides, out, in.Actor, in.ImportedAtUnix); err != nil {
+		if err := insertOpenAPIRuleSetRevisionTx(ctx, tx, driver, id, baseRevisionID, OpenAPIRuleChangeImport, in.Files, out.Main, overrides, out, in.Actor, in.ImportedAtUnix); err != nil {
 			return err
 		}
 		ruleSetID = id
@@ -311,7 +314,7 @@ func regenerateOpenAPIRuleSet(ctx context.Context, ruleSetID int64, kind, actor 
 		if err != nil {
 			return err
 		}
-		if err := insertOpenAPIRuleSetRevisionTx(ctx, tx, driver, ruleSetID, kind, files, current.MainFile, overrides, out, actor, now); err != nil {
+		if err := insertOpenAPIRuleSetRevisionTx(ctx, tx, driver, ruleSetID, current.RevisionID, kind, files, current.MainFile, overrides, out, actor, now); err != nil {
 			return err
 		}
 		return tx.Commit()
@@ -726,7 +729,11 @@ VALUES (`+placeholders(driver, 5, 1)+`)`, name, 0, actor, now, now)
 	}
 }
 
-func insertOpenAPIRuleSetRevisionTx(ctx context.Context, q openAPIRuleExecer, driver string, ruleSetID int64, kind string, files []openapirules.File, mainFile, overrides string, out *openapirules.Output, actor string, now int64) error {
+// insertOpenAPIRuleSetRevisionTx stores a revision that was generated from
+// baseRevisionID and makes it the current one. When another request changed
+// the rule set in between, the revision is refused: its lock would not know
+// the rule IDs that the other change assigned.
+func insertOpenAPIRuleSetRevisionTx(ctx context.Context, q openAPIRuleExecer, driver string, ruleSetID, baseRevisionID int64, kind string, files []openapirules.File, mainFile, overrides string, out *openapirules.Output, actor string, now int64) error {
 	stored := make([]storedSourceFile, 0, len(files))
 	for _, f := range files {
 		stored = append(stored, storedSourceFile{Path: f.Path, Data: f.Data})
@@ -781,11 +788,17 @@ VALUES (`+placeholders(driver, len(args), 1)+`)`, args...)
 			return err
 		}
 	}
-	if _, err := q.ExecContext(ctx, `
+	res, err := q.ExecContext(ctx, `
 UPDATE center_openapi_rule_sets
    SET current_revision_id = `+placeholder(driver, 1)+`, updated_at_unix = `+placeholder(driver, 2)+`
- WHERE rule_set_id = `+placeholder(driver, 3), revisionID, now, ruleSetID); err != nil {
+ WHERE rule_set_id = `+placeholder(driver, 3)+` AND current_revision_id = `+placeholder(driver, 4), revisionID, now, ruleSetID, baseRevisionID)
+	if err != nil {
 		return err
+	}
+	if n, err := res.RowsAffected(); err != nil {
+		return err
+	} else if n == 0 {
+		return ErrOpenAPIRuleSetChanged
 	}
 	return pruneOpenAPIRuleSetRevisionsTx(ctx, q, driver, ruleSetID)
 }

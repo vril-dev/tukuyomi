@@ -11,6 +11,7 @@ import (
 	"fmt"
 	"strings"
 	"time"
+	"unicode/utf8"
 
 	"tukuyomi/internal/handler"
 )
@@ -1718,5 +1719,10 @@ func clampString(value string, maxBytes int) string {
 	if maxBytes <= 0 || len(value) <= maxBytes {
 		return value
 	}
-	return value[:maxBytes]
+	// Cut between characters: PostgreSQL refuses broken UTF-8.
+	cut := maxBytes
+	for i := 0; i < utf8.UTFMax-1 && cut > 0 && !utf8.RuneStart(value[cut]); i++ {
+		cut--
+	}
+	return value[:cut]
 }

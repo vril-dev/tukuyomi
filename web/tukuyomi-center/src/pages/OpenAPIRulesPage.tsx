@@ -188,6 +188,9 @@ export default function OpenAPIRulesPage() {
   const selectedID = Number.parseInt(ruleSetID, 10) || 0;
   const revision = detail?.revision || null;
   const isCurrentRevision = Boolean(detail && revision && revision.revision_id === detail.rule_set.current_revision_id);
+  // Switching the mode, deploying and removing reload the revision, which
+  // would drop overrides that are typed but not saved.
+  const overridesDirty = Boolean(isCurrentRevision && revision && overrides !== revision.overrides_yaml);
   const warnings = revision?.warnings || [];
   const approvedDevices = useMemo(() => devices.filter((device) => device.status === "approved"), [devices]);
 
@@ -675,7 +678,7 @@ export default function OpenAPIRulesPage() {
               <button
                 type="button"
                 className="secondary-btn"
-                disabled={!isCurrentRevision || overrides === revision.overrides_yaml || busy === "overrides"}
+                disabled={!overridesDirty || busy === "overrides"}
                 onClick={() => void saveOverrides()}
               >
                 {busy === "overrides" ? tx("Saving...") : tx("Save and generate")}
@@ -691,11 +694,11 @@ export default function OpenAPIRulesPage() {
             </p>
             <div className="inline-actions">
               {revision.mode === "detect" ? (
-                <button type="button" className="secondary-btn" disabled={!isCurrentRevision || busy === "mode"} onClick={() => void switchMode("enforce")}>
+                <button type="button" className="secondary-btn" disabled={!isCurrentRevision || overridesDirty || busy === "mode"} onClick={() => void switchMode("enforce")}>
                   {tx("Switch to enforce")}
                 </button>
               ) : (
-                <button type="button" className="secondary-btn" disabled={!isCurrentRevision || busy === "mode"} onClick={() => void switchMode("detect")}>
+                <button type="button" className="secondary-btn" disabled={!isCurrentRevision || overridesDirty || busy === "mode"} onClick={() => void switchMode("detect")}>
                   {tx("Switch back to detect")}
                 </button>
               )}
@@ -718,10 +721,11 @@ export default function OpenAPIRulesPage() {
               </label>
             </div>
             <div className="inline-actions">
-              <button type="button" className="secondary-btn" disabled={!deployDeviceID || busy === "deploy"} onClick={() => void deploy()}>
+              <button type="button" className="secondary-btn" disabled={!deployDeviceID || overridesDirty || busy === "deploy"} onClick={() => void deploy()}>
                 {tx("Deploy revision {revision} ({mode})", { revision: revision.revision_id, mode: tx(revision.mode) })}
               </button>
             </div>
+            {overridesDirty ? <p className="form-message info">{tx("Save the overrides first. They are not saved yet.")}</p> : null}
             {deployMessage ? <p className={`form-message ${deployMessage.kind}`}>{deployMessage.text}</p> : null}
             <div className="table-wrap openapi-deploy-table">
               <table>
@@ -747,7 +751,7 @@ export default function OpenAPIRulesPage() {
                             <button
                               type="button"
                               className="secondary-btn"
-                              disabled={busy === `remove:${deployment.device_id}`}
+                              disabled={overridesDirty || busy === `remove:${deployment.device_id}`}
                               onClick={() => void removeFromDevice(deployment.device_id)}
                             >
                               {tx("Remove from device")}

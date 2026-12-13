@@ -5,9 +5,11 @@ import (
 	"strings"
 )
 
-// maxLineDiffEdits bounds the work of the line diff. Regenerated rule files
-// keep their rule IDs, so real changes stay far below it.
-const maxLineDiffEdits = 4000
+// maxLineDiffEdits bounds the line diff, whose trace takes memory in
+// proportion to the square of the edits: about 32 MiB at this limit. Beyond
+// it, such as after a mode switch of a large rule set, the diff lists every
+// old line and then every new one.
+const maxLineDiffEdits = 2000
 
 const lineDiffContext = 3
 

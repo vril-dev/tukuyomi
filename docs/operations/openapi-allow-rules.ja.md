@@ -25,7 +25,7 @@ Center の左のメニューで **OpenAPI Rules** を開きます。
 
 | OpenAPI | ルール | 拒否 |
 | --- | --- | --- |
-| `paths` のパス | `REQUEST_FILENAME` に `t:normalisePath` と `@restpath`（`\A` と `\z` で前後を固定） | なし。固定のセグメントが多いパスから順に照合 |
+| `paths` のパス | `REQUEST_FILENAME` に `t:normalisePath` と `@restpath`（`\A` と `\z` で前後を固定） | なし。固定のセグメントが多いパスから順に照合し、同じ数なら固定の文字が多いパスを先にする（`/files/{name}:cancel` は `/files/{name}` より先） |
 | メソッド | `REQUEST_METHOD` に `@streq`（GET で HEAD も受けるときは `@rx`） | パスは合うがメソッドが合わないとき `405` |
 | スコープの下で、どのパスにも合わない | `REQUEST_FILENAME` に `@rx` | `404` |
 | `integer`、`number`、`boolean`、`enum`、対応している `format` | 値に `@rx` | `400` |
@@ -36,9 +36,9 @@ Center の左のメニューで **OpenAPI Rules** を開きます。
 | 宣言していないクエリパラメーター | `ARGS_GET_NAMES` に `@rx` | `400` |
 | 配列でないクエリパラメーターが 2 回以上 | `&ARGS_GET:x` が `@gt 1` | `400` |
 | 配列のクエリパラメーター（`form`、`explode: true`） | 値を一つずつ検査し、個数を `maxItems` で検査 | `400` |
-| `requestBody.required` | `Content-Length` が無いか `0` で、`Transfer-Encoding` も無く、WAF にボディが届いていない | `400` |
-| リクエストボディのメディアタイプ | `REQUEST_HEADERS:Content-Type` に `@rx` | `415` |
-| リクエストボディのサイズ | `REQUEST_HEADERS:Content-Length`、`REQUEST_BODY_LENGTH`、`TX:json_request_body` の長さ | `413` |
+| `requestBody.required` | `Content-Length` が `0`。または、HTTP/1 の要求に `Content-Length` も `Transfer-Encoding` も無い | `400` |
+| リクエストボディのメディアタイプ | `REQUEST_HEADERS:Content-Type` に `@rx`。ボディがあるのに `Content-Type` が無い場合も拒否 | `415` |
+| リクエストボディのサイズ | `REQUEST_HEADERS:Content-Length`、`REQUEST_BODY_LENGTH`、multipart では `FILES_COMBINED_SIZE`、JSON では `TX:json_request_body` の長さ | `413` |
 | 解析できない JSON ボディ | `REQBODY_ERROR` | `400` |
 | JSON ボディのスキーマ | `TX:json_request_body` に `@validateSchema` | `400` |
 | `application/x-www-form-urlencoded` のフィールド | `ARGS_POST:x` にクエリパラメーターと同じ検査 | `400` |
@@ -62,7 +62,8 @@ CRS のルールが bundle にあっても、設定で CRS を無効にしてい
 
 detect では、enforce と同じルールを、`deny,status:NNN` を `pass,log` に置き換えて書きます。構造が同じなので、モードを切り替えても照合の結果は変わりません。どの検査も、トランザクション変数 `tx.tky_oas<base>_violation` も立てます。
 
-- リクエストボディの検査で拒否するのは、WAF のリクエストボディのモード（`waf.request_body.mode`）が `enforce`（既定）のときだけです。`detect` では、ボディを見るほかのルールと同じく、ドライランとして記録します。ボディを検査するのは `inspect_limit_bytes` までなので、操作ごとの `max_bytes` はこの範囲に収めてください。
+- ボディの中身を読む検査（スキーマ、フォームのフィールド、解析の失敗、実際に測ったサイズ）で拒否するのは、WAF のリクエストボディのモード（`waf.request_body.mode`）が `enforce`（既定）のときだけです。`detect` では、ボディを見るほかのルールと同じく、ドライランとして記録します。ボディを検査するのは `inspect_limit_bytes` までなので、操作ごとの `max_bytes` はこの範囲に収めてください。
+- ヘッダーだけを見る検査（`Content-Type`、`Content-Length` のサイズ、必須のボディが無いこと）は、リクエストボディのどのモードでも拒否します。
 - 解析できない JSON ボディは `400` で拒否します。tukuyomi が `inspect_limit_bytes` で切り詰めたボディも同じです。どちらもスキーマとサイズを検査できないためです。`max_bytes` は検査の上限の中に収めてください。上限を超える正しいボディも拒否されます。
 
 ## CRS の検査から外すもの
@@ -142,6 +143,8 @@ Center は、生成したルールが Coraza に読み込めることを確か�
 | `@restpath` は前後を固定しない正規表現を作るので、`/users/{id}` が `/x/users/1/y` にも合う | 引数の先頭に `\A`、末尾に `\z` を付ける |
 | `@restpath` はプレースホルダーの値を `ARGS_PATH` に入れる | パスパラメーターの検査に使う |
 | `{device-id}` のようなプレースホルダーは正規表現のグループ名にできず、コンパイルに失敗する | そのパラメーターは名前を変え（`device_id`）、`PATH_PARAM_RENAMED` として知らせる |
+| ルールファイルに 65536 バイトより長い行があると、エラーを出さずにそこで読むのをやめる | そのようなルールは書かず、生成を中止する |
+| 連鎖の先頭のルールの `setvar` は、残りの条件が合わなくても実行される | 違反を表す変数は、連鎖の最後のルールで立てる |
 | `@restpath` は固定の文字をエスケープしない | パスのドットなどのメタ文字はエスケープする |
 | `@rx` は `(?sm)` を付けるので、`^` と `$` が改行ごとに合う | 値の検査は `\A` と `\z` を使う。仕様書の `pattern` は `(?-sm)` を付けて動かす |
 | `t:length` はバイト数を数え、`maxLength` は文字数を数える | まずバイト数を調べ、上限を超えた値だけ `@rx` で文字数を数える。RE2 の上限の 1000 文字を超える長さは、上限の 4 倍のバイト数で調べる（`LENGTH_IN_BYTES`） |
@@ -157,6 +160,11 @@ Center は、生成したルールが Coraza に読み込めることを確か�
 ## 制限
 
 - multipart、XML、そのほかの JSON でないボディは、メディアタイプとサイズだけを検査します（`BODY_NOT_VALIDATED`）。
+- `Content-Length` の無いボディ（チャンク形式や、HTTP/2・HTTP/3 の要求）のサイズを測るのは、JSON、フォーム、multipart のときだけです。ほかの形式は WAF がサイズを測らないので、`max_bytes` の制限が効きません。
+- HTTP/2 と HTTP/3 では、ボディが任意の操作に `Content-Length` も `Content-Type` も無い要求が来ても拒否しません。必須のボディが無いことに気付くのも、`Content-Length` が `0` のときだけです。
+- `requestBody` を宣言していない操作にボディが付いていても、このルールでは拒否しません。CRS は、ほかの要求と同じように扱います。
+- CRS は、受け付けるメディアタイプの一覧を別に持ち、一覧に無いものを `403` で拒否します。`application/octet-stream` のように一覧に無い形式を受け付ける操作があるときは、`crs-setup.conf` の `tx.allowed_request_content_type` に加えてください。
+- 一つのルールの長さは 65536 バイトまでです。Coraza が読める一行の上限だからです。`enum` や `pattern` がこれより長くなるパラメーターがあると、操作の名前を示して生成を中止します。
 - `oauth2`、`openIdConnect`、`mutualTLS` の `security` と、複数の認証情報をそろえる必要がある選択肢は検査しません（`SECURITY_NOT_CHECKED`）。
 - `deepObject` と、`explode: true` のオブジェクトのクエリパラメーターは名前を列挙できないので、その操作では宣言していないクエリパラメーターを検査しません。
 - ヘッダー、パス、クッキーの配列と、`explode: true` の `form` でないクエリパラメーターの配列は、一つの文字列として検査します。

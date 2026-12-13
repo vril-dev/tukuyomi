@@ -64,7 +64,7 @@ skips the remaining paths and continues to the CRS.
 
 | OpenAPI | Rule | Rejection |
 | --- | --- | --- |
-| path in `paths` | `REQUEST_FILENAME` with `t:normalisePath` and `@restpath`, anchored with `\A` and `\z` | none; paths with more fixed segments are tried first |
+| path in `paths` | `REQUEST_FILENAME` with `t:normalisePath` and `@restpath`, anchored with `\A` and `\z` | none; paths with more fixed segments are tried first, then paths with more fixed text, so `/files/{name}:cancel` comes before `/files/{name}` |
 | method | `REQUEST_METHOD` with `@streq` (or `@rx` when HEAD is accepted for GET) | `405` when the path matches but no method does |
 | path outside every declared path, under the scope prefix | `REQUEST_FILENAME` with `@rx` | `404` |
 | `integer`, `number`, `boolean`, `enum`, known `format` | `@rx` on the value | `400` |
@@ -75,9 +75,9 @@ skips the remaining paths and continues to the CRS.
 | undeclared query parameters | `ARGS_GET_NAMES` with `@rx` | `400` |
 | a scalar query parameter given twice | `&ARGS_GET:x` with `@gt 1` | `400` |
 | array query parameters (`form`, exploded) | each value checked; `maxItems` on the count | `400` |
-| `requestBody.required` | no `Content-Length` (or `0`), no `Transfer-Encoding`, and no body reached the WAF | `400` |
-| request body media types | `REQUEST_HEADERS:Content-Type` with `@rx` | `415` |
-| request body size | `REQUEST_HEADERS:Content-Length`, `REQUEST_BODY_LENGTH` and the length of `TX:json_request_body` | `413` |
+| `requestBody.required` | `Content-Length` is `0`, or an HTTP/1 request has neither `Content-Length` nor `Transfer-Encoding` | `400` |
+| request body media types | `REQUEST_HEADERS:Content-Type` with `@rx`, and a body sent without `Content-Type` | `415` |
+| request body size | `REQUEST_HEADERS:Content-Length`, `REQUEST_BODY_LENGTH`, `FILES_COMBINED_SIZE` for multipart, and the length of `TX:json_request_body` | `413` |
 | a JSON request body that cannot be parsed | `REQBODY_ERROR` | `400` |
 | JSON request body schema | `TX:json_request_body` with `@validateSchema` | `400` |
 | `application/x-www-form-urlencoded` fields | `ARGS_POST:x` with the same checks as query parameters | `400` |
@@ -123,11 +123,15 @@ Detect mode writes the same rules as enforce mode with `deny,status:NNN`
 replaced by `pass,log`, so switching modes does not change what matches.
 Every check also sets the transaction variable `tx.tky_oas<base>_violation`.
 
-- A request body check rejects only when the WAF request body mode
+- Checks that read the body (schema, form fields, parse errors and the
+  measured size) reject only when the WAF request body mode
   (`waf.request_body.mode`) is `enforce`, the default. With `detect`, tukuyomi
-  records a body check as a dry run, as it does for every rule that looks at
-  the body. Bodies are inspected up to `inspect_limit_bytes`; set
-  `max_bytes` for an operation within that limit.
+  records them as a dry run, as it does for every rule that looks at the
+  body. Bodies are inspected up to `inspect_limit_bytes`; set `max_bytes` for
+  an operation within that limit.
+- Checks that read only headers (`Content-Type`, the size in
+  `Content-Length`, and a required body that is missing) reject in every
+  request body mode.
 - A JSON body that cannot be parsed is rejected with `400`, and so is a body
   that tukuyomi cut at `inspect_limit_bytes`, because neither can be checked
   against its schema or its size. Keep `max_bytes` within the inspection
@@ -242,6 +246,8 @@ revision.
 | `@restpath` builds an unanchored expression, so `/users/{id}` also matches `/x/users/1/y` | the argument starts with `\A` and ends with `\z` |
 | `@restpath` fills `ARGS_PATH` with the placeholder values | used for path parameter checks |
 | a placeholder such as `{device-id}` is not a valid group name and fails to compile | such parameters are renamed (`device_id`) and reported as `PATH_PARAM_RENAMED` |
+| a rule file is read only up to a line longer than 65536 bytes, without an error | generation fails instead of writing such a rule |
+| `setvar` on the first rule of a chain runs even when the rest of the chain does not match | the last rule of the chain sets the violation variable |
 | `@restpath` does not escape fixed text | dots and other metacharacters in paths are escaped |
 | `@rx` adds `(?sm)`, so `^` and `$` match at every line break | value checks use `\A` and `\z`; patterns from the description run with `(?-sm)` |
 | `t:length` counts bytes, while `maxLength` counts characters | the byte length is checked first and only a longer value has its characters counted with `@rx`; above 1000 characters, the RE2 limit, the check counts bytes against four times the limit (`LENGTH_IN_BYTES`) |
@@ -259,6 +265,21 @@ behaviour, so a Coraza upgrade that changes it fails the tests.
 
 - Multipart, XML and other non-JSON bodies are checked for content type and
   size only (`BODY_NOT_VALIDATED`).
+- A body without `Content-Length` (chunked, or on HTTP/2 and HTTP/3) is
+  measured only when it is JSON, a form or multipart. The WAF does not measure
+  other types, so `max_bytes` does not limit them then.
+- On HTTP/2 and HTTP/3, a request that has neither `Content-Length` nor
+  `Content-Type` is not rejected when the body is optional, and a missing
+  required body is noticed only when `Content-Length` is `0`.
+- A body sent to an operation that declares no `requestBody` is not rejected
+  by these rules. The CRS handles it as it does for any other request.
+- The CRS keeps its own list of accepted content types and rejects others with
+  `403`. If an operation accepts a type outside it, such as
+  `application/octet-stream`, add the type to
+  `tx.allowed_request_content_type` in `crs-setup.conf`.
+- One rule can be at most 65536 bytes long, the longest line Coraza reads. A
+  parameter with a longer `enum` or `pattern` fails the generation with an
+  error that names the operation.
 - `oauth2`, `openIdConnect` and `mutualTLS` security schemes, and
   alternatives that need several credentials together, are not checked
   (`SECURITY_NOT_CHECKED`).

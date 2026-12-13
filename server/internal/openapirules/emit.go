@@ -81,8 +81,11 @@ func (e *emitter) actions(id int, mode string, status int, msg string, transform
 
 // policyActions builds the action list of a rule that follows a policy
 // setting (deny or log) rather than a check.
-func (e *emitter) policyActions(id int, action, mode string, status int, msg string) string {
+func (e *emitter) policyActions(id int, action, mode string, status int, msg string, transforms ...string) string {
 	parts := []string{fmt.Sprintf("id:%d", id), "phase:2", "t:none"}
+	for _, t := range transforms {
+		parts = append(parts, "t:"+t)
+	}
 	if action == ActionDeny && mode == ModeEnforce {
 		parts = append(parts, "deny", fmt.Sprintf("status:%d", status), "log")
 	} else {
@@ -176,7 +179,7 @@ func (e *emitter) emit() error {
 		}
 		e.comment("=== no path matched ===")
 		e.rule("REQUEST_FILENAME", "@rx "+rxStart+scope+`(?:/|`+rxEnd+")",
-			e.policyActions(id, ir.Policy.UnknownEndpoint, ir.Policy.Mode, statusNotFound, "unknown endpoint"))
+			e.policyActions(id, ir.Policy.UnknownEndpoint, ir.Policy.Mode, statusNotFound, "unknown endpoint", "normalisePath"))
 	}
 	e.marker(e.done)
 	if e.alloc.overflow {
@@ -212,7 +215,7 @@ func (e *emitter) emitPath(entry pathEntry, scope string) error {
 	e.line("")
 	e.comment(fmt.Sprintf("=== path %s%s ===", ir.ScopePrefix, entry.path))
 	e.rule("REQUEST_FILENAME", "!@restpath "+rxStart+scope+tmpl+rxEnd,
-		fmt.Sprintf("id:%d,phase:2,t:none,pass,nolog,skipAfter:%s", pathID, pathEnd))
+		fmt.Sprintf("id:%d,phase:2,t:none,t:normalisePath,pass,nolog,skipAfter:%s", pathID, pathEnd))
 
 	declared := map[string]bool{}
 	for _, op := range entry.ops {
@@ -607,8 +610,14 @@ func (o *opEmitter) body() error {
 		if err != nil {
 			return err
 		}
+		// HTTP/2 and HTTP/3 requests may carry a body without
+		// Content-Length, so a body that reached the WAF also counts.
 		o.rule("&REQUEST_HEADERS:Transfer-Encoding", "@eq 0", o.actions(id, o.mode, statusBadRequest, "request body is required")+",chain")
-		o.chained("REQUEST_HEADERS:Content-Length|&REQUEST_HEADERS:Content-Length", "@eq 0", "t:none")
+		o.chained("REQUEST_HEADERS:Content-Length|&REQUEST_HEADERS:Content-Length", "@eq 0", "t:none,chain")
+		o.chained("REQUEST_BODY_LENGTH", "@eq 0", "t:none,chain")
+		o.chained("&TX:json_request_body", "@eq 0", "t:none,chain")
+		o.chained("&ARGS_POST", "@eq 0", "t:none,chain")
+		o.chained("&FILES", "@eq 0", "t:none")
 	}
 	if expr, ok := contentTypeRegex(b.ContentTypes); ok {
 		id, err := o.check("body | content_type")
@@ -632,6 +641,16 @@ func (o *opEmitter) body() error {
 			}
 			o.rule("TX:json_request_body", fmt.Sprintf("@gt %d", b.MaxBytes), o.actions(id, o.mode, statusTooLarge, "request body is too large", "length"))
 		}
+	}
+	if hasJSON(b.ContentTypes) {
+		// A JSON body that the WAF could not parse, including one cut at
+		// the inspection limit, cannot be checked against its schema or
+		// its size, so it is rejected.
+		id, err := o.check("body | parse_error")
+		if err != nil {
+			return err
+		}
+		o.rule("REQBODY_ERROR", "!@eq 0", o.actions(id, o.mode, statusBadRequest, "request body could not be parsed"))
 	}
 	if b.SchemaFile != "" {
 		id, err := o.check("body | schema")
@@ -797,7 +816,9 @@ func (o *opEmitter) crsExclusion() error {
 		return err
 	}
 	o.comment("values proven to be of a closed type are left out of the CRS checks")
-	o.rule("ARGS_POST_NAMES", "@rx "+alternation(names), fmt.Sprintf("id:%d,phase:2,t:none,pass,nolog,setvar:'%s=1'", guard, o.violation))
+	// Coraza matches the key of ARGS:name without regard to case, so the
+	// guard ignores case too.
+	o.rule("ARGS_POST_NAMES", "@rx (?i)"+alternation(names), fmt.Sprintf("id:%d,phase:2,t:none,pass,nolog,setvar:'%s=1'", guard, o.violation))
 	o.rule("&TX:"+strings.TrimPrefix(o.violation, "tx."), "@eq 0", strings.Join(parts, ","))
 	return nil
 }

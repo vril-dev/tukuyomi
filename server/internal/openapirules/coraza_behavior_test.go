@@ -161,3 +161,23 @@ SecRule ARGS:id "@rx ." "id:63,phase:2,pass,log"
 		t.Fatal("ARGS:id no longer matches")
 	}
 }
+
+func TestCorazaTargetRemovalIgnoresCase(t *testing.T) {
+	rules := `
+SecAction "id:70,phase:2,pass,nolog,ctl:ruleRemoveTargetByTag=OWASP_CRS;ARGS:id"
+SecRule ARGS "@rx x" "id:71,phase:2,pass,log,tag:'OWASP_CRS'"
+`
+	got := probe(t, rules, nil, probeRequest{method: "POST", uri: "/z", contentType: "application/x-www-form-urlencoded", body: "ID=x"})
+	if _, ok := got[71]; ok {
+		t.Fatal("ARGS:id no longer removes ARGS:ID; the exclusion guard may not need to ignore case")
+	}
+}
+
+func TestCorazaNormalisePathCollapsesSegments(t *testing.T) {
+	rules := `SecRule REQUEST_FILENAME "@restpath \A/a/{id}\z" "id:73,phase:2,t:none,t:normalisePath,pass,log"`
+	for _, u := range []string{"//a/7", "/a/./7", "/b/../a/7", "/a//7"} {
+		if _, ok := probe(t, rules, nil, probeRequest{uri: u})[73]; !ok {
+			t.Fatalf("%s does not match /a/{id} after t:normalisePath", u)
+		}
+	}
+}

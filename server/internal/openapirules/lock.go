@@ -35,7 +35,7 @@ const (
 )
 
 // ErrRuleIDsExhausted means the rule set needs more IDs than its range has.
-var ErrRuleIDsExhausted = errors.New("the rule ID range is exhausted; set a new rule_id_base to start a fresh range")
+var ErrRuleIDsExhausted = errors.New("the rule set needs more than its 10000 rule IDs; split the description into rule sets with separate rule_id_base values, or start a new lock to drop the IDs of checks that no longer exist")
 
 // Lock maps every check the generator has ever emitted to its rule ID. Keys
 // are never removed: a check that disappears keeps its ID, so the ID is not
@@ -129,6 +129,14 @@ func (a *allocator) id(key string, preferred ...int) (int, error) {
 	}
 	for id := a.base + overflowStart; id <= a.base+overflowEnd; id++ {
 		if !a.used[id] {
+			return a.take(key, id), nil
+		}
+	}
+	// The overflow range is full: take any ID of the range that no block
+	// has used, so the whole range is available before generation fails.
+	for id := a.base + globalFirst; id < a.base+overflowStart; id++ {
+		if !a.used[id] {
+			a.overflow = true
 			return a.take(key, id), nil
 		}
 	}

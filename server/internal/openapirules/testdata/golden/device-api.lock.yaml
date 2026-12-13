@@ -40,8 +40,9 @@ rules:
   op GET /users/me | unknown_query: 60212
   op POST /users: 60410
   op POST /users | body | content_type: 60414
+  op POST /users | body | parse_error: 60417
   op POST /users | body | required: 60413
-  op POST /users | body | schema: 60417
+  op POST /users | body | schema: 60418
   op POST /users | body | size: 60415
   op POST /users | body | size_json: 60416
   op POST /users | security: 60411

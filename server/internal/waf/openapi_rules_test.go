@@ -80,6 +80,7 @@ type oasCase struct {
 	contentType string
 	body        string
 	chunked     bool
+	noLength    bool
 	noAPIKey    bool
 	status      int
 	// check names the lock key of the rule that must reject the request.
@@ -107,6 +108,11 @@ func (c oasCase) request() *http.Request {
 	if c.chunked {
 		req.ContentLength = -1
 		req.TransferEncoding = []string{"chunked"}
+	}
+	if c.noLength {
+		// HTTP/2 and HTTP/3 requests may come without Content-Length and
+		// without Transfer-Encoding.
+		req.ContentLength = -1
 	}
 	return req
 }
@@ -141,6 +147,10 @@ func oasCases() []oasCase {
 		{name: "form field of the wrong type", method: http.MethodPut, target: "/api/v1/devices/" + oasTestDeviceID + "/settings?mode=eco", contentType: "application/x-www-form-urlencoded", body: "interval=ten", status: 400, check: "op PUT /devices/{device-id}/settings | form form:interval | value"},
 		{name: "unknown form field", method: http.MethodPut, target: "/api/v1/devices/" + oasTestDeviceID + "/settings?mode=eco", contentType: "application/x-www-form-urlencoded", body: "interval=10&admin=1", status: 400, check: "op PUT /devices/{device-id}/settings | form | unknown"},
 		{name: "enum", method: http.MethodPut, target: "/api/v1/devices/" + oasTestDeviceID + "/settings?mode=turbo", contentType: "application/x-www-form-urlencoded", body: "interval=10", status: 400, check: "op PUT /devices/{device-id}/settings | query:mode | value"},
+		{name: "doubled slashes are normalised", target: "/api/v1//users/abc", status: 400, check: "op GET /users/{id} | path:id | value"},
+		{name: "dot segments are normalised", target: "/api/v1/x/../nothing", status: 404, check: "global | unknown_endpoint"},
+		{name: "HTTP/2 body without Content-Length passes", method: http.MethodPost, target: "/api/v1/users", contentType: "application/json", body: user, noLength: true},
+		{name: "body beyond the inspection limit is rejected", method: http.MethodPost, target: "/api/v1/users", contentType: "application/json", body: `{"name":"ann","role":"` + strings.Repeat("a", 20*1024) + `"}`, noLength: true, status: 400, check: "op POST /users | body | parse_error"},
 		{name: "renamed path parameter", method: http.MethodPut, target: "/api/v1/devices/not-a-uuid/settings?mode=eco", contentType: "application/x-www-form-urlencoded", body: "interval=10", status: 400, check: "op PUT /devices/{device-id}/settings | path:device-id | value"},
 	}
 }
@@ -271,18 +281,20 @@ func TestGeneratedOpenAPIRulesExcludeCheckedValuesFromCRS(t *testing.T) {
 					t.Fatalf("%s: the CRS rule must still apply after a failed check, got %+v", target, d.Interruption)
 				}
 			}
-			// A form field of the same name on an operation without a body
-			// keeps the CRS checks.
-			req := httptest.NewRequest(http.MethodGet, "http://device.example.com/api/v1/users/7", strings.NewReader("id=42"))
-			req.Header.Set("Content-Type", "application/x-www-form-urlencoded")
-			req.Header.Set("X-Api-Key", oasTestAPIKey)
-			req.Header.Set("X-Device-Id", oasTestDeviceID)
-			d, err := engine.InspectRequest(req)
-			if err != nil {
-				t.Fatal(err)
-			}
-			if d.Interruption == nil || d.Interruption.RuleID != 942999 {
-				t.Fatalf("form field: the CRS rule must still apply, got %+v", d.Interruption)
+			// A form field of the same name, in any case, on an operation
+			// without a body keeps the CRS checks.
+			for _, body := range []string{"id=42", "ID=42"} {
+				req := httptest.NewRequest(http.MethodGet, "http://device.example.com/api/v1/users/7", strings.NewReader(body))
+				req.Header.Set("Content-Type", "application/x-www-form-urlencoded")
+				req.Header.Set("X-Api-Key", oasTestAPIKey)
+				req.Header.Set("X-Device-Id", oasTestDeviceID)
+				d, err := engine.InspectRequest(req)
+				if err != nil {
+					t.Fatal(err)
+				}
+				if d.Interruption == nil || d.Interruption.RuleID != 942999 {
+					t.Fatalf("form field %s: the CRS rule must still apply, got %+v", body, d.Interruption)
+				}
 			}
 		})
 	}

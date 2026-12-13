@@ -2,6 +2,7 @@ package openapirules
 
 import (
 	"errors"
+	"fmt"
 	"testing"
 )
 
@@ -51,8 +52,8 @@ func TestAllocatorSkipsBlocksThatWereEverUsed(t *testing.T) {
 
 func TestAllocatorReportsExhaustion(t *testing.T) {
 	lock := &Lock{LockVersion: LockVersion, RuleIDBase: 60000, Rules: map[string]int{}}
-	for id := 60000 + overflowStart; id <= 60000+overflowEnd; id++ {
-		lock.Rules[string(rune(id))] = id
+	for id := 60000 + globalFirst; id <= 60000+overflowEnd; id++ {
+		lock.Rules[fmt.Sprintf("k%d", id)] = id
 	}
 	a := newAllocator(lock, 60000)
 	if _, err := a.id("new"); !errors.Is(err, ErrRuleIDsExhausted) {
@@ -70,5 +71,17 @@ func TestParseLockRejectsBrokenFiles(t *testing.T) {
 		if _, err := ParseLock([]byte(data)); err == nil {
 			t.Fatalf("lock accepted:\n%s", data)
 		}
+	}
+}
+
+func TestAllocatorUsesUnusedBlockIDsAfterOverflow(t *testing.T) {
+	lock := &Lock{LockVersion: LockVersion, RuleIDBase: 60000, Rules: map[string]int{}}
+	for id := 60000 + overflowStart; id <= 60000+overflowEnd; id++ {
+		lock.Rules[fmt.Sprintf("k%d", id)] = id
+	}
+	a := newAllocator(lock, 60000)
+	id, err := a.id("new")
+	if err != nil || id != 60001 {
+		t.Fatalf("id = %d, err = %v", id, err)
 	}
 }

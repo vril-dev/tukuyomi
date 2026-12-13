@@ -11,7 +11,7 @@ Center の左のメニューで **OpenAPI Rules** を開きます。
 1. **取り込む。** ルールセットに名前を付け、仕様書（YAML か JSON）を、`$ref` で参照しているファイルと一緒にアップロードします。Swagger 2.0 は OpenAPI 3 に変換して読みます。URL への参照は取りに行きません。同じ名前で取り込み直すと、新しいリビジョンとして追加し、上書き設定とルール ID を引き継ぎます。
 2. **点検する。** 警告の一覧に、仕様書の緩すぎる箇所や、ルールにできない箇所が出ます。たとえば、`maxLength` の無い文字列、サイズの上限が無いボディ、宣言していないプロパティを受け付けるオブジェクト、Go の RE2 で動かせない pattern、対応していないパラメータの形式です。仕様書を直すか、上書き設定で制限を決めます。
 3. **プレビューを見る。** 生成したルールファイルの全文、前のリビジョンとの差分、中間表現（IR）、リクエストボディ用の JSON Schema、ロックファイルを確かめます。リビジョンごとにルールの数も出ます。
-4. **detect で配布する。** デバイスを選んで配布します。Center は、デバイスの今の WAF rule bundle にルールファイルとスキーマを加え、デバイスの **WAF Rules** 画面と同じ WAF rule 要求をキューに入れます。detect では、どの検査も記録だけして通します。
+4. **detect で配布する。** デバイスを選んで配布します。Center は、デバイスの今の WAF rule bundle にルールファイルとスキーマを加え、デバイスの **WAF Rules** 画面と同じ WAF rule 要求をキューに入れます。detect では、どの検査も記録だけして通します。配布の一覧には、デバイスが配布したルールで動いているか（適用済み）、要求を待っているか（待機中）、適用できなかったか（失敗）、その後ほかのルールに変わったか（ほかのルールに置き換え済み）が出ます。まだ適用していない要求があるデバイスには、新しい要求を送れません。新しい要求は前の要求を含まずに作られるためです。適用を待つか、デバイスの **WAF Rules** 画面で要求を取り消してください。
 5. **様子を見る。** 違反は WAF のログに、タグ `tukuyomi/openapi`、`OpenAPI:` で始まるメッセージ、ルール ID 付きで出ます。誤検知は、仕様書か上書き設定を直します。
 6. **enforce に切り替える。** **Switch to enforce** を押すと、上書き設定に `policy.mode: enforce` を書き、新しいリビジョンを作ります。デバイスに反映するには、そのリビジョンを配布します。上書き設定で、一部の操作だけ detect のまま残すこともできます。
 
@@ -25,7 +25,7 @@ Center の左のメニューで **OpenAPI Rules** を開きます。
 
 | OpenAPI | ルール | 拒否 |
 | --- | --- | --- |
-| `paths` のパス | `REQUEST_FILENAME` に `@restpath`（`\A` と `\z` で前後を固定） | なし。固定のセグメントが多いパスから順に照合 |
+| `paths` のパス | `REQUEST_FILENAME` に `t:normalisePath` と `@restpath`（`\A` と `\z` で前後を固定） | なし。固定のセグメントが多いパスから順に照合 |
 | メソッド | `REQUEST_METHOD` に `@streq`（GET で HEAD も受けるときは `@rx`） | パスは合うがメソッドが合わないとき `405` |
 | スコープの下で、どのパスにも合わない | `REQUEST_FILENAME` に `@rx` | `404` |
 | `integer`、`number`、`boolean`、`enum`、対応している `format` | 値に `@rx` | `400` |
@@ -36,9 +36,10 @@ Center の左のメニューで **OpenAPI Rules** を開きます。
 | 宣言していない query | `ARGS_GET_NAMES` に `@rx` | `400` |
 | 配列でない query が 2 回以上 | `&ARGS_GET:x` が `@gt 1` | `400` |
 | 配列の query（`form`、explode） | 値を一つずつ検査し、個数を `maxItems` で検査 | `400` |
-| `requestBody.required` | `Content-Length` が無いか `0` で、`Transfer-Encoding` も無い | `400` |
+| `requestBody.required` | `Content-Length` が無いか `0` で、`Transfer-Encoding` も無く、WAF にボディが届いていない | `400` |
 | リクエストボディのメディアタイプ | `REQUEST_HEADERS:Content-Type` に `@rx` | `415` |
 | リクエストボディのサイズ | `REQUEST_HEADERS:Content-Length`、`REQUEST_BODY_LENGTH`、`TX:json_request_body` の長さ | `413` |
+| 解析できない JSON ボディ | `REQBODY_ERROR` | `400` |
 | JSON ボディのスキーマ | `TX:json_request_body` に `@validateSchema` | `400` |
 | `application/x-www-form-urlencoded` のフィールド | `ARGS_POST:x` に query と同じ検査 | `400` |
 | `apiKey` と `http` の `security` | ヘッダー、query、cookie があるか | `400` |
@@ -47,7 +48,7 @@ Center の左のメニューで **OpenAPI Rules** を開きます。
 
 `maxLength` の無い文字列には `policy.default_max_length`（1000）を、リクエストボディには `policy.default_max_body_bytes`（8192）を当てます。OpenAPI にはボディのサイズを書く欄が無いためです。どちらも警告に出ます。
 
-スコープ（ルールが受け持つパスの範囲）は、最初のサーバー URL のパス（Swagger 2.0 では `basePath`）から決めます。静的ファイルやヘルスチェックのような、スコープの外のパスには触れません。スコープはパスだけで決まるので、複数の仮想ホストを受ける Gateway では、どのホストでも同じパスの下の要求を検査します。
+スコープ（ルールが受け持つパスの範囲）は、最初のサーバー URL のパス（Swagger 2.0 では `basePath`）から決めます。静的ファイルやヘルスチェックのような、スコープの外のパスには触れません。パスは `t:normalisePath` で整えてから比べるので、`//`、`/./`、`/../` でスコープやパスの照合を外れることはありません。大文字と小文字は、OpenAPI の定めどおり区別します。スコープはパスだけで決まるので、複数の仮想ホストを受ける Gateway では、どのホストでも同じパスの下の要求を検査します。
 
 ## ファイルの置き場所
 
@@ -62,7 +63,7 @@ CRS のルールが bundle にあっても、設定で CRS を無効にしてい
 detect では、enforce と同じルールを、`deny,status:NNN` を `pass,log` に置き換えて書きます。構造が同じなので、モードを切り替えても照合の結果は変わりません。どの検査も、トランザクション変数 `tx.tky_oas<base>_violation` も立てます。
 
 - リクエストボディの検査で拒否するのは、WAF のリクエストボディのモード（`waf.request_body.mode`）が `enforce`（既定）のときだけです。`detect` では、ボディを見るほかのルールと同じく、ドライランとして記録します。ボディを検査するのは `inspect_limit_bytes` までなので、操作ごとの `max_bytes` はこの範囲に収めてください。
-- 解析できない JSON ボディは、リクエストボディのポリシーに任せます。enforce では、tukuyomi が上限で切り詰めたボディでない限り `400` を返します。
+- 解析できない JSON ボディは `400` で拒否します。tukuyomi が `inspect_limit_bytes` で切り詰めたボディも同じです。どちらもスキーマとサイズを検査できないためです。`max_bytes` は検査の上限の中に収めてください。上限を超える正しいボディも拒否されます。
 
 ## CRS の検査から外すもの
 
@@ -124,7 +125,9 @@ operations:
 | パス+98、パス+99 | メソッドが合わない（405）、残りのパスを飛ばす |
 | base+9000〜base+9999 | 枠が埋まったときの予備 |
 
-ロックファイルは、検査ごとの ID を記録します。たとえば `op GET /users/{id} | query:limit | value: 60114` です。記録は消しません。消えた検査も ID を持ち続けるので、その ID がほかの検査に回ることはなく、同じ検査が戻れば同じ ID を使います。`rule_id_base` を変えると新しいロックから始め、`LOCK_RESET` として知らせます。予備の範囲も使い切ると生成は失敗するので、新しい base を決めてください。
+ロックファイルは、検査ごとの ID を記録します。たとえば `op GET /users/{id} | query:limit | value: 60114` です。記録は消しません。消えた検査も ID を持ち続けるので、その ID がほかの検査に回ることはなく、同じ検査が戻れば同じ ID を使います。`rule_id_base` を変えると新しいロックから始め、`LOCK_RESET` として知らせます。
+
+予備の範囲が埋まると、枠の中で使われていない ID を割り当てるので、範囲全体を使い切るまで生成は失敗しません。一つの操作でおよそ 13 本のルールを使うので、一つのルールセットに入るのは約 700 操作です。仕様書の変更を重ねると、消えた検査の ID も予約されたままなので、入る数は減ります。これより大きい仕様書は、範囲を分けた複数のルールセットにしてください。
 
 ## 再現性
 
@@ -143,7 +146,9 @@ Center は、生成したルールが Coraza に読み込めることを確か�
 | `@rx` は `(?sm)` を付けるので、`^` と `$` が改行ごとに合う | 値の検査は `\A` と `\z` を使う。仕様書の pattern は `(?-sm)` を付けて動かす |
 | `t:length` はバイト数を数え、`maxLength` は文字数を数える | まずバイト数を調べ、上限を超えた値だけ `@rx` で文字数を数える。RE2 の上限の 1000 文字を超える長さは、上限の 4 倍のバイト数で調べる（`LENGTH_IN_BYTES`） |
 | JSON のボディプロセッサでは `REQUEST_BODY_LENGTH` が `0` のまま | サイズの検査で `Content-Length` と `TX:json_request_body` の長さも見る |
-| `@validateSchema` はボディを `TX:json_request_body` から読み、違反のときに真を返す | 違反でルールが合う向きで書く。解析できないボディはリクエストボディのポリシーに任せる |
+| `@validateSchema` はボディを `TX:json_request_body` から読み、違反のときに真を返す。解析できないボディでは何も返さない | 違反でルールが合う向きで書く。解析できないボディは、`REQBODY_ERROR` を見る別のルールで拒否する |
+| `REQUEST_FILENAME` は `//` や `/./` をそのまま持つ | パスのルールに `t:normalisePath` を付ける |
+| `ARGS:id` を `ctl:ruleRemoveTargetByTag` で外すと `ARGS:ID` も外れる | フォームのフィールドを CRS に残すための検査は、大文字と小文字を区別しない |
 | `@validateSchema` は `format` を注記として扱い、検査しない | 対応している format は、スキーマに `pattern` として足す |
 | `@validateSchema` はスキーマファイルを、ルールアセットから相対パスでしか読めない | ルールは `rules/tukuyomi-openapi/<名前>/schemas/...` を指す |
 

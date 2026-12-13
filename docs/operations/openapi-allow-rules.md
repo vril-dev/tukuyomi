@@ -33,7 +33,13 @@ Open **OpenAPI Rules** in the Center navigation.
 4. **Deploy in detect mode.** Choose a device and deploy. Center adds the rule
    file and the schemas to the device's current WAF rule bundle and queues a
    WAF rule request, as the device's **WAF Rules** page does. In detect mode
-   every check logs and passes.
+   every check logs and passes. The deployment list shows whether the device
+   runs the deployed rules (`applied`), still waits for the request
+   (`pending`), could not apply it (`failed`), or runs other rules since
+   (`replaced by other rules`). A device that has not applied a request yet
+   takes no new one, because the new request would be built without the
+   earlier one; wait, or cancel the request on the device's **WAF Rules**
+   page.
 5. **Watch.** Violations appear in the WAF logs with the tag
    `tukuyomi/openapi`, a message starting with `OpenAPI:` and the rule ID.
    Fix the description or the overrides for false positives.
@@ -58,7 +64,7 @@ skips the remaining paths and continues to the CRS.
 
 | OpenAPI | Rule | Rejection |
 | --- | --- | --- |
-| path in `paths` | `REQUEST_FILENAME` with `@restpath`, anchored with `\A` and `\z` | none; paths with more fixed segments are tried first |
+| path in `paths` | `REQUEST_FILENAME` with `t:normalisePath` and `@restpath`, anchored with `\A` and `\z` | none; paths with more fixed segments are tried first |
 | method | `REQUEST_METHOD` with `@streq` (or `@rx` when HEAD is accepted for GET) | `405` when the path matches but no method does |
 | path outside every declared path, under the scope prefix | `REQUEST_FILENAME` with `@rx` | `404` |
 | `integer`, `number`, `boolean`, `enum`, known `format` | `@rx` on the value | `400` |
@@ -69,9 +75,10 @@ skips the remaining paths and continues to the CRS.
 | undeclared query parameters | `ARGS_GET_NAMES` with `@rx` | `400` |
 | a scalar query parameter given twice | `&ARGS_GET:x` with `@gt 1` | `400` |
 | array query parameters (`form`, exploded) | each value checked; `maxItems` on the count | `400` |
-| `requestBody.required` | no `Content-Length` (or `0`) and no `Transfer-Encoding` | `400` |
+| `requestBody.required` | no `Content-Length` (or `0`), no `Transfer-Encoding`, and no body reached the WAF | `400` |
 | request body media types | `REQUEST_HEADERS:Content-Type` with `@rx` | `415` |
 | request body size | `REQUEST_HEADERS:Content-Length`, `REQUEST_BODY_LENGTH` and the length of `TX:json_request_body` | `413` |
+| a JSON request body that cannot be parsed | `REQBODY_ERROR` | `400` |
 | JSON request body schema | `TX:json_request_body` with `@validateSchema` | `400` |
 | `application/x-www-form-urlencoded` fields | `ARGS_POST:x` with the same checks as query parameters | `400` |
 | `security` with `apiKey` or `http` schemes | presence of the header, query parameter or cookie | `400` |
@@ -87,8 +94,11 @@ no field for a body size. Both are reported as warnings.
 
 The scope prefix comes from the path of the first server URL (or the Swagger
 2.0 `basePath`). Paths outside it, such as static files and health checks,
-are not touched. The scope is a path only: on a Gateway that serves several
-virtual hosts, requests to the same prefix on every host are checked.
+are not touched. Paths are compared after `t:normalisePath`, so `//`, `/./`
+and `/../` cannot move a request out of the scope or past a path, and they
+are compared case-sensitively, as OpenAPI defines them. The scope is a path
+only: on a Gateway that serves several virtual hosts, requests to the same
+prefix on every host are checked.
 
 ## Where the files go
 
@@ -118,9 +128,10 @@ Every check also sets the transaction variable `tx.tky_oas<base>_violation`.
   records a body check as a dry run, as it does for every rule that looks at
   the body. Bodies are inspected up to `inspect_limit_bytes`; set
   `max_bytes` for an operation within that limit.
-- A JSON body that cannot be parsed is left to the request body policy, which
-  answers `400` in enforce mode unless tukuyomi truncated the body at its
-  limit.
+- A JSON body that cannot be parsed is rejected with `400`, and so is a body
+  that tukuyomi cut at `inspect_limit_bytes`, because neither can be checked
+  against its schema or its size. Keep `max_bytes` within the inspection
+  limit, or valid bodies above it are rejected.
 
 ## CRS exclusions
 
@@ -204,8 +215,13 @@ The lock file maps every check to its ID, for example
 `op GET /users/{id} | query:limit | value: 60114`. Keys are never removed: a
 check that disappears keeps its ID, so the ID is not given to another check,
 and the check gets it back if it returns. Changing `rule_id_base` starts a
-new lock and is reported as `LOCK_RESET`. When the overflow range runs out,
-generation fails; set a new base.
+new lock and is reported as `LOCK_RESET`.
+
+When the overflow range is full, IDs that the blocks left unused are taken,
+so the whole range is used before generation fails. An operation takes about
+13 rules, so roughly 700 operations fit in one rule set, fewer after many
+changes because retired IDs stay reserved. A larger description needs
+several rule sets with separate ranges.
 
 ## Reproducibility
 
@@ -230,7 +246,9 @@ revision.
 | `@rx` adds `(?sm)`, so `^` and `$` match at every line break | value checks use `\A` and `\z`; patterns from the description run with `(?-sm)` |
 | `t:length` counts bytes, while `maxLength` counts characters | the byte length is checked first and only a longer value has its characters counted with `@rx`; above 1000 characters, the RE2 limit, the check counts bytes against four times the limit (`LENGTH_IN_BYTES`) |
 | `REQUEST_BODY_LENGTH` stays `0` under the JSON body processor | the size check also reads `Content-Length` and the length of `TX:json_request_body` |
-| `@validateSchema` reads the body from `TX:json_request_body` and returns true for a violation | the rule matches on a violation; a body that cannot be parsed is left to the request body policy |
+| `@validateSchema` reads the body from `TX:json_request_body` and returns true for a violation; a body that cannot be parsed leaves it silent | the rule matches on a violation, and a separate rule on `REQBODY_ERROR` rejects a body that cannot be parsed |
+| `REQUEST_FILENAME` keeps `//` and `/./` | path rules apply `t:normalisePath` |
+| `ctl:ruleRemoveTargetByTag` with `ARGS:id` also removes `ARGS:ID` | the guard that keeps form fields in the CRS ignores case |
 | `@validateSchema` treats `format` as an annotation | known formats are added to the schema as `pattern` |
 | `@validateSchema` reads schema files from the rule asset tree with relative paths only | the rules use `rules/tukuyomi-openapi/<name>/schemas/...` |
 

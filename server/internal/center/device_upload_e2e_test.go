@@ -17,6 +17,7 @@ import (
 
 	"tukuyomi/internal/config"
 	"tukuyomi/internal/handler"
+	"tukuyomi/internal/pgtest"
 )
 
 // TestGatewayConfigSnapshotUploadIsHeaderSignedOnCenter runs the Gateway
@@ -27,7 +28,8 @@ func TestGatewayConfigSnapshotUploadIsHeaderSignedOnCenter(t *testing.T) {
 	gin.SetMode(gin.TestMode)
 	restore := configureCenterAuthTest(t)
 	defer restore()
-	if err := handler.InitLogsStatsStoreWithBackend("db", "sqlite", config.DBPath, "", 32); err != nil {
+	driver, dsn := pgtest.Store(t)
+	if err := handler.InitLogsStatsStoreWithBackend("db", driver, config.DBPath, dsn, 32); err != nil {
 		t.Fatalf("InitLogsStatsStoreWithBackend: %v", err)
 	}
 	defer handler.InitLogsStatsStore(false, "", 0)

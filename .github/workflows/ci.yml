@@ -91,6 +91,37 @@ jobs:
         if: always()
         run: docker compose --profile mysql down -v
 
+  pgsql-store-test:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    services:
+      postgres:
+        image: postgres:16
+        env:
+          POSTGRES_PASSWORD: tukuyomi
+          POSTGRES_DB: tukuyomi
+        ports:
+          - 127.0.0.1:15432:5432
+        options: >-
+          --health-cmd "pg_isready -U postgres"
+          --health-interval 2s
+          --health-timeout 5s
+          --health-retries 30
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
+        with:
+          go-version-file: server/go.mod
+          cache-dependency-path: server/go.sum
+
+      - name: Run the Center and Gateway store tests on PostgreSQL
+        working-directory: server
+        env:
+          WAF_TEST_PGSQL_DSN: postgres://postgres:tukuyomi@127.0.0.1:15432/tukuyomi?sslmode=disable
+        run: go test ./internal/center ./internal/handler -count=1
+
   ui-test:
     runs-on: ubuntu-latest
     defaults:

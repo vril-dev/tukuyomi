@@ -203,3 +203,27 @@ func Check(conf []byte, schemas []OutputFile) error {
 	_, err := coraza.NewWAF(cfg)
 	return err
 }
+
+// CRSRuleFilePrefix starts the file name of a rule set's rules in the CRS
+// rules directory. The CRS loads its files in name order and reserves the 900
+// position for exclusions that run before it, so the rules sort after
+// REQUEST-900-EXCLUSION-RULES-BEFORE-CRS.conf and before
+// REQUEST-901-INITIALIZATION.conf.
+const CRSRuleFilePrefix = "REQUEST-900-TUKUYOMI-OPENAPI-"
+
+// CRSRuleFileName is the file name of a rule set's rules in the CRS rules
+// directory.
+func CRSRuleFileName(name string) string {
+	return CRSRuleFilePrefix + name + ".conf"
+}
+
+var ruleSetNamePattern = regexp.MustCompile(`^[a-z0-9][a-z0-9-]{0,62}$`)
+
+// ValidateRuleSetName checks a rule set name, which becomes part of file
+// names and paths.
+func ValidateRuleSetName(name string) error {
+	if !ruleSetNamePattern.MatchString(name) {
+		return fmt.Errorf("the name %q must be 1 to 63 lowercase letters, digits or '-' and start with a letter or digit", name)
+	}
+	return nil
+}

@@ -44,7 +44,6 @@ func (e *OpenAPIRuleSetInputError) Unwrap() error { return e.Err }
 
 const (
 	openAPIRuleAssetRoot      = "rules/tukuyomi-openapi"
-	openAPIRuleCRSFilePrefix  = "REQUEST-900-TUKUYOMI-OPENAPI-"
 	openAPIRuleCRSAnchorFile  = "REQUEST-901-INITIALIZATION.conf"
 	openAPIRuleKindCRSAsset   = "crs_asset"
 	openAPIRuleKindBase       = "base"
@@ -57,8 +56,6 @@ const (
 	OpenAPIRuleChangeOverrides = "overrides"
 	OpenAPIRuleChangeMode      = "mode"
 )
-
-var openAPIRuleSetNamePattern = regexp.MustCompile(`^[a-z0-9][a-z0-9-]{0,62}$`)
 
 type OpenAPIRuleSetRecord struct {
 	RuleSetID         int64                      `json:"rule_set_id"`
@@ -167,8 +164,8 @@ func openAPIRuleAssetDir(name string) string {
 
 func normalizeOpenAPIRuleSetName(name string) (string, error) {
 	name = strings.ToLower(strings.TrimSpace(name))
-	if !openAPIRuleSetNamePattern.MatchString(name) {
-		return "", &OpenAPIRuleSetInputError{Err: errors.New("the name must be 1 to 63 lowercase letters, digits or '-' and start with a letter or digit")}
+	if err := openapirules.ValidateRuleSetName(name); err != nil {
+		return "", &OpenAPIRuleSetInputError{Err: err}
 	}
 	return name, nil
 }
@@ -591,8 +588,8 @@ var openAPIRuleIDRangePattern = regexp.MustCompile(`(?m)^# rule ids: (\d+)-(\d+)
 // OpenAPI rule set, and for which.
 func openAPIRuleFileOwner(p string) (string, bool) {
 	base := path.Base(p)
-	if strings.HasPrefix(base, openAPIRuleCRSFilePrefix) && strings.HasSuffix(base, ".conf") {
-		return strings.TrimSuffix(strings.TrimPrefix(base, openAPIRuleCRSFilePrefix), ".conf"), true
+	if strings.HasPrefix(base, openapirules.CRSRuleFilePrefix) && strings.HasSuffix(base, ".conf") {
+		return strings.TrimSuffix(strings.TrimPrefix(base, openapirules.CRSRuleFilePrefix), ".conf"), true
 	}
 	if rest, ok := strings.CutPrefix(p, openAPIRuleAssetRoot+"/"); ok {
 		name, _, _ := strings.Cut(rest, "/")
@@ -615,7 +612,7 @@ func openAPIRuleConfPlacement(files []WAFRuleBundleFileRecord, name string) (str
 	}
 	if len(dirs) > 0 {
 		sort.Strings(dirs)
-		return dirs[0] + "/" + openAPIRuleCRSFilePrefix + name + ".conf", openAPIRuleKindCRSAsset
+		return dirs[0] + "/" + openapirules.CRSRuleFileName(name), openAPIRuleKindCRSAsset
 	}
 	return openAPIRuleAssetRoot + "/" + name + ".conf", openAPIRuleKindBase
 }

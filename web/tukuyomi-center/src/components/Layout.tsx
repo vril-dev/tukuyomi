@@ -25,6 +25,7 @@ const navGroups: NavGroup[] = [
     items: [
       { to: "/status", label: "Status", hint: "Fleet control plane status." },
       { to: "/device-approvals", label: "Device Approvals", hint: "Pending device enrollment approvals." },
+      { to: "/openapi-rules", label: "OpenAPI Rules", hint: "Generate allow rules from OpenAPI descriptions." },
     ],
   },
 ];

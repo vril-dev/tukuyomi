@@ -336,3 +336,52 @@ func dropWarnings(ir *IR, at, code string) {
 	}
 	ir.Warnings = kept
 }
+
+// SetOverridesMode returns the overrides file with policy.mode set to mode.
+// The rest of the file, comments included, is kept.
+func SetOverridesMode(data []byte, mode string) ([]byte, error) {
+	if mode != ModeDetect && mode != ModeEnforce {
+		return nil, fmt.Errorf("mode must be detect or enforce, not %q", mode)
+	}
+	if _, err := ParseOverrides(data); err != nil {
+		return nil, err
+	}
+	var doc yaml.Node
+	if len(bytes.TrimSpace(data)) > 0 {
+		if err := yaml.Unmarshal(data, &doc); err != nil {
+			return nil, fmt.Errorf("overrides: %w", err)
+		}
+	}
+	if doc.Kind == 0 {
+		doc = yaml.Node{Kind: yaml.DocumentNode, Content: []*yaml.Node{{Kind: yaml.MappingNode}}}
+	}
+	root := doc.Content[0]
+	if root.Kind != yaml.MappingNode {
+		return nil, errors.New("overrides: the top level must be a mapping")
+	}
+	policy := mappingValue(root, "policy")
+	if policy == nil || policy.Kind != yaml.MappingNode {
+		node := &yaml.Node{Kind: yaml.MappingNode}
+		if policy != nil {
+			*policy = *node
+		} else {
+			root.Content = append([]*yaml.Node{{Kind: yaml.ScalarNode, Value: "policy"}, node}, root.Content...)
+		}
+		policy = mappingValue(root, "policy")
+	}
+	if value := mappingValue(policy, "mode"); value != nil {
+		*value = yaml.Node{Kind: yaml.ScalarNode, Value: mode}
+	} else {
+		policy.Content = append([]*yaml.Node{{Kind: yaml.ScalarNode, Value: "mode"}, {Kind: yaml.ScalarNode, Value: mode}}, policy.Content...)
+	}
+	return marshalYAML(&doc)
+}
+
+func mappingValue(m *yaml.Node, key string) *yaml.Node {
+	for i := 0; i+1 < len(m.Content); i += 2 {
+		if m.Content[i].Value == key {
+			return m.Content[i+1]
+		}
+	}
+	return nil
+}

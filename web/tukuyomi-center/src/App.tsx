@@ -8,6 +8,7 @@ import { getUIBasePath } from "@/lib/runtime";
 import AppDeployPage from "@/pages/AppDeployPage";
 import DeviceApprovalsPage from "@/pages/DeviceApprovalsPage";
 import Login from "@/pages/Login";
+import OpenAPIRulesPage from "@/pages/OpenAPIRulesPage";
 import ProxyRulesPage from "@/pages/ProxyRulesPage";
 import RemoteSSHPage from "@/pages/RemoteSSHPage";
 import RuntimePage from "@/pages/RuntimePage";
@@ -114,6 +115,8 @@ function CenterRoutes() {
         <Route path="device-approvals/devices/:deviceID/remote-ssh" element={<RemoteSSHPage />} />
         <Route path="device-approvals/devices/:deviceID/app-deploy" element={<AppDeployPage />} />
         <Route path="device-approvals/devices/:deviceID/rules" element={<LegacyRulesRedirect />} />
+        <Route path="openapi-rules" element={<OpenAPIRulesPage />} />
+        <Route path="openapi-rules/:ruleSetID" element={<OpenAPIRulesPage />} />
         <Route path="settings" element={<SettingsPage />} />
         <Route path="runtimes" element={<Navigate to="/device-approvals" replace />} />
         <Route path="runtimes/devices/:deviceID" element={<LegacyRuntimeRedirect />} />

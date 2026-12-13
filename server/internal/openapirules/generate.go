@@ -42,6 +42,8 @@ type OutputFile struct {
 
 // Output is the result of one generation.
 type Output struct {
+	// Main is the file read as the description.
+	Main      string
 	IR        *IR
 	IRYAML    []byte
 	Conf      []byte
@@ -97,7 +99,7 @@ func Generate(in Input) (*Output, error) {
 	ir.Warnings = append(ir.Warnings, e.warnings...)
 	sortWarnings(ir.Warnings)
 
-	out := &Output{IR: ir, Conf: []byte(e.b.String()), RuleCount: e.ruleCount, Warnings: ir.Warnings}
+	out := &Output{Main: loaded.Main, IR: ir, Conf: []byte(e.b.String()), RuleCount: e.ruleCount, Warnings: ir.Warnings}
 
 	stamp := headerStamp(ir)
 	schemaFiles := referencedSchemas(ir)

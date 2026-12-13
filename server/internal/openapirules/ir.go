@@ -200,10 +200,10 @@ type Body struct {
 // Warning reports a place where the description is too loose or cannot be
 // expressed as a rule.
 type Warning struct {
-	At      string `yaml:"at"`
-	Code    string `yaml:"code"`
-	Applied *int   `yaml:"applied,omitempty"`
-	Message string `yaml:"message"`
+	At      string `yaml:"at" json:"at"`
+	Code    string `yaml:"code" json:"code"`
+	Applied *int   `yaml:"applied,omitempty" json:"applied,omitempty"`
+	Message string `yaml:"message" json:"message"`
 }
 
 // Warning codes.

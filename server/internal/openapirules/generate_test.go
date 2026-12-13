@@ -490,3 +490,27 @@ paths:
 		t.Fatal(err)
 	}
 }
+
+func TestSetOverridesModeKeepsTheRestOfTheFile(t *testing.T) {
+	in := []byte("# operator notes\npolicy:\n  unknown_endpoint: log # keep\noperations:\n  GET /users/{id}:\n    enforce: detect\n")
+	out, err := SetOverridesMode(in, ModeEnforce)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, want := range []string{"# operator notes", "mode: enforce", "unknown_endpoint: log # keep", "enforce: detect"} {
+		if !strings.Contains(string(out), want) {
+			t.Fatalf("result lacks %q:\n%s", want, out)
+		}
+	}
+	again, err := SetOverridesMode(out, ModeDetect)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if strings.Count(string(again), "mode:") != 1 || !strings.Contains(string(again), "mode: detect") {
+		t.Fatalf("mode not replaced:\n%s", again)
+	}
+	empty, err := SetOverridesMode(nil, ModeEnforce)
+	if err != nil || strings.TrimSpace(string(empty)) != "policy:\n  mode: enforce" {
+		t.Fatalf("empty overrides: %q, %v", empty, err)
+	}
+}

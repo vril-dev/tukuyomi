@@ -6,7 +6,7 @@ import (
 	"testing"
 )
 
-const latestSchemaMigrationVersionForTest = 46
+const latestSchemaMigrationVersionForTest = 47
 
 func TestMigrateLogsStatsStoreWithBackendSQLiteCreatesSchemaAndRecordsMigrations(t *testing.T) {
 	dbPath := filepath.Join(t.TempDir(), "tukuyomi.db")
@@ -96,6 +96,9 @@ func TestMigrateLogsStatsStoreWithBackendSQLiteCreatesSchemaAndRecordsMigrations
 		"center_device_waf_rule_assignments",
 		"center_device_waf_rule_apply_status",
 		"center_device_waf_rule_apply_history",
+		"center_openapi_rule_sets",
+		"center_openapi_rule_set_revisions",
+		"center_openapi_rule_set_deployments",
 		"edge_device_identities",
 		"center_remote_ssh_sessions",
 		"center_remote_ssh_events",

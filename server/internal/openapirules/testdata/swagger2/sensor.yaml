@@ -1,0 +1,59 @@
+swagger: "2.0"
+info:
+  title: legacy-sensor
+  version: "0.9"
+host: sensor.example.com
+basePath: /v2
+consumes:
+  - application/json
+paths:
+  /readings:
+    get:
+      operationId: listReadings
+      parameters:
+        - name: since
+          in: query
+          type: string
+          format: date-time
+        - name: page
+          in: query
+          type: integer
+          minimum: 0
+          maximum: 999
+      responses:
+        "200":
+          description: ok
+    post:
+      operationId: addReading
+      parameters:
+        - name: body
+          in: body
+          required: true
+          schema:
+            $ref: "#/definitions/Reading"
+      responses:
+        "201":
+          description: created
+  /calibrate:
+    post:
+      operationId: calibrate
+      consumes:
+        - application/x-www-form-urlencoded
+      parameters:
+        - name: offset
+          in: formData
+          required: true
+          type: integer
+      responses:
+        "204":
+          description: ok
+definitions:
+  Reading:
+    type: object
+    required: [value]
+    properties:
+      value:
+        type: number
+      unit:
+        type: string
+        enum: [c, f]

@@ -1,0 +1,80 @@
+# Rule ID lock. Keep it with the overrides; it keeps rule IDs stable when the rules are generated again.
+# source sha256: 02ce9c1f314c8c01d47bdefe0d2934a1fc794183958f320b9a9e148aa3e590aa
+# generator: tukuyomi-openapi-rules/1
+# mode: detect
+lock_version: 1
+rule_id_base: 60000
+rules:
+  global | unknown_endpoint: 60001
+  op DELETE /users/{id}: 60520
+  op DELETE /users/{id} | crs_exclusion: 60529
+  op DELETE /users/{id} | crs_exclusion_guard: 60526
+  op DELETE /users/{id} | path:id | maximum: 60525
+  op DELETE /users/{id} | path:id | minimum: 60524
+  op DELETE /users/{id} | path:id | value: 60523
+  op DELETE /users/{id} | security: 60521
+  op DELETE /users/{id} | unknown_query: 60522
+  op GET /files/{name}.json: 60310
+  op GET /files/{name}.json | path:name | max_length: 60314
+  op GET /files/{name}.json | path:name | pattern: 60313
+  op GET /files/{name}.json | security: 60311
+  op GET /files/{name}.json | unknown_query: 60312
+  op GET /users/{id}: 60510
+  op GET /users/{id} | crs_exclusion: 60519
+  op GET /users/{id} | crs_exclusion_guard: 69013
+  op GET /users/{id} | duplicate: 60514
+  op GET /users/{id} | header:X-Device-Id | value: 69012
+  op GET /users/{id} | path:id | maximum: 60517
+  op GET /users/{id} | path:id | minimum: 60516
+  op GET /users/{id} | path:id | value: 60515
+  op GET /users/{id} | query:fields | max_length: 69008
+  op GET /users/{id} | query:fields | pattern: 60518
+  op GET /users/{id} | query:limit | maximum: 69011
+  op GET /users/{id} | query:limit | minimum: 69010
+  op GET /users/{id} | query:limit | value: 69009
+  op GET /users/{id} | required: 60512
+  op GET /users/{id} | security: 60511
+  op GET /users/{id} | unknown_query: 60513
+  op GET /users/me: 60210
+  op GET /users/me | security: 60211
+  op GET /users/me | unknown_query: 60212
+  op POST /users: 60410
+  op POST /users | body | content_type: 60414
+  op POST /users | body | required: 60413
+  op POST /users | body | schema: 60417
+  op POST /users | body | size: 60415
+  op POST /users | body | size_json: 60416
+  op POST /users | security: 60411
+  op POST /users | unknown_query: 60412
+  op PUT /devices/{device-id}/settings: 60110
+  op PUT /devices/{device-id}/settings | body | content_type: 60117
+  op PUT /devices/{device-id}/settings | body | size: 60118
+  op PUT /devices/{device-id}/settings | duplicate: 60114
+  op PUT /devices/{device-id}/settings | form | required: 69002
+  op PUT /devices/{device-id}/settings | form | skip_no_type: 69001
+  op PUT /devices/{device-id}/settings | form | skip_other_type: 69000
+  op PUT /devices/{device-id}/settings | form | unknown: 69003
+  op PUT /devices/{device-id}/settings | form form:interval | maximum: 69006
+  op PUT /devices/{device-id}/settings | form form:interval | minimum: 69005
+  op PUT /devices/{device-id}/settings | form form:interval | value: 69004
+  op PUT /devices/{device-id}/settings | form form:label | max_length: 69007
+  op PUT /devices/{device-id}/settings | path:device-id | value: 60115
+  op PUT /devices/{device-id}/settings | query:mode | value: 60116
+  op PUT /devices/{device-id}/settings | required: 60112
+  op PUT /devices/{device-id}/settings | security: 60111
+  op PUT /devices/{device-id}/settings | unknown_query: 60113
+  path /devices/{device-id}/settings: 60100
+  path /devices/{device-id}/settings | matched: 60199
+  path /devices/{device-id}/settings | method_not_allowed: 60198
+  path /files/{name}.json: 60300
+  path /files/{name}.json | matched: 60399
+  path /files/{name}.json | method_not_allowed: 60398
+  path /users: 60400
+  path /users | matched: 60499
+  path /users | method_not_allowed: 60498
+  path /users/{id}: 60500
+  path /users/{id} | matched: 60599
+  path /users/{id} | method_not_allowed: 60598
+  path /users/me: 60200
+  path /users/me | matched: 60299
+  path /users/me | method_not_allowed: 60298

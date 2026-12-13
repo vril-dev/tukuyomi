@@ -1,0 +1,141 @@
+openapi: 3.0.3
+info:
+  title: device-api
+  version: 1.2.0
+servers:
+  - url: https://device.example.com/api/v1
+security:
+  - deviceKey: []
+paths:
+  /users/{id}:
+    parameters:
+      - name: id
+        in: path
+        required: true
+        schema:
+          type: integer
+          minimum: 1
+          maximum: 4294967295
+    get:
+      operationId: getUser
+      parameters:
+        - name: fields
+          in: query
+          schema:
+            type: string
+            maxLength: 64
+            pattern: "^[a-z,]+$"
+        - name: limit
+          in: query
+          schema:
+            type: integer
+            minimum: 1
+            maximum: 100
+        - name: X-Device-Id
+          in: header
+          required: true
+          schema:
+            type: string
+            format: uuid
+      responses:
+        "200":
+          description: ok
+    delete:
+      operationId: deleteUser
+      responses:
+        "204":
+          description: deleted
+  /users/me:
+    get:
+      operationId: getMe
+      responses:
+        "200":
+          description: ok
+  /users:
+    post:
+      operationId: createUser
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/NewUser"
+      responses:
+        "201":
+          description: created
+  /files/{name}.json:
+    get:
+      operationId: getFile
+      parameters:
+        - name: name
+          in: path
+          required: true
+          schema:
+            type: string
+            maxLength: 32
+            pattern: "^[A-Za-z0-9_-]+$"
+      responses:
+        "200":
+          description: ok
+  /devices/{device-id}/settings:
+    put:
+      operationId: putSettings
+      parameters:
+        - name: device-id
+          in: path
+          required: true
+          schema:
+            type: string
+            format: uuid
+        - name: mode
+          in: query
+          required: true
+          schema:
+            type: string
+            enum: [eco, normal, boost]
+      requestBody:
+        content:
+          application/x-www-form-urlencoded:
+            schema:
+              type: object
+              additionalProperties: false
+              required: [interval]
+              properties:
+                interval:
+                  type: integer
+                  minimum: 1
+                  maximum: 3600
+                label:
+                  type: string
+      responses:
+        "204":
+          description: ok
+components:
+  securitySchemes:
+    deviceKey:
+      type: apiKey
+      in: header
+      name: X-Api-Key
+  schemas:
+    NewUser:
+      type: object
+      additionalProperties: false
+      required: [name]
+      properties:
+        name:
+          type: string
+        email:
+          type: string
+          format: email
+          maxLength: 254
+        id:
+          type: integer
+          readOnly: true
+        manager:
+          $ref: "#/components/schemas/NewUser"
+        tags:
+          type: array
+          maxItems: 8
+          items:
+            type: string
+            maxLength: 16

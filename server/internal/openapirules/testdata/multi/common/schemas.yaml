@@ -1,0 +1,14 @@
+components:
+  schemas:
+    ItemPatch:
+      type: object
+      additionalProperties: false
+      properties:
+        label:
+          type: string
+          maxLength: 40
+          nullable: true
+        count:
+          type: integer
+          minimum: 0
+          exclusiveMinimum: true

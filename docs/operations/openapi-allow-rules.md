@@ -114,7 +114,7 @@ replaced by `pass,log`, so switching modes does not change what matches.
 Every check also sets the transaction variable `tx.tky_oas<base>_violation`.
 
 - A request body check rejects only when the WAF request body mode
-  (`waf.request_body.mode`) is `enforce`. With the default `detect`, tukuyomi
+  (`waf.request_body.mode`) is `enforce`, the default. With `detect`, tukuyomi
   records a body check as a dry run, as it does for every rule that looks at
   the body. Bodies are inspected up to `inspect_limit_bytes`; set
   `max_bytes` for an operation within that limit.
@@ -280,3 +280,60 @@ behaviour, so a Coraza upgrade that changes it fails the tests.
 | `OVERRIDE_UNMATCHED` | an override names something the description does not have |
 | `RULE_ID_OVERFLOW` | some IDs come from the overflow range |
 | `LOCK_RESET` | `rule_id_base` changed and every rule got a new ID |
+
+## Appendix: without Center
+
+A Gateway that runs without Center can use the same rules. Generate them with
+`tukuyomi openapi-rules`, then import them together with the other WAF rule
+assets.
+
+1. Generate the files. The command needs only the `tukuyomi` binary, so it
+   can run on any host:
+
+   ```bash
+   tukuyomi openapi-rules -name device-api -out openapi-out \
+     [-overrides overrides.yaml] \
+     [-lock openapi-out/device-api.lock.yaml] \
+     openapi.yaml [referenced files ...]
+   ```
+
+   ```text
+   openapi-out/
+     rules/crs/rules/REQUEST-900-TUKUYOMI-OPENAPI-device-api.conf
+     rules/crs/tukuyomi-openapi/device-api/schemas/*.json
+     device-api.lock.yaml
+     device-api.ir.yaml
+   ```
+
+   - The first file named is the description; give every file its `$ref`
+     values point to after it, or set `-main`.
+   - Warnings go to standard error, and `device-api.ir.yaml` is the IR to
+     review.
+   - The rules start in detect mode. Set `policy.mode: enforce` in the
+     overrides file to switch.
+   - Keep the lock file with the overrides and pass it with `-lock` on every
+     later run, so the rule IDs stay the same. The command refuses to write
+     over a lock file in the output directory unless `-lock` is given.
+   - If the Gateway's `paths.crs_rules_dir` is not `rules/crs/rules`, pass it
+     with `-crs-rules-dir`.
+2. Import. Follow "Without local rule edits" under "Updating the OWASP CRS"
+   in [binary-deployment.md](../build/binary-deployment.md). Right after the
+   `stage_waf_rule_assets.sh` line, add a line that copies the output's
+   `rules` directory into the staging directory, joined with `&&` like the
+   others:
+
+   ```bash
+   sudo cp -R <output directory>/rules "$STAGE"/ &&
+   ```
+
+   Then import and restart as described there. The import replaces every WAF
+   rule asset, including rules edited on the `Rules` screen; see "With local
+   rule edits" in the same section to keep them.
+3. Check that the log lists
+   `rules/crs/rules/REQUEST-900-TUKUYOMI-OPENAPI-device-api.conf` before
+   `REQUEST-901-INITIALIZATION.conf`, and that violations appear in the WAF
+   logs with the tag `tukuyomi/openapi`.
+
+To change the rules, generate them again with `-lock` and import again. To
+remove them, import without the copied files. A Gateway whose WAF rules
+Center assigns takes the rules from Center instead, as above.

@@ -61,7 +61,7 @@ CRS のルールが bundle にあっても、設定で CRS を無効にしてい
 
 detect では、enforce と同じルールを、`deny,status:NNN` を `pass,log` に置き換えて書きます。構造が同じなので、モードを切り替えても照合の結果は変わりません。どの検査も、トランザクション変数 `tx.tky_oas<base>_violation` も立てます。
 
-- リクエストボディの検査で拒否するのは、WAF のリクエストボディのモード（`waf.request_body.mode`）が `enforce` のときだけです。既定の `detect` では、ボディを見るほかのルールと同じく、ドライランとして記録します。ボディを検査するのは `inspect_limit_bytes` までなので、操作ごとの `max_bytes` はこの範囲に収めてください。
+- リクエストボディの検査で拒否するのは、WAF のリクエストボディのモード（`waf.request_body.mode`）が `enforce`（既定）のときだけです。`detect` では、ボディを見るほかのルールと同じく、ドライランとして記録します。ボディを検査するのは `inspect_limit_bytes` までなので、操作ごとの `max_bytes` はこの範囲に収めてください。
 - 解析できない JSON ボディは、リクエストボディのポリシーに任せます。enforce では、tukuyomi が上限で切り詰めたボディでない限り `400` を返します。
 
 ## CRS の検査から外すもの
@@ -185,3 +185,40 @@ Center は、生成したルールが Coraza に読み込めることを確か�
 | `OVERRIDE_UNMATCHED` | 上書き設定が、仕様書に無いものを指している |
 | `RULE_ID_OVERFLOW` | 一部の ID を予備の範囲から割り当てた |
 | `LOCK_RESET` | `rule_id_base` が変わり、すべてのルールに新しい ID を割り当てた |
+
+## 付録: Center を使わない場合
+
+Center を置かずに動かす Gateway でも、同じルールを使えます。`tukuyomi openapi-rules` でルールを作り、ほかの WAF のルールアセットと一緒に取り込みます。
+
+1. ファイルを作ります。使うのは `tukuyomi` のバイナリーだけなので、どのホストで実行してもかまいません。
+
+   ```bash
+   tukuyomi openapi-rules -name device-api -out openapi-out \
+     [-overrides overrides.yaml] \
+     [-lock openapi-out/device-api.lock.yaml] \
+     openapi.yaml [参照するファイル ...]
+   ```
+
+   ```text
+   openapi-out/
+     rules/crs/rules/REQUEST-900-TUKUYOMI-OPENAPI-device-api.conf
+     rules/crs/tukuyomi-openapi/device-api/schemas/*.json
+     device-api.lock.yaml
+     device-api.ir.yaml
+   ```
+
+   - 最初に書いたファイルを仕様書として読みます。`$ref` で参照するファイルはその後ろにすべて並べるか、`-main` で仕様書を指定します。
+   - 警告は標準エラーに出ます。`device-api.ir.yaml` は確認用の IR です。
+   - ルールは detect で始まります。enforce に切り替えるには、上書き設定のファイルに `policy.mode: enforce` を書きます。
+   - ロックファイルは上書き設定と一緒に保管し、次からは毎回 `-lock` で渡してください。ルール ID が変わらずに済みます。`-lock` を付けないと、出力先にあるロックファイルを上書きせずに止まります。
+   - Gateway の `paths.crs_rules_dir` が `rules/crs/rules` でないときは、`-crs-rules-dir` で指定します。
+2. 取り込みます。[binary-deployment.ja.md](../build/binary-deployment.ja.md) の「OWASP CRS の更新」にある「ローカルでルールを編集していない場合」の手順に従います。`stage_waf_rule_assets.sh` の行のすぐ後に、出力の `rules` フォルダーを取り込み用のフォルダーへ写す行を、ほかの行と同じく `&&` でつないで足します。
+
+   ```bash
+   sudo cp -R <出力先のフォルダー>/rules "$STAGE"/ &&
+   ```
+
+   そのあとは、同じ手順どおりに取り込んで再起動します。取り込みでは、`Rules` 画面で直したルールも含めて、WAF のルールアセットがすべて置き換わります。残したいときは、同じ節の「ローカルでルールを編集している場合」を見てください。
+3. ログで、`rules/crs/rules/REQUEST-900-TUKUYOMI-OPENAPI-device-api.conf` が `REQUEST-901-INITIALIZATION.conf` より前に読み込まれていることと、違反がタグ `tukuyomi/openapi` 付きで WAF のログに出ることを確かめます。
+
+ルールを変えるときは、`-lock` を付けて作り直し、もう一度取り込みます。外すときは、写したファイルを入れずに取り込み直します。Center が WAF のルールを割り当てている Gateway では、ここまでの説明のとおり、Center からルールを配布してください。

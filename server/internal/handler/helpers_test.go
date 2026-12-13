@@ -9,6 +9,7 @@ import (
 	"time"
 
 	"tukuyomi/internal/config"
+	"tukuyomi/internal/pgtest"
 )
 
 func TestEnsureEditableRulePath(t *testing.T) {
@@ -140,8 +141,9 @@ func newUpstreamHealthMonitorForTest(t *testing.T, cfg ProxyRulesConfig) *upstre
 func initConfigDBStoreForTest(t *testing.T) *wafEventStore {
 	t.Helper()
 	dbPath := filepath.Join(t.TempDir(), "tukuyomi.db")
-	if err := InitLogsStatsStoreWithBackend("db", "sqlite", dbPath, "", 30); err != nil {
-		t.Fatalf("init sqlite store: %v", err)
+	driver, dsn := pgtest.Store(t)
+	if err := InitLogsStatsStoreWithBackend("db", driver, dbPath, dsn, 30); err != nil {
+		t.Fatalf("init %s store: %v", driver, err)
 	}
 	t.Cleanup(func() {
 		ctx, cancel := context.WithTimeout(context.Background(), time.Second)

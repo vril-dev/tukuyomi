@@ -206,6 +206,12 @@ func insertRuleArtifactFileTx(ctx context.Context, tx *sql.Tx, driver string, de
 	if file.Disabled {
 		disabled = 1
 	}
+	// An empty file, such as the plugin placeholders of the CRS, may have a
+	// nil body, which PostgreSQL would store as NULL.
+	body := file.Body
+	if body == nil {
+		body = []byte{}
+	}
 	switch driver {
 	case "pgsql":
 		_, err := tx.ExecContext(ctx, `
@@ -222,7 +228,7 @@ VALUES
 			file.Disabled,
 			file.SHA256,
 			file.SizeBytes,
-			file.Body,
+			body,
 		)
 		return err
 	default:
@@ -240,7 +246,7 @@ VALUES
 			disabled,
 			file.SHA256,
 			file.SizeBytes,
-			file.Body,
+			body,
 		)
 		return err
 	}

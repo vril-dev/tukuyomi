@@ -405,7 +405,11 @@ func TestDownloadAppDeployPackageMigratesLegacyBlob(t *testing.T) {
 	}
 	removeCenterPayloadFile(centerPayloadAppDeploy, pkg.PackageRevision, centerPayloadAppDeployExt)
 	if err := withCenterDB(ctx, func(db *sql.DB, driver string) error {
-		if _, err := db.ExecContext(ctx, `ALTER TABLE center_app_deploy_packages ADD COLUMN package_blob BLOB`); err != nil {
+		columnType := "BLOB"
+		if driver == "pgsql" {
+			columnType = "BYTEA"
+		}
+		if _, err := db.ExecContext(ctx, `ALTER TABLE center_app_deploy_packages ADD COLUMN package_blob `+columnType); err != nil {
 			return err
 		}
 		_, err := db.ExecContext(ctx, `

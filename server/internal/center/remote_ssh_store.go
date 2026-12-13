@@ -1004,10 +1004,10 @@ SELECT device_id, enabled, max_ttl_sec, allowed_run_as_user, require_reason, upd
 func upsertRemoteSSHPolicyTx(ctx context.Context, tx *sql.Tx, driver string, in RemoteSSHPolicyUpdate) error {
 	args := []any{
 		in.DeviceID,
-		boolInt(in.Enabled),
+		dbBool(driver, in.Enabled),
 		in.MaxTTLSec,
 		in.AllowedRunAsUser,
-		boolInt(in.RequireReason),
+		dbBool(driver, in.RequireReason),
 		nullInt64(in.UpdatedByUserID),
 		in.UpdatedByUsername,
 		in.UpdatedAtUnix,

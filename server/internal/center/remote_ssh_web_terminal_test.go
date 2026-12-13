@@ -37,7 +37,7 @@ func TestRemoteSSHWebTerminalCreateHidesAttachTokenAndChecksOwner(t *testing.T) 
 		t.Fatalf("UpsertRemoteSSHPolicy: %v", err)
 	}
 	principal := adminauth.Principal{
-		UserID:   42,
+		UserID:   1,
 		Username: "owner",
 		Role:     adminauth.AdminRoleOwner,
 		AuthKind: adminauth.AuthKindSession,

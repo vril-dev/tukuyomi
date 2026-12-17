@@ -217,7 +217,11 @@ rule file and the JSON Schemas for request bodies, adds them to a device's
 current WAF rule bundle, and queues the same WAF rule request as the
 `WAF Rules` page. Start in detect mode, watch the logs, then switch to
 enforce and deploy again. The checks, the overrides and the rule ID layout
-are described in `docs/operations/openapi-allow-rules.md`.
+are described in `docs/operations/openapi-allow-rules.md`. Rules generated
+by 1.7.0 match no declared path on Gateways from 1.7.1, so enforce mode
+answers `404` under the scope prefix there. Upgrade Center first, generate
+and deploy the rules again, then upgrade the Gateways ("Upgrading from 1.7.0"
+in the same document).
 
 ### 16.3.4 Signed uploads and the upgrade order
 

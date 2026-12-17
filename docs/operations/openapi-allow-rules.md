@@ -64,7 +64,7 @@ skips the remaining paths and continues to the CRS.
 
 | OpenAPI | Rule | Rejection |
 | --- | --- | --- |
-| path in `paths` | `REQUEST_FILENAME` with `t:normalisePath` and `@restpath`, anchored with `\A` and `\z` | none; paths with more fixed segments are tried first, then paths with more fixed text, so `/files/{name}:cancel` comes before `/files/{name}` |
+| path in `paths` | `REQUEST_FILENAME` with `t:normalisePath` and `@rx`, anchored with `\A` and `\z`; each path parameter is one segment without `?`, read into `ARGS_PATH` by two `@restpath` rules | none; paths with more fixed segments are tried first, then paths with more fixed text, so `/files/{name}:cancel` comes before `/files/{name}` |
 | method | `REQUEST_METHOD` with `@streq` (or `@rx` when HEAD is accepted for GET) | `405` when the path matches but no method does |
 | path outside every declared path, under the scope prefix | `REQUEST_FILENAME` with `@rx` | `404` |
 | `integer`, `number`, `boolean`, `enum`, known `format` | `@rx` on the value | `400` |
@@ -153,9 +153,11 @@ unchecked:
 - unknown query parameters are checked for the operation;
 - the operation accepts no form, multipart or other non-JSON body;
 - every parameter of that name in the operation is of a closed type;
-- the request carries no form field of that name, and no check of the
-  operation failed. In detect mode a failed check does not reject the
-  request, so this keeps the CRS inspecting it.
+- the request carries no form field of that name and no form field whose
+  name is not ASCII, and no check of the operation failed. Coraza lower-cases
+  names with Unicode rules, so a field named `İd` counts as `id`. In detect
+  mode a failed check does not reject the request, so this keeps the CRS
+  inspecting it.
 
 ## Overrides
 
@@ -212,6 +214,7 @@ on the device.
 | base+1 | no path matched (404) |
 | base+100·k | the path rule of the k-th path, k = 1 to 89 |
 | path+10·j | the method rule of an operation, j = 1 to 8; its checks at +1 to +8 and the CRS exclusion at +9 |
+| path+90, path+91 | the rules that read the path parameters; the second is for Gateways that run 1.7.0 |
 | path+98, path+99 | method not allowed (405), and the jump past the other paths |
 | base+9000 to base+9999 | overflow when a block is full |
 
@@ -231,7 +234,7 @@ several rule sets with separate ranges.
 
 The same description, overrides and lock file always produce the same bytes.
 The rule file, the IR, the lock file and every schema start with the sha256
-of the description, the generator version (`tukuyomi-openapi-rules/1`) and
+of the description, the generator version (`tukuyomi-openapi-rules/2`) and
 the mode. For a single uploaded file the sha256 is that of the file, as
 `sha256sum` prints it. For several files it covers each file in path order:
 its name, its length and its contents.
@@ -239,27 +242,60 @@ its name, its length and its contents.
 Center checks that the generated rules load in Coraza before it stores a
 revision.
 
-## Coraza 3.8.1 behaviour the rules work around
+## Coraza behaviour the rules work around
+
+Gateways from 1.7.1 run Coraza 3.8.2; Gateways of 1.7.0 run Coraza 3.8.1.
+The path rules, the parameter checks and the CRS exclusions are written to
+behave the same on both, so Center can deploy them to a mix of versions.
+Where the two differ, the table says so.
 
 | Behaviour | How the rules handle it |
 | --- | --- |
-| `@restpath` builds an unanchored expression, so `/users/{id}` also matches `/x/users/1/y` | the argument starts with `\A` and ends with `\z` |
+| `@restpath` in 3.8.2 quotes the fixed text and anchors only the start; 3.8.1 reads the argument as an expression that can match anywhere, so `/users/{id}` also matches `/x/users/1/y` | whether a path matches is decided by `@rx` with `\A` and `\z`. Two `@restpath` rules then read the path parameters: the first with the template as written, for 3.8.2; the second with `\A`, `\z` and escaped fixed text, for 3.8.1. In 3.8.1 the second replaces what the first stored; in 3.8.2 it never matches |
 | `@restpath` fills `ARGS_PATH` with the placeholder values | used for path parameter checks |
+| a placeholder value ends at a decoded `?` in 3.8.1 but not in 3.8.2 | a path parameter takes no `?`, so a path with `%3F` in a parameter matches no path |
 | a placeholder such as `{device-id}` is not a valid group name and fails to compile | such parameters are renamed (`device_id`) and reported as `PATH_PARAM_RENAMED` |
-| a rule file is read only up to a line longer than 65536 bytes, without an error | generation fails instead of writing such a rule |
+| a fixed text such as `(x` is a broken expression for 3.8.1 | generation fails, because a 1.7.0 Gateway would refuse the whole rule file |
+| 3.8.1 reads a rule file only up to a line longer than 65536 bytes, without an error | generation fails instead of writing such a rule |
 | `setvar` on the first rule of a chain runs even when the rest of the chain does not match | the last rule of the chain sets the violation variable |
-| `@restpath` does not escape fixed text | dots and other metacharacters in paths are escaped |
 | `@rx` adds `(?sm)`, so `^` and `$` match at every line break | value checks use `\A` and `\z`; patterns from the description run with `(?-sm)` |
+| 3.8.2 expands macros such as `%{tx.name}` in `@rx` | `%` in a pattern from the description is written as `\x{25}` |
+| in 3.8.2, `\s` in `@rx` also matches the vertical tab, and `(?i)` folds ASCII letters only | a pattern from the description keeps its own `\s` and `(?i)`, so such a pattern can accept slightly different values on the two versions |
 | `t:length` counts bytes, while `maxLength` counts characters | the byte length is checked first and only a longer value has its characters counted with `@rx`; above 1000 characters, the RE2 limit, the check counts bytes against four times the limit (`LENGTH_IN_BYTES`) |
-| `REQUEST_BODY_LENGTH` stays `0` under the JSON body processor | the size check also reads `Content-Length` and the length of `TX:json_request_body` |
+| 3.8.1 leaves `REQUEST_BODY_LENGTH` at `0` under the JSON body processor | the size check also reads `Content-Length` and the length of `TX:json_request_body`. A chunked JSON body that is too large gets `413` from the `size` check in 3.8.2 and from the `size_json` check in 3.8.1; a JSON body cut at the inspection limit gets `413` in 3.8.2 and `400` from the `parse_error` check in 3.8.1 |
 | `@validateSchema` reads the body from `TX:json_request_body` and returns true for a violation; a body that cannot be parsed leaves it silent | the rule matches on a violation, and a separate rule on `REQBODY_ERROR` rejects a body that cannot be parsed |
 | `REQUEST_FILENAME` keeps `//` and `/./` | path rules apply `t:normalisePath` |
 | `ctl:ruleRemoveTargetByTag` with `ARGS:id` also removes `ARGS:ID` | the guard that keeps form fields in the CRS ignores case |
+| Coraza lower-cases argument names with Unicode rules, so `ARGS:id` also removes a field named `İd`; `(?i)` does not match it, and in 3.8.2 folds ASCII letters only | the guard also matches every form field name that is not ASCII |
 | `@validateSchema` treats `format` as an annotation | known formats are added to the schema as `pattern` |
 | `@validateSchema` reads schema files from the rule asset tree with relative paths only | the rules use `rules/tukuyomi-openapi/<name>/schemas/...` |
 
-Tests in `server/internal/openapirules/coraza_behavior_test.go` pin this
-behaviour, so a Coraza upgrade that changes it fails the tests.
+Tests in `server/internal/openapirules/coraza_behavior_test.go` pin the
+behaviour of the Coraza version tukuyomi is built with, so a Coraza upgrade
+that changes it fails the tests.
+
+## Upgrading from 1.7.0
+
+Rules generated by 1.7.0 (`tukuyomi-openapi-rules/1` in the first lines of
+the rule file) do not work on Gateways from 1.7.1: Coraza 3.8.2 reads their
+path rules differently, so no request matches a declared path. In enforce
+mode every request under the scope prefix gets `404`; in detect mode every
+such request is logged. Rules generated by 1.7.1 work on Gateways of both
+versions. Upgrade in this order:
+
+1. Upgrade Center.
+2. Import the description of every rule set again under the same name. The
+   new revision keeps the overrides and rule IDs. Deploy it to every device
+   that carries the rule set, and wait until the deployments are `applied`.
+3. Upgrade the Gateways.
+
+Revisions generated by 1.7.0 stay in the revision list; their **Generator**
+field shows `tukuyomi-openapi-rules/1`. Do not deploy them to a Gateway from
+1.7.1.
+
+Without Center, generate the files again with the `tukuyomi openapi-rules`
+command of 1.7.1, passing the same `-lock`, and import them as described in
+the appendix. Until then the same `404` applies.
 
 ## Limitations
 
@@ -277,9 +313,9 @@ behaviour, so a Coraza upgrade that changes it fails the tests.
   `403`. If an operation accepts a type outside it, such as
   `application/octet-stream`, add the type to
   `tx.allowed_request_content_type` in `crs-setup.conf`.
-- One rule can be at most 65536 bytes long, the longest line Coraza reads. A
-  parameter with a longer `enum` or `pattern` fails the generation with an
-  error that names the operation.
+- One rule can be at most 65536 bytes long, the longest line that Coraza 3.8.1
+  (Gateways of 1.7.0) reads. A parameter with a longer `enum` or `pattern`
+  fails the generation with an error that names the operation.
 - `oauth2`, `openIdConnect` and `mutualTLS` security schemes, and
   alternatives that need several credentials together, are not checked
   (`SECURITY_NOT_CHECKED`).

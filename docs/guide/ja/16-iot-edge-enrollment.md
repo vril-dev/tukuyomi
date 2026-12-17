@@ -150,6 +150,8 @@ Center の左メニューの `OpenAPI Rules`（デバイスの配下ではあり
 Center がルールファイルとリクエストボディ用の JSON Schema を作り、デバイスの今の WAF rule bundle に加えて、`WAF Rules` 画面と同じ WAF rule 要求をキューに入れます。
 まず detect で配布してログを確かめ、enforce に切り替えてから配布し直します。
 検査の内容、上書き設定、ルール ID の割り当ては `docs/operations/openapi-allow-rules.ja.md` にまとめています。
+1.7.0 で生成したルールは、1.7.1 以降の Gateway では宣言したパスに合わず、enforce ではスコープの下が `404` になります。
+Center を先に更新し、ルールを生成し直して配布してから Gateway を更新してください（同じ文書の「1.7.0 からの更新」）。
 
 ### 16.3.4　署名付きのアップロードと更新の順番
 

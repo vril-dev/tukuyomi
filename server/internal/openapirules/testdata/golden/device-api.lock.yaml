@@ -1,6 +1,6 @@
 # Rule ID lock. Keep it with the overrides; it keeps rule IDs stable when the rules are generated again.
 # source sha256: 02ce9c1f314c8c01d47bdefe0d2934a1fc794183958f320b9a9e148aa3e590aa
-# generator: tukuyomi-openapi-rules/1
+# generator: tukuyomi-openapi-rules/2
 # mode: detect
 lock_version: 1
 rule_id_base: 60000
@@ -69,15 +69,21 @@ rules:
   path /devices/{device-id}/settings: 60100
   path /devices/{device-id}/settings | matched: 60199
   path /devices/{device-id}/settings | method_not_allowed: 60198
+  path /devices/{device-id}/settings | path parameters: 60190
+  path /devices/{device-id}/settings | path parameters (1.7.0 Gateways): 60191
   path /files/{name}.json: 60300
   path /files/{name}.json | matched: 60399
   path /files/{name}.json | method_not_allowed: 60398
+  path /files/{name}.json | path parameters: 60390
+  path /files/{name}.json | path parameters (1.7.0 Gateways): 60391
   path /users: 60500
   path /users | matched: 60599
   path /users | method_not_allowed: 60598
   path /users/{id}: 60400
   path /users/{id} | matched: 60499
   path /users/{id} | method_not_allowed: 60498
+  path /users/{id} | path parameters: 60490
+  path /users/{id} | path parameters (1.7.0 Gateways): 60491
   path /users/me: 60200
   path /users/me | matched: 60299
   path /users/me | method_not_allowed: 60298

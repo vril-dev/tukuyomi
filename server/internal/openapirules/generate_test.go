@@ -341,7 +341,7 @@ func TestSwagger2IsConvertedAndBasePathBecomesTheScope(t *testing.T) {
 	}
 	conf := string(out.Conf)
 	for _, want := range []string{
-		`"!@restpath \A/v2/readings\z"`,
+		`"!@rx \A/v2/readings\z"`,
 		`SecRule ARGS_POST:offset`,
 		`@validateSchema ` + testAssetDir + `/schemas/addReading.json`,
 		`SecRule ARGS_GET:since "!@rx \A(?:[0-9]{4}-`,
@@ -557,5 +557,24 @@ func TestPathsWithMoreFixedTextComeFirst(t *testing.T) {
 	long, short := strings.Index(conf, "=== path /api/files/{name}:cancel ==="), strings.Index(conf, "=== path /api/files/{name} ===")
 	if long < 0 || short < 0 || long > short {
 		t.Fatalf("/files/{name}:cancel at %d, /files/{name} at %d", long, short)
+	}
+}
+
+// TestPathsThatCoraza381CannotReadAreRefused checks that a path whose fixed
+// text Coraza 3.8.1 would read as a broken expression fails generation: a
+// tukuyomi 1.7.0 Gateway would refuse the whole rule file.
+func TestPathsThatCoraza381CannotReadAreRefused(t *testing.T) {
+	spec := func(path string) []File {
+		return []File{{Path: "a.yaml", Data: []byte("openapi: 3.0.3\ninfo: {title: t, version: '1'}\npaths:\n  '" + path + "':\n    get:\n      parameters: [{name: id, in: path, required: true, schema: {type: string}}]\n      responses: {'200': {description: ok}}\n")}}
+	}
+	for _, path := range []string{"/w/(x/{id}", "/w/(*x)/{id}"} {
+		if _, err := Generate(Input{Files: spec(path), Options: Options{AssetDir: testAssetDir}}); err == nil || !strings.Contains(err.Error(), "tukuyomi 1.7.0") {
+			t.Fatalf("%s: err = %v, want a refusal that names tukuyomi 1.7.0", path, err)
+		}
+	}
+	for _, path := range []string{"/w/(x)/{id}", "/v1.0/a+b/{id}"} {
+		if _, err := Generate(Input{Files: spec(path), Options: Options{AssetDir: testAssetDir}}); err != nil {
+			t.Fatalf("%s: %v", path, err)
+		}
 	}
 }

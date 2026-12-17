@@ -146,7 +146,9 @@ func oasCases() []oasCase {
 		{name: "JSON body passes", method: http.MethodPost, target: "/api/v1/users", contentType: "application/json", body: user},
 		{name: "wrong content type", method: http.MethodPost, target: "/api/v1/users", contentType: "text/plain", body: user, status: 415, check: "op POST /users | body | content_type"},
 		{name: "declared body too large", method: http.MethodPost, target: "/api/v1/users", contentType: "application/json", body: bigUser, status: 413, check: "op POST /users | body | size"},
-		{name: "chunked body too large", method: http.MethodPost, target: "/api/v1/users", contentType: "application/json", body: bigUser, chunked: true, status: 413, check: "op POST /users | body | size_json"},
+		// Coraza 3.8.1 (tukuyomi 1.7.0 Gateways) leaves REQUEST_BODY_LENGTH
+		// at 0 for JSON; there the size_json check answers instead.
+		{name: "chunked body too large", method: http.MethodPost, target: "/api/v1/users", contentType: "application/json", body: bigUser, chunked: true, status: 413, check: "op POST /users | body | size"},
 		{name: "body against its schema", method: http.MethodPost, target: "/api/v1/users", contentType: "application/json", body: `{"name":"ann","role":"admin"}`, status: 400, check: "op POST /users | body | schema"},
 		{name: "required body missing", method: http.MethodPost, target: "/api/v1/users", status: 400, check: "op POST /users | body | required"},
 		{name: "form body passes", method: http.MethodPut, target: "/api/v1/devices/" + oasTestDeviceID + "/settings?mode=eco", contentType: "application/x-www-form-urlencoded", body: "interval=10&label=x"},
@@ -157,8 +159,13 @@ func oasCases() []oasCase {
 		{name: "enum", method: http.MethodPut, target: "/api/v1/devices/" + oasTestDeviceID + "/settings?mode=turbo", contentType: "application/x-www-form-urlencoded", body: "interval=10", status: 400, check: "op PUT /devices/{device-id}/settings | query:mode | value"},
 		{name: "doubled slashes are normalised", target: "/api/v1//users/abc", status: 400, check: "op GET /users/{id} | path:id | value"},
 		{name: "dot segments are normalised", target: "/api/v1/x/../nothing", status: 404, check: "global | unknown_endpoint"},
+		// Coraza 3.8.1 cuts a path parameter at a decoded "?", 3.8.2 does
+		// not; the path rule leaves such a path out on both.
+		{name: "encoded question mark in a path parameter", target: "/api/v1/users/1%3F2", status: 404, check: "global | unknown_endpoint"},
 		{name: "HTTP/2 body without Content-Length passes", method: http.MethodPost, target: "/api/v1/users", contentType: "application/json", body: user, noLength: true},
-		{name: "body beyond the inspection limit is rejected", method: http.MethodPost, target: "/api/v1/users", contentType: "application/json", body: `{"name":"ann","role":"` + strings.Repeat("a", 20*1024) + `"}`, noLength: true, status: 400, check: "op POST /users | body | parse_error"},
+		// Coraza 3.8.1 answers 400 from the parse_error check: it does not
+		// count the bytes of a JSON body that it cannot parse.
+		{name: "body beyond the inspection limit is rejected", method: http.MethodPost, target: "/api/v1/users", contentType: "application/json", body: `{"name":"ann","role":"` + strings.Repeat("a", 20*1024) + `"}`, noLength: true, status: 413, check: "op POST /users | body | size"},
 		{name: "renamed path parameter", method: http.MethodPut, target: "/api/v1/devices/not-a-uuid/settings?mode=eco", contentType: "application/x-www-form-urlencoded", body: "interval=10", status: 400, check: "op PUT /devices/{device-id}/settings | path:device-id | value"},
 	}
 }
@@ -399,6 +406,7 @@ func TestGeneratedOpenAPIRulesEdgeCases(t *testing.T) {
 		{"enforce", oasEdgeCase{name: "optional body left out", method: "POST", target: "/api/notes"}},
 		{"enforce", oasEdgeCase{name: "optional body left out with a zero length", method: "POST", target: "/api/notes", length: "0"}},
 		{"enforce", oasEdgeCase{name: "required body left out", method: "POST", target: "/api/items/1", contentType: "application/json", status: 400, check: "op POST /items/{id} | body | required"}},
+		{"enforce", oasEdgeCase{name: "JSON body that cannot be parsed", method: "POST", target: "/api/items/1", contentType: "application/json", body: `{"name":"ann"`, length: "13", status: 400, check: "op POST /items/{id} | body | parse_error"}},
 		{"enforce", oasEdgeCase{name: "required body left out on HTTP/2", method: "POST", target: "/api/items/1", contentType: "application/json", length: "0", http2: true, status: 400, check: "op POST /items/{id} | body | required"}},
 		{"enforce", oasEdgeCase{name: "upload of a type the WAF does not read on HTTP/2", method: "POST", target: "/api/uploads", contentType: "application/octet-stream", body: "abc", http2: true}},
 		{"enforce", oasEdgeCase{name: "multipart upload on HTTP/2", method: "POST", target: "/api/uploads", contentType: multipartType, body: small, http2: true}},

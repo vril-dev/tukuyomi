@@ -3,6 +3,7 @@ package openapirules
 import (
 	"fmt"
 	"net/http"
+	"regexp"
 	"sort"
 	"strings"
 	"unicode/utf8"
@@ -238,8 +239,35 @@ func (e *emitter) emitPath(entry pathEntry, scope string) error {
 
 	e.line("")
 	e.comment(fmt.Sprintf("=== path %s%s ===", ir.ScopePrefix, entry.path))
-	e.rule("REQUEST_FILENAME", "!@restpath "+rxStart+scope+tmpl+rxEnd,
+	// @rx decides whether the path matches: it means the same in Coraza 3.8.1
+	// and 3.8.2, whose @restpath arguments differ.
+	e.rule("REQUEST_FILENAME", "!@rx "+rxStart+scope+restpathPlaceholder.ReplaceAllString(tmpl, `[^?/]+`)+rxEnd,
 		fmt.Sprintf("id:%d,phase:2,t:none,t:normalisePath,pass,nolog,skipAfter:%s", pathID, pathEnd))
+	if hasPathParam(parts) {
+		// Coraza 3.8.2 quotes the fixed text and anchors only the start, so
+		// it takes the template as written; the path rule above has checked
+		// the end. Coraza 3.8.1 (tukuyomi 1.7.0 Gateways) reads the argument
+		// as an expression: there the second rule matches whenever the path
+		// rule did and replaces what the first stored, while in 3.8.2 its
+		// literal \A never matches a path.
+		current := ir.ScopePrefix + restpathLiteralTemplate(parts, keys)
+		if err := compilesOnCoraza381(current); err != nil {
+			return fmt.Errorf("path %s cannot be read by Gateways that run tukuyomi 1.7.0: %w", entry.path, err)
+		}
+		argsID, err := e.alloc.pathLevelID("path "+entry.path+" | path parameters", pathID, 90)
+		if err != nil {
+			return err
+		}
+		compatID, err := e.alloc.pathLevelID("path "+entry.path+" | path parameters (1.7.0 Gateways)", pathID, 91)
+		if err != nil {
+			return err
+		}
+		e.comment("path parameters; the second rule is for Gateways that run tukuyomi 1.7.0")
+		e.rule("REQUEST_FILENAME", "@restpath "+current,
+			fmt.Sprintf("id:%d,phase:2,t:none,t:normalisePath,pass,nolog", argsID))
+		e.rule("REQUEST_FILENAME", "@restpath "+rxStart+scope+tmpl+rxEnd,
+			fmt.Sprintf("id:%d,phase:2,t:none,t:normalisePath,pass,nolog", compatID))
+	}
 
 	declared := map[string]bool{}
 	for _, op := range entry.ops {
@@ -672,8 +700,9 @@ func (o *opEmitter) body() error {
 		}
 		o.rule(sizes, fmt.Sprintf("@gt %d", b.MaxBytes), o.actions(id, o.mode, statusTooLarge, "request body is too large"))
 		if hasMediaClass(b.ContentTypes, mediaJSON) {
-			// The JSON body processor leaves REQUEST_BODY_LENGTH at 0, and
-			// a chunked body has no Content-Length.
+			// Under the JSON body processor, Coraza 3.8.1 (tukuyomi 1.7.0
+			// Gateways) leaves REQUEST_BODY_LENGTH at 0, and a chunked body
+			// has no Content-Length.
 			id, err := o.check("body | size_json")
 			if err != nil {
 				return err
@@ -859,15 +888,19 @@ func (o *opEmitter) crsExclusion() error {
 	}
 	o.comment("values proven to be of a closed type are left out of the CRS checks")
 	// Coraza matches the key of ARGS:name without regard to case, so the
-	// guard ignores case too.
-	o.rule("ARGS_POST_NAMES", "@rx (?i)"+alternation(names), fmt.Sprintf("id:%d,phase:2,t:none,pass,nolog,setvar:'%s=1'", guard, o.violation))
+	// guard ignores case too. Coraza lower-cases keys with Unicode rules, so
+	// ARGS:id also removes a field named "\u0130d" and ARGS:kid one named
+	// "\u212aid" (KELVIN SIGN). (?i) does not match them: Go does not fold
+	// U+0130, and Coraza 3.8.2 folds ASCII letters only. A field name that is
+	// not ASCII therefore keeps the CRS checks.
+	o.rule("ARGS_POST_NAMES", "@rx (?i)"+alternation(names)+`|[^\x{0}-\x{7f}]`, fmt.Sprintf("id:%d,phase:2,t:none,pass,nolog,setvar:'%s=1'", guard, o.violation))
 	o.rule("&TX:"+strings.TrimPrefix(o.violation, "tx."), "@eq 0", strings.Join(parts, ","))
 	return nil
 }
 
-// restpathLiteral escapes fixed path text for @restpath. The operator turns
-// "/" into "\/" and {name} into a group; everything else is a regular
-// expression, so metacharacters are escaped here.
+// restpathLiteral escapes fixed path text for the @rx path rule and for the
+// @restpath argument of Coraza 3.8.1, which turns "/" into "\/" and {name}
+// into a group and reads everything else as a regular expression.
 func restpathLiteral(s string) (string, error) {
 	var b strings.Builder
 	for i := 0; i < len(s); i++ {
@@ -890,7 +923,52 @@ func restpathLiteral(s string) (string, error) {
 	return b.String(), nil
 }
 
-// restpathTemplate builds the @restpath argument for a path template.
+// restpathPlaceholder matches a {name} placeholder in a @restpath argument.
+// Fixed text cannot hold braces: restpathLiteral refuses them.
+var restpathPlaceholder = regexp.MustCompile(`\{([^}]+)\}`)
+
+func hasPathParam(parts []pathPart) bool {
+	for _, part := range parts {
+		if part.param != "" {
+			return true
+		}
+	}
+	return false
+}
+
+// restpathLiteralTemplate builds the @restpath argument for Coraza 3.8.2,
+// which quotes the text outside the placeholders itself. The fixed text has
+// passed restpathLiteral already.
+func restpathLiteralTemplate(parts []pathPart, keys map[string]string) string {
+	var b strings.Builder
+	for _, part := range parts {
+		if part.param != "" {
+			key := keys[part.param]
+			if key == "" {
+				key = part.param
+			}
+			b.WriteString("{" + key + "}")
+			continue
+		}
+		b.WriteString(part.literal)
+	}
+	return b.String()
+}
+
+// compilesOnCoraza381 reports whether Coraza 3.8.1 can compile arg as a
+// @restpath argument. That version reads it as an expression, so a fixed
+// text such as "(x" would make a tukuyomi 1.7.0 Gateway refuse the whole rule
+// file. The conversion is the one of that version.
+func compilesOnCoraza381(arg string) error {
+	expr := strings.ReplaceAll(arg, "/", `\/`)
+	expr = restpathPlaceholder.ReplaceAllString(expr, `(?P<$1>[^?/]+)`)
+	_, err := regexp.Compile(expr)
+	return err
+}
+
+// restpathTemplate builds the @restpath argument of Coraza 3.8.1 for a path
+// template, without the \A and \z that the caller adds. With its
+// placeholders replaced by [^?/]+ it is the expression of the @rx path rule.
 func restpathTemplate(parts []pathPart, keys map[string]string, trailing string) (string, error) {
 	var b strings.Builder
 	for _, part := range parts {

@@ -1,6 +1,6 @@
 # Intermediate representation. Change it through the overrides.
 # source sha256: 02ce9c1f314c8c01d47bdefe0d2934a1fc794183958f320b9a9e148aa3e590aa
-# generator: tukuyomi-openapi-rules/1
+# generator: tukuyomi-openapi-rules/2
 # mode: detect
 ir_version: 1
 source:

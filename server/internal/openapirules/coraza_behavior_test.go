@@ -11,7 +11,9 @@ import (
 )
 
 // These tests pin the Coraza behaviour that the generated rules rely on.
-// If a Coraza upgrade changes any of it, the generator must change too.
+// If a Coraza upgrade changes any of it, the generator must change too. The
+// rules must also keep working on Gateways that run tukuyomi 1.7.0 (Coraza
+// 3.8.1); the comments say where that version differs.
 
 const jsonBodyDirectives = `
 SecRuleEngine On
@@ -63,22 +65,31 @@ func probe(t *testing.T, rules string, root fstest.MapFS, r probeRequest) map[in
 	return matched
 }
 
-func TestCorazaRestpathIsUnanchoredAndFillsArgsPath(t *testing.T) {
+// TestCorazaRestpathQuotesItsTextAndAnchorsTheStart pins why a path takes two
+// @restpath rules. Coraza 3.8.2 quotes the text outside the placeholders and
+// anchors only the start, so the template is written as it is. Coraza 3.8.1
+// read the argument as an unanchored expression, which the second argument,
+// with \A, \z and escapes, is written for; here it never matches.
+func TestCorazaRestpathQuotesItsTextAndAnchorsTheStart(t *testing.T) {
 	rules := `
-SecRule REQUEST_FILENAME "@restpath /users/{id}" "id:10,phase:2,pass,log"
-SecRule REQUEST_FILENAME "@restpath \A/users/{id}\z" "id:11,phase:2,pass,log"
+SecRule REQUEST_FILENAME "@restpath /v1.0/users/{id}" "id:10,phase:2,pass,log"
+SecRule REQUEST_FILENAME "@restpath \A/v1\.0/users/{id}\z" "id:11,phase:2,pass,log"
 SecRule ARGS_PATH:id "@rx ." "id:12,phase:2,pass,log"
 `
-	got := probe(t, rules, nil, probeRequest{uri: "/users/5"})
-	if _, ok := got[11]; !ok || got[12] != "5" {
-		t.Fatalf("anchored restpath did not match or fill ARGS_PATH: %v", got)
-	}
-	got = probe(t, rules, nil, probeRequest{uri: "/x/users/5/y"})
-	if _, ok := got[10]; !ok {
-		t.Fatal("unanchored @restpath no longer matches inside the path; the anchors may be unnecessary")
+	got := probe(t, rules, nil, probeRequest{uri: "/v1.0/users/5"})
+	if _, ok := got[10]; !ok || got[12] != "5" {
+		t.Fatalf("@restpath did not match or fill ARGS_PATH: %v", got)
 	}
 	if _, ok := got[11]; ok {
-		t.Fatal("anchored @restpath matched a longer path")
+		t.Fatal("the argument for Coraza 3.8.1 matched; it would add values of its own")
+	}
+	for _, uri := range []string{"/v1x0/users/5", "/x/v1.0/users/5"} {
+		if _, ok := probe(t, rules, nil, probeRequest{uri: uri})[10]; ok {
+			t.Fatalf("@restpath matched %s: the fixed text is not quoted or the start is not anchored", uri)
+		}
+	}
+	if _, ok := probe(t, rules, nil, probeRequest{uri: "/v1.0/users/5/x"})[10]; !ok {
+		t.Fatal("@restpath now anchors the end; the path rule may not need @rx any more")
 	}
 }
 
@@ -89,17 +100,37 @@ func TestCorazaRestpathRejectsDashedGroupNames(t *testing.T) {
 	}
 }
 
+// TestCorazaRxIsMultiline pins why value checks use \A and \z. Coraza 3.8.2
+// gives ^ and $ their whole-value meaning in a negated @rx only; 3.8.1 kept
+// (?sm) there too.
 func TestCorazaRxIsMultiline(t *testing.T) {
 	rules := `
-SecRule ARGS_GET:v "!@rx ^[0-9]+$" "id:20,phase:2,pass,log"
+SecRule ARGS_GET:v "@rx ^[0-9]+$" "id:20,phase:2,pass,log"
 SecRule ARGS_GET:v "!@rx \A[0-9]+\z" "id:21,phase:2,pass,log"
 `
 	got := probe(t, rules, nil, probeRequest{uri: "/?v=1%0Aselect"})
-	if _, ok := got[20]; ok {
+	if _, ok := got[20]; !ok {
 		t.Fatal("^...$ no longer matches per line; \\A...\\z may be unnecessary")
 	}
 	if _, ok := got[21]; !ok {
 		t.Fatal(`\A...\z let a line break through`)
+	}
+}
+
+// TestCorazaRxExpandsMacros pins why "%" in a pattern is written as \x{25}:
+// Coraza 3.8.2 expands %{...} in an @rx argument, 3.8.1 did not.
+func TestCorazaRxExpandsMacros(t *testing.T) {
+	rules := `
+SecAction "id:25,phase:1,pass,nolog,setvar:'tx.n=zz'"
+SecRule ARGS_GET:v "@rx \Aa%{tx.n}b\z" "id:26,phase:2,pass,log"
+SecRule ARGS_GET:v "@rx \Aa\x{25}{tx.n}b\z" "id:27,phase:2,pass,log"
+`
+	if _, ok := probe(t, rules, nil, probeRequest{uri: "/?v=azzb"})[26]; !ok {
+		t.Fatal("%{tx.n} in @rx is no longer expanded; \\x{25} may be unnecessary")
+	}
+	got := probe(t, rules, nil, probeRequest{uri: "/?v=a%25%7Btx.n%7Db"})
+	if _, ok := got[27]; !ok {
+		t.Fatal(`\x{25}{tx.n} does not match the text "%{tx.n}"`)
 	}
 }
 
@@ -111,14 +142,17 @@ func TestCorazaLengthCountsBytes(t *testing.T) {
 	}
 }
 
-func TestCorazaRequestBodyLengthStaysZeroForJSON(t *testing.T) {
+// TestCorazaRequestBodyLengthUnderJSON pins the two lengths the size checks
+// read. Coraza 3.8.1 left REQUEST_BODY_LENGTH at 0 under the JSON processor,
+// which is why the length of TX:json_request_body is checked as well.
+func TestCorazaRequestBodyLengthUnderJSON(t *testing.T) {
 	rules := `
 SecRule REQUEST_BODY_LENGTH "@rx ." "id:40,phase:2,pass,log"
 SecRule TX:json_request_body "@rx ." "id:41,phase:2,t:none,t:length,pass,log"
 `
 	got := probe(t, rules, nil, probeRequest{method: "POST", uri: "/", contentType: "application/json", body: `{"a":"bcd"}`})
-	if got[40] != "0" {
-		t.Fatalf("REQUEST_BODY_LENGTH = %q; if the JSON processor now sets it, the size check can use it", got[40])
+	if got[40] != "11" {
+		t.Fatalf("REQUEST_BODY_LENGTH = %q, want 11", got[40])
 	}
 	if got[41] != "11" {
 		t.Fatalf("length of TX:json_request_body = %q, want 11", got[41])
@@ -150,7 +184,7 @@ func TestCorazaValidateSchemaReadsRelativePathsAndIgnoresFormat(t *testing.T) {
 
 func TestCorazaArgsCoversQueryPathAndForm(t *testing.T) {
 	rules := `
-SecRule REQUEST_FILENAME "@restpath \A/a/{id}\z" "id:60,phase:2,pass,nolog"
+SecRule REQUEST_FILENAME "@restpath /a/{id}" "id:60,phase:2,pass,nolog"
 SecAction "id:61,phase:2,pass,nolog,ctl:ruleRemoveTargetByTag=OWASP_CRS;ARGS:id"
 SecRule ARGS "@rx x" "id:62,phase:2,pass,log,tag:'OWASP_CRS'"
 SecRule ARGS:id "@rx ." "id:63,phase:2,pass,log"
@@ -161,6 +195,9 @@ SecRule ARGS:id "@rx ." "id:63,phase:2,pass,log"
 	}
 	if _, ok := got[63]; !ok {
 		t.Fatal("ARGS:id no longer matches")
+	}
+	if got := probe(t, rules, nil, probeRequest{uri: "/a/x"}); got[63] != "x" {
+		t.Fatalf("ARGS:id does not hold the path parameter: %v", got)
 	}
 }
 
@@ -175,19 +212,45 @@ SecRule ARGS "@rx x" "id:71,phase:2,pass,log,tag:'OWASP_CRS'"
 	}
 }
 
-func TestCorazaNormalisePathCollapsesSegments(t *testing.T) {
-	rules := `SecRule REQUEST_FILENAME "@restpath \A/a/{id}\z" "id:73,phase:2,t:none,t:normalisePath,pass,log"`
-	for _, u := range []string{"//a/7", "/a/./7", "/b/../a/7", "/a//7"} {
-		if _, ok := probe(t, rules, nil, probeRequest{uri: u})[73]; !ok {
-			t.Fatalf("%s does not match /a/{id} after t:normalisePath", u)
+// TestCorazaTargetRemovalFoldsUnicode pins why the exclusion guard also
+// matches every field name that is not ASCII: Coraza lower-cases keys with
+// Unicode rules, which (?i) does not follow.
+func TestCorazaTargetRemovalFoldsUnicode(t *testing.T) {
+	rules := `
+SecRule ARGS_POST_NAMES "@rx (?i)\A(?:id|kid)\z" "id:74,phase:2,t:none,pass,log"
+SecAction "id:75,phase:2,pass,nolog,ctl:ruleRemoveTargetByTag=OWASP_CRS;ARGS:id,ctl:ruleRemoveTargetByTag=OWASP_CRS;ARGS:kid"
+SecRule ARGS "@rx x" "id:76,phase:2,pass,log,tag:'OWASP_CRS'"
+`
+	for _, name := range []string{"\u0130d", "\u212aid"} {
+		got := probe(t, rules, nil, probeRequest{method: "POST", uri: "/z", contentType: "application/x-www-form-urlencoded", body: name + "=x"})
+		if _, ok := got[76]; ok {
+			t.Fatalf("the exclusion no longer removes the field %q; the guard may not need to match names that are not ASCII", name)
+		}
+		if _, ok := got[74]; ok {
+			t.Fatalf("(?i) now matches the field %q", name)
 		}
 	}
 }
 
-// TestCorazaStopsReadingAtALongLine pins why checkLineLengths exists, and its
-// limit: the rule after the longest line that fits loads, and one more byte
-// drops it without an error.
-func TestCorazaStopsReadingAtALongLine(t *testing.T) {
+func TestCorazaNormalisePathCollapsesSegments(t *testing.T) {
+	rules := `
+SecRule REQUEST_FILENAME "@rx \A/a/[^?/]+\z" "id:73,phase:2,t:none,t:normalisePath,pass,log"
+SecRule REQUEST_FILENAME "@restpath /a/{id}" "id:77,phase:2,t:none,t:normalisePath,pass,nolog"
+SecRule ARGS_PATH:id "@rx ." "id:78,phase:2,pass,log"
+`
+	for _, u := range []string{"//a/7", "/a/./7", "/b/../a/7", "/a//7"} {
+		got := probe(t, rules, nil, probeRequest{uri: u})
+		if _, ok := got[73]; !ok || got[78] != "7" {
+			t.Fatalf("%s does not match /a/{id} after t:normalisePath: %v", u, got)
+		}
+	}
+}
+
+// TestCheckLineLengthsKeepsTheLimitOfCoraza381 pins the limit of checkLineLengths.
+// Coraza 3.8.1 (tukuyomi 1.7.0 Gateways) stops reading a rule file at a line
+// longer than bufio.MaxScanTokenSize, without an error. Coraza 3.8.2 reads
+// such a line, so only the generator's side of the limit is tested here.
+func TestCheckLineLengthsKeepsTheLimitOfCoraza381(t *testing.T) {
 	rules := func(lineLength int) string {
 		const head, tail = `SecRule ARGS_GET:v "@rx \A`, `\z" "id:40,phase:2,pass,nolog"` + "\n"
 		return head + strings.Repeat("a", lineLength-len(head)-len(tail)) + tail + `SecAction "id:41,phase:2,pass,log"` + "\n"
@@ -200,9 +263,6 @@ func TestCorazaStopsReadingAtALongLine(t *testing.T) {
 		t.Fatal(err)
 	}
 	tooLong := rules(bufio.MaxScanTokenSize + 1)
-	if _, ok := probe(t, tooLong, nil, probeRequest{uri: "/"})[41]; ok {
-		t.Fatal("Coraza now reads longer lines; checkLineLengths may be unnecessary")
-	}
 	if err := checkLineLengths(tooLong); err == nil {
 		t.Fatal("checkLineLengths accepted a line that Coraza cannot read")
 	}

@@ -18,8 +18,9 @@ const LockVersion = 1
 //	base+100  .. base+8999  one block of 100 per path: the path rule at +0,
 //	                        operations at +10, +20, ... +80 (the method rule
 //	                        at +0, checks at +1..+8, the CRS exclusion at
-//	                        +9), method not allowed at +98, the jump past the
-//	                        other paths at +99
+//	                        +9), the rules that read the path parameters at
+//	                        +90 and +91, method not allowed at +98, the jump
+//	                        past the other paths at +99
 //	base+9000 .. base+9999  overflow, used when a block is full
 const (
 	pathBlockSize  = 100

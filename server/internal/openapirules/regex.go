@@ -120,9 +120,10 @@ var errPatternQuote = errors.New("pattern ends with a lone backslash")
 // convertPattern rewrites an OpenAPI pattern so that it can sit inside a
 // double-quoted SecLang operator and keeps its meaning under Coraza's (?sm)
 // flags. The pattern is searched for, as OpenAPI and JSON Schema specify,
-// and its ^, $ and . keep their single-line meaning. It fails when Go's RE2
-// engine cannot compile the pattern, for example because it uses a
-// look-ahead or a back-reference.
+// and its ^, $ and . keep their single-line meaning. "%" is written as
+// \x{25}, because Coraza 3.8.2 reads "%{" in an @rx argument as the start of
+// a macro. It fails when Go's RE2 engine cannot compile the pattern, for
+// example because it uses a look-ahead or a back-reference.
 func convertPattern(p string) (string, error) {
 	var b strings.Builder
 	b.WriteString("(?-sm)")
@@ -133,7 +134,7 @@ func convertPattern(p string) (string, error) {
 				return "", errPatternQuote
 			}
 			next, nsize := utf8.DecodeRuneInString(p[i+1:])
-			if next == '"' || next < 0x20 || next == 0x7f {
+			if next == '"' || next == '%' || next < 0x20 || next == 0x7f {
 				fmt.Fprintf(&b, `\x{%x}`, next)
 			} else {
 				b.WriteRune('\\')
@@ -146,7 +147,7 @@ func convertPattern(p string) (string, error) {
 		switch {
 		case r == utf8.RuneError && size == 1:
 			return "", errors.New("pattern is not valid UTF-8")
-		case r == '"' || r < 0x20 || r == 0x7f:
+		case r == '"' || r == '%' || r < 0x20 || r == 0x7f:
 			fmt.Fprintf(&b, `\x{%x}`, r)
 		default:
 			b.WriteRune(r)

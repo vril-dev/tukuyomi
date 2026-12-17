@@ -27,6 +27,19 @@ func TestConvertPatternKeepsMeaningUnderCorazaFlags(t *testing.T) {
 	}
 }
 
+func TestConvertPatternKeepsPercentOutOfMacros(t *testing.T) {
+	expr, err := convertPattern(`^a%{b}[%]\%$`)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if strings.Contains(expr, "%") {
+		t.Fatalf("%% left in %q", expr)
+	}
+	if !regexp.MustCompile("(?sm)" + expr).MatchString("a%{b}%%") {
+		t.Fatalf("%q does not match the text it was written for", expr)
+	}
+}
+
 func TestLiteralRegexEscapesEverythingRisky(t *testing.T) {
 	expr := alternation([]string{"a\"b", "%{x}", "c\nd", "e f", "日本"})
 	for _, bad := range []string{`"`, "%", "\n", " "} {

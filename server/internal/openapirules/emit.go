@@ -859,8 +859,12 @@ func (o *opEmitter) crsExclusion() error {
 	}
 	o.comment("values proven to be of a closed type are left out of the CRS checks")
 	// Coraza matches the key of ARGS:name without regard to case, so the
-	// guard ignores case too.
-	o.rule("ARGS_POST_NAMES", "@rx (?i)"+alternation(names), fmt.Sprintf("id:%d,phase:2,t:none,pass,nolog,setvar:'%s=1'", guard, o.violation))
+	// guard ignores case too. Coraza lower-cases keys with Unicode rules, so
+	// ARGS:id also removes a field named "\u0130d" and ARGS:kid one named
+	// "\u212aid" (KELVIN SIGN). (?i) does not match them: Go does not fold
+	// U+0130, and Coraza 3.8.2 folds ASCII letters only. A field name that is
+	// not ASCII therefore keeps the CRS checks.
+	o.rule("ARGS_POST_NAMES", "@rx (?i)"+alternation(names)+`|[^\x{0}-\x{7f}]`, fmt.Sprintf("id:%d,phase:2,t:none,pass,nolog,setvar:'%s=1'", guard, o.violation))
 	o.rule("&TX:"+strings.TrimPrefix(o.violation, "tx."), "@eq 0", strings.Join(parts, ","))
 	return nil
 }

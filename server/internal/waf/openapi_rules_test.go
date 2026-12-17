@@ -290,8 +290,9 @@ func TestGeneratedOpenAPIRulesExcludeCheckedValuesFromCRS(t *testing.T) {
 				}
 			}
 			// A form field of the same name, in any case, on an operation
-			// without a body keeps the CRS checks.
-			for _, body := range []string{"id=42", "ID=42"} {
+			// without a body keeps the CRS checks. Coraza lower-cases
+			// "\u0130d" to "id" too.
+			for _, body := range []string{"id=42", "ID=42", "\u0130d=42"} {
 				req := httptest.NewRequest(http.MethodGet, "http://device.example.com/api/v1/users/7", strings.NewReader(body))
 				req.Header.Set("Content-Type", "application/x-www-form-urlencoded")
 				req.Header.Set("X-Api-Key", oasTestAPIKey)

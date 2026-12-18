@@ -14,6 +14,7 @@ const (
 	statusBadRequest       = http.StatusBadRequest
 	statusNotFound         = http.StatusNotFound
 	statusMethodNotAllowed = http.StatusMethodNotAllowed
+	statusLengthRequired   = http.StatusLengthRequired
 	statusTooLarge         = http.StatusRequestEntityTooLarge
 	statusUnsupportedMedia = http.StatusUnsupportedMediaType
 )
@@ -685,6 +686,14 @@ func (o *opEmitter) body() error {
 		o.rule("&REQUEST_HEADERS:Transfer-Encoding", "@eq 0", o.chainActions(id, o.mode, statusBadRequest, "request body is required")+",chain")
 		o.chained("REQUEST_HEADERS:Content-Length|&REQUEST_HEADERS:Content-Length", "@eq 0", "t:none,chain")
 		o.chained("&REQUEST_HEADERS:Content-Length|REQUEST_PROTOCOL", `@rx \A(?:1|HTTP/1\.[01])\z`, "t:none,"+o.setViolation())
+	}
+	if b.RequireContentLength {
+		id, err := o.check("body | require_content_length")
+		if err != nil {
+			return err
+		}
+		o.rule("&REQUEST_HEADERS:Content-Length", "@eq 0", o.chainActions(id, o.mode, statusLengthRequired, "request body without a content length")+",chain")
+		o.chained("&REQUEST_HEADERS:Transfer-Encoding", "!@eq 0", "t:none,"+o.setViolation())
 	}
 	if expr, ok := contentTypeRegex(b.ContentTypes); ok {
 		id, err := o.check("body | content_type")

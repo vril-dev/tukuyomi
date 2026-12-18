@@ -186,9 +186,10 @@ type Param struct {
 
 // Body is the request body of an operation.
 type Body struct {
-	Required     bool     `yaml:"required"`
-	ContentTypes []string `yaml:"content_types"`
-	MaxBytes     int      `yaml:"max_bytes"`
+	Required             bool     `yaml:"required"`
+	ContentTypes         []string `yaml:"content_types"`
+	MaxBytes             int      `yaml:"max_bytes"`
+	RequireContentLength bool     `yaml:"require_content_length"`
 	// SchemaFile is the JSON Schema for JSON bodies, relative to the
 	// generated asset directory.
 	SchemaFile string `yaml:"schema_file,omitempty"`
@@ -223,6 +224,7 @@ const (
 	WarnUnsupportedName        = "UNSUPPORTED_PARAM_NAME"
 	WarnUnsupportedPath        = "UNSUPPORTED_PATH"
 	WarnBodyNotValidated       = "BODY_NOT_VALIDATED"
+	WarnBodySizeNotMeasured    = "BODY_SIZE_NOT_MEASURED"
 	WarnSecurityNotChecked     = "SECURITY_NOT_CHECKED"
 	WarnMultipleServerPaths    = "MULTIPLE_SERVER_PATHS"
 	WarnServerVariable         = "SERVER_VARIABLE"

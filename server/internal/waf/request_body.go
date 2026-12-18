@@ -3,11 +3,11 @@ package waf
 import (
 	"bytes"
 	"io"
-	"mime"
 	"net/http"
 	"strings"
 
 	"tukuyomi/internal/config"
+	"tukuyomi/internal/wafengine"
 )
 
 // Rule IDs 1090200-1090299 are reserved for rules that tukuyomi appends after
@@ -139,7 +139,7 @@ func readInspectionBody(req *http.Request, policy requestBodyPolicy) (requestBod
 	if policy.Mode == config.WAFRequestBodyModeOff || policy.SkipBody || req == nil || req.Body == nil || req.Body == http.NoBody {
 		return sample, nil
 	}
-	if req.ContentLength == 0 || !requestBodyContentTypeSupported(req.Header.Values("Content-Type")) {
+	if req.ContentLength == 0 || !wafengine.RequestBodyContentTypeSupported(req.Header.Values("Content-Type")) {
 		return sample, nil
 	}
 	sample.Eligible = true
@@ -199,28 +199,6 @@ func (b *prefixReplayBody) Read(p []byte) (int, error) {
 
 func (b *prefixReplayBody) Close() error {
 	return b.rest.Close()
-}
-
-// requestBodyContentTypeSupported reports whether Coraza has a body processor
-// for the first Content-Type header, which is the one Coraza uses.
-func requestBodyContentTypeSupported(values []string) bool {
-	if len(values) == 0 {
-		return false
-	}
-	mediaType := strings.TrimSpace(values[0])
-	if parsed, _, err := mime.ParseMediaType(mediaType); err == nil {
-		mediaType = parsed
-	} else if idx := strings.IndexByte(mediaType, ';'); idx >= 0 {
-		mediaType = strings.TrimSpace(mediaType[:idx])
-	}
-	mediaType = strings.ToLower(mediaType)
-	switch mediaType {
-	case "application/x-www-form-urlencoded", "multipart/form-data", "application/json", "application/xml", "text/xml",
-		// JSON of the AWS JSON protocols, which CRS 901360 also parses as JSON.
-		"application/x-amz-json-1.0", "application/x-amz-json-1.1":
-		return true
-	}
-	return strings.HasSuffix(mediaType, "+json") || strings.HasSuffix(mediaType, "+xml")
 }
 
 // splitRequestBodySignals removes the reserved built-in rules from the matches

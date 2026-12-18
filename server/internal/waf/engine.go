@@ -85,7 +85,7 @@ func (e corazaEngine) InspectRequest(req *http.Request) (Decision, error) {
 	if req.ProtoMajor >= 2 && req.ContentLength == -1 {
 		// An open stream can end without data. A stream of an unsupported
 		// type (e.g. gRPC) may wait for a response before its first byte.
-		if sample.Eligible || req.Header.Get("Content-Type") == "" || requestBodyContentTypeSupported(req.Header.Values("Content-Type")) {
+		if sample.Eligible || req.Header.Get("Content-Type") == "" || wafengine.RequestBodyContentTypeSupported(req.Header.Values("Content-Type")) {
 			prefix := sample.Data
 			if !sample.Eligible && req.Body != nil {
 				prefix, err = readRequestBodyPrefix(req, 1)

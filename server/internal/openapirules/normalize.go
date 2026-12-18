@@ -13,6 +13,8 @@ import (
 	"strings"
 
 	"github.com/getkin/kin-openapi/openapi3"
+
+	"tukuyomi/internal/wafengine"
 )
 
 // DefaultPolicy is the policy used where the overrides set nothing.
@@ -740,6 +742,9 @@ func (n *normalizer) requestBody(o *Operation, rb *openapi3.RequestBody) *Body {
 			n.warn(at, WarnBodyNotValidated, fmt.Sprintf("%s bodies are checked for type and size only", ct))
 		default:
 			n.warn(at, WarnBodyNotValidated, fmt.Sprintf("%s bodies are checked for type and size only", ct))
+			if !wafengine.RequestBodyContentTypeSupported([]string{ct}) {
+				n.warn(at, WarnBodySizeNotMeasured, fmt.Sprintf("the WAF cannot measure %s bodies without Content-Length. Set body.require_content_length to true to enforce max_bytes", ct))
+			}
 		}
 	}
 	return body

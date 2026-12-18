@@ -49,6 +49,7 @@ operations:
       content_types:
         - application/x-www-form-urlencoded
       max_bytes: 8192
+      require_content_length: false
       form_fields:
         - in: form
           name: interval
@@ -98,6 +99,7 @@ operations:
       content_types:
         - application/json
       max_bytes: 8192
+      require_content_length: false
       schema_file: schemas/createUser.json
     security:
       - credentials:

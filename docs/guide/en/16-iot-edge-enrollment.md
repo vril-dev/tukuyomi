@@ -228,6 +228,11 @@ without a `requestBody`. The default `policy.undeclared_body: deny` returns
 `400` in enforce mode. When regenerating a rule set, review detections
 for missing `requestBody` declarations before enforcing it.
 
+For uploads such as `application/octet-stream`, you can require
+`Content-Length` per operation with `body.require_content_length: true`
+to enforce the size limit. For HTTP/2 and HTTP/3, both body checks need
+Gateway 1.7.3 or later to detect bodies without `Content-Length`.
+
 ### 16.3.4 Signed uploads and the upgrade order
 
 Configuration snapshots, rule artifacts, app deployment baselines, and

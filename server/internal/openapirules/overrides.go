@@ -61,9 +61,10 @@ type ParamOverride struct {
 
 // BodyOverride changes the request body checks of one operation.
 type BodyOverride struct {
-	Required       *bool `yaml:"required,omitempty"`
-	MaxBytes       *int  `yaml:"max_bytes,omitempty"`
-	ValidateSchema *bool `yaml:"validate_schema,omitempty"`
+	Required             *bool `yaml:"required,omitempty"`
+	MaxBytes             *int  `yaml:"max_bytes,omitempty"`
+	RequireContentLength *bool `yaml:"require_content_length,omitempty"`
+	ValidateSchema       *bool `yaml:"validate_schema,omitempty"`
 }
 
 // Policy limits.
@@ -321,6 +322,12 @@ func applyBodyOverride(ir *IR, op *Operation, bo BodyOverride) error {
 		}
 		op.Body.MaxBytes = *bo.MaxBytes
 		dropWarnings(ir, op.Key+" body", WarnNoMaxBodyBytes)
+	}
+	if bo.RequireContentLength != nil {
+		op.Body.RequireContentLength = *bo.RequireContentLength
+		if *bo.RequireContentLength {
+			dropWarnings(ir, op.Key+" body", WarnBodySizeNotMeasured)
+		}
 	}
 	if bo.ValidateSchema != nil && !*bo.ValidateSchema {
 		op.Body.SchemaFile = ""

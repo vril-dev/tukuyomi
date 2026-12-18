@@ -38,6 +38,7 @@ Center の左のメニューで **OpenAPI Rules** を開きます。
 | 配列のクエリパラメーター（`form`、`explode: true`） | 値を一つずつ検査し、個数を `maxItems` で検査 | `400` |
 | `requestBody` の無い操作 | `Content-Length` が `0` 以外、または `Transfer-Encoding` がある | 既定では enforce で `400` |
 | `requestBody.required` | `Content-Length` が `0`。または、HTTP/1 の要求に `Content-Length` も `Transfer-Encoding` も無い | `400` |
+| `body.require_content_length: true` | `Transfer-Encoding` があり、`Content-Length` が無い | `411` |
 | リクエストボディのメディアタイプ | `REQUEST_HEADERS:Content-Type` に `@rx`。ボディがあるのに `Content-Type` が無い場合も拒否 | `415` |
 | リクエストボディのサイズ | `REQUEST_HEADERS:Content-Length`、`REQUEST_BODY_LENGTH`、multipart では `FILES_COMBINED_SIZE`、JSON では `TX:json_request_body` の長さ | `413` |
 | 解析できない JSON ボディ | `REQBODY_ERROR` | `400` |
@@ -56,6 +57,10 @@ Center の左のメニューで **OpenAPI Rules** を開きます。
 1.7.3 以降の Gateway では、ボディが任意の操作でも、HTTP/2 や HTTP/3 で `Content-Length` も `Content-Type` も付けずに送られたボディを検出できます。操作に受け付けるメディアタイプを列挙していれば、enforce では `415` を返します。1.7.1 や 1.7.2 で生成して配布したルールは、そのまま使えます。
 
 Gateway は、長さが分からないボディがあることを `Transfer-Encoding: chunked` で WAF に伝えます。アップストリームへの要求には、このヘッダーを追加しません。1.7.3 より前の Gateway では、HTTP/2 や HTTP/3 の要求に `Content-Length` が無いと、WAF はこれらのヘッダーからボディの有無を判断できません。
+
+WAF がサイズを測らない形式のアップロードにも `max_bytes` の上限を適用するには、操作ごとに `body.require_content_length: true` を指定します。enforce では、HTTP/1 のチャンク形式を含め、`Content-Length` の無いボディに `411` を返します。既定は `false` です。ボディが任意の操作では、`true` にしてもボディを省けます。ヘッダーだけを見るので、`waf.request_body.mode` のどのモードでも働きます。HTTP/2 と HTTP/3 でこの検査を使うには、1.7.3 以降の Gateway が必要です。
+
+`application/octet-stream` など、WAF がサイズを測らない形式には、ルールを生成するときに `BODY_SIZE_NOT_MEASURED` の警告が出ます。`Content-Length` を必須にすると警告は消えます。ストリーミングでは、送信が終わるまでサイズが分からないことがあります。設定する前に、クライアントが長さを指定できるか確認してください。
 
 ## ボディを定義していない操作
 
@@ -122,6 +127,7 @@ operations:
   POST /users:
     body:
       max_bytes: 16384
+      require_content_length: true  # Content-Length の無いボディに 411 を返す
       required: true
       validate_schema: false  # JSON Schema の検査をやめる
 ```
@@ -193,7 +199,7 @@ Center を使わない場合は、1.7.1 の `tukuyomi openapi-rules` で、同�
 ## 制限
 
 - multipart、XML、そのほかの JSON でないボディは、メディアタイプとサイズだけを検査します（`BODY_NOT_VALIDATED`）。
-- `Content-Length` の無いボディ（チャンク形式や、HTTP/2・HTTP/3 の要求）のサイズを測るのは、JSON、フォーム、multipart のときだけです。ほかの形式は WAF がサイズを測らないので、`max_bytes` の制限が効きません。
+- `Content-Length` が無いとき、`max_bytes` でサイズを確認できるのは WAF が検査した範囲だけです。対象は JSON、XML、URL エンコードしたフォーム、multipart で、検査の上限までです。ほかの形式や、ボディの検査を無効にした場合にも上限を適用するには、`body.require_content_length` を使います。
 - HTTP/2 や HTTP/3 の要求に `Content-Length` が無いとき、Gateway は先頭の 1 バイトが届くかどうかでボディの有無を確かめます。gRPC など、WAF が読まない形式を `Content-Type` で指定した場合は、空のまま通信が終わってもボディがあるものとして扱います。クライアントがデータを送る前にアプリケーションが応答できるようにするためです。
 - POST、PUT、PATCH でボディが空だと分かると、Gateway は WAF に `Content-Length: 0` を渡します。HTTP/2 や HTTP/3 のほかのメソッドでは、必須のボディが空であることを検出できるのは、クライアントが `Content-Length: 0` を送った場合だけです。
 - CRS は、受け付けるメディアタイプの一覧を別に持ち、一覧に無いものを `403` で拒否します。`application/octet-stream` のように一覧に無い形式を受け付ける操作があるときは、`crs-setup.conf` の `tx.allowed_request_content_type` に加えてください。
@@ -222,6 +228,7 @@ Center を使わない場合は、1.7.1 の `tukuyomi openapi-rules` で、同�
 | `UNSUPPORTED_PARAM_NAME` | 名前にルールで扱えない文字がある |
 | `UNSUPPORTED_PATH` | パスやメソッドをルールにできず、対象から外した |
 | `BODY_NOT_VALIDATED` | そのボディはメディアタイプとサイズだけを検査する |
+| `BODY_SIZE_NOT_MEASURED` | このメディアタイプでは、`Content-Length` が無いと WAF がサイズを確認できない |
 | `SECURITY_NOT_CHECKED` | `security` の要件を検査しない |
 | `MULTIPLE_SERVER_PATHS` | サーバーのパスが複数あり、最初のものをスコープにした |
 | `SERVER_VARIABLE` | サーバー URL の変数に既定値を使った |

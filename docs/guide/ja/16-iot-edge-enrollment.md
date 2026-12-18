@@ -157,6 +157,9 @@ Center を先に更新し、ルールを生成し直して配布してから Gat
 既定の `policy.undeclared_body: deny` では、enforce で `400` を返します。
 ルールを生成し直したら、enforce に切り替える前に detect のログを見て、仕様書に `requestBody` の記載漏れがないか確認してください。
 
+`application/octet-stream` などのアップロードにサイズの上限を適用するには、操作ごとに `body.require_content_length: true` を指定して `Content-Length` を必須にできます。
+どちらの検査でも、HTTP/2 や HTTP/3 で `Content-Length` の無いボディを検出するには、1.7.3 以降の Gateway が必要です。
+
 ### 16.3.4　署名付きのアップロードと更新の順番
 
 設定スナップショット、ルールの artifact、アプリ配布の baseline、daemon のログアーカイブは、Gateway から Center への大きなアップロードです。1.6.7 から Gateway は、これらに **JSON の本文だけでなくリクエストヘッダーでも署名** します。Center は、**本文を読む前に** デバイスとその承認を確かめられます。Gateway と Center の間にリバースプロキシを置く場合は、`X-Tukuyomi-*` のリクエストヘッダーを変更せずに通してください。`center-protected` のルートは、そのまま通します。

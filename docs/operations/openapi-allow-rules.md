@@ -76,6 +76,7 @@ skips the remaining paths and continues to the CRS.
 | array query parameters (`form`, exploded) | each value checked; `maxItems` on the count | `400` |
 | operation without `requestBody` | nonzero `Content-Length` or the presence of `Transfer-Encoding` | `400` by default in enforce mode |
 | `requestBody.required` | `Content-Length` is `0`, or an HTTP/1 request has neither `Content-Length` nor `Transfer-Encoding` | `400` |
+| `body.require_content_length: true` | `Transfer-Encoding` is present and `Content-Length` is absent | `411` |
 | request body media types | `REQUEST_HEADERS:Content-Type` with `@rx`, and a body sent without `Content-Type` | `415` |
 | request body size | `REQUEST_HEADERS:Content-Length`, `REQUEST_BODY_LENGTH`, `FILES_COMBINED_SIZE` for multipart, and the length of `TX:json_request_body` | `413` |
 | a JSON request body that cannot be parsed | `REQBODY_ERROR` | `400` |
@@ -111,6 +112,18 @@ The Gateway presents `Transfer-Encoding: chunked` to the WAF for a body
 of unknown length. It adds no such header to the upstream request.
 Earlier Gateways give the WAF no indication of a body in these headers
 on HTTP/2 or HTTP/3 without `Content-Length`.
+
+To enforce `max_bytes` even for uploads the WAF does not measure, set
+`body.require_content_length: true` on the operation. In enforce mode
+a body without `Content-Length` gets `411`, including a chunked HTTP/1
+upload. The setting defaults to `false`. Even when it is enabled, clients
+can omit an optional body. The check uses only headers in every `waf.request_body.mode`.
+On HTTP/2 and HTTP/3 it requires Gateway 1.7.3 or later.
+
+The generator reports `BODY_SIZE_NOT_MEASURED` for media types such as
+`application/octet-stream` until you require `Content-Length`. Check
+that clients can send the length before enabling this setting. Clients
+that stream data may only know the size when the upload ends.
 
 ## Operations without a request body
 
@@ -224,6 +237,7 @@ operations:
   POST /users:
     body:
       max_bytes: 16384
+      require_content_length: true  # return 411 for a body without Content-Length
       required: true
       validate_schema: false  # drop the JSON Schema check
 ```
@@ -332,9 +346,10 @@ the appendix. Until then the same `404` applies.
 
 - Multipart, XML and other non-JSON bodies are checked for content type and
   size only (`BODY_NOT_VALIDATED`).
-- A body without `Content-Length` (chunked, or on HTTP/2 and HTTP/3) is
-  measured only when it is JSON, a form or multipart. The WAF does not measure
-  other types, so `max_bytes` does not limit them then.
+- Without `Content-Length`, `max_bytes` can only check the bytes the WAF
+  inspects. This covers JSON, XML, URL-encoded forms and multipart bodies
+  up to the inspection limit. For other types, or when body inspection is
+  off or skipped, use `body.require_content_length` to enforce the limit.
 - On HTTP/2 and HTTP/3 without `Content-Length`, the Gateway checks for a
   first byte before reporting a body. For a type the WAF does not read,
   such as gRPC, it assumes a body is present even if the stream ends empty.
@@ -379,6 +394,7 @@ the appendix. Until then the same `404` applies.
 | `UNSUPPORTED_PARAM_NAME` | the name has characters the rules do not support |
 | `UNSUPPORTED_PATH` | the path or method cannot become a rule and is left out |
 | `BODY_NOT_VALIDATED` | the body type is checked for type and size only |
+| `BODY_SIZE_NOT_MEASURED` | the WAF cannot check the size of this media type without `Content-Length` |
 | `SECURITY_NOT_CHECKED` | the security requirement is not checked |
 | `MULTIPLE_SERVER_PATHS` | servers use different paths; the first is the scope |
 | `SERVER_VARIABLE` | a server URL used the default values of its variables |

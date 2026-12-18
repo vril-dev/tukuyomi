@@ -411,7 +411,10 @@ func redirectTargetHost(requestHost string, tlsListenAddr string) string {
 	}
 	if parsedHost, _, err := net.SplitHostPort(host); err == nil {
 		if tlsPort == "443" {
-			return strings.Trim(parsedHost, "[]")
+			if strings.Contains(parsedHost, ":") {
+				return "[" + parsedHost + "]"
+			}
+			return parsedHost
 		}
 		return net.JoinHostPort(strings.Trim(parsedHost, "[]"), tlsPort)
 	}

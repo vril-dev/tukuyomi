@@ -204,6 +204,8 @@ Key points:
 - HTTP/3 uses the same numeric port as `server.listen_addr` over **UDP**.
 - In the legacy single-listener shape, `server.tls.redirect_http=true` adds a
   plain HTTP listener.
+- HTTPS redirects keep the brackets around IPv6 addresses in `Location`
+  and omit the port when the target port is 443.
 - ACME auto TLS is selected from TLS bindings. The ACME account key,
   challenge tokens, and certificate cache live under the `acme/`
   namespace of `persistent_storage`.

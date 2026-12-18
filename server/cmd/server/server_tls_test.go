@@ -121,6 +121,26 @@ func TestHTTPRedirectServerRejectsInvalidHostBeforeACME(t *testing.T) {
 	}
 }
 
+func TestHTTPRedirectServerIPv6Host(t *testing.T) {
+	for _, tc := range []struct{ host, target, location string }{
+		{"[2001:db8::1]:80", ":443", "https://[2001:db8::1]/app?q=1"},
+		{"[2001:db8::1]", ":443", "https://[2001:db8::1]/app?q=1"},
+		{"[2001:db8::1]:80", ":8443", "https://[2001:db8::1]:8443/app?q=1"},
+		{"[2001:db8::1]", ":8443", "https://[2001:db8::1]:8443/app?q=1"},
+		{"192.0.2.1:80", ":443", "https://192.0.2.1/app?q=1"},
+		{"proxy.example.com:80", ":443", "https://proxy.example.com/app?q=1"},
+	} {
+		srv := newDynamicHTTPRedirectServer(":80", tc.target, nil)
+		req := httptest.NewRequest(http.MethodGet, "/app?q=1", nil)
+		req.Host = tc.host
+		rec := httptest.NewRecorder()
+		srv.Handler.ServeHTTP(rec, req)
+		if rec.Code != http.StatusPermanentRedirect || rec.Header().Get("Location") != tc.location {
+			t.Fatalf("Host=%q target=%q: status=%d location=%q want 308 and %q", tc.host, tc.target, rec.Code, rec.Header().Get("Location"), tc.location)
+		}
+	}
+}
+
 func TestACMEHTTPServeHandlerPreservesChallengePath(t *testing.T) {
 	restore := setServerTLSGlobalsForTest(t)
 	defer restore()

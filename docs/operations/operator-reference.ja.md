@@ -122,6 +122,7 @@
 - `server.http3.enabled=true` には組み込み TLS が必要です
 - HTTP/3 は `server.listen_addr` と同じ番号のポートを UDP で使用します
 - legacy の単一 listener 構成では、`server.tls.redirect_http=true` を指定すると平文 HTTP リスナーが追加されます
+- HTTPS へのリダイレクトでは、`Location` の IPv6 アドレスを角括弧で囲み、転送先が 443 番ポートのときはポート番号を省略します
 - ACME 自動 TLS は、TLS 画面の binding `mode=acme` で選択します。ACME のアカウント鍵、チャレンジトークン、証明書キャッシュは `persistent_storage` の `acme/` 名前空間に保存されます
 - Sites はルーティング用の設定です。Site はホスト単位のフォールバックルートとアップストリームを生成するため、`default_upstream` は必須です
 - TLS binding は Host/SNI 名に対する証明書設定です。Sites、Proxy Rules、Runtime Apps など、どのルートで転送しているホストにも紐づけられます

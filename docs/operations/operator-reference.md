@@ -199,6 +199,7 @@ Notes:
 - `server.http3.enabled=true` requires built-in TLS termination.
 - HTTP/3 uses the same numeric port as `server.listen_addr`, but over UDP.
 - In the legacy single-listener shape, `server.tls.redirect_http=true` starts a second plain HTTP listener that redirects to HTTPS.
+- HTTPS redirects keep the brackets around IPv6 addresses in `Location` and omit the port when the target port is 443.
 - ACME auto TLS is selected from the TLS screen with binding `mode=acme`; ACME account keys, challenge tokens, and certificate cache are stored below the `acme/` namespace in `persistent_storage`.
 - Sites are routing objects. `default_upstream` is required because a Site creates a generated host fallback route and upstream.
 - TLS bindings are independent Host/SNI certificate objects. They can protect hosts routed by Sites, Proxy Rules, Runtime Apps, or any other route source.

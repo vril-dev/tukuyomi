@@ -186,6 +186,8 @@ container 起動で通常必要になる env:
 - `server.http3.enabled=true` には built-in TLS が必須
 - HTTP/3 は `server.listen_addr` と同じ numeric port を **UDP** で使う
 - legacy の単一 listener 構成では、`server.tls.redirect_http=true` で plain HTTP listener を追加
+- HTTPS へのリダイレクトでは、`Location` の IPv6 アドレスを角括弧で囲み、
+  転送先が 443 番ポートのときはポート番号を省略する
 - ACME 自動 TLS は TLS binding で選択します。ACME account key /
   challenge token / 証明書 cache は `persistent_storage` の `acme/`
   namespace に保存されます

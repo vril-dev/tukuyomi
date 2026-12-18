@@ -337,6 +337,41 @@ func assertHeaderLimitBeforeGuard(t *testing.T, publicHandler http.Handler) {
 	if rec.Code != http.StatusServiceUnavailable {
 		t.Fatalf("cookie at the limits: status=%d want=%d (reaches the guard) body=%s", rec.Code, http.StatusServiceUnavailable, rec.Body.String())
 	}
+
+	for _, proto := range []int{2, 3} {
+		for _, host := range []string{strings.Repeat("a", 262), "a b", "a\tb", "a/b", "a?b", "a#b", "a@b", "a\"b", "app.example.%E3%80%80", "日本.example"} {
+			rec := httptest.NewRecorder()
+			req := newRequest(1)
+			req.ProtoMajor = proto
+			req.Host = host
+			publicHandler.ServeHTTP(rec, req)
+			if rec.Code != http.StatusBadRequest || !strings.Contains(rec.Body.String(), "invalid Host header") {
+				t.Fatalf("HTTP/%d Host=%q: status=%d want 400 body=%s", proto, host, rec.Code, rec.Body.String())
+			}
+		}
+	}
+}
+
+func TestPublicHandlerHeaderLimitsSkipHealthAndAdmin(t *testing.T) {
+	restore := saveListenerConfigForTest()
+	defer restore()
+	publicHandler, err := buildPublicHandler(nil, nil, false)
+	if err != nil {
+		t.Fatalf("buildPublicHandler(single) error = %v", err)
+	}
+	for _, path := range []string{"/healthz", config.APIBasePath + "/auth/session"} {
+		for _, proto := range []int{2, 3} {
+			rec := httptest.NewRecorder()
+			req := httptest.NewRequest(http.MethodGet, path, nil)
+			req.ProtoMajor = proto
+			req.RemoteAddr = "127.0.0.1:12345"
+			req.Host = strings.Repeat("a", 262)
+			publicHandler.ServeHTTP(rec, req)
+			if rec.Code != http.StatusOK {
+				t.Fatalf("HTTP/%d %s: status=%d want 200 body=%s", proto, path, rec.Code, rec.Body.String())
+			}
+		}
+	}
 }
 
 func saveListenerConfigForTest() func() {

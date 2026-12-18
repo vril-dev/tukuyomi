@@ -389,6 +389,10 @@ func (h *publicProxyHandler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 func (h *publicProxyHandler) serveProxy(w http.ResponseWriter, r *http.Request) {
 	// Reject before the concurrency guards and the WAF, whose cost grows with
 	// every header value and every cookie byte and pair.
+	// HTTP/1 checks the Host in the parser.
+	if r.ProtoMajor >= 2 && handler.RejectInvalidRequestHost(w, r) {
+		return
+	}
 	if handler.RejectExcessRequestHeaders(w, r, h.headerLimits) {
 		return
 	}

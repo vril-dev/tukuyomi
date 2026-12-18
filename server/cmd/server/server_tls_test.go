@@ -1,6 +1,7 @@
 package main
 
 import (
+	"bytes"
 	"crypto/ecdsa"
 	"crypto/elliptic"
 	"crypto/rand"
@@ -9,6 +10,7 @@ import (
 	"crypto/x509/pkix"
 	"encoding/pem"
 	"errors"
+	"log"
 	"math/big"
 	"net/http"
 	"net/http/httptest"
@@ -66,8 +68,8 @@ func TestACMEHTTPRedirectServerPreservesChallengePath(t *testing.T) {
 	challengeReq := httptest.NewRequest(http.MethodGet, "http://proxy.example.com/.well-known/acme-challenge/token", nil)
 	challengeRes := httptest.NewRecorder()
 	srv.Handler.ServeHTTP(challengeRes, challengeReq)
-	if challengeRes.Code == http.StatusPermanentRedirect {
-		t.Fatal("acme challenge path should not redirect")
+	if challengeRes.Code != http.StatusNotFound {
+		t.Fatalf("challenge status=%d want 404 for a missing token", challengeRes.Code)
 	}
 
 	appReq := httptest.NewRequest(http.MethodGet, "http://proxy.example.com/app", nil)
@@ -78,6 +80,43 @@ func TestACMEHTTPRedirectServerPreservesChallengePath(t *testing.T) {
 	}
 	if location := appRes.Header().Get("Location"); location != "https://proxy.example.com:9443/app" {
 		t.Fatalf("unexpected redirect location: %q", location)
+	}
+}
+
+func TestHTTPRedirectServerRejectsInvalidHostBeforeACME(t *testing.T) {
+	var logs bytes.Buffer
+	prevOutput := log.Writer()
+	log.SetOutput(&logs)
+	defer log.SetOutput(prevOutput)
+
+	srv := newDynamicHTTPRedirectServer(":8080", ":443", nil)
+	for _, path := range []string{"/app", acmeHTTPChallengePathPrefix + "token"} {
+		req := httptest.NewRequest(http.MethodGet, path, nil)
+		req.Host = strings.Repeat("a", 261)
+		rec := httptest.NewRecorder()
+		srv.Handler.ServeHTTP(rec, req)
+		if rec.Code != http.StatusPermanentRedirect || rec.Header().Get("Location") != "https://"+req.Host+path {
+			t.Fatalf("at limit: status=%d location=%q", rec.Code, rec.Header().Get("Location"))
+		}
+		req.Host += "b"
+		escaped := httptest.NewRequest(http.MethodGet, path, nil)
+		escaped.Host = "app.example.%E3%80%80"
+		for _, invalid := range []*http.Request{
+			req,
+			escaped,
+			httptest.NewRequest(http.MethodGet, "http://a%25b"+path, nil),
+			httptest.NewRequest(http.MethodGet, "http://%E6%97%A5.example"+path, nil),
+		} {
+			logs.Reset()
+			rec := httptest.NewRecorder()
+			srv.Handler.ServeHTTP(rec, invalid)
+			if rec.Code != http.StatusBadRequest || rec.Header().Get("Location") != "" {
+				t.Fatalf("Host=%q path=%q: status=%d location=%q", invalid.Host, path, rec.Code, rec.Header().Get("Location"))
+			}
+			if logs.Len() != 0 {
+				t.Fatalf("logged a rejected request: %s", logs.String())
+			}
+		}
 	}
 }
 

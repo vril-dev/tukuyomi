@@ -14,6 +14,7 @@ import (
 	"math/big"
 	"net"
 	"net/http"
+	"strconv"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -21,6 +22,7 @@ import (
 	"time"
 
 	"golang.org/x/net/http2"
+	"golang.org/x/net/http2/hpack"
 )
 
 func TestNativeHTTP1ReadHeaderTimeout(t *testing.T) {
@@ -589,5 +591,118 @@ func TestNativeHTTP1ServeTLSRejectsHeaderCountAndCloses(t *testing.T) {
 	}
 	if _, err := br.ReadByte(); err != io.EOF {
 		t.Fatalf("after the response: %v, want EOF", err)
+	}
+}
+
+func TestNativeHTTP1AndHTTP2RequestLimits(t *testing.T) {
+	cert := nativeHTTP1TestCertificate(t)
+	for _, proto := range []string{"http", "http/1.1", "h2"} {
+		for _, tc := range []struct {
+			name   string
+			host   string
+			want   int
+			wantH2 int // zero for a stream reset
+		}{
+			{"at Host limit", strings.Repeat("a", 261), 204, 204},
+			{"Host over limit", strings.Repeat("a", 262), 400, 400},
+			{"space", "a b", 400, 0},
+			{"tab", "a\tb", 400, 0},
+			{"slash", "a/b", 400, 0},
+			{"question mark", "a?b", 400, 0},
+			{"hash", "a#b", 400, 0},
+			{"at sign", "a@b", 400, 0},
+			{"quote", "a\"b", 400, 0},
+			{"percent", "a%b", 400, 400},
+			{"escaped space", "app.example.%E3%80%80", 400, 400},
+			{"UTF-8", "日本.example", 400, 0},
+			{"internationalized", "xn--wgv71a.example", 204, 204},
+			{"IPv6", "[2001:db8::1]:443", 204, 204},
+		} {
+			t.Run(proto+"/"+tc.name, func(t *testing.T) {
+				serverConn, clientConn := net.Pipe()
+				ln := &nativeHTTP1SingleConnListener{conn: serverConn, done: make(chan struct{})}
+				srv := &nativeHTTP1Server{Handler: http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+					if r.ProtoMajor == 2 && RejectInvalidRequestHost(w, r) {
+						return
+					}
+					if RejectExcessRequestHeaders(w, r, RequestHeaderLimits{}) {
+						return
+					}
+					w.WriteHeader(http.StatusNoContent)
+				})}
+				defer srv.Close()
+				defer clientConn.Close()
+				_ = clientConn.SetDeadline(time.Now().Add(5 * time.Second))
+				go func() {
+					var err error
+					if proto == "http" {
+						err = srv.Serve(ln)
+					} else {
+						err = srv.ServeTLSHTTP2(ln, &tls.Config{Certificates: []tls.Certificate{cert}})
+					}
+					if err != nil && !errors.Is(err, http.ErrServerClosed) {
+						t.Errorf("Serve: %v", err)
+					}
+				}()
+				if proto != "http" {
+					clientConn = tls.Client(clientConn, &tls.Config{InsecureSkipVerify: true, NextProtos: []string{proto}})
+				}
+				if proto == "h2" {
+					if _, err := io.WriteString(clientConn, http2.ClientPreface); err != nil {
+						t.Fatal(err)
+					}
+					fr := http2.NewFramer(clientConn, clientConn)
+					fr.ReadMetaHeaders = hpack.NewDecoder(4096, nil)
+					if err := fr.WriteSettings(); err != nil {
+						t.Fatal(err)
+					}
+					fields := []hpack.HeaderField{
+						{Name: ":method", Value: "GET"}, {Name: ":scheme", Value: "https"},
+						{Name: ":authority", Value: tc.host}, {Name: ":path", Value: "/"},
+					}
+					nativeHTTP2RawWriteHeaders(t, fr, 1, true, fields...)
+					for {
+						frame, err := fr.ReadFrame()
+						if err != nil {
+							t.Fatalf("ReadFrame: %v", err)
+						}
+						switch f := frame.(type) {
+						case *http2.RSTStreamFrame:
+							if tc.wantH2 != 0 || f.StreamID != 1 || f.ErrCode != http2.ErrCodeProtocol || srv.parseErrors.Load() == 0 {
+								t.Fatalf("reset=%v parse errors=%d want status=%d", f, srv.parseErrors.Load(), tc.wantH2)
+							}
+							return
+						case *http2.MetaHeadersFrame:
+							if got := f.PseudoValue("status"); got != strconv.Itoa(tc.wantH2) || srv.parseErrors.Load() != 0 {
+								t.Fatalf("status=%s parse errors=%d want status=%d", got, srv.parseErrors.Load(), tc.wantH2)
+							}
+							return
+						}
+					}
+				}
+				raw := "GET / HTTP/1.1\r\nHost: " + tc.host + "\r\n"
+				if _, err := io.WriteString(clientConn, raw+"\r\n"); err != nil {
+					t.Fatalf("write request: %v", err)
+				}
+				br := bufio.NewReader(clientConn)
+				resp, err := http.ReadResponse(br, nil)
+				if err != nil {
+					t.Fatalf("ReadResponse: %v", err)
+				}
+				_, _ = io.Copy(io.Discard, resp.Body)
+				_ = resp.Body.Close()
+				if resp.StatusCode != tc.want {
+					t.Fatalf("status=%d want %d", resp.StatusCode, tc.want)
+				}
+				if tc.want == http.StatusBadRequest {
+					if !resp.Close || srv.parseErrors.Load() != 1 || !strings.HasPrefix(resp.Header.Get("Content-Type"), "text/plain") {
+						t.Fatalf("close=%t parse errors=%d content-type=%q", resp.Close, srv.parseErrors.Load(), resp.Header.Get("Content-Type"))
+					}
+					if _, err := br.ReadByte(); err != io.EOF {
+						t.Fatalf("after the response: %v, want EOF", err)
+					}
+				}
+			})
+		}
 	}
 }

@@ -97,6 +97,37 @@ Container startup usually needs only:
   `/healthz` on a shared listener are not checked. Raise them only for
   applications that need larger cookies.
   Changing them requires a restart.
+- The request `Host` (`:authority` on HTTP/2 and HTTP/3) has a fixed limit of
+  **261 bytes**, including the port. In a route's `match.hosts`, use the
+  ASCII `xn--` form for each non-ASCII label in an internationalized
+  domain name. The proxy rejects raw UTF-8 names and any `Host` containing `%`.
+  - The native HTTP/1 server checks the length and characters on every
+    path, including admin paths and `/healthz` on a shared listener. It
+    returns a plain-text `400 Bad Request` and closes the connection on
+    rejection. HTTP/1.0 requests can still omit `Host`.
+  - The HTTP/2 library resets the stream when it detects invalid characters
+    in `:authority`. `tukuyomi_native_http1_parse_errors_total` counts HTTP/1
+    host rejections and HTTP/2 resets for characters such as spaces and tabs.
+    The library rejects NUL, CR, LF, VT and DEL before checking `:authority`,
+    so those resets do not increment the counter. This counter covers only
+    the first active public listener, excluding redirect listeners.
+  - On HTTP/2 and HTTP/3, the proxy returns a JSON `400 Bad Request` if
+    the host exceeds the limit or contains `%`. Each rejection increments
+    `tukuyomi_proxy_request_host_rejected_total`. Like the HTTP/2 library,
+    the HTTP/3 library resets the stream when it detects invalid characters
+    in `:authority`, before the proxy sees the request.
+    The proxy skips the host check on admin paths and `/healthz` on
+    shared HTTP/2 and HTTP/3 listeners.
+  - The HTTP redirect listener checks the characters and length of `Host`
+    before handling a redirect or an HTTP-01 challenge. If either check
+    fails, it returns `400` without logging the rejection. It has no
+    rejection counter. `OPTIONS *` skips this check because `net/http`
+    answers it before calling the listener's handler.
+- The proxy checks the host before the `max_concurrent_*` caps and WAF
+  inspection. It logs `[PROXY][HOST][WARN]` at most once a minute, with
+  the connecting address and without the header values.
+  `[PROXY][HOST][WARN]` appears only when the proxy rejects an HTTP/2 or
+  HTTP/3 request, not for HTTP/1 parse errors or stream resets.
 - TLS public listeners advertise HTTP/1.1 by default. When
   `server.http2.enabled=true`, HTTPS public listeners advertise `h2` and
   `http/1.1` through ALPN; HTTP/1.1 remains available for clients and WebSocket

@@ -565,6 +565,48 @@ func TestProxyClientUploadCutIsNotChargedToUpstream(t *testing.T) {
 	}
 }
 
+func TestProxyRejectedHTTP1HostDoesNotAffectUpstreamHealth(t *testing.T) {
+	initConfigDBStoreForTest(t)
+	raw := shortBodyProxyConfig("http://127.0.0.1:8080", `"passive_health_enabled": true,
+  "passive_failure_threshold": 3,
+  "circuit_breaker_enabled": true,
+  "circuit_breaker_open_sec": 30`)
+	importProxyRuntimeDBForTest(t, raw)
+	initProxyRuntimeForShortBodyTest(t, raw)
+	before := requestHostRejectedTotal.Load()
+	for i := 0; i < 3; i++ {
+		serverConn, clientConn := net.Pipe()
+		ln := &nativeHTTP1SingleConnListener{conn: serverConn, done: make(chan struct{})}
+		srv := &nativeHTTP1Server{Handler: http.HandlerFunc(ServeProxyHTTP)}
+		go srv.Serve(ln)
+		defer srv.Close()
+		defer clientConn.Close()
+		_ = clientConn.SetDeadline(time.Now().Add(3 * time.Second))
+		if _, err := io.WriteString(clientConn, "GET / HTTP/1.1\r\nHost: a b\r\n\r\n"); err != nil {
+			t.Fatal(err)
+		}
+		resp, err := http.ReadResponse(bufio.NewReader(clientConn), nil)
+		if err != nil {
+			t.Fatalf("ReadResponse: %v", err)
+		}
+		_ = resp.Body.Close()
+		if resp.StatusCode != http.StatusBadRequest || srv.parseErrors.Load() != 1 {
+			t.Fatalf("status=%d parse errors=%d want 400 and one parse error", resp.StatusCode, srv.parseErrors.Load())
+		}
+	}
+	if got := requestHostRejectedTotal.Load() - before; got != 0 {
+		t.Fatalf("proxy Host counter grew by %d for HTTP/1 parse errors", got)
+	}
+	for _, u := range ProxyTransportMetricsSnapshot().Upstreams {
+		if u.RequestsTotal != 0 {
+			t.Fatalf("upstream attempts=%d want 0", u.RequestsTotal)
+		}
+	}
+	if failures, open := proxyBackendHealthForTest(t); failures != 0 || open {
+		t.Fatalf("passive failures=%d open circuit=%v, want 0 and none", failures, open)
+	}
+}
+
 // A request that cannot be written for the upstream never reaches it, so it
 // is not an upstream failure, whether the client or the configuration made it
 // unusable: the upstream keeps a clean passive health record, the circuit
@@ -652,6 +694,18 @@ func TestProxyUnsendableRequestIsNotChargedToUpstream(t *testing.T) {
 		}
 	}
 	plain := overHTTP1("GET / HTTP/1.1\r\nHost: example.com\r\n\r\n")
+	// Exercise the upstream writers directly, since the HTTP/1 parser now
+	// rejects invalid hosts before transport selection.
+	withHost := func(host string) func(*testing.T, string, string) int {
+		return func(t *testing.T, _, _ string) int {
+			t.Helper()
+			req := httptest.NewRequest(http.MethodGet, "/", nil)
+			req.Host = host
+			rec := httptest.NewRecorder()
+			ServeProxyHTTP(rec, req)
+			return rec.Code
+		}
+	}
 
 	const http1, http2Only = proxyHTTP2ModeDefault, proxyHTTP2ModeH2C
 	cases := []struct {
@@ -661,12 +715,12 @@ func TestProxyUnsendableRequestIsNotChargedToUpstream(t *testing.T) {
 		wantStatus int
 		retried    bool // by the next target of a pool
 	}{
-		{"space in Host", []string{http1, http2Only}, overHTTP1("GET / HTTP/1.1\r\nHost: a b\r\n\r\n"), http.StatusBadRequest, false},
-		{"tab in Host", []string{http1, http2Only}, overHTTP1("GET / HTTP/1.1\r\nHost: a\tb\r\n\r\n"), http.StatusBadRequest, false},
+		{"space in Host", []string{http1, http2Only}, withHost("a b"), http.StatusBadRequest, false},
+		{"tab in Host", []string{http1, http2Only}, withHost("a\tb"), http.StatusBadRequest, false},
 		// An HTTP/2 upstream resets the stream for these; HTTP/1 sends them.
-		{"slash in Host", []string{http2Only}, overHTTP1("GET / HTTP/1.1\r\nHost: a/b\r\n\r\n"), http.StatusBadRequest, false},
-		{"user information in Host", []string{http2Only}, overHTTP1("GET / HTTP/1.1\r\nHost: u@example.com\r\n\r\n"), http.StatusBadRequest, false},
-		{"non-ASCII Host", []string{http2Only}, overHTTP1("GET / HTTP/1.1\r\nHost: \xe6\x97\xa5.example\r\n\r\n"), http.StatusBadRequest, false},
+		{"slash in Host", []string{http2Only}, withHost("a/b"), http.StatusBadRequest, false},
+		{"user information in Host", []string{http2Only}, withHost("u@example.com"), http.StatusBadRequest, false},
+		{"non-ASCII Host", []string{http2Only}, withHost("\xe6\x97\xa5.example"), http.StatusBadRequest, false},
 		{"space in query", []string{http1}, overHTTP2(func(r *http.Request) { r.URL.RawQuery = "a b" }), http.StatusBadRequest, false},
 		{"space in trailer name", []string{http1, http2Only}, overHTTP2(func(r *http.Request) { r.Header["Trailer"] = []string{"a b"} }), http.StatusBadRequest, false},
 		// Usable requests that this upstream's protocol or limits refuse.

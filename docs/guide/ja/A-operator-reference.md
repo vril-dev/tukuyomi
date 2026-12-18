@@ -90,6 +90,37 @@ container 起動で通常必要になる env:
   `tukuyomi_proxy_request_cookie_limit_rejected_total` が増え、超えた設定の
   名前を書いた warning log が 1 分に 1 回まで出る。大きな cookie を使う
   application の場合だけ上げる。変更には再起動が必要
+- `Host`（HTTP/2・HTTP/3 では `:authority`）の上限は、ポート番号を含めて
+  **261 バイト** で固定。route の `match.hosts` に国際化ドメイン名を書くときは、
+  ASCII 以外の文字を含むラベルを `xn--` で始まる形に変換する。
+  UTF-8 のままのホスト名や `%` を含む `Host` は受け付けない
+  - native HTTP/1 server は全パスで文字と長さを検査する。shared listener の
+    admin path と `/healthz` も対象。拒否するときは plain text の
+    `400` を返し、接続を閉じる。HTTP/1.0 では引き続き `Host` を省略できる
+  - HTTP/2 のライブラリーは、`:authority` に使えない文字を見つけると
+    ストリームをリセットする。`tukuyomi_native_http1_parse_errors_total` は、
+    HTTP/1 での `Host` の拒否と、HTTP/2 でのスペースやタブなどによる
+    リセットを数える。NUL、CR、LF、VT、DEL はライブラリーが `:authority` の
+    検査より前に拒否するため、これらによるリセットは数えない。
+    このカウンターの対象は、リダイレクト用を除いて最初に起動した
+    public listener だけ
+  - HTTP/2 と HTTP/3 では、`:authority` が長さの上限を超えるか `%` を
+    含むと、プロキシは JSON で `400` を返す。拒否のたびに
+    `tukuyomi_proxy_request_host_rejected_total` が増える。HTTP/3 の
+    ライブラリーも HTTP/2 と同じく、`:authority` に使えない文字を
+    見つけると、プロキシに届く前にストリームをリセットする。HTTP/2 と
+    HTTP/3 では shared listener の admin path と `/healthz` はプロキシでの
+    検査の対象外
+  - redirect listener は HTTP-01 チャレンジやリダイレクトの処理に入る前に
+    `Host` の文字と長さを検査する。使えない文字があるか、長さが上限を
+    超えると `400` を返す。この拒否はログに残らない。拒否を数える
+    カウンターもない。`OPTIONS *` には `net/http` がハンドラーを呼び出す前に
+    応答するため、この検査は行わない
+- プロキシは同時処理数の上限と WAF 検査の前に、`Host` の文字と長さを確かめる。
+  警告は 1 分に 1 回まで、接続元のアドレスとともにログに出す。
+  ヘッダーの値は記録しない。`Host` の警告が出るのは、HTTP/2 と HTTP/3 の
+  request をプロキシが拒否したときだけ。HTTP/1 の解析での拒否や、
+  ストリームのリセットでは出ない
 - TLS public listener は既定で HTTP/1.1 を advertise します。
   `server.http2.enabled=true` の場合は `h2` と `http/1.1` を advertise します。
   HTTP/3 は **専用 listener** で処理します。

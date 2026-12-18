@@ -175,6 +175,57 @@ func nativeHTTP1BuildRequestFromString(t *testing.T, raw string) *http.Request {
 	return req
 }
 
+func TestNativeHTTP1BuildRequestHost(t *testing.T) {
+	atLimit := strings.Repeat("a", 255) + ":65535"
+	for _, tc := range []struct {
+		name string
+		raw  string
+		host string
+	}{
+		{"at limit", "GET / HTTP/1.1\r\nHost: " + atLimit + "\r\n\r\n", atLimit},
+		{"absolute form", "GET http://" + atLimit + "/ HTTP/1.1\r\n\r\n", atLimit},
+		{"CONNECT", "CONNECT " + atLimit + " HTTP/1.1\r\n\r\n", atLimit},
+		{"internationalized", "GET / HTTP/1.1\r\nHost: xn--wgv71a.example\r\n\r\n", "xn--wgv71a.example"},
+		{"IPv6", "GET / HTTP/1.1\r\nHost: [2001:db8::1]:443\r\n\r\n", "[2001:db8::1]:443"},
+		{"optional whitespace", "GET / HTTP/1.1\r\nHost:\tmy_host.example. \t\r\n\r\n", "my_host.example."},
+		{"HTTP/1.0 without Host", "GET / HTTP/1.0\r\n\r\n", ""},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			if req := nativeHTTP1BuildRequestFromString(t, tc.raw); req.Host != tc.host {
+				t.Fatalf("Host=%q want %q", req.Host, tc.host)
+			}
+		})
+	}
+
+	for name, raw := range map[string]string{
+		"over limit":        "GET / HTTP/1.1\r\nHost: a" + atLimit + "\r\n\r\n",
+		"absolute too long": "GET https://a" + atLimit + "/ HTTP/1.1\r\n\r\n",
+		"absolute percent":  "GET http://a%25b/ HTTP/1.1\r\n\r\n",
+		"absolute UTF-8":    "GET http://%E6%97%A5.example/ HTTP/1.1\r\n\r\n",
+		"CONNECT too long":  "CONNECT a" + atLimit + " HTTP/1.1\r\n\r\n",
+		"CONNECT invalid":   "CONNECT a@b:443 HTTP/1.1\r\n\r\n",
+		"CONNECT percent":   "CONNECT a%b:443 HTTP/1.1\r\n\r\n",
+		"empty field":       "GET / HTTP/1.1\r\nHost:\r\n\r\n",
+		"space":             "GET / HTTP/1.1\r\nHost: a b\r\n\r\n",
+		"tab":               "GET / HTTP/1.1\r\nHost: a\tb\r\n\r\n",
+		"slash":             "GET / HTTP/1.1\r\nHost: a/b\r\n\r\n",
+		"question mark":     "GET / HTTP/1.1\r\nHost: a?b\r\n\r\n",
+		"hash":              "GET / HTTP/1.1\r\nHost: a#b\r\n\r\n",
+		"at sign":           "GET / HTTP/1.1\r\nHost: a@b\r\n\r\n",
+		"quote":             "GET / HTTP/1.1\r\nHost: a\"b\r\n\r\n",
+		"percent":           "GET / HTTP/1.1\r\nHost: a%b\r\n\r\n",
+		"escaped space":     "GET / HTTP/1.1\r\nHost: app.example.%E3%80%80\r\n\r\n",
+		"UTF-8":             "GET / HTTP/1.1\r\nHost: 日本.example\r\n\r\n",
+		"non-ASCII space":   "GET / HTTP/1.1\r\nHost: example.com\u3000\r\n\r\n",
+	} {
+		t.Run(name, func(t *testing.T) {
+			if _, err := nativeHTTP1BuildRequest(bufio.NewReader(strings.NewReader(raw)), nativeHTTP1MaxRequestHeaderBytes, 0, nil, nil); err == nil {
+				t.Fatal("nativeHTTP1BuildRequest succeeded; want error")
+			}
+		})
+	}
+}
+
 type headerLimitReadCounter struct {
 	r io.Reader
 	n int

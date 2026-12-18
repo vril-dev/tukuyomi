@@ -71,11 +71,18 @@ func newDynamicHTTPRedirectServer(addr string, tlsListenAddr string, runtime *ma
 		}
 		http.Redirect(w, r, target.String(), http.StatusPermanentRedirect)
 	})
+	next := withACMEHTTPChallengeHandler(redirect, runtime)
 	return &http.Server{
 		Addr:              addr,
 		ReadHeaderTimeout: 5 * time.Second,
 		IdleTimeout:       60 * time.Second,
-		Handler:           withACMEHTTPChallengeHandler(redirect, runtime),
+		Handler: http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			if !handler.ValidRequestHost(r.Host) {
+				http.Error(w, http.StatusText(http.StatusBadRequest), http.StatusBadRequest)
+				return
+			}
+			next.ServeHTTP(w, r)
+		}),
 	}
 }
 

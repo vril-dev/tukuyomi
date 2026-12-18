@@ -371,6 +371,10 @@ Typical required checks in CI are:
 - `ci / compose-validate`
 - `ci / waf-test (sqlite)`
 
+Every change runs through the race detector (`go test -race`) in `go-test`.
+Once a week, `scheduled-go-race` extends the check to the SQLite library
+(`modernc.org/...`).
+
 ## License
 
 tukuyomi is released under the BSD 2-Clause License, the same permissive license

@@ -877,7 +877,7 @@ func ensureProxyRequestID(c *proxyServeContext) string {
 		return ""
 	}
 	reqID := c.Request.Header.Get("X-Request-ID")
-	if reqID == "" {
+	if !isSafeInboundRequestID(reqID) {
 		reqID = genReqID()
 		c.Request.Header.Set("X-Request-ID", reqID)
 	}
@@ -1545,6 +1545,26 @@ func proxyRouteTargetIsLocalLoopback(target *url.URL) bool {
 
 func genReqID() string {
 	return fmt.Sprintf("%x", time.Now().UnixNano())
+}
+
+// isSafeInboundRequestID reports whether a client-supplied X-Request-ID can be
+// kept as this request's ID. The ID reaches logs, response headers and file
+// names, so only short tokens of [A-Za-z0-9._:-] pass; anything else gets a
+// generated ID instead.
+func isSafeInboundRequestID(id string) bool {
+	if id == "" || len(id) > maxDBRequestIDBytes {
+		return false
+	}
+	for i := 0; i < len(id); i++ {
+		c := id[i]
+		switch {
+		case c >= 'a' && c <= 'z', c >= 'A' && c <= 'Z', c >= '0' && c <= '9':
+		case c == '-', c == '_', c == '.', c == ':':
+		default:
+			return false
+		}
+	}
+	return true
 }
 
 func unique(in []string) []string {

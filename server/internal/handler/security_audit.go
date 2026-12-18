@@ -993,7 +993,7 @@ func persistSecurityAuditEvidence(rt *securityAuditRuntime, trail *securityAudit
 	if err != nil {
 		return nil, err
 	}
-	captureID := fmt.Sprintf("%s-%x", strings.TrimSpace(trail.RequestID), time.Now().UTC().UnixNano())
+	captureID := fmt.Sprintf("%s-%x", securityAuditCaptureIDPrefix(trail.RequestID), time.Now().UTC().UnixNano())
 	block, err := aes.NewCipher(rt.EncryptionKey)
 	if err != nil {
 		return nil, err
@@ -1043,6 +1043,29 @@ func persistSecurityAuditEvidence(rt *securityAuditRuntime, trail *securityAudit
 		BodyRedacted:    payload.BodyRedacted,
 		BodyContentType: payload.BodyContentType,
 	}, nil
+}
+
+// securityAuditCaptureIDPrefix turns a request ID into the leading part of an
+// evidence file name. Request IDs can come from clients, so every byte outside
+// [A-Za-z0-9_-] becomes '_' (no '/', '\' or '.' survives to walk out of
+// BlobDir) and the result is capped at maxDBRequestIDBytes.
+func securityAuditCaptureIDPrefix(requestID string) string {
+	requestID = strings.TrimSpace(requestID)
+	if len(requestID) > maxDBRequestIDBytes {
+		requestID = requestID[:maxDBRequestIDBytes]
+	}
+	out := []byte(requestID)
+	for i, c := range out {
+		switch {
+		case c >= 'a' && c <= 'z', c >= 'A' && c <= 'Z', c >= '0' && c <= '9', c == '-', c == '_':
+		default:
+			out[i] = '_'
+		}
+	}
+	if len(out) == 0 {
+		return "req"
+	}
+	return string(out)
 }
 
 func (w *securityAuditWriter) Append(rt *securityAuditRuntime, record *securityAuditRecord) error {

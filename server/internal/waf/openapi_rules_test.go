@@ -454,3 +454,28 @@ func TestGeneratedOpenAPIRulesEdgeCases(t *testing.T) {
 		})
 	}
 }
+
+func TestGeneratedOpenAPIOptionalBodyWithoutTypeOrLength(t *testing.T) {
+	out := generateOpenAPITestRulesFrom(t, "edge-api.yaml", openapirules.ModeEnforce)
+	engine := openAPITestEngine(t, out)
+	want := lockIDs(t, out)["op POST /notes | body | content_type_missing"]
+	for _, major := range []int{2, 3} {
+		for _, mode := range []string{"enforce", "detect", "off"} {
+			t.Run(fmt.Sprintf("HTTP/%d/%s", major, mode), func(t *testing.T) {
+				setRequestBodyPolicy(t, mode, config.DefaultWAFRequestBodyInspectLimit, config.WAFRequestBodyOversizeInspectPrefix)
+				req := oasEdgeCase{method: "POST", target: "/api/notes", body: "{}"}.request()
+				req.Proto, req.ProtoMajor, req.ProtoMinor = fmt.Sprintf("HTTP/%d.0", major), major, 0
+				d, err := engine.InspectRequest(req)
+				if err != nil {
+					t.Fatal(err)
+				}
+				if want == 0 || d.Interruption == nil || d.Interruption.RuleID != want || d.Interruption.Status != 415 {
+					t.Fatalf("got %+v, want 415 by rule %d", d.Interruption, want)
+				}
+				if got := readForwardedBody(t, req); got != "{}" {
+					t.Fatalf("forwarded body = %q", got)
+				}
+			})
+		}
+	}
+}

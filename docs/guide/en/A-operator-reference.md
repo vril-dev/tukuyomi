@@ -507,6 +507,10 @@ Request body inspection (since 1.6.0, applied after a restart):
 - `mode`: `enforce` (default) inspects and blocks, `detect` records
   body-caused blocks as `waf_block_dry_run` without stopping requests,
   `off` skips body inspection as releases before 1.6.0 did.
+- From 1.7.3 the WAF sees `Transfer-Encoding: chunked` for HTTP/2 and
+  HTTP/3 bodies without `Content-Length`. Even with `off` or `skip`, the
+  Gateway checks for the first byte. If `Content-Type` names a type the
+  WAF does not inspect, it assumes a body is present without reading.
 - Form, multipart, JSON and XML bodies are inspected up to
   `inspect_limit_bytes` (1 KiB to 1 MiB); the rest streams through.
   `oversize_action: reject` answers `413` instead.

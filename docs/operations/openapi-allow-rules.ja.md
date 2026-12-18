@@ -1,6 +1,6 @@
 # OpenAPI 許可ルール
 
-Center は、OpenAPI の仕様書から許可リスト型の WAF ルールを作れます。仕様書にあるパスとメソッドへの要求には、宣言どおりのパラメーターが宣言どおりの型で付いていることを求め、API のベースパスの下にある未定義のエンドポイントへの要求は拒否します。ルールは Center で作り、既存の WAF rule bundle に入れて Gateway へ送ります。Gateway に OpenAPI のパーサは要らず、Gateway 側の変更もありません。
+Center は、OpenAPI の仕様書から許可リスト型の WAF ルールを作れます。仕様書にあるパスとメソッドへの要求には、宣言どおりのパラメーターが宣言どおりの型で付いていることを求め、API のベースパスの下にある未定義のエンドポイントへの要求は拒否します。ルールは Center で作り、既存の WAF rule bundle に入れて Gateway へ送ります。Gateway に OpenAPI のパーサーは要りません。
 
 生成したルールは OWASP CRS より前に動きます。`allow` は使わないので、ルールを通った要求も CRS が続けて検査します。CRS の検査から外すのは、整数や UUID のように、値の文字種が決まっていると確かめられたパラメーターだけです。
 
@@ -49,6 +49,12 @@ Center の左のメニューで **OpenAPI Rules** を開きます。
 `maxLength` の無い文字列には `policy.default_max_length`（1000）を、リクエストボディには `policy.default_max_body_bytes`（8192）を当てます。OpenAPI にはボディのサイズを書く欄が無いためです。どちらも警告に出ます。
 
 スコープ（ルールが受け持つパスの範囲）は、最初のサーバー URL のパス（Swagger 2.0 では `basePath`）から決めます。静的ファイルやヘルスチェックのような、スコープの外のパスには触れません。パスは `t:normalisePath` で整えてから比べるので、`//`、`/./`、`/../` でスコープやパスの照合を外れることはありません。大文字と小文字は、OpenAPI の定めどおり区別します。スコープはパスだけで決まるので、複数の仮想ホストを受ける Gateway では、どのホストでも同じパスの下の要求を検査します。
+
+## Content-Length の無いボディ
+
+1.7.3 以降の Gateway では、ボディが任意の操作でも、HTTP/2 や HTTP/3 で `Content-Length` も `Content-Type` も付けずに送られたボディを検出できます。操作に受け付けるメディアタイプを列挙していれば、enforce では `415` を返します。1.7.1 や 1.7.2 で生成して配布したルールは、そのまま使えます。
+
+Gateway は、長さが分からないボディがあることを `Transfer-Encoding: chunked` で WAF に伝えます。アップストリームへの要求には、このヘッダーを追加しません。1.7.3 より前の Gateway では、HTTP/2 や HTTP/3 の要求に `Content-Length` が無いと、WAF はこれらのヘッダーからボディの有無を判断できません。
 
 ## ファイルの置き場所
 
@@ -180,7 +186,8 @@ Center を使わない場合は、1.7.1 の `tukuyomi openapi-rules` で、同�
 
 - multipart、XML、そのほかの JSON でないボディは、メディアタイプとサイズだけを検査します（`BODY_NOT_VALIDATED`）。
 - `Content-Length` の無いボディ（チャンク形式や、HTTP/2・HTTP/3 の要求）のサイズを測るのは、JSON、フォーム、multipart のときだけです。ほかの形式は WAF がサイズを測らないので、`max_bytes` の制限が効きません。
-- HTTP/2 と HTTP/3 では、ボディが任意の操作に `Content-Length` も `Content-Type` も無い要求が来ても拒否しません。必須のボディが無いことに気付くのも、`Content-Length` が `0` のときだけです。
+- HTTP/2 や HTTP/3 の要求に `Content-Length` が無いとき、Gateway は先頭の 1 バイトが届くかどうかでボディの有無を確かめます。gRPC など、WAF が読まない形式を `Content-Type` で指定した場合は、空のまま通信が終わってもボディがあるものとして扱います。クライアントがデータを送る前にアプリケーションが応答できるようにするためです。
+- POST、PUT、PATCH でボディが空だと分かると、Gateway は WAF に `Content-Length: 0` を渡します。HTTP/2 や HTTP/3 のほかのメソッドでは、必須のボディが空であることを検出できるのは、クライアントが `Content-Length: 0` を送った場合だけです。
 - `requestBody` を宣言していない操作にボディが付いていても、このルールでは拒否しません。CRS は、ほかの要求と同じように扱います。
 - CRS は、受け付けるメディアタイプの一覧を別に持ち、一覧に無いものを `403` で拒否します。`application/octet-stream` のように一覧に無い形式を受け付ける操作があるときは、`crs-setup.conf` の `tx.allowed_request_content_type` に加えてください。
 - 一つのルールの長さは 65536 バイトまでです。Coraza 3.8.1（1.7.0 の Gateway）が読める一行の上限だからです。`enum` や `pattern` がこれより長くなるパラメーターがあると、操作の名前を示して生成を中止します。

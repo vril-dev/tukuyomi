@@ -4,8 +4,7 @@ Center can turn an OpenAPI description into allow-list WAF rules: requests
 to a declared path and method must carry declared parameters of the
 declared types, and requests to undeclared endpoints under the API's base
 path are rejected. The rules are generated in Center and travel to Gateways
-inside the existing WAF rule bundles, so a Gateway needs no OpenAPI parser
-and no change.
+inside the existing WAF rule bundles, so a Gateway needs no OpenAPI parser.
 
 The rules run before the OWASP CRS. They never use `allow`, so every request
 that passes them is still inspected by the CRS. Only parameters whose values
@@ -99,6 +98,18 @@ and `/../` cannot move a request out of the scope or past a path, and they
 are compared case-sensitively, as OpenAPI defines them. The scope is a path
 only: on a Gateway that serves several virtual hosts, requests to the same
 prefix on every host are checked.
+
+## Bodies without Content-Length
+
+On Gateway 1.7.3 and later, the rules can also detect an optional body
+sent over HTTP/2 or HTTP/3 with neither `Content-Length` nor `Content-Type`.
+If the operation lists the accepted media types, enforce mode returns
+`415`. This works with rules already deployed from 1.7.1 or 1.7.2.
+
+The Gateway presents `Transfer-Encoding: chunked` to the WAF for a body
+of unknown length. It adds no such header to the upstream request.
+Earlier Gateways give the WAF no indication of a body in these headers
+on HTTP/2 or HTTP/3 without `Content-Length`.
 
 ## Where the files go
 
@@ -304,9 +315,13 @@ the appendix. Until then the same `404` applies.
 - A body without `Content-Length` (chunked, or on HTTP/2 and HTTP/3) is
   measured only when it is JSON, a form or multipart. The WAF does not measure
   other types, so `max_bytes` does not limit them then.
-- On HTTP/2 and HTTP/3, a request that has neither `Content-Length` nor
-  `Content-Type` is not rejected when the body is optional, and a missing
-  required body is noticed only when `Content-Length` is `0`.
+- On HTTP/2 and HTTP/3 without `Content-Length`, the Gateway checks for a
+  first byte before reporting a body. For a type the WAF does not read,
+  such as gRPC, it assumes a body is present even if the stream ends empty.
+  This lets the application respond before the client sends any data.
+- For an empty POST, PUT or PATCH, the Gateway supplies `Content-Length: 0`
+  to the WAF. For other methods on HTTP/2 or HTTP/3, the required body
+  check can only detect an empty body if the client sends `Content-Length: 0`.
 - A body sent to an operation that declares no `requestBody` is not rejected
   by these rules. The CRS handles it as it does for any other request.
 - The CRS keeps its own list of accepted content types and rejects others with

@@ -145,6 +145,11 @@ HTTP/3 の request でも同じ形になるため、`@beginsWith /...` の条件
 protocol でも同じ request に一致します。host 名で絞りたいときは
 `REQUEST_HEADERS:Host` を使います。
 
+1.7.3 からは、`REQUEST_HEADERS:Transfer-Encoding` を見るルールで、HTTP/2 や
+HTTP/3 の `Content-Length` の無いボディも検出できます。Gateway が WAF にだけ
+`chunked` を渡します。更新後にボディのある GET や HEAD を検出するようになったら、
+このヘッダーを見るカスタムルールと CRS のルール 920171 を確認してください。
+
 ### 7.4.3　最終手段としての広い bypass
 
 どうしても上の 2 種類で対応できない場合のみ、広い path の bypass を使います。

@@ -152,6 +152,12 @@ that send an absolute URL as the request target
 so a `@beginsWith /...` condition matches the same requests on every
 protocol. To narrow by host name, use `REQUEST_HEADERS:Host`.
 
+From 1.7.3, a rule on `REQUEST_HEADERS:Transfer-Encoding` can also detect
+a body without `Content-Length` on HTTP/2 and HTTP/3. The Gateway supplies
+`chunked` to the WAF alone. Check custom rules on this header and CRS
+rule 920171 if GET or HEAD requests with a body start matching after an
+upgrade.
+
 ### 7.4.3 Wider bypass as a last resort
 
 When neither of the above can absorb the case, fall back to a wider

@@ -1,6 +1,9 @@
 version: 2
 
 # Update proposals target the default branch; merges remain manual.
+# Minor and patch updates arrive as one pull request per group (and per
+# directory where an entry lists several); major updates still arrive one
+# by one, since they usually need code or config changes.
 updates:
   - package-ecosystem: gomod
     directory: /server
@@ -9,6 +12,11 @@ updates:
       day: monday
       time: "09:30"
       timezone: Asia/Tokyo
+    groups:
+      go-minor-patch:
+        update-types:
+          - minor
+          - patch
 
   - package-ecosystem: npm
     directories:
@@ -19,6 +27,26 @@ updates:
       day: monday
       time: "09:30"
       timezone: Asia/Tokyo
+    groups:
+      web-ui-minor-patch:
+        update-types:
+          - minor
+          - patch
+
+  # The Next.js example pins exact versions in package.json and has no
+  # lockfile; it is watched so that advisories there get update proposals.
+  - package-ecosystem: npm
+    directory: /examples/nextjs/app
+    schedule:
+      interval: weekly
+      day: monday
+      time: "09:30"
+      timezone: Asia/Tokyo
+    groups:
+      nextjs-example-minor-patch:
+        update-types:
+          - minor
+          - patch
 
   - package-ecosystem: docker
     directories:
@@ -33,6 +61,10 @@ updates:
       day: monday
       time: "09:30"
       timezone: Asia/Tokyo
+    groups:
+      docker-images:
+        patterns:
+          - "*"
 
   - package-ecosystem: github-actions
     directory: /
@@ -41,3 +73,7 @@ updates:
       day: monday
       time: "09:30"
       timezone: Asia/Tokyo
+    groups:
+      github-actions:
+        patterns:
+          - "*"

@@ -80,6 +80,10 @@ container 起動で通常必要になる env:
   admin path と `/healthz` も対象にして、超えたら plain text の `431` を返して
   connection を閉じる。最初の `Host` と最初の `Transfer-Encoding` の行は
   数えない。HTTP/2・HTTP/3 は decode した後に数える。変更には再起動が必要
+- native HTTP/1 server は、リクエストヘッダーの名前が不正な場合、
+  `400` を返して接続を閉じる
+- native HTTP/1 server は、各リクエストヘッダーの値の前後からスペースと
+  タブだけを取り除く。値に単独の CR が含まれていると、`400` を返して接続を閉じる
 - `server.max_cookie_bytes`・`server.max_cookie_pairs`: public request 1 件の
   `Cookie` header について、値の合計の大きさ（既定 16384 bytes、最大 16 MiB）
   と cookie の数（`;` で区切った空白だけではない部分、既定 200、最大 32767）

@@ -444,6 +444,56 @@ func TestNativeHTTP1ServerParseError(t *testing.T) {
 	}
 }
 
+func TestNativeHTTP1RequestHeaderValues(t *testing.T) {
+	for _, tc := range []struct{ name, headers string }{
+		{"Host leading CR", "Host: \rexample.com\r\nX-Test: ok"},
+		{"Host trailing CR", "Host: example.com\r\r\nX-Test: ok"},
+		{"X-Test leading CR", "Host: example.com\r\nX-Test:\t\rok"},
+		{"X-Test trailing CR", "Host: example.com\r\nX-Test: ok\r \t"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			raw := tc.headers + "\r\n\r\n"
+			h, err := nativeHTTP1ReadHeaderBlock(bufio.NewReader(strings.NewReader(raw)), nativeHTTP1MaxResponseHeaderBytes)
+			if err != nil || h.Get("Host") != "example.com" || h.Get("X-Test") != "ok" {
+				t.Fatalf("upstream header=%v err=%v", h, err)
+			}
+			serverConn, clientConn := net.Pipe()
+			ln := &nativeHTTP1SingleConnListener{conn: serverConn, done: make(chan struct{})}
+			srv := &nativeHTTP1Server{Handler: http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+				w.WriteHeader(http.StatusNoContent)
+			})}
+			go srv.Serve(ln)
+			defer srv.Close()
+			defer clientConn.Close()
+			_ = clientConn.SetDeadline(time.Now().Add(3 * time.Second))
+			if _, err := io.WriteString(clientConn, "GET / HTTP/1.1\r\n"+raw); err != nil {
+				t.Fatalf("write request: %v", err)
+			}
+			br := bufio.NewReader(clientConn)
+			resp, err := http.ReadResponse(br, nil)
+			if err != nil {
+				t.Fatalf("ReadResponse: %v", err)
+			}
+			_, _ = io.Copy(io.Discard, resp.Body)
+			_ = resp.Body.Close()
+			if resp.StatusCode != http.StatusBadRequest || !resp.Close || srv.parseErrors.Load() != 1 {
+				t.Fatalf("status=%d close=%t parse errors=%d want 400, close and one parse error", resp.StatusCode, resp.Close, srv.parseErrors.Load())
+			}
+			if _, err := br.ReadByte(); err != io.EOF {
+				t.Fatalf("after the response: %v, want EOF", err)
+			}
+		})
+	}
+
+	req := nativeHTTP1BuildRequestFromString(t, "POST / HTTP/1.1\r\nHost: \texample.com\t \r\nX-Test:\t a\tb \t\r\nTransfer-Encoding: chunked\r\n\r\n0\r\nX-Trailer: \rok\r\r\n\r\n")
+	if req.Host != "example.com" || req.Header.Get("X-Test") != "a\tb" {
+		t.Fatalf("Host=%q X-Test=%q", req.Host, req.Header.Get("X-Test"))
+	}
+	if _, err := io.ReadAll(req.Body); err != nil {
+		t.Fatalf("ReadAll: %v", err)
+	}
+}
+
 func TestNativeHTTP1ServerScrubsInvalidResponseHeader(t *testing.T) {
 	srv, addr := nativeHTTP1StartTestServer(t, http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
 		w.Header().Set("X-Good", "ok")

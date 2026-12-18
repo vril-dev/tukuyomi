@@ -81,6 +81,11 @@ Container startup usually needs only:
   `Content-Length` lines. HTTP/2 and HTTP/3 requests are counted after they are
   decoded, and there admin paths and `/healthz` on a shared listener are not
   counted. Changing it requires a restart.
+- The native HTTP/1 server returns `400 Bad Request` and closes the connection
+  if a request header name is invalid.
+- The native HTTP/1 server trims only spaces and tabs from both ends of each
+  request header value. If the value contains a bare CR, the server returns
+  `400 Bad Request` and closes the connection.
 - `server.max_cookie_bytes` bounds the total size of the `Cookie` header values
   in one public request (default 16384, at most 16 MiB), and
   `server.max_cookie_pairs` bounds the number of cookies, counted as

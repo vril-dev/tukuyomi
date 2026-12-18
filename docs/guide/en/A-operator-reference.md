@@ -92,6 +92,11 @@ Env typically required for container startup:
   first `Host` and the first `Transfer-Encoding` line are not counted.
   HTTP/2 and HTTP/3 requests are counted after decoding. Changing it
   requires a restart.
+- The native HTTP/1 server returns `400` and closes the connection if a
+  request header name is invalid.
+- The native HTTP/1 server trims only spaces and tabs from both ends of
+  each request header value. A bare CR in the value causes the server
+  to return `400` and close the connection.
 - `server.max_cookie_bytes` and `server.max_cookie_pairs`: upper bounds
   for the total size of the `Cookie` header values (default 16384 bytes,
   at most 16 MiB) and for the number of cookies (`;`-separated parts that

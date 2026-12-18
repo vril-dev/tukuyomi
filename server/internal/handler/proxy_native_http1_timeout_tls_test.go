@@ -717,3 +717,87 @@ func TestNativeHTTP1AndHTTP2RequestLimits(t *testing.T) {
 		}
 	}
 }
+
+func TestNativeHTTP1RequestHeaderNames(t *testing.T) {
+	cert := nativeHTTP1TestCertificate(t)
+	for _, field := range []struct{ name, value string }{
+		{"Host", "example.com"},
+		{"Transfer-Encoding", "chunked"},
+		{"X-Test", "ok"},
+	} {
+		for _, tc := range []struct{ name, before, after string }{
+			{"space", "", " "},
+			{"tab", "", "\t"},
+			{"VT", "\v", ""},
+			{"FF", "\f", ""},
+			{"CR", "\r", ""},
+			{"leading U+0085", "\u0085", ""},
+			{"trailing U+0085", "", "\u0085"},
+			{"leading U+00A0", "\u00a0", ""},
+			{"trailing U+00A0", "", "\u00a0"},
+			{"leading U+3000", "\u3000", ""},
+			{"trailing U+3000", "", "\u3000"},
+		} {
+			line := tc.before + field.name + tc.after + ": " + field.value + "\r\n\r\n"
+			h, err := nativeHTTP1ReadHeaderBlock(bufio.NewReader(strings.NewReader(line)), nativeHTTP1MaxResponseHeaderBytes)
+			if err != nil || h.Get(field.name) != field.value {
+				t.Fatalf("upstream %q: header=%v err=%v", line, h, err)
+			}
+			raw := "POST / HTTP/1.1\r\n"
+			if field.name != "Host" {
+				raw += "Host: example.com\r\n"
+			}
+			raw += line
+			if field.name == "Transfer-Encoding" {
+				raw += "0\r\n\r\n"
+			}
+			for _, proto := range []string{"http", "http/1.1"} {
+				t.Run(proto+"/"+field.name+"/"+tc.name, func(t *testing.T) {
+					serverConn, clientConn := net.Pipe()
+					ln := &nativeHTTP1SingleConnListener{conn: serverConn, done: make(chan struct{})}
+					srv := &nativeHTTP1Server{Handler: http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+						w.WriteHeader(http.StatusNoContent)
+					})}
+					defer srv.Close()
+					defer clientConn.Close()
+					_ = clientConn.SetDeadline(time.Now().Add(5 * time.Second))
+					go func() {
+						var err error
+						if proto == "http" {
+							err = srv.Serve(ln)
+						} else {
+							err = srv.ServeTLSHTTP2(ln, &tls.Config{Certificates: []tls.Certificate{cert}})
+						}
+						if err != nil && !errors.Is(err, http.ErrServerClosed) {
+							t.Errorf("Serve: %v", err)
+						}
+					}()
+					if proto != "http" {
+						clientConn = tls.Client(clientConn, &tls.Config{InsecureSkipVerify: true, NextProtos: []string{proto}})
+					}
+					if _, err := io.WriteString(clientConn, raw); err != nil {
+						t.Fatalf("write request: %v", err)
+					}
+					br := bufio.NewReader(clientConn)
+					resp, err := http.ReadResponse(br, nil)
+					if err != nil {
+						t.Fatalf("ReadResponse: %v", err)
+					}
+					_, _ = io.Copy(io.Discard, resp.Body)
+					_ = resp.Body.Close()
+					if resp.StatusCode != http.StatusBadRequest || !resp.Close || srv.parseErrors.Load() != 1 {
+						t.Fatalf("status=%d close=%t parse errors=%d want 400, close and one parse error", resp.StatusCode, resp.Close, srv.parseErrors.Load())
+					}
+					if _, err := br.ReadByte(); err != io.EOF {
+						t.Fatalf("after the response: %v, want EOF", err)
+					}
+				})
+			}
+		}
+	}
+
+	req := nativeHTTP1BuildRequestFromString(t, "POST / HTTP/1.1\r\nHost: example.com\r\nTransfer-Encoding: chunked\r\n\r\n0\r\nX-Trailer : ok\r\n\r\n")
+	if _, err := io.ReadAll(req.Body); err != nil {
+		t.Fatalf("ReadAll: %v", err)
+	}
+}

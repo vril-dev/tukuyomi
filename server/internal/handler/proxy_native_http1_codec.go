@@ -176,8 +176,18 @@ func nativeHTTP1ReadHeaderBlockKind(br *bufio.Reader, maxBytes int, maxFields in
 		if idx <= 0 {
 			return nil, fmt.Errorf("invalid %s header line %q", kind, string(trimmed))
 		}
-		name := http.CanonicalHeaderKey(string(bytes.TrimSpace(trimmed[:idx])))
-		value := string(textproto.TrimBytes(trimmed[idx+1:]))
+		nameRaw := trimmed[:idx]
+		valueRaw := trimmed[idx+1:]
+		if kind == "request" {
+			valueRaw = bytes.Trim(valueRaw, " \t")
+		} else {
+			// Upstream responses and trailers: a proxy removes whitespace
+			// before the colon (RFC 9112 section 5.1).
+			nameRaw = bytes.TrimSpace(nameRaw)
+			valueRaw = textproto.TrimBytes(valueRaw)
+		}
+		name := http.CanonicalHeaderKey(string(nameRaw))
+		value := string(valueRaw)
 		if !nativeHTTP1SafeHeaderName(name) || !nativeHTTP1SafeHeaderValue(value) {
 			return nil, fmt.Errorf("invalid %s header %q", kind, name)
 		}

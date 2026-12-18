@@ -71,11 +71,18 @@ func newDynamicHTTPRedirectServer(addr string, tlsListenAddr string, runtime *ma
 		}
 		http.Redirect(w, r, target.String(), http.StatusPermanentRedirect)
 	})
+	next := withACMEHTTPChallengeHandler(redirect, runtime)
 	return &http.Server{
 		Addr:              addr,
 		ReadHeaderTimeout: 5 * time.Second,
 		IdleTimeout:       60 * time.Second,
-		Handler:           withACMEHTTPChallengeHandler(redirect, runtime),
+		Handler: http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			if !handler.ValidRequestHost(r.Host) {
+				http.Error(w, http.StatusText(http.StatusBadRequest), http.StatusBadRequest)
+				return
+			}
+			next.ServeHTTP(w, r)
+		}),
 	}
 }
 
@@ -89,6 +96,10 @@ func withACMEHTTPChallengeHandler(next http.Handler, runtime *managedServerTLSRu
 			if manager := runtime.acmeManagerForHost(r.Host); manager != nil {
 				if challengeRequest {
 					log.Printf("[TLS][ACME] HTTP-01 challenge request host=%q matched=true", r.Host)
+					out := new(http.Request)
+					*out = *r
+					out.Host = handler.NormalizeProxyRequestHost(r.Host)
+					r = out
 				}
 				manager.HTTPHandler(next).ServeHTTP(w, r)
 				return
@@ -400,7 +411,10 @@ func redirectTargetHost(requestHost string, tlsListenAddr string) string {
 	}
 	if parsedHost, _, err := net.SplitHostPort(host); err == nil {
 		if tlsPort == "443" {
-			return strings.Trim(parsedHost, "[]")
+			if strings.Contains(parsedHost, ":") {
+				return "[" + parsedHost + "]"
+			}
+			return parsedHost
 		}
 		return net.JoinHostPort(strings.Trim(parsedHost, "[]"), tlsPort)
 	}

@@ -80,6 +80,10 @@ container 起動で通常必要になる env:
   admin path と `/healthz` も対象にして、超えたら plain text の `431` を返して
   connection を閉じる。最初の `Host` と最初の `Transfer-Encoding` の行は
   数えない。HTTP/2・HTTP/3 は decode した後に数える。変更には再起動が必要
+- native HTTP/1 server は、リクエストヘッダーの名前が不正な場合、
+  `400` を返して接続を閉じる
+- native HTTP/1 server は、各リクエストヘッダーの値の前後からスペースと
+  タブだけを取り除く。値に単独の CR が含まれていると、`400` を返して接続を閉じる
 - `server.max_cookie_bytes`・`server.max_cookie_pairs`: public request 1 件の
   `Cookie` header について、値の合計の大きさ（既定 16384 bytes、最大 16 MiB）
   と cookie の数（`;` で区切った空白だけではない部分、既定 200、最大 32767）
@@ -90,6 +94,42 @@ container 起動で通常必要になる env:
   `tukuyomi_proxy_request_cookie_limit_rejected_total` が増え、超えた設定の
   名前を書いた warning log が 1 分に 1 回まで出る。大きな cookie を使う
   application の場合だけ上げる。変更には再起動が必要
+- `Host`（HTTP/2・HTTP/3 では `:authority`）の上限は、ポート番号を含めて
+  **261 バイト** で固定。route の `match.hosts` に国際化ドメイン名を書くときは、
+  ASCII 以外の文字を含むラベルを `xn--` で始まる形に変換する。
+  UTF-8 のままのホスト名や `%` を含む `Host` は受け付けない
+  - native HTTP/1 server は全パスで文字と長さを検査する。shared listener の
+    admin path と `/healthz` も対象。拒否するときは plain text の
+    `400` を返し、接続を閉じる。HTTP/1.0 では引き続き `Host` を省略できる
+  - HTTP/2 のライブラリーは、`:authority` に使えない文字を見つけると
+    ストリームをリセットする。`tukuyomi_native_http1_parse_errors_total` は、
+    HTTP/1 での `Host` の拒否と、HTTP/2 でのスペースやタブなどによる
+    リセットを数える。NUL、CR、LF、VT、DEL はライブラリーが `:authority` の
+    検査より前に拒否するため、これらによるリセットは数えない。
+    このカウンターの対象は、redirect listener を除いて最初に起動した
+    public listener だけ
+  - HTTP/2 と HTTP/3 では、`:authority` が長さの上限を超えるか `%` を
+    含むと、プロキシは JSON で `400` を返す。拒否のたびに
+    `tukuyomi_proxy_request_host_rejected_total` が増える。HTTP/3 の
+    ライブラリーも HTTP/2 と同じく、`:authority` に使えない文字を
+    見つけると、プロキシに届く前にストリームをリセットする。HTTP/2 と
+    HTTP/3 では shared listener の admin path と `/healthz` はプロキシでの
+    検査の対象外
+  - redirect listener は HTTP-01 challenge や redirect の処理に入る前に
+    `Host` の文字と長さを検査する。使えない文字があるか、長さが上限を
+    超えると `400` を返す。この拒否はログに残らない。拒否を数える
+    カウンターもない。`OPTIONS *` には `net/http` がハンドラーを呼び出す前に
+    応答するため、この検査は行わない
+- `Content-Type` の上限は、プロキシで処理する request 1 件のすべての行の値を
+  合計して **4,096 バイト** で固定。超えると JSON で `431` を返し、
+  `tukuyomi_proxy_request_content_type_limit_rejected_total` が増える。
+  WAF を使わない route も対象。admin path、`/healthz`、redirect、
+  ACME が処理する request は対象外
+- プロキシは同時処理数の上限と WAF 検査の前に、この 2 つの上限を確かめる。
+  警告はそれぞれ 1 分に 1 回まで、接続元のアドレスとともにログに出す。
+  ヘッダーの値は記録しない。`Host` の警告が出るのは、HTTP/2 と HTTP/3 の
+  request をプロキシが拒否したときだけ。HTTP/1 の解析での拒否や、
+  ストリームのリセットでは出ない
 - TLS public listener は既定で HTTP/1.1 を advertise します。
   `server.http2.enabled=true` の場合は `h2` と `http/1.1` を advertise します。
   HTTP/3 は **専用 listener** で処理します。
@@ -146,6 +186,8 @@ container 起動で通常必要になる env:
 - `server.http3.enabled=true` には built-in TLS が必須
 - HTTP/3 は `server.listen_addr` と同じ numeric port を **UDP** で使う
 - legacy の単一 listener 構成では、`server.tls.redirect_http=true` で plain HTTP listener を追加
+- HTTPS への redirect では、`Location` の IPv6 アドレスを角括弧で囲み、
+  転送先が 443 番ポートのときはポート番号を省略する
 - ACME 自動 TLS は TLS binding で選択します。ACME account key /
   challenge token / 証明書 cache は `persistent_storage` の `acme/`
   namespace に保存されます
@@ -153,6 +195,9 @@ container 起動で通常必要になる env:
   は Host/SNI 名に対する証明書設定であり、Sites や Proxy Rules から独立して
   紐づきます
 - ACME HTTP-01 のため、port 80 を Gateway の HTTP listener に到達させる
+- HTTP-01 challenge では、public HTTP listener と redirect listener のどちらも、
+  `Host` からポート番号と末尾のドットを除き、大文字と小文字を区別せずに
+  TLS binding のホスト名と照合する
 - Let's Encrypt の `staging` / `production` は TLS binding ごとに選びます
 - `paths.site_config_file` の既定は `conf/sites.json`。DB-backed runtime
   では空 DB の seed / export path

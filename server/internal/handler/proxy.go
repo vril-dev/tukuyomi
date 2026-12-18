@@ -975,7 +975,12 @@ func ServeProxyHTTP(w http.ResponseWriter, r *http.Request) {
 	serveProxyRequest(newProxyServeContext(w, r))
 }
 
+const maxRequestContentTypeBytes = 4096
+
 var (
+	// requestHostRejectedTotal counts Host rejections by the proxy.
+	// HTTP/1 counts invalid hosts as parse errors.
+	requestHostRejectedTotal atomic.Uint64
 	// requestHeaderLimitRejectedTotal counts public requests rejected because
 	// they carried more header field values than server.max_header_count.
 	requestHeaderLimitRejectedTotal atomic.Uint64
@@ -983,12 +988,33 @@ var (
 	// their Cookie values exceeded server.max_cookie_bytes or
 	// server.max_cookie_pairs.
 	requestCookieLimitRejectedTotal atomic.Uint64
+	// requestContentTypeLimitRejectedTotal counts requests whose Content-Type
+	// values exceeded maxRequestContentTypeBytes in total.
+	requestContentTypeLimitRejectedTotal atomic.Uint64
 	// lastRequestHeaderLimitWarning and lastRequestCookieLimitWarning hold the
 	// UnixNano time of the last rejection warning of each kind, so a flood of
 	// such requests logs at most once a minute.
 	lastRequestHeaderLimitWarning atomic.Int64
 	lastRequestCookieLimitWarning atomic.Int64
+	// lastRequestHostWarning and lastRequestContentTypeLimitWarning do the
+	// same for Host and Content-Type.
+	lastRequestHostWarning             atomic.Int64
+	lastRequestContentTypeLimitWarning atomic.Int64
 )
+
+// RejectInvalidRequestHost answers 400 for an invalid Host or :authority
+// and reports whether it did. HTTP/1 checks the Host while parsing.
+func RejectInvalidRequestHost(w http.ResponseWriter, r *http.Request) bool {
+	if w == nil || r == nil || ValidRequestHost(r.Host) {
+		return false
+	}
+	requestHostRejectedTotal.Add(1)
+	logRejectedRequestHeaders(&lastRequestHostWarning, "[PROXY][HOST][WARN]", r.RemoteAddr, "Host", maxRequestHostBytes)
+	w.Header().Set("Content-Type", "application/json; charset=utf-8")
+	w.WriteHeader(http.StatusBadRequest)
+	_ = json.NewEncoder(w).Encode(map[string]any{"error": "invalid Host header"})
+	return true
+}
 
 // RequestHeaderLimits bounds what a public request may carry before the WAF
 // sees it. A field <= 0 means its default, so a handler built before the
@@ -1005,6 +1031,8 @@ type RequestHeaderLimits struct {
 // it before the concurrency guards and the WAF, whose cost grows with every
 // header value and, far faster, with every cookie byte and pair. Values are
 // counted, not names, so repeating one name does not get around the limit.
+// It also answers 431 when the Content-Type values together exceed
+// maxRequestContentTypeBytes.
 func RejectExcessRequestHeaders(w http.ResponseWriter, r *http.Request, limits RequestHeaderLimits) bool {
 	if w == nil || r == nil {
 		return false
@@ -1036,6 +1064,16 @@ func RejectExcessRequestHeaders(w http.ResponseWriter, r *http.Request, limits R
 		logRejectedRequestHeaders(&lastRequestCookieLimitWarning, "[PROXY][COOKIE_LIMIT][WARN]", r.RemoteAddr, setting, limit)
 		writeRequestHeaderFieldsTooLarge(w)
 		return true
+	}
+	remaining := maxRequestContentTypeBytes
+	for _, value := range r.Header["Content-Type"] {
+		if len(value) > remaining {
+			requestContentTypeLimitRejectedTotal.Add(1)
+			logRejectedRequestHeaders(&lastRequestContentTypeLimitWarning, "[PROXY][CONTENT_TYPE_LIMIT][WARN]", r.RemoteAddr, "Content-Type", maxRequestContentTypeBytes)
+			writeRequestHeaderFieldsTooLarge(w)
+			return true
+		}
+		remaining -= len(value)
 	}
 	return false
 }
@@ -1092,6 +1130,7 @@ func writeRequestHeaderFieldsTooLarge(w http.ResponseWriter) {
 // logRejectedRequestHeaders logs the peer of a rejected request and the
 // exceeded setting at most once a minute per kind. It does not log header
 // names, values or cookies, which the client controls.
+// For fixed limits, setting is "Host" or "Content-Type".
 func logRejectedRequestHeaders(last *atomic.Int64, tag string, remoteAddr string, setting string, limit int) {
 	now := time.Now().UnixNano()
 	prev := last.Load()
@@ -1102,7 +1141,14 @@ func logRejectedRequestHeaders(last *atomic.Int64, tag string, remoteAddr string
 	if host, _, err := net.SplitHostPort(peer); err == nil {
 		peer = host
 	}
-	log.Printf("%s rejected a request from %s over %s=%d (431); raise it if legitimate clients send more", tag, peer, setting, limit)
+	switch setting {
+	case "Host":
+		log.Printf("%s rejected a request from %s with an invalid Host (400, maximum %d bytes)", tag, peer, limit)
+	case "Content-Type":
+		log.Printf("%s rejected a request from %s over the Content-Type limit of %d bytes (431)", tag, peer, limit)
+	default:
+		log.Printf("%s rejected a request from %s over %s=%d (431); raise it if legitimate clients send more", tag, peer, setting, limit)
+	}
 }
 
 func newProxyServeContext(w http.ResponseWriter, r *http.Request) *proxyServeContext {

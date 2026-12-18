@@ -53,7 +53,16 @@
 - `server.graceful_shutdown_timeout_sec` は、デプロイ／リロード時に稼働中のコネクションをドレインする上限時間です。超過後は強制クローズします
 - `server.max_header_bytes` は、リクエストラインとヘッダーを合わせた大きさの上限です（既定 1 MiB、1 KiB〜16 MiB の範囲に収めます）。HTTP/1 では、リクエストラインだけで上限を超えると `414 URI Too Long`、ヘッダーまで含めて超えると `431 Request Header Fields Too Large` を返し、接続を閉じます。HTTP/2 と HTTP/3 では、ヘッダーリストの上限として使います
 - `server.max_header_count` は、公開側のリクエスト 1 件に含められるヘッダーの本数の上限です（既定 100、最大 32767。`0` は既定値の意味です）。超えたリクエストは、`max_concurrent_*` の上限と WAF の検査の前に `431 Request Header Fields Too Large` で拒否します。拒否のたびに `tukuyomi_proxy_request_header_limit_rejected_total` が増え、`[PROXY][HEADER_LIMIT][WARN]` の行を 1 分に 1 回まで、接続元のアドレス（CDN やプロキシの後ろでは、そのアドレス）とともにログに出します。前段の CDN やプロキシがヘッダーを多く足す構成では、上限を上げてください。HTTP/2 と HTTP/3 のクライアントが分けて送った Cookie は 1 本と数えます。HTTP/1 では、リクエストを読みながら本数を数え、上限を超えた時点で読むのをやめて、テキストの 431 を返し接続を閉じます。リクエストのパスはクライアントが選べるので、リスナーを共有する構成の管理用のパスと `/healthz` もこの対象です。最初の `Host` の行と最初の `Transfer-Encoding` の行は数えず、それ以外の行は、繰り返された `Host` や `Content-Length` の行も含めてすべて数えます。HTTP/2 と HTTP/3 では、デコードした後に数え、リスナーを共有する構成の管理用のパスと `/healthz` は数えません。変更には再起動が必要です
+- ネイティブ HTTP/1 サーバーは、リクエストヘッダーの名前が不正な場合、`400 Bad Request` を返して接続を閉じます
+- ネイティブ HTTP/1 サーバーは、各リクエストヘッダーの値の前後からスペースとタブだけを取り除きます。値に単独の CR が含まれていると、`400 Bad Request` を返して接続を閉じます
 - `server.max_cookie_bytes` は、公開側のリクエスト 1 件に含まれる `Cookie` ヘッダーの値を合計した大きさの上限です（既定 16384、最大 16 MiB）。`server.max_cookie_pairs` は Cookie の数の上限で、`;` で区切った部分のうち空白だけではないものを数えます（既定 200、最大 32767）。`Cookie` の行が複数あるときは合計します。`0` は既定値の意味です。どちらかを超えたリクエストは、`max_concurrent_*` の上限と WAF の検査の前に `431 Request Header Fields Too Large` で拒否します。WAF を使わないルートでも同じです。WAF は Cookie の名前と値をすべて検査するので、Cookie ヘッダーはほかのヘッダーよりバイトあたりの負荷がずっと大きく、この上限が無いと、1 件のリクエストで何秒もの CPU 時間と数 GB のメモリーを使わせられます。拒否のたびに `tukuyomi_proxy_request_cookie_limit_rejected_total` が増え、超えた設定の名前を書いた `[PROXY][COOKIE_LIMIT][WARN]` の行を 1 分に 1 回まで、接続元のアドレスとともにログに出します。リスナーを共有する構成の管理用のパスと `/healthz` は対象外です。大きな Cookie を使うアプリケーションの場合だけ上げてください。変更には再起動が必要です
+- リクエストの `Host`（HTTP/2・HTTP/3 では `:authority`）の上限は、ポート番号を含めて **261 バイト** で固定です。ルートの `match.hosts` に国際化ドメイン名を指定するときは、ASCII 以外の文字を含むラベルを `xn--` で始まる形に変換してください。UTF-8 のままのホスト名や `%` を含む `Host` は受け付けません
+  - 公開側のネイティブ HTTP/1 サーバーは、すべてのパスで文字と長さを検査します。リスナーを共有する構成の管理用のパスと `/healthz` も対象です。拒否するときはテキストで `400 Bad Request` を返し、接続を閉じます。HTTP/1.0 では引き続き `Host` を省略できます
+  - HTTP/2 のライブラリーは、`:authority` に使えない文字を見つけるとストリームをリセットします。`tukuyomi_native_http1_parse_errors_total` は、HTTP/1 での `Host` の拒否と、HTTP/2 でのスペースやタブなどによるリセットを数えます。NUL、CR、LF、VT、DEL はライブラリーが `:authority` の検査より前に拒否するため、これらによるリセットは数えません。公開リスナーが複数あるとき、このカウンターの対象は、リダイレクト用を除いて最初に起動した公開リスナーだけです
+  - HTTP/2 と HTTP/3 では、`:authority` が長さの上限を超えるか `%` を含むと、プロキシは JSON で `400 Bad Request` を返します。拒否のたびに `tukuyomi_proxy_request_host_rejected_total` が増えます。HTTP/3 のライブラリーも、HTTP/2 のライブラリーと同じく、`:authority` に使えない文字を見つけると、プロキシに届く前にストリームをリセットします。HTTP/2 と HTTP/3 では、リスナーを共有する構成の管理用のパスと `/healthz` はプロキシでの検査の対象外です
+  - HTTP リダイレクト用のリスナーは、HTTP-01 チャレンジやリダイレクトの処理に入る前に `Host` の文字と長さを検査します。使えない文字があるか、長さが上限を超えると `400` を返します。この拒否はログに残りません。拒否を数えるカウンターもありません。`OPTIONS *` には `net/http` がハンドラーを呼び出す前に応答するため、この検査は行いません
+- プロキシで処理するリクエストの `Content-Type` の上限は、すべての行の値を合計して **4,096 バイト** で固定です。上限を超えると JSON で `431 Request Header Fields Too Large` を返し、`tukuyomi_proxy_request_content_type_limit_rejected_total` が増えます。WAF を使わないルートも対象です。管理用のパス、`/healthz`、リダイレクト、ACME が処理するリクエストは対象外です
+- プロキシは `max_concurrent_*` の上限と WAF の検査の前に、この 2 つの上限を確かめます。警告は `[PROXY][HOST][WARN]` と `[PROXY][CONTENT_TYPE_LIMIT][WARN]` をそれぞれ 1 分に 1 回まで、接続元のアドレスとともにログに出します。ヘッダーの値は記録しません。`[PROXY][HOST][WARN]` が出るのは、HTTP/2 と HTTP/3 のリクエストをプロキシが拒否したときだけです。HTTP/1 の解析での拒否や、ストリームのリセットでは出ません
 - TLS 公開リスナーは既定で HTTP/1.1 をアドバタイズします。`server.http2.enabled=true`
   の場合は、HTTPS 公開リスナーが ALPN で `h2` と `http/1.1` を提示します。
   HTTP/1.1 は残るため、HTTP/1.1 の Upgrade を使う WebSocket 経路も引き続き利用できます。
@@ -113,11 +122,13 @@
 - `server.http3.enabled=true` には組み込み TLS が必要です
 - HTTP/3 は `server.listen_addr` と同じ番号のポートを UDP で使用します
 - legacy の単一 listener 構成では、`server.tls.redirect_http=true` を指定すると平文 HTTP リスナーが追加されます
+- HTTPS へのリダイレクトでは、`Location` の IPv6 アドレスを角括弧で囲み、転送先が 443 番ポートのときはポート番号を省略します
 - ACME 自動 TLS は、TLS 画面の binding `mode=acme` で選択します。ACME のアカウント鍵、チャレンジトークン、証明書キャッシュは `persistent_storage` の `acme/` 名前空間に保存されます
 - Sites はルーティング用の設定です。Site はホスト単位のフォールバックルートとアップストリームを生成するため、`default_upstream` は必須です
 - TLS binding は Host/SNI 名に対する証明書設定です。Sites、Proxy Rules、Runtime Apps など、どのルートで転送しているホストにも紐づけられます
 - TLS 管理の ACME は DNS ホスト名のみ対応します。IP アドレス証明書はこの経路では扱いません。IP endpoint が避けられない場合は、DNS 名を用意するか、手動管理の証明書を使用してください
 - ACME HTTP-01 を使用するため、ポート 80 を Gateway の HTTP リスナーへ到達させてください。Let's Encrypt の `staging` ／ `production` は TLS 画面で選択します
+- HTTP-01 チャレンジでは、公開 HTTP リスナーとリダイレクト用リスナーのどちらも、`Host` からポート番号と末尾のドットを除き、大文字と小文字を区別せずに TLS binding のホスト名と照合します
 - 直接公開するホストで `:443` を追加する場合は、`server.public_listeners` 行を使うと、既存の初期設定用ポートを残したまま到達性を確認できます。HTTPS 確認後に port 80 から HTTPS へ redirect したい場合は、`http_behavior=redirect` の HTTP listener 行で表現し、legacy の `server.tls.redirect_http` とは併用しません
 - `paths.site_config_file` の既定は `conf/sites.json` です。DB を正とするランタイムでは、これは空 DB 向けのシード／エクスポートパスであり、稼働中の正となるソースではありません
 - `paths.tls_binding_config_file` の既定は `conf/tls-bindings.json` です。DB を正とするランタイムでは、これもシード／エクスポートパスです

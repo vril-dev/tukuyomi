@@ -102,8 +102,10 @@ ACME を使う場合の前提:
 
 - HTTP-01 challenge を使うため、**DNS 名がこの Gateway に向き、port 80 が
   外部から到達可能** である必要がある。`server.public_listeners` を使う場合は、
-  `:80` の HTTP listener 行を有効にします。通常の転送や redirect より先に
-  ACME challenge path が処理されます。
+  `:80` の HTTP listener 行を有効にします。challenge path では、Gateway は
+  `Host` からポート番号と末尾のドットを除き、大文字と小文字を区別せずに
+  ACME 用の TLS binding と照合します。一致する設定がなければ、通常どおり
+  転送または redirect します。
 - `:443` の HTTPS listener は、`Settings` の `Listener & Network` で
   `protocol=https` の public listener row として追加します。`Enable built-in TLS
   on the public listener` を有効にして保存した後、Gateway の再起動が必要です。

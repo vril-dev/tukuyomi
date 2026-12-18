@@ -92,6 +92,11 @@ Env typically required for container startup:
   first `Host` and the first `Transfer-Encoding` line are not counted.
   HTTP/2 and HTTP/3 requests are counted after decoding. Changing it
   requires a restart.
+- The native HTTP/1 server returns `400` and closes the connection if a
+  request header name is invalid.
+- The native HTTP/1 server trims only spaces and tabs from both ends of
+  each request header value. A bare CR in the value causes the server
+  to return `400` and close the connection.
 - `server.max_cookie_bytes` and `server.max_cookie_pairs`: upper bounds
   for the total size of the `Cookie` header values (default 16384 bytes,
   at most 16 MiB) and for the number of cookies (`;`-separated parts that
@@ -105,6 +110,42 @@ Env typically required for container startup:
   naming the exceeded setting is logged at most once a minute. Raise
   them only for applications that need larger cookies. Changing them
   requires a restart.
+- The fixed limit for `Host` (`:authority` on HTTP/2 and HTTP/3) is
+  **261 bytes**, including the port. In a route's `match.hosts`, use
+  the ASCII `xn--` form for each non-ASCII label in an internationalized
+  domain name. The proxy rejects raw UTF-8 names and any `Host` containing `%`.
+  - The native HTTP/1 server checks characters and length on all
+    paths, including admin paths and `/healthz` on a shared listener.
+    It returns a plain-text `400` and closes the connection on rejection.
+    HTTP/1.0 allows requests without `Host`.
+  - The HTTP/2 library resets the stream when it detects invalid characters
+    in `:authority`. `tukuyomi_native_http1_parse_errors_total` counts HTTP/1
+    host rejections and HTTP/2 resets for characters such as spaces and tabs.
+    The library rejects NUL, CR, LF, VT and DEL before checking `:authority`,
+    so those resets do not increment the counter. This counter covers only
+    the first active public listener, excluding redirect listeners.
+  - On HTTP/2 and HTTP/3, the proxy returns a JSON `400` if the host
+    exceeds the limit or contains `%`. Each rejection increments
+    `tukuyomi_proxy_request_host_rejected_total`. Like the HTTP/2
+    library, the HTTP/3 library resets the stream when it detects
+    invalid characters in `:authority`, before the request reaches the
+    proxy. On HTTP/2 and HTTP/3, the proxy skips this check on admin
+    paths and `/healthz`.
+  - The redirect listener checks the characters and length of `Host`
+    before handling a redirect or an HTTP-01 challenge. If either check
+    fails, it returns `400` without logging the rejection. It has no
+    rejection counter. `OPTIONS *` skips this check because `net/http`
+    answers it before calling the listener's handler.
+- The fixed limit for `Content-Type` is **4,096 bytes** across all
+  values in one proxied request. Exceeding it returns a JSON `431` and
+  increments `tukuyomi_proxy_request_content_type_limit_rejected_total`.
+  Routes that bypass the WAF are included. Admin paths, `/healthz`,
+  redirects and requests handled by ACME are exempt.
+- The proxy checks both limits before the concurrency caps and WAF
+  inspection. It logs at most one warning per minute for each limit,
+  with the connecting address and without the header values. The host
+  warning appears only when the proxy rejects an HTTP/2 or HTTP/3
+  request, not for HTTP/1 parse errors or stream resets.
 - The TLS public listener advertises HTTP/1.1 by default. With
   `server.http2.enabled=true`, it advertises `h2` and `http/1.1`.
   **HTTP/3 lives on a dedicated listener.**
@@ -163,12 +204,17 @@ Key points:
 - HTTP/3 uses the same numeric port as `server.listen_addr` over **UDP**.
 - In the legacy single-listener shape, `server.tls.redirect_http=true` adds a
   plain HTTP listener.
+- HTTPS redirects keep the brackets around IPv6 addresses in `Location`
+  and omit the port when the target port is 443.
 - ACME auto TLS is selected from TLS bindings. The ACME account key,
   challenge tokens, and certificate cache live under the `acme/`
   namespace of `persistent_storage`.
 - Sites are routing objects and require `default_upstream`. TLS bindings are
   Host/SNI certificate objects independent of Sites and Proxy Rules.
 - For ACME HTTP-01, port 80 must reach a Gateway HTTP listener.
+- For HTTP-01 challenges, both the public HTTP listener and the redirect
+  listener match `Host` against the TLS binding without regard to case,
+  the port or a trailing dot.
 - Let's Encrypt `staging` / `production` is selected per TLS binding.
 - `paths.site_config_file` defaults to `conf/sites.json`. In the
   DB-backed runtime this is a seed / export path for an empty DB.

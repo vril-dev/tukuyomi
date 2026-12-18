@@ -14,8 +14,13 @@ import (
 	"strconv"
 	"strings"
 
+	"golang.org/x/net/http/httpguts"
+
 	"tukuyomi/internal/config"
 )
+
+// maxRequestHostBytes allows 255 bytes for the name and six for the port.
+const maxRequestHostBytes = 261
 
 const (
 	nativeHTTP1MaxRequestHeaderBytes  = 1 << 20
@@ -171,8 +176,18 @@ func nativeHTTP1ReadHeaderBlockKind(br *bufio.Reader, maxBytes int, maxFields in
 		if idx <= 0 {
 			return nil, fmt.Errorf("invalid %s header line %q", kind, string(trimmed))
 		}
-		name := http.CanonicalHeaderKey(string(bytes.TrimSpace(trimmed[:idx])))
-		value := string(textproto.TrimBytes(trimmed[idx+1:]))
+		nameRaw := trimmed[:idx]
+		valueRaw := trimmed[idx+1:]
+		if kind == "request" {
+			valueRaw = bytes.Trim(valueRaw, " \t")
+		} else {
+			// Upstream responses and trailers: a proxy removes whitespace
+			// before the colon (RFC 9112 section 5.1).
+			nameRaw = bytes.TrimSpace(nameRaw)
+			valueRaw = textproto.TrimBytes(valueRaw)
+		}
+		name := http.CanonicalHeaderKey(string(nameRaw))
+		value := string(valueRaw)
 		if !nativeHTTP1SafeHeaderName(name) || !nativeHTTP1SafeHeaderValue(value) {
 			return nil, fmt.Errorf("invalid %s header %q", kind, name)
 		}
@@ -494,6 +509,12 @@ func nativeHTTP1RequestURL(target string, method string) (*url.URL, error) {
 	return url.ParseRequestURI(target)
 }
 
+// ValidRequestHost checks the length and characters of a Host or :authority.
+// Reject '%' because the handling of escapes varies across the server.
+func ValidRequestHost(host string) bool {
+	return len(host) <= maxRequestHostBytes && httpguts.ValidHostHeader(host) && !strings.Contains(host, "%")
+}
+
 func nativeHTTP1ResolveRequestHost(header http.Header, target string, method string, minor int) (string, error) {
 	values := header.Values("Host")
 	targetHost := ""
@@ -506,6 +527,9 @@ func nativeHTTP1ResolveRequestHost(header http.Header, target string, method str
 	} else if method == http.MethodConnect && !strings.HasPrefix(target, "/") {
 		targetHost = target
 	}
+	if targetHost != "" && !ValidRequestHost(targetHost) {
+		return "", fmt.Errorf("invalid HTTP/1 request target host")
+	}
 	if len(values) == 0 {
 		if targetHost != "" {
 			return targetHost, nil
@@ -515,12 +539,12 @@ func nativeHTTP1ResolveRequestHost(header http.Header, target string, method str
 		}
 		return "", nil
 	}
-	host := strings.TrimSpace(values[0])
-	if host == "" || strings.ContainsAny(host, "\r\n\x00") {
+	host := values[0]
+	if host == "" || !ValidRequestHost(host) {
 		return "", fmt.Errorf("invalid HTTP/1 Host header")
 	}
 	for _, value := range values[1:] {
-		if strings.TrimSpace(value) != host {
+		if value != host {
 			return "", fmt.Errorf("conflicting HTTP/1 Host headers")
 		}
 	}

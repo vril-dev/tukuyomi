@@ -4,6 +4,7 @@ import (
 	"bufio"
 	"context"
 	"crypto/tls"
+	"errors"
 	"io"
 	"net"
 	"net/http"
@@ -15,13 +16,16 @@ import (
 	"testing"
 	"time"
 
+	"github.com/quic-go/qpack"
 	"github.com/quic-go/quic-go"
 	"github.com/quic-go/quic-go/http3"
+	"github.com/quic-go/quic-go/quicvarint"
 	"golang.org/x/net/http2"
 	"golang.org/x/net/http2/h2c"
 
 	"tukuyomi/internal/config"
 	"tukuyomi/internal/handler"
+	"tukuyomi/internal/middleware"
 	"tukuyomi/internal/serverruntime"
 	"tukuyomi/internal/waf"
 )
@@ -475,6 +479,134 @@ func http3FieldSection(fields [][2]string) []byte {
 		section = appendString(section, 0, 7, f[1])
 	}
 	return section
+}
+
+func TestHTTP3RequestLimits(t *testing.T) {
+	restore := setServerTLSGlobalsForTest(t)
+	defer restore()
+	serverruntime.ResetHTTP3Status()
+	defer serverruntime.ResetHTTP3Status()
+	config.ServerTLSEnabled = true
+	config.ServerHTTP3Enabled = true
+	certFile, keyFile := writeServerTLSFiles(t, []string{"127.0.0.1", "localhost"})
+	tlsConfig, err := config.BuildServerTLSConfig(certFile, keyFile, "tls1.2")
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// A full guard answers 503 for requests that pass both checks.
+	guard := middleware.NewConcurrencyGuard(1, "proxy")
+	if held := guard.AcquireContext(context.Background()); !held.Allowed {
+		t.Fatal("could not fill the proxy concurrency guard")
+	}
+	defer guard.Release()
+	publicHandler, err := buildPublicHandler(nil, guard, true)
+	if err != nil {
+		t.Fatal(err)
+	}
+	pc, err := net.ListenPacket("udp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer pc.Close()
+	addr := pc.LocalAddr().String()
+	srv, _, err := buildManagedServerHTTP3ServerForAddr(addr, tlsConfig, publicHandler)
+	if err != nil {
+		t.Fatal(err)
+	}
+	srv.MaxHeaderBytes = 1 << 20
+	go func() {
+		if err := srv.Serve(pc); err != nil && !errors.Is(err, http.ErrServerClosed) {
+			t.Errorf("Serve: %v", err)
+		}
+	}()
+	defer srv.Close()
+
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	conn, err := quic.DialAddr(ctx, addr, &tls.Config{InsecureSkipVerify: true, NextProtos: []string{"h3"}}, nil)
+	if err != nil {
+		t.Fatalf("DialAddr: %v", err)
+	}
+	defer func() { _ = conn.CloseWithError(0, "") }()
+	control, err := conn.OpenUniStream()
+	if err != nil {
+		t.Fatalf("OpenUniStream: %v", err)
+	}
+	if _, err := control.Write([]byte{0, 4, 0}); err != nil {
+		t.Fatalf("write SETTINGS: %v", err)
+	}
+	fieldsFor := func(host string, contentTypes ...string) [][2]string {
+		fields := [][2]string{{":method", "GET"}, {":scheme", "https"}, {":authority", host}, {":path", "/"}}
+		for _, value := range contentTypes {
+			fields = append(fields, [2]string{"content-type", value})
+		}
+		return fields
+	}
+	half := strings.Repeat("b", 2048)
+	for _, tc := range []struct {
+		name   string
+		fields [][2]string
+		want   int // zero for a stream reset
+	}{
+		{"at limits", fieldsFor(strings.Repeat("a", 261), half+half), 503},
+		{"authority over limit", fieldsFor(strings.Repeat("a", 262)), 400},
+		{"Host only over limit", [][2]string{{":method", "GET"}, {":scheme", "https"}, {":path", "/"}, {"host", strings.Repeat("a", 262)}}, 400},
+		// quic-go resets the stream for characters that
+		// httpguts.ValidHostHeader refuses; the proxy answers the
+		// length and '%'.
+		{"space", fieldsFor("a b"), 0},
+		{"tab", fieldsFor("a\tb"), 0},
+		{"slash", fieldsFor("a/b"), 0},
+		{"question mark", fieldsFor("a?b"), 0},
+		{"hash", fieldsFor("a#b"), 0},
+		{"at sign", fieldsFor("a@b"), 0},
+		{"at sign without scheme", [][2]string{{":method", "GET"}, {":authority", "a@b"}, {":path", "/"}}, 0},
+		{"quote", fieldsFor("a\"b"), 0},
+		{"percent", fieldsFor("a%b"), 400},
+		{"escaped space", fieldsFor("app.example.%E3%80%80"), 400},
+		{"Host only percent", [][2]string{{":method", "GET"}, {":scheme", "https"}, {":path", "/"}, {"host", "a%b"}}, 400},
+		{"UTF-8", fieldsFor("日本.example"), 0},
+		{"internationalized", fieldsFor("xn--wgv71a.example"), 503},
+		{"IPv6", fieldsFor("[2001:db8::1]:443"), 503},
+		{"Content-Type over limit", fieldsFor("app.example", half+half+"b"), 431},
+		{"two lines at limit", fieldsFor("app.example", half, half), 503},
+		{"two lines over limit", fieldsFor("app.example", half, half+"b"), 431},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			stream, err := conn.OpenStreamSync(ctx)
+			if err != nil {
+				t.Fatalf("OpenStreamSync: %v", err)
+			}
+			_ = stream.SetDeadline(time.Now().Add(5 * time.Second))
+			section := http3FieldSection(tc.fields)
+			frame := append([]byte{1, 0x40 | byte(len(section)>>8), byte(len(section))}, section...)
+			if _, err := stream.Write(frame); err != nil {
+				t.Fatalf("write HEADERS: %v", err)
+			}
+			_ = stream.Close()
+			raw, err := io.ReadAll(stream)
+			if tc.want == 0 {
+				var reset *quic.StreamError
+				if !errors.As(err, &reset) || reset.ErrorCode != quic.StreamErrorCode(http3.ErrCodeMessageError) {
+					t.Fatalf("read response: %v want HTTP/3 message error", err)
+				}
+				return
+			}
+			if err != nil || len(raw) == 0 || raw[0] != 1 {
+				t.Fatalf("read HEADERS: %v response=%x", err, raw)
+			}
+			size, n, err := quicvarint.Parse(raw[1:])
+			if err != nil || size > uint64(len(raw)-1-n) {
+				t.Fatalf("invalid HEADERS length: %v", err)
+			}
+			decode := qpack.NewDecoder().Decode(raw[1+n : 1+n+int(size)])
+			status, err := decode()
+			if err != nil || status.Name != ":status" || status.Value != strconv.Itoa(tc.want) {
+				t.Fatalf("status=%v err=%v want %d", status, err, tc.want)
+			}
+		})
+	}
 }
 
 // quic-go keeps a Host field next to :authority in the request header. The

@@ -337,6 +337,67 @@ func assertHeaderLimitBeforeGuard(t *testing.T, publicHandler http.Handler) {
 	if rec.Code != http.StatusServiceUnavailable {
 		t.Fatalf("cookie at the limits: status=%d want=%d (reaches the guard) body=%s", rec.Code, http.StatusServiceUnavailable, rec.Body.String())
 	}
+
+	for _, proto := range []int{1, 2, 3} {
+		for _, tc := range []struct {
+			name   string
+			host   string
+			values []string
+			want   int
+		}{
+			{"at both limits", strings.Repeat("a", 261), []string{strings.Repeat("b", 4096)}, http.StatusServiceUnavailable},
+			{"Content-Type over limit", "app.example", []string{strings.Repeat("b", 4097)}, http.StatusRequestHeaderFieldsTooLarge},
+			{"two Content-Type lines", "app.example", []string{strings.Repeat("b", 2048), strings.Repeat("c", 2049)}, http.StatusRequestHeaderFieldsTooLarge},
+		} {
+			rec := httptest.NewRecorder()
+			req := newRequest(1)
+			req.ProtoMajor = proto
+			req.Host = tc.host
+			req.Header["Content-Type"] = tc.values
+			publicHandler.ServeHTTP(rec, req)
+			if rec.Code != tc.want {
+				t.Fatalf("HTTP/%d %s: status=%d want=%d body=%s", proto, tc.name, rec.Code, tc.want, rec.Body.String())
+			}
+		}
+		if proto == 1 {
+			continue
+		}
+		for _, host := range []string{strings.Repeat("a", 262), "a b", "a\tb", "a/b", "a?b", "a#b", "a@b", "a\"b", "app.example.%E3%80%80", "日本.example"} {
+			rec := httptest.NewRecorder()
+			req := newRequest(1)
+			req.ProtoMajor = proto
+			req.Host = host
+			publicHandler.ServeHTTP(rec, req)
+			if rec.Code != http.StatusBadRequest || !strings.Contains(rec.Body.String(), "invalid Host header") {
+				t.Fatalf("HTTP/%d Host=%q: status=%d want 400 body=%s", proto, host, rec.Code, rec.Body.String())
+			}
+		}
+	}
+}
+
+func TestPublicHandlerHeaderLimitsSkipHealthAndAdmin(t *testing.T) {
+	restore := saveListenerConfigForTest()
+	defer restore()
+	publicHandler, err := buildPublicHandler(nil, nil, false)
+	if err != nil {
+		t.Fatalf("buildPublicHandler(single) error = %v", err)
+	}
+	for _, path := range []string{"/healthz", config.APIBasePath + "/auth/session"} {
+		for _, proto := range []int{1, 2, 3} {
+			rec := httptest.NewRecorder()
+			req := httptest.NewRequest(http.MethodGet, path, nil)
+			req.ProtoMajor = proto
+			req.RemoteAddr = "127.0.0.1:12345"
+			if proto >= 2 {
+				req.Host = strings.Repeat("a", 262)
+			}
+			req.Header.Set("Content-Type", strings.Repeat("b", 4097))
+			publicHandler.ServeHTTP(rec, req)
+			if rec.Code != http.StatusOK {
+				t.Fatalf("HTTP/%d %s: status=%d want 200 body=%s", proto, path, rec.Code, rec.Body.String())
+			}
+		}
+	}
 }
 
 func saveListenerConfigForTest() func() {

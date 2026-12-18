@@ -397,3 +397,44 @@ func TestSecurityAuditHandlersExposeRecordAndEvidenceMetadata(t *testing.T) {
 		t.Fatalf("GetSecurityAuditEvidenceMetadata code=%d body=%s", metaRec.Code, metaRec.Body.String())
 	}
 }
+
+func TestSecurityAuditEvidenceStaysInBlobDirForHostileRequestID(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+	tmp := t.TempDir()
+	rt := testSecurityAuditRuntime(tmp)
+	setSecurityAuditRuntimeForTest(t, rt)
+
+	rec := httptest.NewRecorder()
+	c, _ := gin.CreateTestContext(rec)
+	c.Request = httptest.NewRequest(http.MethodGet, "https://proxy.example.com/admin", nil)
+
+	trail := newSecurityAuditTrail(c.Request, "../../escaped", "203.0.113.7", "JP")
+	if trail == nil {
+		t.Fatal("expected audit trail")
+	}
+	trail.recordCountryBlock(http.StatusForbidden, "JP")
+	trail.setTerminal("country_block", "country_block", "blocked", http.StatusForbidden)
+	c.Writer.WriteHeader(http.StatusForbidden)
+	trail.Finalize(c)
+
+	escaped, err := filepath.Glob(filepath.Join(tmp, "..", "escaped-*"))
+	if err != nil {
+		t.Fatalf("glob: %v", err)
+	}
+	for _, path := range escaped {
+		_ = os.Remove(path)
+	}
+	if len(escaped) != 0 {
+		t.Fatalf("evidence written outside the blob dir: %v", escaped)
+	}
+	entries, err := os.ReadDir(rt.BlobDir)
+	if err != nil {
+		t.Fatalf("read blob dir: %v", err)
+	}
+	if len(entries) != 1 {
+		t.Fatalf("blob dir entries=%d want=1", len(entries))
+	}
+	if name := entries[0].Name(); strings.ContainsAny(name, `/\`) || strings.Contains(name, "..") {
+		t.Fatalf("unsafe evidence file name %q", name)
+	}
+}

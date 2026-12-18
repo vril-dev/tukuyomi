@@ -319,3 +319,27 @@ func serveProxyTestRequest(t *testing.T, req *http.Request) *httptest.ResponseRe
 	ServeProxy(rec, req)
 	return rec
 }
+
+func TestApplyVhostRewriteRulesRedirectStaysOnHost(t *testing.T) {
+	rules := []VhostRewriteRule{{Pattern: "^/legacy(/.*)$", Replacement: "$1", Flag: "redirect"}}
+	for _, tc := range []struct {
+		requestPath string
+		want        string
+	}{
+		{requestPath: "/legacy/docs", want: "/docs"},
+		{requestPath: "/legacy//evil.example", want: "/evil.example"},
+		{requestPath: `/legacy/\evil.example`, want: "/%5Cevil.example"},
+		{requestPath: "/legacy/\t/evil.example", want: "/%09/evil.example"},
+	} {
+		_, _, resp, err := applyVhostRewriteRules(tc.requestPath, "", rules)
+		if err != nil {
+			t.Fatalf("%q: %v", tc.requestPath, err)
+		}
+		if resp == nil {
+			t.Fatalf("%q: expected redirect response", tc.requestPath)
+		}
+		if got := resp.Header.Get("Location"); got != tc.want {
+			t.Fatalf("%q: Location=%q want %q", tc.requestPath, got, tc.want)
+		}
+	}
+}

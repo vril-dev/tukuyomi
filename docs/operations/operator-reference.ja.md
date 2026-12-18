@@ -59,7 +59,8 @@
   - HTTP/2 のライブラリーは、`:authority` に使えない文字を見つけるとストリームをリセットします。`tukuyomi_native_http1_parse_errors_total` は、HTTP/1 での `Host` の拒否と、HTTP/2 でのスペースやタブなどによるリセットを数えます。NUL、CR、LF、VT、DEL はライブラリーが `:authority` の検査より前に拒否するため、これらによるリセットは数えません。公開リスナーが複数あるとき、このカウンターの対象は、リダイレクト用を除いて最初に起動した公開リスナーだけです
   - HTTP/2 と HTTP/3 では、`:authority` が長さの上限を超えるか `%` を含むと、プロキシは JSON で `400 Bad Request` を返します。拒否のたびに `tukuyomi_proxy_request_host_rejected_total` が増えます。HTTP/3 のライブラリーも、HTTP/2 のライブラリーと同じく、`:authority` に使えない文字を見つけると、プロキシに届く前にストリームをリセットします。HTTP/2 と HTTP/3 では、リスナーを共有する構成の管理用のパスと `/healthz` はプロキシでの検査の対象外です
   - HTTP リダイレクト用のリスナーは、HTTP-01 チャレンジやリダイレクトの処理に入る前に `Host` の文字と長さを検査します。使えない文字があるか、長さが上限を超えると `400` を返します。この拒否はログに残りません。拒否を数えるカウンターもありません。`OPTIONS *` には `net/http` がハンドラーを呼び出す前に応答するため、この検査は行いません
-- プロキシは `max_concurrent_*` の上限と WAF の検査の前に、`Host` の文字と長さを確かめます。警告は `[PROXY][HOST][WARN]` を 1 分に 1 回まで、接続元のアドレスとともにログに出します。ヘッダーの値は記録しません。`[PROXY][HOST][WARN]` が出るのは、HTTP/2 と HTTP/3 のリクエストをプロキシが拒否したときだけです。HTTP/1 の解析での拒否や、ストリームのリセットでは出ません
+- プロキシで処理するリクエストの `Content-Type` の上限は、すべての行の値を合計して **4,096 バイト** で固定です。上限を超えると JSON で `431 Request Header Fields Too Large` を返し、`tukuyomi_proxy_request_content_type_limit_rejected_total` が増えます。WAF を使わないルートも対象です。管理用のパス、`/healthz`、リダイレクト、ACME が処理するリクエストは対象外です
+- プロキシは `max_concurrent_*` の上限と WAF の検査の前に、この 2 つの上限を確かめます。警告は `[PROXY][HOST][WARN]` と `[PROXY][CONTENT_TYPE_LIMIT][WARN]` をそれぞれ 1 分に 1 回まで、接続元のアドレスとともにログに出します。ヘッダーの値は記録しません。`[PROXY][HOST][WARN]` が出るのは、HTTP/2 と HTTP/3 のリクエストをプロキシが拒否したときだけです。HTTP/1 の解析での拒否や、ストリームのリセットでは出ません
 - TLS 公開リスナーは既定で HTTP/1.1 をアドバタイズします。`server.http2.enabled=true`
   の場合は、HTTPS 公開リスナーが ALPN で `h2` と `http/1.1` を提示します。
   HTTP/1.1 は残るため、HTTP/1.1 の Upgrade を使う WebSocket 経路も引き続き利用できます。

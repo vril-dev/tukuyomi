@@ -131,8 +131,13 @@ Env typically required for container startup:
     fails, it returns `400` without logging the rejection. It has no
     rejection counter. `OPTIONS *` skips this check because `net/http`
     answers it before calling the listener's handler.
-- The proxy checks the host before the concurrency caps and WAF
-  inspection. It logs at most one warning per minute for an invalid host,
+- The fixed limit for `Content-Type` is **4,096 bytes** across all
+  values in one proxied request. Exceeding it returns a JSON `431` and
+  increments `tukuyomi_proxy_request_content_type_limit_rejected_total`.
+  Routes that bypass the WAF are included. Admin paths, `/healthz`,
+  redirects and requests handled by ACME are exempt.
+- The proxy checks both limits before the concurrency caps and WAF
+  inspection. It logs at most one warning per minute for each limit,
   with the connecting address and without the header values. The host
   warning appears only when the proxy rejects an HTTP/2 or HTTP/3
   request, not for HTTP/1 parse errors or stream resets.

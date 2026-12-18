@@ -596,27 +596,32 @@ func TestNativeHTTP1ServeTLSRejectsHeaderCountAndCloses(t *testing.T) {
 
 func TestNativeHTTP1AndHTTP2RequestLimits(t *testing.T) {
 	cert := nativeHTTP1TestCertificate(t)
+	half := strings.Repeat("b", 2048)
 	for _, proto := range []string{"http", "http/1.1", "h2"} {
 		for _, tc := range []struct {
 			name   string
 			host   string
+			types  []string
 			want   int
 			wantH2 int // zero for a stream reset
 		}{
-			{"at Host limit", strings.Repeat("a", 261), 204, 204},
-			{"Host over limit", strings.Repeat("a", 262), 400, 400},
-			{"space", "a b", 400, 0},
-			{"tab", "a\tb", 400, 0},
-			{"slash", "a/b", 400, 0},
-			{"question mark", "a?b", 400, 0},
-			{"hash", "a#b", 400, 0},
-			{"at sign", "a@b", 400, 0},
-			{"quote", "a\"b", 400, 0},
-			{"percent", "a%b", 400, 400},
-			{"escaped space", "app.example.%E3%80%80", 400, 400},
-			{"UTF-8", "日本.example", 400, 0},
-			{"internationalized", "xn--wgv71a.example", 204, 204},
-			{"IPv6", "[2001:db8::1]:443", 204, 204},
+			{"at limits", strings.Repeat("a", 261), []string{half + half}, 204, 204},
+			{"Host over limit", strings.Repeat("a", 262), nil, 400, 400},
+			{"space", "a b", nil, 400, 0},
+			{"tab", "a\tb", nil, 400, 0},
+			{"slash", "a/b", nil, 400, 0},
+			{"question mark", "a?b", nil, 400, 0},
+			{"hash", "a#b", nil, 400, 0},
+			{"at sign", "a@b", nil, 400, 0},
+			{"quote", "a\"b", nil, 400, 0},
+			{"percent", "a%b", nil, 400, 400},
+			{"escaped space", "app.example.%E3%80%80", nil, 400, 400},
+			{"UTF-8", "日本.example", nil, 400, 0},
+			{"internationalized", "xn--wgv71a.example", nil, 204, 204},
+			{"IPv6", "[2001:db8::1]:443", nil, 204, 204},
+			{"Content-Type over limit", "app.example", []string{half + half + "b"}, 431, 431},
+			{"two lines at limit", "app.example", []string{half, half}, 204, 204},
+			{"two lines over limit", "app.example", []string{half, half + "b"}, 431, 431},
 		} {
 			t.Run(proto+"/"+tc.name, func(t *testing.T) {
 				serverConn, clientConn := net.Pipe()
@@ -660,6 +665,9 @@ func TestNativeHTTP1AndHTTP2RequestLimits(t *testing.T) {
 						{Name: ":method", Value: "GET"}, {Name: ":scheme", Value: "https"},
 						{Name: ":authority", Value: tc.host}, {Name: ":path", Value: "/"},
 					}
+					for _, value := range tc.types {
+						fields = append(fields, hpack.HeaderField{Name: "content-type", Value: value})
+					}
 					nativeHTTP2RawWriteHeaders(t, fr, 1, true, fields...)
 					for {
 						frame, err := fr.ReadFrame()
@@ -681,6 +689,9 @@ func TestNativeHTTP1AndHTTP2RequestLimits(t *testing.T) {
 					}
 				}
 				raw := "GET / HTTP/1.1\r\nHost: " + tc.host + "\r\n"
+				for _, value := range tc.types {
+					raw += "Content-Type: " + value + "\r\n"
+				}
 				if _, err := io.WriteString(clientConn, raw+"\r\n"); err != nil {
 					t.Fatalf("write request: %v", err)
 				}

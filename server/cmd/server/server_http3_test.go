@@ -494,7 +494,7 @@ func TestHTTP3RequestLimits(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	// A full guard answers 503 for requests that pass the Host check.
+	// A full guard answers 503 for requests that pass both checks.
 	guard := middleware.NewConcurrencyGuard(1, "proxy")
 	if held := guard.AcquireContext(context.Background()); !held.Allowed {
 		t.Fatal("could not fill the proxy concurrency guard")
@@ -536,15 +536,20 @@ func TestHTTP3RequestLimits(t *testing.T) {
 	if _, err := control.Write([]byte{0, 4, 0}); err != nil {
 		t.Fatalf("write SETTINGS: %v", err)
 	}
-	fieldsFor := func(host string) [][2]string {
-		return [][2]string{{":method", "GET"}, {":scheme", "https"}, {":authority", host}, {":path", "/"}}
+	fieldsFor := func(host string, contentTypes ...string) [][2]string {
+		fields := [][2]string{{":method", "GET"}, {":scheme", "https"}, {":authority", host}, {":path", "/"}}
+		for _, value := range contentTypes {
+			fields = append(fields, [2]string{"content-type", value})
+		}
+		return fields
 	}
+	half := strings.Repeat("b", 2048)
 	for _, tc := range []struct {
 		name   string
 		fields [][2]string
 		want   int // zero for a stream reset
 	}{
-		{"at Host limit", fieldsFor(strings.Repeat("a", 261)), 503},
+		{"at limits", fieldsFor(strings.Repeat("a", 261), half+half), 503},
 		{"authority over limit", fieldsFor(strings.Repeat("a", 262)), 400},
 		{"Host only over limit", [][2]string{{":method", "GET"}, {":scheme", "https"}, {":path", "/"}, {"host", strings.Repeat("a", 262)}}, 400},
 		// quic-go resets the stream for characters that
@@ -564,6 +569,9 @@ func TestHTTP3RequestLimits(t *testing.T) {
 		{"UTF-8", fieldsFor("日本.example"), 0},
 		{"internationalized", fieldsFor("xn--wgv71a.example"), 503},
 		{"IPv6", fieldsFor("[2001:db8::1]:443"), 503},
+		{"Content-Type over limit", fieldsFor("app.example", half+half+"b"), 431},
+		{"two lines at limit", fieldsFor("app.example", half, half), 503},
+		{"two lines over limit", fieldsFor("app.example", half, half+"b"), 431},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			stream, err := conn.OpenStreamSync(ctx)

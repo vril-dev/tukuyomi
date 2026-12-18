@@ -158,6 +158,7 @@ func TestMetricsHandlerIncludesOverloadMetrics(t *testing.T) {
 	body := rec.Body.String()
 	for _, needle := range []string{
 		"tukuyomi_proxy_request_host_rejected_total " + strconv.FormatUint(requestHostRejectedTotal.Load(), 10) + "\n",
+		"tukuyomi_proxy_request_content_type_limit_rejected_total " + strconv.FormatUint(requestContentTypeLimitRejectedTotal.Load(), 10) + "\n",
 		`tukuyomi_overload_queue_current{scope="proxy"} 2`,
 		`tukuyomi_overload_admitted_total{mode="queued",scope="proxy"} 11`,
 		`tukuyomi_overload_rejected_total{reason="queue_timeout",scope="proxy"} 3`,
@@ -410,5 +411,77 @@ func TestRejectInvalidRequestHost(t *testing.T) {
 	RejectInvalidRequestHost(httptest.NewRecorder(), req)
 	if got := strings.Count(logs.String(), "[PROXY][HOST][WARN]"); got != 2 {
 		t.Fatalf("Host warnings after a minute=%d want 2", got)
+	}
+}
+
+func TestRejectExcessRequestHeadersLimitsContentType(t *testing.T) {
+	lastRequestContentTypeLimitWarning.Store(0)
+	before := requestContentTypeLimitRejectedTotal.Load()
+	headerBefore := requestHeaderLimitRejectedTotal.Load()
+	cookieBefore := requestCookieLimitRejectedTotal.Load()
+	var logs bytes.Buffer
+	prevOutput := log.Writer()
+	log.SetOutput(&logs)
+	defer log.SetOutput(prevOutput)
+
+	withContentType := func(values ...string) *http.Request {
+		req := httptest.NewRequest(http.MethodPost, "/", nil)
+		req.RemoteAddr = "203.0.113.9:4000"
+		for _, value := range values {
+			req.Header.Add("Content-Type", value)
+		}
+		return req
+	}
+	half := strings.Repeat("a", 2048)
+	for name, req := range map[string]*http.Request{
+		"absent":          withContentType(),
+		"at limit":        withContentType(half + half),
+		"summed at limit": withContentType(half, half),
+		"boundary":        withContentType("multipart/form-data; boundary=" + strings.Repeat("b", 70)),
+		"UTF-8 parameter": withContentType("text/plain; name=\"日本語\""),
+	} {
+		rec := httptest.NewRecorder()
+		if RejectExcessRequestHeaders(rec, req, RequestHeaderLimits{}) || rec.Body.Len() != 0 {
+			t.Fatalf("%s: rejected (status=%d)", name, rec.Code)
+		}
+	}
+	for name, req := range map[string]*http.Request{
+		"over limit":        withContentType(half + half + "b"),
+		"summed over limit": withContentType(half, half+"b"),
+		"UTF-8 bytes":       withContentType(strings.Repeat("a", 4094) + "日"),
+	} {
+		rec := httptest.NewRecorder()
+		if !RejectExcessRequestHeaders(rec, req, RequestHeaderLimits{}) || rec.Code != http.StatusRequestHeaderFieldsTooLarge {
+			t.Fatalf("%s: status=%d want 431", name, rec.Code)
+		}
+		var body map[string]any
+		if err := json.Unmarshal(rec.Body.Bytes(), &body); err != nil || body["error"] != "request header fields too large" {
+			t.Fatalf("body=%q err=%v", rec.Body.String(), err)
+		}
+	}
+	if got := requestContentTypeLimitRejectedTotal.Load() - before; got != 3 {
+		t.Fatalf("Content-Type counter grew by %d want 3", got)
+	}
+	if requestHeaderLimitRejectedTotal.Load() != headerBefore || requestCookieLimitRejectedTotal.Load() != cookieBefore {
+		t.Fatal("Content-Type rejection counted as header count or cookie rejection")
+	}
+	if got := strings.Count(logs.String(), "[PROXY][CONTENT_TYPE_LIMIT][WARN]"); got != 1 {
+		t.Fatalf("Content-Type warnings=%d want 1 logs=%s", got, logs.String())
+	}
+	if !strings.Contains(logs.String(), "203.0.113.9") || !strings.Contains(logs.String(), "4096") ||
+		strings.Contains(logs.String(), "aaaa") || strings.Contains(logs.String(), "raise it") {
+		t.Fatalf("unexpected Content-Type warning: %s", logs.String())
+	}
+	lastRequestContentTypeLimitWarning.Store(time.Now().Add(-time.Minute).UnixNano())
+	RejectExcessRequestHeaders(httptest.NewRecorder(), withContentType(half, half+"b"), RequestHeaderLimits{})
+	if got := strings.Count(logs.String(), "[PROXY][CONTENT_TYPE_LIMIT][WARN]"); got != 2 {
+		t.Fatalf("Content-Type warnings after a minute=%d want 2", got)
+	}
+
+	req := withContentType(half, half+"b")
+	req.Header.Set("Cookie", "a=1")
+	RejectExcessRequestHeaders(httptest.NewRecorder(), req, RequestHeaderLimits{MaxCookieBytes: 2})
+	if got := requestCookieLimitRejectedTotal.Load() - cookieBefore; got != 1 || requestContentTypeLimitRejectedTotal.Load()-before != 4 {
+		t.Fatal("cookie limit must be checked before Content-Type")
 	}
 }

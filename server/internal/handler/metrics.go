@@ -102,6 +102,7 @@ func MetricsHandler(c *gin.Context) {
 	writePromCounter(&b, "tukuyomi_proxy_request_host_rejected_total", requestHostRejectedTotal.Load())
 	writePromCounter(&b, "tukuyomi_proxy_request_header_limit_rejected_total", requestHeaderLimitRejectedTotal.Load())
 	writePromCounter(&b, "tukuyomi_proxy_request_cookie_limit_rejected_total", requestCookieLimitRejectedTotal.Load())
+	writePromCounter(&b, "tukuyomi_proxy_request_content_type_limit_rejected_total", requestContentTypeLimitRejectedTotal.Load())
 	writePromCounter(&b, "tukuyomi_admin_password_check_rejected_total", adminPasswordCheckRejectedTotal.Load())
 	writeOverloadMetrics(&b, globalOverload)
 	writeOverloadMetrics(&b, proxyOverload)

@@ -123,8 +123,15 @@ Container startup usually needs only:
     fails, it returns `400` without logging the rejection. It has no
     rejection counter. `OPTIONS *` skips this check because `net/http`
     answers it before calling the listener's handler.
-- The proxy checks the host before the `max_concurrent_*` caps and WAF
-  inspection. It logs `[PROXY][HOST][WARN]` at most once a minute, with
+- The `Content-Type` values of a proxied request have a fixed limit of
+  **4,096 bytes in total** across all lines. Exceeding it returns a JSON
+  `431 Request Header Fields Too Large` and increments
+  `tukuyomi_proxy_request_content_type_limit_rejected_total`. This check
+  also applies to routes that bypass the WAF. It does not apply to admin
+  paths, `/healthz`, redirects or requests handled by ACME.
+- The proxy checks both limits before the `max_concurrent_*` caps and WAF
+  inspection. It logs `[PROXY][HOST][WARN]` and
+  `[PROXY][CONTENT_TYPE_LIMIT][WARN]` at most once a minute each, with
   the connecting address and without the header values.
   `[PROXY][HOST][WARN]` appears only when the proxy rejects an HTTP/2 or
   HTTP/3 request, not for HTTP/1 parse errors or stream resets.

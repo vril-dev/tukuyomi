@@ -245,9 +245,32 @@ func buildVhostUnauthorizedResponse(r *http.Request, realm string) *http.Respons
 	return resp
 }
 
+// vhostRedirectLocationPath keeps a rewrite redirect on this host. The path
+// carries client input, and path.Clean already folds "//", but browsers also
+// read '\' as '/' and drop tabs and newlines from URLs: "/\evil.example" or
+// "/<TAB>/evil.example" would leave the site. Those bytes are percent-encoded,
+// which is how the client must have sent them; every other byte is kept.
+func vhostRedirectLocationPath(p string) string {
+	var b strings.Builder
+	b.Grow(len(p))
+	for i := 0; i < len(p); i++ {
+		c := p[i]
+		if c == '\\' || c < 0x20 || c == 0x7f {
+			fmt.Fprintf(&b, "%%%02X", c)
+			continue
+		}
+		b.WriteByte(c)
+	}
+	out := b.String()
+	if strings.HasPrefix(out, "//") {
+		out = "/" + strings.TrimLeft(out, "/")
+	}
+	return out
+}
+
 func buildVhostRedirectResponse(path string, rawQuery string, statusCode int) *http.Response {
 	body := []byte(http.StatusText(statusCode) + "\n")
-	location := requestURI(path, rawQuery)
+	location := requestURI(vhostRedirectLocationPath(path), rawQuery)
 	return &http.Response{
 		StatusCode:    statusCode,
 		Status:        fmt.Sprintf("%d %s", statusCode, http.StatusText(statusCode)),

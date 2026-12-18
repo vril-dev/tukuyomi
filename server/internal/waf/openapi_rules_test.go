@@ -339,6 +339,81 @@ func TestGeneratedOpenAPIBodyRulesFollowTheBodyMode(t *testing.T) {
 	}
 }
 
+func TestGeneratedOpenAPIRulesUndeclaredBody(t *testing.T) {
+	spec, err := os.ReadFile("../openapirules/testdata/device-api.yaml")
+	if err != nil {
+		t.Fatal(err)
+	}
+	const target = "/api/v1/users/7"
+	const check = "op GET /users/{id} | undeclared_body"
+	for _, tc := range []struct {
+		name, overrides string
+		reject, log     bool
+	}{
+		{"default", "", false, true},
+		{"enforce", "policy: {mode: enforce}", true, true},
+		{"log", "policy: {mode: enforce, undeclared_body: log}", false, true},
+		{"pass", "policy: {mode: enforce, undeclared_body: pass}", false, false},
+		{"operation", "operations:\n  GET /users/{id}: {enforce: enforce}", true, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			out, err := openapirules.Generate(openapirules.Input{
+				Files:     []openapirules.File{{Path: "device-api.yaml", Data: spec}},
+				Overrides: []byte(tc.overrides),
+				Options:   openapirules.Options{AssetDir: oasTestAssetDir},
+			})
+			if err != nil {
+				t.Fatal(err)
+			}
+			engine := openAPITestEngine(t, out)
+			want := lockIDs(t, out)[check]
+			for _, c := range []struct {
+				bodyMode string
+				major    int
+				oasCase
+			}{
+				{"enforce", 1, oasCase{name: "zero length", target: target}},
+				{"enforce", 1, oasCase{name: "Content-Length", target: target, body: "x"}},
+				{"off", 1, oasCase{name: "chunked", target: target, body: "x", chunked: true}},
+				{"enforce", 1, oasCase{name: "HEAD follows GET", method: "HEAD", target: target, body: "x"}},
+				{"detect", 2, oasCase{name: "HTTP/2", target: target, body: "{}", contentType: "application/json"}},
+				{"off", 3, oasCase{name: "HTTP/3", target: target, body: "x", contentType: "application/octet-stream"}},
+			} {
+				t.Run(c.name, func(t *testing.T) {
+					setRequestBodyPolicy(t, c.bodyMode, config.DefaultWAFRequestBodyInspectLimit, config.WAFRequestBodyOversizeInspectPrefix)
+					req := c.request()
+					if c.major >= 2 {
+						req.Proto, req.ProtoMajor, req.ProtoMinor = fmt.Sprintf("HTTP/%d.0", c.major), c.major, 0
+						req.ContentLength = -1
+					}
+					if c.body == "" {
+						req.Header.Set("Content-Length", "0")
+					}
+					d, err := engine.InspectRequest(req)
+					if err != nil {
+						t.Fatal(err)
+					}
+					if tc.reject && c.body != "" {
+						if d.Interruption == nil || d.Interruption.RuleID != want || d.Interruption.Status != 400 {
+							t.Fatalf("got %+v, want 400 by %s (%d)", d.Interruption, check, want)
+						}
+					} else if d.Interruption != nil {
+						t.Fatalf("unexpected rejection: %+v", d.Interruption)
+					}
+					got := openAPIRuleIDs(d)
+					if tc.log && c.body != "" {
+						if len(got) != 1 || got[0] != want {
+							t.Fatalf("logged %v, want %s (%d)", got, check, want)
+						}
+					} else if len(got) != 0 {
+						t.Fatalf("logged %v", got)
+					}
+				})
+			}
+		})
+	}
+}
+
 // oasEdgeCase is a request to testdata/edge-api.yaml.
 type oasEdgeCase struct {
 	name        string

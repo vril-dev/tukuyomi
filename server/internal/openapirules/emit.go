@@ -652,10 +652,26 @@ func contentTypeRegex(types []string) (string, bool) {
 	return rxStart + "(?:" + strings.Join(alts, "|") + `)(?:\s*;.*)?` + rxEnd, true
 }
 
+func (o *opEmitter) undeclaredBody() error {
+	if o.ir.Policy.UndeclaredBody == ActionPass {
+		return nil
+	}
+	id, err := o.check("undeclared_body")
+	if err != nil {
+		return err
+	}
+	mode := o.mode
+	if o.ir.Policy.UndeclaredBody == ActionLog {
+		mode = ModeDetect
+	}
+	o.rule("REQUEST_HEADERS:Content-Length|&REQUEST_HEADERS:Transfer-Encoding", "!@eq 0", o.actions(id, mode, statusBadRequest, "undeclared request body"))
+	return nil
+}
+
 func (o *opEmitter) body() error {
 	b := o.op.Body
 	if b == nil {
-		return nil
+		return o.undeclaredBody()
 	}
 	if b.Required {
 		id, err := o.check("body | required")

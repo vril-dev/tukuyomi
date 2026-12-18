@@ -74,6 +74,7 @@ skips the remaining paths and continues to the CRS.
 | undeclared query parameters | `ARGS_GET_NAMES` with `@rx` | `400` |
 | a scalar query parameter given twice | `&ARGS_GET:x` with `@gt 1` | `400` |
 | array query parameters (`form`, exploded) | each value checked; `maxItems` on the count | `400` |
+| operation without `requestBody` | nonzero `Content-Length` or the presence of `Transfer-Encoding` | `400` by default in enforce mode |
 | `requestBody.required` | `Content-Length` is `0`, or an HTTP/1 request has neither `Content-Length` nor `Transfer-Encoding` | `400` |
 | request body media types | `REQUEST_HEADERS:Content-Type` with `@rx`, and a body sent without `Content-Type` | `415` |
 | request body size | `REQUEST_HEADERS:Content-Length`, `REQUEST_BODY_LENGTH`, `FILES_COMBINED_SIZE` for multipart, and the length of `TX:json_request_body` | `413` |
@@ -110,6 +111,24 @@ The Gateway presents `Transfer-Encoding: chunked` to the WAF for a body
 of unknown length. It adds no such header to the upstream request.
 Earlier Gateways give the WAF no indication of a body in these headers
 on HTTP/2 or HTTP/3 without `Content-Length`.
+
+## Operations without a request body
+
+Use `policy.undeclared_body` to choose how to handle a body sent to an
+operation that declares no `requestBody`. The default, `deny`, returns
+`400` in enforce mode. In detect mode (the default), the rule only logs.
+Choose `log` to keep logging in enforce mode, or `pass` to omit the check.
+The rule reads only headers, so it works in every `waf.request_body.mode`.
+For HTTP/2 and HTTP/3 bodies without `Content-Length` it needs Gateway
+1.7.3 or later.
+
+To add this check to a deployed rule set, generate and deploy it again
+with Center or the CLI from 1.7.3 or later. Review detections before
+enforcing the new revision. If an operation accepts a body, make sure
+its description includes `requestBody`. **Switch to enforce** generates a
+new revision too. For a rule set from 1.7.2 or earlier, import the
+description again under the same name and deploy that revision in detect
+mode first.
 
 ## Where the files go
 
@@ -183,6 +202,7 @@ policy:
   unknown_endpoint: deny      # deny (404) | log | pass
   unknown_method: deny        # deny (405) | log | pass
   unknown_query_param: deny   # deny (400) | log | pass
+  undeclared_body: deny       # deny (400) | log | pass
   default_max_length: 1000
   default_max_body_bytes: 8192
   trailing_slash: strict      # strict | ignore
@@ -245,7 +265,7 @@ several rule sets with separate ranges.
 
 The same description, overrides and lock file always produce the same bytes.
 The rule file, the IR, the lock file and every schema start with the sha256
-of the description, the generator version (`tukuyomi-openapi-rules/2`) and
+of the description, the generator version (`tukuyomi-openapi-rules/3`) and
 the mode. For a single uploaded file the sha256 is that of the file, as
 `sha256sum` prints it. For several files it covers each file in path order:
 its name, its length and its contents.
@@ -322,8 +342,6 @@ the appendix. Until then the same `404` applies.
 - For an empty POST, PUT or PATCH, the Gateway supplies `Content-Length: 0`
   to the WAF. For other methods on HTTP/2 or HTTP/3, the required body
   check can only detect an empty body if the client sends `Content-Length: 0`.
-- A body sent to an operation that declares no `requestBody` is not rejected
-  by these rules. The CRS handles it as it does for any other request.
 - The CRS keeps its own list of accepted content types and rejects others with
   `403`. If an operation accepts a type outside it, such as
   `application/octet-stream`, add the type to

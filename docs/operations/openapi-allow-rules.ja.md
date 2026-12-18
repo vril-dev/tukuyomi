@@ -36,6 +36,7 @@ Center の左のメニューで **OpenAPI Rules** を開きます。
 | 宣言していないクエリパラメーター | `ARGS_GET_NAMES` に `@rx` | `400` |
 | 配列でないクエリパラメーターが 2 回以上 | `&ARGS_GET:x` が `@gt 1` | `400` |
 | 配列のクエリパラメーター（`form`、`explode: true`） | 値を一つずつ検査し、個数を `maxItems` で検査 | `400` |
+| `requestBody` の無い操作 | `Content-Length` が `0` 以外、または `Transfer-Encoding` がある | 既定では enforce で `400` |
 | `requestBody.required` | `Content-Length` が `0`。または、HTTP/1 の要求に `Content-Length` も `Transfer-Encoding` も無い | `400` |
 | リクエストボディのメディアタイプ | `REQUEST_HEADERS:Content-Type` に `@rx`。ボディがあるのに `Content-Type` が無い場合も拒否 | `415` |
 | リクエストボディのサイズ | `REQUEST_HEADERS:Content-Length`、`REQUEST_BODY_LENGTH`、multipart では `FILES_COMBINED_SIZE`、JSON では `TX:json_request_body` の長さ | `413` |
@@ -55,6 +56,12 @@ Center の左のメニューで **OpenAPI Rules** を開きます。
 1.7.3 以降の Gateway では、ボディが任意の操作でも、HTTP/2 や HTTP/3 で `Content-Length` も `Content-Type` も付けずに送られたボディを検出できます。操作に受け付けるメディアタイプを列挙していれば、enforce では `415` を返します。1.7.1 や 1.7.2 で生成して配布したルールは、そのまま使えます。
 
 Gateway は、長さが分からないボディがあることを `Transfer-Encoding: chunked` で WAF に伝えます。アップストリームへの要求には、このヘッダーを追加しません。1.7.3 より前の Gateway では、HTTP/2 や HTTP/3 の要求に `Content-Length` が無いと、WAF はこれらのヘッダーからボディの有無を判断できません。
+
+## ボディを定義していない操作
+
+`requestBody` の無い操作にボディが届いたときの扱いを、`policy.undeclared_body` で選べます。既定の `deny` では、enforce で `400` を返し、detect（既定）では記録だけして通します。enforce でも記録だけにするには `log`、この検査を省くには `pass` を指定します。ヘッダーだけを見るので、`waf.request_body.mode` のどのモードでも働きます。HTTP/2 や HTTP/3 で `Content-Length` の無いボディを検出するには、1.7.3 以降の Gateway が必要です。
+
+配布済みのルールセットにこの検査を加えるには、1.7.3 以降の Center または CLI でルールを生成し直し、配布します。新しいリビジョンを enforce で使う前に、まず detect でログを確認してください。ボディを受け付ける操作には、仕様書に `requestBody` を記載します。**Switch to enforce** も新しいリビジョンを作ります。1.7.2 以前に作ったルールセットでは、先に同じ名前で仕様書を取り込み直し、そのリビジョンを detect で配布してください。
 
 ## ファイルの置き場所
 
@@ -93,6 +100,7 @@ policy:
   unknown_endpoint: deny      # deny（404）| log | pass
   unknown_method: deny        # deny（405）| log | pass
   unknown_query_param: deny   # deny（400）| log | pass
+  undeclared_body: deny       # deny（400）| log | pass
   default_max_length: 1000
   default_max_body_bytes: 8192
   trailing_slash: strict      # strict | ignore
@@ -139,7 +147,7 @@ operations:
 
 ## 再現性
 
-同じ仕様書、上書き設定、ロックファイルからは、いつもバイト単位で同じ出力ができます。ルールファイル、IR、ロックファイル、どのスキーマも、先頭に仕様書の sha256、生成器の版（`tukuyomi-openapi-rules/2`）、モードを書きます。アップロードしたファイルが一つなら、sha256 は `sha256sum` で求めた値と同じです。複数のときは、パスの順に、ファイルごとの名前、長さ、中身から求めます。
+同じ仕様書、上書き設定、ロックファイルからは、いつもバイト単位で同じ出力ができます。ルールファイル、IR、ロックファイル、どのスキーマも、先頭に仕様書の sha256、生成器の版（`tukuyomi-openapi-rules/3`）、モードを書きます。アップロードしたファイルが一つなら、sha256 は `sha256sum` で求めた値と同じです。複数のときは、パスの順に、ファイルごとの名前、長さ、中身から求めます。
 
 Center は、生成したルールが Coraza に読み込めることを確かめてから、リビジョンを保存します。
 
@@ -188,7 +196,6 @@ Center を使わない場合は、1.7.1 の `tukuyomi openapi-rules` で、同�
 - `Content-Length` の無いボディ（チャンク形式や、HTTP/2・HTTP/3 の要求）のサイズを測るのは、JSON、フォーム、multipart のときだけです。ほかの形式は WAF がサイズを測らないので、`max_bytes` の制限が効きません。
 - HTTP/2 や HTTP/3 の要求に `Content-Length` が無いとき、Gateway は先頭の 1 バイトが届くかどうかでボディの有無を確かめます。gRPC など、WAF が読まない形式を `Content-Type` で指定した場合は、空のまま通信が終わってもボディがあるものとして扱います。クライアントがデータを送る前にアプリケーションが応答できるようにするためです。
 - POST、PUT、PATCH でボディが空だと分かると、Gateway は WAF に `Content-Length: 0` を渡します。HTTP/2 や HTTP/3 のほかのメソッドでは、必須のボディが空であることを検出できるのは、クライアントが `Content-Length: 0` を送った場合だけです。
-- `requestBody` を宣言していない操作にボディが付いていても、このルールでは拒否しません。CRS は、ほかの要求と同じように扱います。
 - CRS は、受け付けるメディアタイプの一覧を別に持ち、一覧に無いものを `403` で拒否します。`application/octet-stream` のように一覧に無い形式を受け付ける操作があるときは、`crs-setup.conf` の `tx.allowed_request_content_type` に加えてください。
 - 一つのルールの長さは 65536 バイトまでです。Coraza 3.8.1（1.7.0 の Gateway）が読める一行の上限だからです。`enum` や `pattern` がこれより長くなるパラメーターがあると、操作の名前を示して生成を中止します。
 - `oauth2`、`openIdConnect`、`mutualTLS` の `security` と、複数の認証情報をそろえる必要がある選択肢は検査しません（`SECURITY_NOT_CHECKED`）。

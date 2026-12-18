@@ -17,7 +17,7 @@ package openapirules
 
 // GeneratorVersion names the output format. It is written into every
 // generated file and changes only when the generated rules change shape.
-const GeneratorVersion = "tukuyomi-openapi-rules/2"
+const GeneratorVersion = "tukuyomi-openapi-rules/3"
 
 // IRVersion is the version of the intermediate representation format.
 const IRVersion = 1
@@ -96,6 +96,8 @@ type Policy struct {
 	// UnknownQueryParam applies to query parameters that the operation does
 	// not declare: deny (400), log, or pass.
 	UnknownQueryParam string `yaml:"unknown_query_param"`
+	// UndeclaredBody applies to operations without a requestBody.
+	UndeclaredBody string `yaml:"undeclared_body"`
 	// DefaultMaxLength is applied to strings that have no maxLength.
 	DefaultMaxLength int `yaml:"default_max_length"`
 	// DefaultMaxBodyBytes is applied to request bodies. OpenAPI has no

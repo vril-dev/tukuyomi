@@ -1,6 +1,6 @@
 # Intermediate representation. Change it through the overrides.
 # source sha256: 02ce9c1f314c8c01d47bdefe0d2934a1fc794183958f320b9a9e148aa3e590aa
-# generator: tukuyomi-openapi-rules/2
+# generator: tukuyomi-openapi-rules/3
 # mode: detect
 ir_version: 1
 source:
@@ -13,6 +13,7 @@ policy:
   unknown_endpoint: deny
   unknown_method: deny
   unknown_query_param: deny
+  undeclared_body: deny
   default_max_length: 1000
   default_max_body_bytes: 8192
   trailing_slash: strict

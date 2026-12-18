@@ -223,6 +223,11 @@ answers `404` under the scope prefix there. Upgrade Center first, generate
 and deploy the rules again, then upgrade the Gateways ("Upgrading from 1.7.0"
 in the same document).
 
+Rules generated from 1.7.3 onward check for bodies sent to operations
+without a `requestBody`. The default `policy.undeclared_body: deny` returns
+`400` in enforce mode. When regenerating a rule set, review detections
+for missing `requestBody` declarations before enforcing it.
+
 ### 16.3.4 Signed uploads and the upgrade order
 
 Configuration snapshots, rule artifacts, app deployment baselines, and

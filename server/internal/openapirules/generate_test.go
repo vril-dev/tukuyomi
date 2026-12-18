@@ -313,6 +313,36 @@ operations:
 	}
 }
 
+func TestUndeclaredBodyPolicy(t *testing.T) {
+	const key = "op GET /users/{id} | undeclared_body"
+	first := generateFromFile(t, "device-api.yaml", []byte("policy:\n  undeclared_body: pass\n"), nil)
+	before := lockRules(t, first)
+	if before[key] != 0 || strings.Contains(string(first.Conf), "undeclared request body") {
+		t.Fatal("undeclared_body: pass emitted a check")
+	}
+	second := generateFromFile(t, "device-api.yaml", nil, first.Lock)
+	after := lockRules(t, second)
+	if after[key] == 0 || !bytes.Contains(second.IRYAML, []byte("undeclared_body: deny")) {
+		t.Fatal("missing default undeclared body check")
+	}
+	for k, id := range before {
+		if after[k] != id {
+			t.Fatalf("%s moved from %d to %d", k, id, after[k])
+		}
+	}
+	if after["op POST /users | undeclared_body"] != 0 || after["op PUT /devices/{device-id}/settings | undeclared_body"] != 0 {
+		t.Fatal("undeclared body check emitted for a declared body")
+	}
+	_, err := Generate(Input{
+		Files:     []File{{Path: "a.yaml", Data: readTestFile(t, "device-api.yaml")}},
+		Overrides: []byte("policy:\n  undeclared_body: block\n"),
+		Options:   Options{AssetDir: testAssetDir},
+	})
+	if err == nil || !strings.Contains(err.Error(), "policy.undeclared_body must be deny, log or pass") {
+		t.Fatalf("undeclared_body: block: %v", err)
+	}
+}
+
 func TestOverridesRejectTyposAndBadValues(t *testing.T) {
 	for _, overrides := range []string{
 		"policy:\n  mod: enforce\n",

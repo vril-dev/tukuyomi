@@ -26,6 +26,7 @@ type PolicyOverride struct {
 	UnknownEndpoint     *string   `yaml:"unknown_endpoint,omitempty"`
 	UnknownMethod       *string   `yaml:"unknown_method,omitempty"`
 	UnknownQueryParam   *string   `yaml:"unknown_query_param,omitempty"`
+	UndeclaredBody      *string   `yaml:"undeclared_body,omitempty"`
 	DefaultMaxLength    *int      `yaml:"default_max_length,omitempty"`
 	DefaultMaxBodyBytes *int      `yaml:"default_max_body_bytes,omitempty"`
 	TrailingSlash       *string   `yaml:"trailing_slash,omitempty"`
@@ -104,6 +105,7 @@ func (o *Overrides) ApplyPolicy(p Policy) (Policy, error) {
 	setString(&p.UnknownEndpoint, po.UnknownEndpoint)
 	setString(&p.UnknownMethod, po.UnknownMethod)
 	setString(&p.UnknownQueryParam, po.UnknownQueryParam)
+	setString(&p.UndeclaredBody, po.UndeclaredBody)
 	setString(&p.TrailingSlash, po.TrailingSlash)
 	if po.DefaultMaxLength != nil {
 		p.DefaultMaxLength = *po.DefaultMaxLength
@@ -132,6 +134,7 @@ func ValidatePolicy(p Policy) error {
 		"unknown_endpoint":    p.UnknownEndpoint,
 		"unknown_method":      p.UnknownMethod,
 		"unknown_query_param": p.UnknownQueryParam,
+		"undeclared_body":     p.UndeclaredBody,
 	} {
 		if v != ActionDeny && v != ActionLog && v != ActionPass {
 			return fmt.Errorf("policy.%s must be deny, log or pass, not %q", name, v)

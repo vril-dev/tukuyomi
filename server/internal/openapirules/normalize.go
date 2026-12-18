@@ -22,6 +22,7 @@ func DefaultPolicy() Policy {
 		UnknownEndpoint:     ActionDeny,
 		UnknownMethod:       ActionDeny,
 		UnknownQueryParam:   ActionDeny,
+		UndeclaredBody:      ActionDeny,
 		DefaultMaxLength:    maxRuneRepeat,
 		DefaultMaxBodyBytes: 8192,
 		TrailingSlash:       TrailingSlashStrict,

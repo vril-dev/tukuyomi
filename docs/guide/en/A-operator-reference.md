@@ -210,6 +210,9 @@ Key points:
 - Sites are routing objects and require `default_upstream`. TLS bindings are
   Host/SNI certificate objects independent of Sites and Proxy Rules.
 - For ACME HTTP-01, port 80 must reach a Gateway HTTP listener.
+- For HTTP-01 challenges, both the public HTTP listener and the redirect
+  listener match `Host` against the TLS binding without regard to case,
+  the port or a trailing dot.
 - Let's Encrypt `staging` / `production` is selected per TLS binding.
 - `paths.site_config_file` defaults to `conf/sites.json`. In the
   DB-backed runtime this is a seed / export path for an empty DB.

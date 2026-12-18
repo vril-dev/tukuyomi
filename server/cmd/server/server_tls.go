@@ -96,6 +96,10 @@ func withACMEHTTPChallengeHandler(next http.Handler, runtime *managedServerTLSRu
 			if manager := runtime.acmeManagerForHost(r.Host); manager != nil {
 				if challengeRequest {
 					log.Printf("[TLS][ACME] HTTP-01 challenge request host=%q matched=true", r.Host)
+					out := new(http.Request)
+					*out = *r
+					out.Host = handler.NormalizeProxyRequestHost(r.Host)
+					r = out
 				}
 				manager.HTTPHandler(next).ServeHTTP(w, r)
 				return

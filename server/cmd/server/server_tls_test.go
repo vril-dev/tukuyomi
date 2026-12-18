@@ -2,6 +2,7 @@ package main
 
 import (
 	"bytes"
+	"context"
 	"crypto/ecdsa"
 	"crypto/elliptic"
 	"crypto/rand"
@@ -173,6 +174,83 @@ func TestACMEHTTPServeHandlerPreservesChallengePath(t *testing.T) {
 	handler.ServeHTTP(appRes, appReq)
 	if appRes.Code != http.StatusNoContent {
 		t.Fatalf("unexpected app status: %d", appRes.Code)
+	}
+}
+
+func TestACMEHTTPChallengeHost(t *testing.T) {
+	restore := setServerTLSGlobalsForTest(t)
+	defer restore()
+
+	config.ServerTLSEnabled = true
+	configureServerACMEHTTP01ListenerForTest()
+	tlsPath := filepath.Join(t.TempDir(), "tls-bindings.json")
+	raw := `{
+  "bindings": [
+    {
+      "name": "proxy",
+      "hosts": ["proxy.example.com"],
+      "mode": "acme"
+    }
+  ]
+}`
+	if err := os.WriteFile(tlsPath, []byte(raw), 0o600); err != nil {
+		t.Fatalf("WriteFile(tls-bindings): %v", err)
+	}
+	if err := handler.InitTLSBindingRuntime(tlsPath, 2); err != nil {
+		t.Fatalf("InitTLSBindingRuntime: %v", err)
+	}
+	_, _, bindings, _, _ := handler.TLSBindingConfigSnapshot()
+	profiles := handler.EffectiveServerTLSACMEProfilesForTLSBindings(bindings)
+	if len(profiles) != 1 {
+		t.Fatalf("profiles=%#v want one", profiles)
+	}
+	manager := buildACMEManager(profiles[0], autocert.DirCache(t.TempDir()))
+	if err := manager.Cache.Put(context.Background(), "token+http-01", []byte("token-response")); err != nil {
+		t.Fatalf("Put: %v", err)
+	}
+	runtime := &managedServerTLSRuntime{}
+	runtime.mu.Lock()
+	runtime.acmeManagers = map[string]*autocert.Manager{profiles[0].Key: manager}
+	runtime.mu.Unlock()
+	var served *http.Request
+	serve := withACMEHTTPChallengeHandler(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		served = r
+		w.WriteHeader(http.StatusNoContent)
+	}), runtime)
+	srv := newDynamicHTTPRedirectServer(":80", ":443", runtime)
+
+	for name, h := range map[string]http.Handler{"serve": serve, "redirect": srv.Handler} {
+		for _, host := range []string{"proxy.example.com", "PROXY.EXAMPLE.COM", "proxy.example.com:80", "proxy.example.com.", "PROXY.EXAMPLE.COM.:80"} {
+			t.Run(name+"/"+host, func(t *testing.T) {
+				req := httptest.NewRequest(http.MethodGet, acmeHTTPChallengePathPrefix+"token", nil)
+				req.Host = host
+				rec := httptest.NewRecorder()
+				h.ServeHTTP(rec, req)
+				if rec.Code != http.StatusOK || rec.Body.String() != "token-response" {
+					t.Fatalf("status=%d body=%q want 200 and token-response", rec.Code, rec.Body.String())
+				}
+				if req.Host != host {
+					t.Fatalf("request Host changed to %q", req.Host)
+				}
+			})
+		}
+	}
+	for _, tc := range []struct{ host, path string }{
+		{"other.example.com", acmeHTTPChallengePathPrefix + "token"},
+		{"PROXY.EXAMPLE.COM.", "/app"},
+	} {
+		req := httptest.NewRequest(http.MethodGet, tc.path, nil)
+		req.Host = tc.host
+		rec := httptest.NewRecorder()
+		serve.ServeHTTP(rec, req)
+		if rec.Code != http.StatusNoContent || served != req || served.Host != tc.host {
+			t.Fatalf("Host=%q path=%q: expected the original request at the application handler", tc.host, tc.path)
+		}
+		rec = httptest.NewRecorder()
+		srv.Handler.ServeHTTP(rec, req)
+		if rec.Code != http.StatusPermanentRedirect || rec.Header().Get("Location") != "https://"+tc.host+tc.path {
+			t.Fatalf("Host=%q path=%q: status=%d location=%q", tc.host, tc.path, rec.Code, rec.Header().Get("Location"))
+		}
 	}
 }
 

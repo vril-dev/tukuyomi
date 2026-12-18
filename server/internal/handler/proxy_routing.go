@@ -1658,6 +1658,9 @@ func proxyRouteHostMatches(pattern string, reqHost string) bool {
 	return reqHost == pattern
 }
 
+// NormalizeProxyRequestHost returns the host used for route and TLS binding matches.
+func NormalizeProxyRequestHost(host string) string { return normalizeProxyRequestHost(host) }
+
 func normalizeProxyRequestHost(host string) string {
 	host = strings.TrimSpace(strings.ToLower(host))
 	if host == "" {

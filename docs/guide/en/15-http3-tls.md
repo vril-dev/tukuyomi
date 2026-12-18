@@ -108,8 +108,9 @@ When you use ACME:
 
 - Because HTTP-01 challenge is used, **the DNS name must point at this Gateway
   and port 80 must be externally reachable**. When `server.public_listeners` is
-  used, enable an HTTP listener row on `:80`. The ACME challenge path is handled
-  before normal proxying or redirect behavior.
+  used, enable an HTTP listener row on `:80`. On the challenge path, the Gateway
+  matches `Host` against ACME bindings, ignoring case, the port and a trailing
+  dot. If no ACME binding matches, normal proxying or redirection applies.
 - Add the HTTPS listener as a `protocol=https` public listener row on `:443` in
   `Settings` -> `Listener & Network`. Enable `Enable built-in TLS on the public
   listener`, save, and restart the Gateway.

@@ -193,6 +193,9 @@ container 起動で通常必要になる env:
   は Host/SNI 名に対する証明書設定であり、Sites や Proxy Rules から独立して
   紐づきます
 - ACME HTTP-01 のため、port 80 を Gateway の HTTP listener に到達させる
+- HTTP-01 チャレンジでは、public HTTP listener と redirect listener のどちらも、
+  `Host` からポート番号と末尾のドットを除き、大文字と小文字を区別せずに
+  TLS binding のホスト名と照合する
 - Let's Encrypt の `staging` / `production` は TLS binding ごとに選びます
 - `paths.site_config_file` の既定は `conf/sites.json`。DB-backed runtime
   では空 DB の seed / export path

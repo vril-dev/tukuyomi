@@ -1,9 +1,93 @@
 package bypassconf
 
-import "testing"
+import (
+	"net/url"
+	"testing"
+
+	"tukuyomi/internal/requestpath"
+)
+
+// onePath is a request path whose two readings are the same.
+func onePath(p string) requestpath.Paths {
+	return requestpath.Paths{Literal: p, Canonical: p, Settled: p}
+}
+
+// readPaths returns the readings of an escaped request target.
+func readPaths(t *testing.T, target string) requestpath.Paths {
+	t.Helper()
+	u, err := url.ParseRequestURI(target)
+	if err != nil {
+		t.Fatalf("ParseRequestURI(%q): %v", target, err)
+	}
+	return requestpath.FromURL(u)
+}
+
+func TestMatchNeedsBothReadingsOfThePath(t *testing.T) {
+	prev := GetFile()
+	t.Cleanup(func() { SetFile(prev) })
+	SetFile(File{Default: Scope{Entries: []Entry{
+		{Path: "/static/"},
+		{Path: "/wp-admin/admin-ajax.php"},
+		{Path: "/rule/", ExtraRule: "rule.conf"},
+		{Path: "/upload/", RequestBody: RequestBodySkip},
+	}}})
+
+	tests := []struct {
+		target string
+		action Action
+	}{
+		// Spellings inside an exempted prefix stay exempted.
+		{"/static/a.css", ACTION_BYPASS},
+		{"/static//a", ACTION_BYPASS},
+		{"/static/a%2Fb", ACTION_BYPASS},
+		{"/static/a%2fb/c.js", ACTION_BYPASS},
+		{"/static/a;v=1/b.css", ACTION_BYPASS},
+		{"/wp-admin/admin-ajax.php", ACTION_BYPASS},
+		{"/wp-admin/admin-ajax.php/", ACTION_BYPASS},
+		{"//wp-admin///admin-ajax.php", ACTION_BYPASS},
+		// A path that one reading takes out of the prefix is not exempted.
+		{"/static/../admin", ACTION_NONE},
+		{"/static/%2e%2e/admin", ACTION_NONE},
+		{"/static/..%2fadmin", ACTION_NONE},
+		{"/static/..%5cadmin", ACTION_NONE},
+		{"/static/..;/admin", ACTION_NONE},
+		{"//static//..//admin", ACTION_NONE},
+		{"/a/../static/a.css", ACTION_NONE},
+		{"/%73tatic/../admin", ACTION_NONE},
+		// An escape written twice is not decoded for the match of the first two
+		// readings, but the settled reading decodes it: an application that
+		// decodes the path again reads another resource.
+		{"/static/%252e%252e/a.css", ACTION_NONE},
+		{"/api/%252e%252e/wp-admin/admin-ajax.php", ACTION_NONE},
+		{"/a/../wp-admin/admin-ajax.php", ACTION_NONE},
+		{"/wp-admin/admin-ajax.php/x", ACTION_NONE},
+		{"/wp-admin/%2e%2e/wp-login.php", ACTION_NONE},
+		// An entry that names another rule file holds the same way.
+		{"/rule/x", ACTION_RULE},
+		{"/rule//x", ACTION_RULE},
+		{"/rule/..%2fother", ACTION_NONE},
+		{"/x/../rule/y", ACTION_NONE},
+	}
+	for _, tc := range tests {
+		got := Match("example.com", readPaths(t, tc.target), false)
+		if got.Action != tc.action {
+			t.Errorf("Match(%q) = %+v, want action %d", tc.target, got, tc.action)
+		}
+	}
+
+	// Request body options are an exemption too.
+	if got := Match("example.com", readPaths(t, "/upload/a%2Fb"), false); got.RequestBody == nil || !got.RequestBody.Skip {
+		t.Errorf("an encoded slash inside the prefix must keep the body option: %+v", got)
+	}
+	for _, target := range []string{"/upload/../x", "/upload/..%2fx", "/x/%2e%2e/upload/a"} {
+		if got := Match("example.com", readPaths(t, target), false); got.RequestBody != nil {
+			t.Errorf("Match(%q) = %+v, want no body option", target, got)
+		}
+	}
+}
 
 func TestParseValid(t *testing.T) {
-raw := `
+	raw := `
 # comment
 /about/
 /about/admin.php conf/rules/admin.conf
@@ -42,7 +126,7 @@ func TestParseInvalid(t *testing.T) {
 }
 
 func TestParseJSON(t *testing.T) {
-raw := `{
+	raw := `{
   "default": {
     "entries": [
       { "path": "/about/" }
@@ -87,7 +171,7 @@ func TestMatchPrefersRuleOverBypass(t *testing.T) {
 	}
 	mu.Unlock()
 
-	got := Match("example.com", "/admin", false)
+	got := Match("example.com", onePath("/admin"), false)
 	if got.Action != ACTION_RULE || got.ExtraRule != "conf/rules/admin.conf" {
 		t.Fatalf("Match() = %+v, want ACTION_RULE with extra rule", got)
 	}
@@ -110,13 +194,13 @@ func TestMatchPrefersHostPortOverHostAndDefault(t *testing.T) {
 	}
 	mu.Unlock()
 
-	if got := Match("example.com:8080", "/port/test", false); got.Action != ACTION_BYPASS {
+	if got := Match("example.com:8080", onePath("/port/test"), false); got.Action != ACTION_BYPASS {
 		t.Fatalf("port host match = %+v want bypass", got)
 	}
-	if got := Match("example.com", "/host/test", false); got.Action != ACTION_BYPASS {
+	if got := Match("example.com", onePath("/host/test"), false); got.Action != ACTION_BYPASS {
 		t.Fatalf("host match = %+v want bypass", got)
 	}
-	if got := Match("other.example.com", "/shared/test", false); got.Action != ACTION_BYPASS {
+	if got := Match("other.example.com", onePath("/shared/test"), false); got.Action != ACTION_BYPASS {
 		t.Fatalf("default match = %+v want bypass", got)
 	}
 }
@@ -142,11 +226,11 @@ func TestMatchUsesHostScopeForHostSpellingsThatRouteToTheHost(t *testing.T) {
 		"user@admin.example.com",
 		"admin.example.com/x",
 	} {
-		if got := Match(host, "/shared/test", true); got.Action != ACTION_NONE {
+		if got := Match(host, onePath("/shared/test"), true); got.Action != ACTION_NONE {
 			t.Fatalf("Match(%q) = %+v want host scope without bypass", host, got)
 		}
 	}
-	if got := Match("other.example.com", "/shared/test", true); got.Action != ACTION_BYPASS {
+	if got := Match("other.example.com", onePath("/shared/test"), true); got.Action != ACTION_BYPASS {
 		t.Fatalf("other host match = %+v want default bypass", got)
 	}
 }
@@ -162,7 +246,7 @@ func TestMatchTreatsHTTPDefaultPortAsEquivalent(t *testing.T) {
 	}
 	mu.Unlock()
 
-	if got := Match("example.com", "/http-only/index.html", false); got.Action != ACTION_BYPASS {
+	if got := Match("example.com", onePath("/http-only/index.html"), false); got.Action != ACTION_BYPASS {
 		t.Fatalf("default port match = %+v want bypass", got)
 	}
 }

@@ -6,6 +6,8 @@ import (
 	"strings"
 )
 
+// normalize gives an entry path one spelling. It is not applied to a request
+// path, which net/http has decoded once already.
 func normalize(p string) string {
 	if p == "" {
 		return "/"
@@ -25,6 +27,19 @@ func normalize(p string) string {
 	}
 
 	return clean
+}
+
+func mergeSlashes(p string) string {
+	if !strings.Contains(p, "//") {
+		return p
+	}
+	merged := make([]byte, 0, len(p))
+	for i := range len(p) {
+		if p[i] != '/' || i == 0 || p[i-1] != '/' {
+			merged = append(merged, p[i])
+		}
+	}
+	return string(merged)
 }
 
 func eqLoosely(a, b string) bool {

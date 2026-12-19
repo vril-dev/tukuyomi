@@ -32,6 +32,7 @@ import (
 	"tukuyomi/internal/proxyserve"
 	"tukuyomi/internal/proxystickysession"
 	"tukuyomi/internal/requestmeta"
+	"tukuyomi/internal/requestpath"
 	"tukuyomi/internal/waf"
 	"tukuyomi/internal/wafmatch"
 )
@@ -903,14 +904,14 @@ func ensureProxyRequestID(c *proxyServeContext) string {
 	return reqID
 }
 
-func selectWAFEngine(reqHost, reqPath string, tls bool) waf.Engine {
+func selectWAFEngine(reqHost string, reqPaths requestpath.Paths, tls bool) waf.Engine {
 	wafEngine := waf.GetBaseEngine()
-	mr := bypassconf.Match(reqHost, reqPath, tls)
+	mr := bypassconf.Match(reqHost, reqPaths, tls)
 	switch mr.Action {
 	case bypassconf.ACTION_BYPASS:
 		return nil
 	case bypassconf.ACTION_RULE:
-		log.Printf("[BYPASS][RULE] host=%s path=%s extra=%s", reqHost, reqPath, mr.ExtraRule)
+		log.Printf("[BYPASS][RULE] host=%s path=%s extra=%s", reqHost, reqPaths.Literal, mr.ExtraRule)
 		ruleWAF, err := waf.GetEngineForExtraRule(mr.ExtraRule)
 		if err != nil {
 			log.Printf("[BYPASS][RULE][WARN] %v (fallback=default-rules)", err)
@@ -1418,8 +1419,7 @@ func serveProxyRequest(c *proxyServeContext) {
 		return
 	}
 
-	reqPath := c.Request.URL.Path
-	wafEngine := selectWAFEngine(c.Request.Host, reqPath, c.Request.TLS != nil)
+	wafEngine := selectWAFEngine(c.Request.Host, requestpath.FromURL(c.Request.URL), c.Request.TLS != nil)
 	if wafEngine == nil {
 		if err := waf.CheckRequestBodyPresence(c.Request); err != nil {
 			writeProxyRequestBodyReadError(c.Writer, c.Request, err)

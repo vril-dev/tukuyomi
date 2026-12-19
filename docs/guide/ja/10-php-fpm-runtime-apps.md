@@ -164,6 +164,14 @@ index だけを返します。存在しない path は `404` になり、暗黙�
 `index.php` へフォールバックしません。Laravel のような front controller
 型のアプリでは、必要に応じて `/index.php?$query_string` を明示的に追加します。
 
+PHP-FPM の `REQUEST_URI` は、受け取ったままの request target で、escape も
+残る（encode された `?` は `%3F` のまま）。nginx や Apache が渡す値と同じ。
+`SCRIPT_NAME`、`PATH_INFO`、`DOCUMENT_URI` は decode した path から、
+`QUERY_STRING` は解決後の request の query から作る。`try_files` は
+`REQUEST_URI` を変えない。path や query を変えた rewrite rule があると、書き換えた
+後の request target に置き換わる。1.7.3 より前は、`REQUEST_URI` に decode した
+path が入っていた。
+
 ### 10.4.2　基本フロー
 
 1. `/runtime-apps` を開く

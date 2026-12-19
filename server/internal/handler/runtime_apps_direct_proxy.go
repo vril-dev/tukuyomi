@@ -33,6 +33,10 @@ type vhostResolvedRequest struct {
 	OriginalPath   string
 	RequestPath    string
 	Query          string
+	// RequestURI is the request target for the FastCGI REQUEST_URI parameter:
+	// escaped as received, not the decoded path. Empty means build it from
+	// OriginalPath and Query.
+	RequestURI string
 }
 
 const directStaticResponseMarkerHeader = "X-Tukuyomi-Internal-Direct-Static"
@@ -161,6 +165,7 @@ func buildDirectVhostResponse(r *http.Request, decision proxyRouteDecision, vhos
 	if control.Response != nil {
 		return control.Response, nil
 	}
+	receivedURI := vhostRequestURI(decision, r, requestPath, query, control)
 	requestPath = control.RequestPath
 	query = control.Query
 	resolved, err := resolveVhostRequest(vhost, requestPath, query, r.Method)
@@ -170,6 +175,7 @@ func buildDirectVhostResponse(r *http.Request, decision proxyRouteDecision, vhos
 	if resolved.OriginalPath == "" {
 		resolved.OriginalPath = requestPath
 	}
+	resolved.RequestURI = receivedURI
 	switch resolved.Kind {
 	case "static":
 		return buildStaticVhostResponse(r, resolved)
@@ -182,6 +188,28 @@ func buildDirectVhostResponse(r *http.Request, decision proxyRouteDecision, vhos
 	default:
 		return nil, fmt.Errorf("unsupported Runtime App resolution kind %q", resolved.Kind)
 	}
+}
+
+// vhostRequestURI returns the request target that a Runtime App application
+// reads from REQUEST_URI: the target as received, with its escapes (RFC 3986
+// section 2.1). The decoded path would turn an encoded "?" or "#" into the start
+// of the query or the fragment and drop an encoded slash. try_files does not
+// change it. A rewrite rule that changed the path or the query does; then it is
+// the rewritten target, escaped.
+func vhostRequestURI(decision proxyRouteDecision, r *http.Request, receivedPath string, receivedQuery string, control vhostRequestControlResult) string {
+	receivedQuery = strings.TrimPrefix(strings.TrimSpace(receivedQuery), "?")
+	if control.RequestPath != normalizeVhostRequestPath(receivedPath) || control.Query != receivedQuery {
+		return requestURI((&url.URL{Path: control.RequestPath}).EscapedPath(), control.Query)
+	}
+	escaped := url.URL{Path: decision.RewrittenPath, RawPath: decision.RewrittenRawPath}
+	if decision.RewrittenPath == "" && r != nil && r.URL != nil {
+		escaped = url.URL{Path: r.URL.Path, RawPath: r.URL.RawPath}
+	}
+	path := escaped.EscapedPath()
+	if path == "" {
+		path = "/"
+	}
+	return requestURI(path, receivedQuery)
 }
 
 func requestPathFromDecision(decision proxyRouteDecision, r *http.Request) string {
@@ -703,6 +731,10 @@ func buildFastCGIRequest(r *http.Request, vhost VhostConfig, resolved vhostResol
 		requestPath = "/"
 	}
 	query := resolved.Query
+	requestURIParam := resolved.RequestURI
+	if requestURIParam == "" {
+		requestURIParam = requestURI(requestPath, query)
+	}
 	params := map[string]string{
 		"GATEWAY_INTERFACE": "CGI/1.1",
 		"SERVER_SOFTWARE":   "tukuyomi/fastcgi",
@@ -713,7 +745,7 @@ func buildFastCGIRequest(r *http.Request, vhost VhostConfig, resolved vhostResol
 		"SCRIPT_NAME":       resolved.ScriptName,
 		"DOCUMENT_ROOT":     strings.TrimSpace(vhost.DocumentRoot),
 		"DOCUMENT_URI":      requestPath,
-		"REQUEST_URI":       requestURI(requestPath, query),
+		"REQUEST_URI":       requestURIParam,
 		"QUERY_STRING":      query,
 		"REMOTE_ADDR":       remoteAddr,
 		"REMOTE_PORT":       remotePort,

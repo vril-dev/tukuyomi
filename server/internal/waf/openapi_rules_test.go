@@ -162,6 +162,17 @@ func oasCases() []oasCase {
 		// Coraza 3.8.1 cuts a path parameter at a decoded "?", 3.8.2 does
 		// not; the path rule leaves such a path out on both.
 		{name: "encoded question mark in a path parameter", target: "/api/v1/users/1%3F2", status: 404, check: "global | unknown_endpoint"},
+		// An encoded slash or backslash makes the template match (decoded path)
+		// and the extraction of the parameters (raw path) disagree.
+		{name: "encoded slash in the fixed part", target: "/api%2fv1/users/abc", status: 404, check: "global | encoded_separator"},
+		{name: "encoded slash in the fixed part, upper case", target: "/api/v1%2Fusers/abc", status: 404, check: "global | encoded_separator"},
+		{name: "encoded slash before the value", target: "/api/v1/users%2f7", status: 404, check: "global | encoded_separator"},
+		{name: "encoded slash after the value", target: "/api/v1/users/7%2f", status: 404, check: "global | encoded_separator"},
+		{name: "encoded backslash after the value", target: "/api/v1/users/7%5c", status: 404, check: "global | encoded_separator"},
+		{name: "encoded slash in the scope of a valid path", target: "/api%2Fv1/users/me", status: 404, check: "global | encoded_separator"},
+		// The query is not the path: the value is judged by its own check.
+		{name: "encoded slash in the query only", target: "/api/v1/users/7?limit=10&fields=a%2Fb", status: 400, check: "op GET /users/{id} | query:fields | pattern"},
+		{name: "encoded slash outside the scope", target: "/static/a%2fb"},
 		{name: "HTTP/2 body without Content-Length passes", method: http.MethodPost, target: "/api/v1/users", contentType: "application/json", body: user, noLength: true},
 		// Coraza 3.8.1 answers 400 from the parse_error check: it does not
 		// count the bytes of a JSON body that it cannot parse.

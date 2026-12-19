@@ -174,6 +174,14 @@ directory index. Missing paths return `404`; they do not implicitly fall
 through to `index.php`. Add `/index.php?$query_string` explicitly when the
 application is a front-controller framework such as Laravel.
 
+For PHP-FPM, `REQUEST_URI` is the request target as received, with its
+escapes (an encoded `?` stays `%3F`), the way nginx and Apache pass it.
+`SCRIPT_NAME`, `PATH_INFO` and `DOCUMENT_URI` come from the decoded path, and
+`QUERY_STRING` from the query of the resolved request. `try_files` does not
+change `REQUEST_URI`; a rewrite rule that changed the path or the query
+replaces it with the rewritten target. Before 1.7.3, `REQUEST_URI` held the
+decoded path.
+
 ### 10.4.2 Basic flow
 
 1. Open `/runtime-apps`.

@@ -74,22 +74,22 @@ func TestMatchRequestBodyOptions(t *testing.T) {
 		},
 	})
 
-	if got := Match("app.test", "/upload/file", false); got.Action != ACTION_NONE || got.RequestBody == nil || !got.RequestBody.Skip {
+	if got := Match("app.test", onePath("/upload/file"), false); got.Action != ACTION_NONE || got.RequestBody == nil || !got.RequestBody.Skip {
 		t.Fatalf("body-only entry must keep the WAF on and skip the body: %+v", got)
 	}
-	if got := Match("app.test", "/api/users", false); got.Action != ACTION_NONE || got.RequestBody == nil || got.RequestBody.Skip || got.RequestBody.InspectLimitBytes != 65536 {
+	if got := Match("app.test", onePath("/api/users"), false); got.Action != ACTION_NONE || got.RequestBody == nil || got.RequestBody.Skip || got.RequestBody.InspectLimitBytes != 65536 {
 		t.Fatalf("first matching entry with body options must win: %+v", got)
 	}
-	if got := Match("app.test", "/rule/x", false); got.Action != ACTION_RULE || got.ExtraRule != "rule.conf" || got.RequestBody == nil || got.RequestBody.InspectLimitBytes != 4096 {
+	if got := Match("app.test", onePath("/rule/x"), false); got.Action != ACTION_RULE || got.ExtraRule != "rule.conf" || got.RequestBody == nil || got.RequestBody.InspectLimitBytes != 4096 {
 		t.Fatalf("extra rule entry must carry body options: %+v", got)
 	}
-	if got := Match("app.test", "/health", false); got.Action != ACTION_BYPASS {
+	if got := Match("app.test", onePath("/health"), false); got.Action != ACTION_BYPASS {
 		t.Fatalf("plain entry must still bypass the WAF: %+v", got)
 	}
-	if got := Match("app.test", "/other", false); got.Action != ACTION_NONE || got.RequestBody != nil {
+	if got := Match("app.test", onePath("/other"), false); got.Action != ACTION_NONE || got.RequestBody != nil {
 		t.Fatalf("unmatched path must inherit: %+v", got)
 	}
-	if got := Match("example.com", "/upload/file", false); got.Action != ACTION_BYPASS || got.RequestBody != nil {
+	if got := Match("example.com", onePath("/upload/file"), false); got.Action != ACTION_BYPASS || got.RequestBody != nil {
 		t.Fatalf("host scope must replace the default scope: %+v", got)
 	}
 }

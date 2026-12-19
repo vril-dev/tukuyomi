@@ -13,6 +13,7 @@ import (
 	"github.com/fsnotify/fsnotify"
 	"tukuyomi/internal/config"
 	"tukuyomi/internal/policyhost"
+	"tukuyomi/internal/requestpath"
 )
 
 var (
@@ -78,8 +79,14 @@ func SetFile(file File) {
 	mu.Unlock()
 }
 
-func Match(reqHost, reqPath string, tls bool) MatchResult {
-	p := normalize(reqPath)
+// Match finds the entries that apply to a request. An entry exempts the
+// request (skips the WAF, sets request body options or names another rule file),
+// so it applies only when every reading of the request path matches it: a path
+// that one reading takes for the entry and another does not may name another
+// resource. The request path is read as it is; it is not decoded again. Repeated
+// slashes, which some clients put after the host, do not change the resource.
+func Match(reqHost string, paths requestpath.Paths, tls bool) MatchResult {
+	paths.Literal = mergeSlashes(paths.Literal)
 	mu.RLock()
 	cfg := cloneFile(fileState)
 	defer mu.RUnlock()
@@ -89,7 +96,7 @@ func Match(reqHost, reqPath string, tls bool) MatchResult {
 	extraRule := ""
 	var requestBody *RequestBodyOptions
 	for _, e := range matchedEntries {
-		if !pathMatches(p, e.Path) {
+		if !paths.All(func(p string) bool { return pathMatches(p, e.Path) }) {
 			continue
 		}
 		if requestBody == nil && e.hasRequestBodyOptions() {

@@ -732,6 +732,8 @@ groups:
   inspection limit (1 KiB to 1 MiB, not with `skip`). Entries with
   these options keep the WAF on; only entries with neither
   `extra_rule` nor body options are full bypasses.
+- An entry applies to a request only when every reading of the request
+  path matches it (A.5.14).
 
 ### A.5.2 Country block
 
@@ -770,6 +772,9 @@ or `ua_churn_threshold` above that limit cannot be reached.
 - JSON has `default_policy` and `rules`.
 - `key_by`: `ip` / `country` / `ip_country` / `session` /
   `ip_session` / `jwt_sub` / `ip_jwt_sub`.
+- A rule applies to a request when any reading of the request path
+  matches it (A.5.14). For each reading, the first rule in order that
+  matches is used.
 - Adaptive throttling can use bot / semantic risk.
 - Feedback can promote sustained abuse to **bot-defense quarantine**.
 
@@ -844,11 +849,18 @@ client could still send `POST`, `PUT`, `DELETE` and other requests that
 are not `GET`. `path_prefixes`, `exempt_cidrs` and `dry_run` limit the
 quarantine in the same way for every method.
 
+A request is in the scope of `path_prefixes` when any reading of its
+path is under one of the prefixes (A.5.14). When the readings of a path
+lead to different path-aware overrides (`path_policies`), the stricter
+value of every setting applies.
+
 ### A.5.10 Semantic security
 
 `paths.semantic_file` defaults to `conf/semantic.json`.
 
 - Enforcement stages: `off` / `log_only` / `challenge` / `block`.
+- A request skips scoring only when every reading of its path is under
+  one of the `exempt_path_prefixes` (A.5.14).
 - Request scoring with temporal signals.
 - The `semantic_anomaly` log includes `reason_list` and
   `score_breakdown`.
@@ -901,6 +913,48 @@ hash policy, logs and country lookup see.
   set or overwrite it.
 - Route `access.*` CIDRs keep using the connection source.
 - A listener setting: **restart required**.
+
+### A.5.14 How request paths are matched
+
+From 1.7.3, the policy files that name a path read the path of a request in
+two ways, and in a third way when an escape is written twice:
+
+- **As received.** Every `%XX` escape is decoded once and nothing else
+  changes: `/a%2Fb` is `/a/b`, `//a` stays `//a`, and `/a/../b` stays
+  `/a/../b`.
+- **Normalized.** In addition, `\` and `%5C` are read as `/`,
+  `;parameters` are removed from every segment, repeated slashes are
+  merged, and `.` and `..` segments are resolved (RFC 3986 section 5.2.4).
+  `/a/..%2Fb;x=1//c` is `/b/c`. A trailing slash stays.
+- **Decoded again.** Only when an escape is written twice (`%252e`): the
+  normalized reading of the path with those escapes decoded as well, which
+  is what an application that decodes the path again reads.
+  `/a/%252e%252e/b` is `/b`.
+
+In the first two readings an escape is decoded once: `%252e` is the text
+`%2e`, not a dot.
+
+Which readings must match depends on what the rule does:
+
+| Rule | Applies to a request when |
+| --- | --- |
+| Rate limit rule (`exact`, `prefix`, `regex`) | any reading matches; when the readings lead to different rules, the request counts in each of them |
+| Bot defense scope (`path_prefixes`) | any reading is under a prefix |
+| Bot defense `path_policies` | each reading selects a policy; when they differ, the stricter value of every setting applies |
+| WAF bypass entry (full bypass, `extra_rule`, `request_body`) | every reading matches |
+| Semantic `exempt_path_prefixes` | every reading is under a prefix |
+
+A rule that restricts a request thus also applies to the other spellings of
+its path, and an exemption holds only for a path that every reading puts
+inside it. `/static/a%2Fb` and `/static//a` are inside a `/static/` entry in
+every reading and stay exempt; `/static/..%2Fadmin` is not.
+
+The match types keep their meaning: an entry that ends in `/` is a prefix,
+other entries name one path (a bypass entry also accepts repeated
+slashes and one trailing slash on the request), and paths are compared
+case-sensitively. A bypass entry is read as an escaped path once, when it is
+loaded, so `/a%2Fb/` and `/a/b/` are one entry. Route matching, route
+`access` and cache rules read the path as received.
 
 ## A.6 Logs and cache
 

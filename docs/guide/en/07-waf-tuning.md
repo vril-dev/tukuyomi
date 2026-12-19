@@ -109,6 +109,12 @@ merging with it**. The moment you write `hosts."example.com"`,
 `default.entries` no longer applies for that host. If you want both,
 you have to repeat the entries on the host scope.
 
+An entry applies to a request only when every reading of the request path
+matches it: the path as received (each `%XX` decoded once) and the normalized
+path (`..`, `//`, `;parameters` and `\` resolved). `/static/a%2Fb` and
+`/static//a` stay inside a `/static/` entry; `/static/..%2Fadmin` does not.
+The rule is in Appendix A.5.14.
+
 `extra_rule` is a **Coraza-backed tuning hook**. It applies a snippet
 managed under `Rules`, such as `orders-preview.conf`, to the targeted
 path only:

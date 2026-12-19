@@ -9,12 +9,14 @@ import (
 	"net/url"
 	"os"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"testing"
 	"time"
 
 	"tukuyomi/internal/botdefensestate"
 	"tukuyomi/internal/bottelemetry"
+	"tukuyomi/internal/requestpath"
 )
 
 func TestValidateBotDefenseRaw(t *testing.T) {
@@ -194,6 +196,105 @@ func TestEvaluateBotDefense_ChallengeThenPass(t *testing.T) {
 	d2 := EvaluateBotDefense(req2, "10.0.0.1", now.Add(1*time.Second))
 	if !d2.Allowed {
 		t.Fatalf("request with valid challenge cookie should pass: %+v", d2)
+	}
+}
+
+func TestEvaluateBotDefense_ScopeAppliesWhenEitherReadingOfThePathIsInIt(t *testing.T) {
+	raw := `{
+  "enabled": true,
+  "mode": "suspicious",
+  "path_prefixes": ["/v1/"],
+  "suspicious_user_agents": ["curl"],
+  "challenge_cookie_name": "__tukuyomi_bot_ok",
+  "challenge_secret": "test-bot-defense-secret-12345",
+  "challenge_ttl_seconds": 3600,
+  "challenge_status_code": 429
+}`
+	rt, err := ValidateBotDefenseRaw(raw)
+	if err != nil {
+		t.Fatalf("ValidateBotDefenseRaw() unexpected error: %v", err)
+	}
+	botDefenseMu.Lock()
+	prev := botDefenseRuntime
+	botDefenseRuntime = rt
+	botDefenseMu.Unlock()
+	defer func() {
+		botDefenseMu.Lock()
+		botDefenseRuntime = prev
+		botDefenseMu.Unlock()
+	}()
+
+	now := time.Unix(1_700_000_000, 0).UTC()
+	tests := []struct {
+		target  string
+		inScope bool
+	}{
+		{"/v1/x", true},
+		{"//v1/x", true},
+		{"/./v1/x", true},
+		{"/a/../v1/x", true},
+		{"/a/%2e%2e/v1/x", true},
+		{"/a/..%2fv1/x", true},
+		{"/v1//x", true},
+		{"/v1;a=b/x", true},
+		{"/v1%2fx", true},
+		{"/v2/x", false},
+		{"/other", false},
+		{"/v1", false},
+	}
+	for i, tc := range tests {
+		req := httptest.NewRequest(http.MethodGet, "http://example.test"+tc.target, nil)
+		req.Header.Set("User-Agent", "curl/8.0")
+		d := EvaluateBotDefense(req, "10.1.0."+strconv.Itoa(i+1), now)
+		if inScope := !d.Allowed; inScope != tc.inScope {
+			t.Errorf("%q: in scope=%v want=%v (%+v)", tc.target, inScope, tc.inScope, d)
+		}
+	}
+}
+
+// A path policy may relax a scope. It does so only for a path that every reading
+// puts under it.
+func TestBotDefensePathPolicyForRequest(t *testing.T) {
+	rt, err := ValidateBotDefenseRaw(`{
+  "enabled": true, "mode": "suspicious", "path_prefixes": ["/"],
+  "path_policies": [
+    {"name": "public", "path_prefixes": ["/public/"], "dry_run": true, "disable_quarantine": true, "risk_score_multiplier_percent": 50},
+    {"name": "login", "path_prefixes": ["/login"], "mode": "always", "telemetry_cookie_required": true, "risk_score_offset": 2}
+  ]
+}`)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, tc := range []struct {
+		target, name, mode string
+		relaxed, strict    bool
+	}{
+		{target: "/other"},
+		{target: "/public/a", name: "public", relaxed: true},
+		{target: "/public//a%2Fb;v=1", name: "public", relaxed: true},
+		{target: "/public/../admin", name: "public", mode: "suspicious"},
+		{target: "/public/..%2fadmin", name: "public", mode: "suspicious"},
+		{target: "/admin/..%2fpublic/a", name: "public", mode: "suspicious"},
+		{target: "/login", name: "login", mode: "always", strict: true},
+		{target: "//login", name: "login", mode: "always", strict: true},
+		{target: "/public/..%252flogin", name: "public", mode: "always", strict: true},
+	} {
+		got := botDefensePathPolicyForRequest(rt, requestpath.FromURL(httptest.NewRequest(http.MethodGet, tc.target, nil).URL))
+		if tc.name == "" {
+			if got != nil {
+				t.Errorf("%s: policy=%+v, want none", tc.target, got)
+			}
+			continue
+		}
+		if got == nil {
+			t.Errorf("%s: no policy", tc.target)
+			continue
+		}
+		if relaxed := got.DryRun != nil && *got.DryRun && got.DisableQuarantine && got.RiskScoreMultiplierPercent == 50; got.Name != tc.name || got.Mode != tc.mode || relaxed != tc.relaxed ||
+			!tc.relaxed && (got.DryRun != nil && *got.DryRun || got.DisableQuarantine || got.RiskScoreMultiplierPercent < 100) ||
+			got.TelemetryCookieRequired != tc.strict || (got.RiskScoreOffset == 2) != tc.strict {
+			t.Errorf("%s: policy=%+v, want %+v", tc.target, *got, tc)
+		}
 	}
 }
 

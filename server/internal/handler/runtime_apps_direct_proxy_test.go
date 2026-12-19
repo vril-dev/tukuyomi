@@ -1054,7 +1054,9 @@ func TestServeProxyRunsFastCGITryFilesAndStaticAssets(t *testing.T) {
       "generated_target": "app-php",
       "linked_upstream_name": "app",
       "runtime_id": "php82",
-      "try_files": ["$uri", "$uri/", "/index.php?$query_string"]
+      "try_files": ["$uri", "$uri/", "/index.php?$query_string"],
+      "rewrite_rules": [{"pattern": "^/old/(.*)$", "replacement": "/new/$1", "flag": "last"}],
+      "access_rules": [{"path_pattern": "/admin", "action": "deny"}]
     }
   ]
 }`
@@ -1118,6 +1120,54 @@ func TestServeProxyRunsFastCGITryFilesAndStaticAssets(t *testing.T) {
 	body := phpRec.Body.String()
 	if !strings.Contains(body, "script=/index.php") || !strings.Contains(body, "uri=/users?id=7") || !strings.Contains(body, "query=id=7") {
 		t.Fatalf("unexpected php body=%q", body)
+	}
+
+	// REQUEST_URI is the request target as received (escaped); QUERY_STRING and
+	// the script come from the resolved request. A rewrite rule that fired
+	// replaces it by the rewritten target.
+	for _, tc := range []struct {
+		target string
+		uri    string
+	}{
+		{"/admin%3fx?id=7", "/admin%3fx?id=7"},
+		{"/admin%23x?id=7", "/admin%23x?id=7"},
+		{"/a%2Fb?id=7", "/a%2Fb?id=7"},
+		{"/a%252Fb?id=7", "/a%252Fb?id=7"},
+		{"/users//7?id=7", "/users//7?id=7"},
+		{"/users;x=1?id=7", "/users;x=1?id=7"},
+		{"/users?a=%3F&b=%23", "/users?a=%3F&b=%23"},
+		{"/users", "/users"},
+		{"/old/x?id=7", "/new/x"},
+		{"/old/a%2Fb?id=7", "/new/a/b"},
+	} {
+		req := httptest.NewRequest(http.MethodGet, "http://app.example.com"+tc.target, nil)
+		decision, err := resolveProxyRouteDecision(req, currentProxyConfig(), proxyRuntimeHealth())
+		if err != nil {
+			t.Fatalf("resolveProxyRouteDecision(%s): %v", tc.target, err)
+		}
+		req = req.WithContext(withProxyRouteDecision(req.Context(), decision))
+		rec := httptest.NewRecorder()
+		ServeProxy(rec, req)
+		if rec.Code != http.StatusOK {
+			t.Fatalf("%s: status=%d body=%s", tc.target, rec.Code, rec.Body.String())
+		}
+		if want := "\nuri=" + tc.uri + "\n"; !strings.Contains("\n"+rec.Body.String(), want) {
+			t.Errorf("%s: want %q in body=%q", tc.target, want, rec.Body.String())
+		}
+	}
+
+	// The access rule for /admin and the application read an encoded "?" the
+	// same way: /admin%3fx is not /admin for either.
+	denied := httptest.NewRequest(http.MethodGet, "http://app.example.com/admin", nil)
+	deniedDecision, err := resolveProxyRouteDecision(denied, currentProxyConfig(), proxyRuntimeHealth())
+	if err != nil {
+		t.Fatalf("resolveProxyRouteDecision(admin): %v", err)
+	}
+	denied = denied.WithContext(withProxyRouteDecision(denied.Context(), deniedDecision))
+	deniedRec := httptest.NewRecorder()
+	ServeProxy(deniedRec, denied)
+	if deniedRec.Code != http.StatusForbidden {
+		t.Errorf("/admin: status=%d want %d", deniedRec.Code, http.StatusForbidden)
 	}
 }
 

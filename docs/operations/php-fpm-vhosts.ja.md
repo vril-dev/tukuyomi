@@ -126,6 +126,14 @@ PHP-FPM Runtime App の必須項目は次のとおりです。
 存在しない静的 path は `404` を返します。front controller 型のアプリでは
 `/index.php?$query_string` を明示的に設定してください。
 
+`REQUEST_URI` は、受け取ったままのリクエスト先で、エスケープも残ります（エンコード
+された `?` は `%3F` のままです）。nginx や Apache が渡す値と同じです。
+`SCRIPT_NAME`、`PATH_INFO`、`DOCUMENT_URI` はデコードしたパスから、
+`QUERY_STRING` は解決後のリクエストのクエリから作ります。`try_files` は
+`REQUEST_URI` を変えません。パスやクエリを変えた rewrite ルールがあると、書き換えた
+後のリクエスト先に置き換わります。1.7.3 より前は、`REQUEST_URI` にデコードしたパスが
+入っていました。
+
 基本手順:
 
 1. `/runtime-apps` を開く

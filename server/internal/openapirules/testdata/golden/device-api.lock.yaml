@@ -5,6 +5,7 @@
 lock_version: 1
 rule_id_base: 60000
 rules:
+  global | encoded_separator: 60002
   global | unknown_endpoint: 60001
   op DELETE /users/{id}: 60420
   op DELETE /users/{id} | crs_exclusion: 60429

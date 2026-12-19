@@ -105,6 +105,12 @@ host scope の優先順は次のとおりです。
 対しては `default.entries` は適用されません。両方適用したい場合は、host
 scope の側にも entry を再掲する必要があります。
 
+entry が request に適用されるのは、request path の読み方がすべて
+entry に合うときだけです。受信したままの path（`%XX` を 1 回だけ decode）と、
+正規化した path（`..`、`//`、`;parameters`、`\` を解決）です。`/static/a%2Fb` と
+`/static//a` は `/static/` の entry の中にあり、`/static/..%2Fadmin` は
+中にありません。規則は Appendix A.5.14 にあります。
+
 `extra_rule` は **Coraza-backed のチューニング用 hook** です。`Rules` 画面で
 管理する `orders-preview.conf` のような snippet を、対象 path だけに当てます。
 

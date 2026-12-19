@@ -677,6 +677,8 @@ endpoint 群:
   `"request_body_inspect_limit_bytes"` で検査の上限を上書きできる
   （1 KiB〜1 MiB、`skip` とは併用不可）。これらを指定した entry では WAF は
   有効のまま。`extra_rule` も body の指定もない entry だけが完全 bypass
+- entry が request に適用されるのは、request path の読み方
+  （A.5.14）がすべて entry に合うときだけ
 
 ### A.5.2　Country Block
 
@@ -709,6 +711,8 @@ bot behavior の判定では、1 つの IP address について、集計期間�
 `paths.rate_limit_file` の既定は `conf/rate-limit.json`。
 
 - JSON 形式で `default_policy` と `rules`
+- rule は、request path の読み方（A.5.14）のいずれかが合えば
+  その request に適用する。読み方ごとに、順に試して最初に合ったものを使う
 - `key_by`: `ip` / `country` / `ip_country` / `session` / `ip_session` /
   `jwt_sub` / `ip_jwt_sub`
 - adaptive throttling で bot / semantic risk を利用可能
@@ -781,11 +785,18 @@ method に効く。1.7.3 より前は、quarantine 中の client も、`POST`、
 `DELETE` など `GET` 以外の request は送れた。`path_prefixes`、`exempt_cidrs`、
 `dry_run` は、どの method でも同じように quarantine を限定する。
 
+`path_prefixes` の対象になるのは、request path の読み方
+（A.5.14）のいずれかが prefix の下にあるときである。読み方によって違う
+path-aware override（`path_policies`）に合うときは、設定ごとに厳しい方の
+値を使う。
+
 ### A.5.10　Semantic Security
 
 `paths.semantic_file` の既定は `conf/semantic.json`。
 
 - enforcement stage: `off` / `log_only` / `challenge` / `block`
+- request が scoring を省かれるのは、request path の読み方
+  （A.5.14）がすべて `exempt_path_prefixes` のいずれかの下にあるときだけ
 - temporal signal を含む request scoring
 - `semantic_anomaly` log には `reason_list` と `score_breakdown`
 
@@ -833,6 +844,47 @@ semantic、`client_ip` hash policy、ログ、country 解決が使う client の
   上書きする
 - route の `access.*` の CIDR は引き続き接続元を使う
 - listener の設定なので **restart が必要**
+
+### A.5.14　Request Path の照合
+
+1.7.3 から、path を指定する policy file は、request の path を 2 通りに読み、
+escape が二重に書かれているときは 3 通り目でも読む。
+
+- **受信したまま**: `%XX` を 1 回だけ decode し、ほかは変えない。`/a%2Fb` は
+  `/a/b`、`//a` は `//a` のまま、`/a/../b` も `/a/../b` のまま
+- **正規化**: 上に加えて、`\` と `%5C` を `/` として読み、各 segment の
+  `;parameters` を取り除き、連続する `/` を 1 つにまとめ、`.` と `..` の
+  segment を解決する（RFC 3986 section 5.2.4）。`/a/..%2Fb;x=1//c` は
+  `/b/c`。末尾の `/` は残す
+- **二重 escape の解決**: escape が二重に書かれている（`%252e`）ときだけ。その escape も
+  decode した path の正規化。path を 2 回 decode する application が読む
+  path にあたる。`/a/%252e%252e/b` は `/b`
+
+前の 2 つの読み方では escape を 1 回だけ decode する。`%252e` は `.` ではなく
+文字列 `%2e`。
+
+どの読み方が合う必要があるかは、rule の働きで決まる。
+
+| rule | request に適用する条件 |
+| --- | --- |
+| rate limit の rule（`exact`、`prefix`、`regex`） | いずれかの読み方が合う。読み方によって合う rule が違うときは、そのすべてで数える |
+| bot defense の対象（`path_prefixes`） | いずれかの読み方が prefix の下にある |
+| bot defense の `path_policies` | 読み方ごとに policy を選ぶ。違う policy になったときは、設定ごとに厳しい方の値を使う |
+| WAF bypass entry（完全 bypass、`extra_rule`、`request_body`） | すべての読み方が合う |
+| semantic の `exempt_path_prefixes` | すべての読み方が prefix の下にある |
+
+request を制限する rule は、同じ path の別の書き方にも適用される。除外は、
+すべての読み方で除外の範囲の中にある path にだけ効く。`/static/a%2Fb` と
+`/static//a` は、どの読み方でも `/static/` の entry の下にあるので除外の
+ままで、`/static/..%2Fadmin` は除外されない。
+
+照合の種類の意味は変わらない。`/` で終わる entry は prefix、それ以外の entry は
+1 つの path を指す（bypass entry は、request 側の連続した `/` と、
+末尾の `/` 1 つも許す）。
+大文字と小文字は区別する。bypass entry は、読み込むときに 1 回だけエスケープ
+された path として読むので、`/a%2Fb/` と `/a/b/` は同じ entry になる。route の
+照合、route の `access`、cache rule は、
+受信したままの path を読む。
 
 ## A.6　Logs と Cache
 

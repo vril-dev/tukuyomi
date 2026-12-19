@@ -66,6 +66,7 @@ skips the remaining paths and continues to the CRS.
 | path in `paths` | `REQUEST_FILENAME` with `t:normalisePath` and `@rx`, anchored with `\A` and `\z`; each path parameter is one segment without `?`, read into `ARGS_PATH` by two `@restpath` rules | none; paths with more fixed segments are tried first, then paths with more fixed text, so `/files/{name}:cancel` comes before `/files/{name}` |
 | method | `REQUEST_METHOD` with `@streq` (or `@rx` when HEAD is accepted for GET) | `405` when the path matches but no method does |
 | path outside every declared path, under the scope prefix | `REQUEST_FILENAME` with `@rx` | `404` |
+| encoded slash (`%2F`) or backslash (`%5C`) in the path under the scope prefix, not in the query | `REQUEST_FILENAME` with `@rx`, chained with `REQUEST_URI` and `@rx` | `404`, as for an unknown endpoint (`policy.unknown_endpoint`) |
 | `integer`, `number`, `boolean`, `enum`, known `format` | `@rx` on the value | `400` |
 | `pattern` | `@rx` with the pattern | `400` |
 | integer `minimum` / `maximum` | `@lt` / `@gt` | `400` |
@@ -97,7 +98,10 @@ The scope prefix comes from the path of the first server URL (or the Swagger
 2.0 `basePath`). Paths outside it, such as static files and health checks,
 are not touched. Paths are compared after `t:normalisePath`, so `//`, `/./`
 and `/../` cannot move a request out of the scope or past a path, and they
-are compared case-sensitively, as OpenAPI defines them. The scope is a path
+are compared case-sensitively, as OpenAPI defines them. A path with an
+encoded slash or backslash under the scope prefix matches no operation and
+is answered like an unknown endpoint, because the path rules read the decoded
+path and the path parameters are read from the raw one. The scope is a path
 only: on a Gateway that serves several virtual hosts, requests to the same
 prefix on every host are checked.
 
@@ -322,6 +326,7 @@ Where the two differ, the table says so.
 | 3.8.1 leaves `REQUEST_BODY_LENGTH` at `0` under the JSON body processor | the size check also reads `Content-Length` and the length of `TX:json_request_body`. A chunked JSON body that is too large gets `413` from the `size` check in 3.8.2 and from the `size_json` check in 3.8.1; a JSON body cut at the inspection limit gets `413` in 3.8.2 and `400` from the `parse_error` check in 3.8.1 |
 | `@validateSchema` reads the body from `TX:json_request_body` and returns true for a violation; a body that cannot be parsed leaves it silent | the rule matches on a violation, and a separate rule on `REQBODY_ERROR` rejects a body that cannot be parsed |
 | `REQUEST_FILENAME` keeps `//` and `/./` | path rules apply `t:normalisePath` |
+| 3.8.2 `@restpath` takes the segments from the raw path when it holds a `%`, so with an encoded slash in the fixed part of the path no path parameter is read and its checks do not run | a path with `%2F` or `%5C` in the path (not the query) under the scope prefix is rejected as an unknown endpoint before the path rules |
 | `ctl:ruleRemoveTargetByTag` with `ARGS:id` also removes `ARGS:ID` | the guard that keeps form fields in the CRS ignores case |
 | Coraza lower-cases argument names with Unicode rules, so `ARGS:id` also removes a field named `İd`; `(?i)` does not match it, and in 3.8.2 folds ASCII letters only | the guard also matches every form field name that is not ASCII |
 | `@validateSchema` treats `format` as an annotation | known formats are added to the schema as `pattern` |

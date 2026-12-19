@@ -9,6 +9,7 @@ import (
 	"os"
 	"path/filepath"
 	"regexp"
+	"slices"
 	"sort"
 	"strings"
 	"sync"
@@ -21,6 +22,7 @@ import (
 	"tukuyomi/internal/policyhost"
 	"tukuyomi/internal/ratelimitidentity"
 	"tukuyomi/internal/requestmeta"
+	"tukuyomi/internal/requestpath"
 	"tukuyomi/internal/requeststate"
 	"tukuyomi/internal/runtimefiles"
 )
@@ -422,36 +424,49 @@ func EvaluateRateLimit(r *http.Request, clientIP, country string, riskScore int,
 		return rateLimitDecision{Allowed: true}
 	}
 
-	method, path := http.MethodGet, ""
+	method, paths := http.MethodGet, requestpath.Paths{}
 	if r != nil {
 		method = r.Method
-		if r.URL != nil {
-			path = r.URL.Path
+		paths = requestpath.FromURL(r.URL)
+	}
+	identity := extractRateLimitIdentity(r, scope.Raw.rateLimitIdentityConfig)
+	decision := rateLimitDecision{Allowed: true}
+	adaptive := false
+	for _, picked := range pickRateLimitPolicies(scope, method, paths) {
+		decision = countRateLimit(scope, picked, ip, cc, identity, riskScore, now)
+		adaptive = adaptive || decision.Adaptive
+		if !decision.Allowed {
+			break
 		}
 	}
-	policy, policyID := pickRateLimitPolicy(scope, method, path)
-	if !policy.Enabled {
-		rateLimitAllowedTotal.Add(1)
-		return rateLimitDecision{Allowed: true}
-	}
-
-	scopedPolicyID := rateLimitScopedPolicyID(scope.ScopeKey, policyID)
-	identity := extractRateLimitIdentity(r, scope.Raw.rateLimitIdentityConfig)
-	effectivePolicy, adaptive := applyAdaptiveRateLimit(scope.Raw.rateLimitIdentityConfig, policy, riskScore)
 	if adaptive {
 		rateLimitAdaptiveTotal.Add(1)
 	}
-	key := buildRateLimitKey(effectivePolicy.KeyBy, ip, cc, identity)
-	if key == "" {
-		rateLimitAllowedTotal.Add(1)
+	if !decision.Allowed {
+		rateLimitBlockedTotal.Add(1)
+		return decision
+	}
+	rateLimitAllowedTotal.Add(1)
+	return rateLimitDecision{Allowed: true}
+}
+
+// countRateLimit counts one request in the counter of one policy.
+func countRateLimit(scope rateLimitScopeSelection, picked pickedRateLimitPolicy, ip, country string, identity rateLimitIdentity, riskScore int, now time.Time) rateLimitDecision {
+	policy := picked.Policy
+	if !policy.Enabled {
 		return rateLimitDecision{Allowed: true}
+	}
+	scopedPolicyID := rateLimitScopedPolicyID(scope.ScopeKey, picked.PolicyID)
+	effectivePolicy, adaptive := applyAdaptiveRateLimit(scope.Raw.rateLimitIdentityConfig, policy, riskScore)
+	key := buildRateLimitKey(effectivePolicy.KeyBy, ip, country, identity)
+	if key == "" {
+		return rateLimitDecision{Allowed: true, Adaptive: adaptive}
 	}
 
 	baseHits := policy.Limit + policy.Burst
 	maxHits := effectivePolicy.Limit + effectivePolicy.Burst
 	if maxHits <= 0 || effectivePolicy.WindowSeconds <= 0 {
-		rateLimitAllowedTotal.Add(1)
-		return rateLimitDecision{Allowed: true}
+		return rateLimitDecision{Allowed: true, Adaptive: adaptive}
 	}
 
 	windowID := now.Unix() / int64(effectivePolicy.WindowSeconds)
@@ -474,10 +489,8 @@ func EvaluateRateLimit(r *http.Request, clientIP, country string, riskScore int,
 	rateCounterMu.Unlock()
 
 	if allowed {
-		rateLimitAllowedTotal.Add(1)
-		return rateLimitDecision{Allowed: true}
+		return rateLimitDecision{Allowed: true, Adaptive: adaptive}
 	}
-	rateLimitBlockedTotal.Add(1)
 
 	retryAfter := effectivePolicy.Action.RetryAfterSeconds
 	if retryAfter <= 0 {
@@ -544,22 +557,33 @@ func selectRateLimitScope(rt *runtimeRateLimitConfig, req *http.Request) rateLim
 	}
 }
 
-func pickRateLimitPolicy(scope rateLimitScopeSelection, method, path string) (rateLimitPolicy, string) {
-	for _, rule := range scope.Rules {
-		if !rule.Policy.Enabled {
-			continue
-		}
-		if !matchesMethod(rule.Methods, method) {
-			continue
-		}
-		if !matchesPathRule(rule, path) {
-			continue
-		}
+type pickedRateLimitPolicy struct {
+	Policy   rateLimitPolicy
+	PolicyID string
+}
 
-		return rule.Policy, rule.PolicyID
+// pickRateLimitPolicies returns the first rule that matches each reading of the
+// path, or the default policy. Readings that lead to different rules count in
+// all of them: otherwise a path that one reading puts under a generous rule would
+// avoid the strict rule that another reading matches.
+func pickRateLimitPolicies(scope rateLimitScopeSelection, method string, paths requestpath.Paths) []pickedRateLimitPolicy {
+	picked := make([]pickedRateLimitPolicy, 0, 1)
+	for path := range paths.Each {
+		next := pickRateLimitPolicy(scope, method, path)
+		if !slices.ContainsFunc(picked, func(p pickedRateLimitPolicy) bool { return p.PolicyID == next.PolicyID }) {
+			picked = append(picked, next)
+		}
 	}
+	return picked
+}
 
-	return scope.DefaultPolicy, rateLimitDefaultScope
+func pickRateLimitPolicy(scope rateLimitScopeSelection, method, path string) pickedRateLimitPolicy {
+	for _, rule := range scope.Rules {
+		if rule.Policy.Enabled && matchesMethod(rule.Methods, method) && matchesPathRule(rule, path) {
+			return pickedRateLimitPolicy{rule.Policy, rule.PolicyID}
+		}
+	}
+	return pickedRateLimitPolicy{scope.DefaultPolicy, rateLimitDefaultScope}
 }
 
 func matchesPathRule(rule compiledRateLimitRule, path string) bool {

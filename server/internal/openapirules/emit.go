@@ -192,6 +192,25 @@ func (e *emitter) emit() error {
 		return fmt.Errorf("scope_prefix: %w", err)
 	}
 
+	unknownID, separatorID := 0, 0
+	if ir.Policy.UnknownEndpoint != ActionPass {
+		var err error
+		if unknownID, err = e.alloc.globalID("global | unknown_endpoint"); err != nil {
+			return err
+		}
+		if separatorID, err = e.alloc.globalID("global | encoded_separator"); err != nil {
+			return err
+		}
+		// The path rules below read the decoded path, and @restpath reads the
+		// raw one when it holds a "%": an encoded slash or backslash makes them
+		// disagree about where the segments are. No operation is declared for
+		// such a path, so it is answered like any other unknown endpoint.
+		e.comment("=== an encoded slash or backslash in the path ===")
+		e.rule("REQUEST_FILENAME", "@rx "+rxStart+scope+`(?:/|`+rxEnd+")",
+			e.policyActions(separatorID, ir.Policy.UnknownEndpoint, ir.Policy.Mode, statusNotFound, "unknown endpoint", "normalisePath")+",chain")
+		e.chained("REQUEST_URI", "@rx (?i)"+rxStart+`[^?]*%(?:2f|5c)`, "t:none")
+	}
+
 	for _, entry := range e.paths() {
 		if err := e.emitPath(entry, scope); err != nil {
 			return err
@@ -199,10 +218,7 @@ func (e *emitter) emit() error {
 	}
 
 	if ir.Policy.UnknownEndpoint != ActionPass {
-		id, err := e.alloc.globalID("global | unknown_endpoint")
-		if err != nil {
-			return err
-		}
+		id := unknownID
 		e.comment("=== no path matched ===")
 		e.rule("REQUEST_FILENAME", "@rx "+rxStart+scope+`(?:/|`+rxEnd+")",
 			e.policyActions(id, ir.Policy.UnknownEndpoint, ir.Policy.Mode, statusNotFound, "unknown endpoint", "normalisePath"))

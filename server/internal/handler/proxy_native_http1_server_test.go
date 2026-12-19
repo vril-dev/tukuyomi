@@ -15,6 +15,7 @@ import (
 	"testing"
 	"time"
 
+	"tukuyomi/internal/bypassconf"
 	"tukuyomi/internal/config"
 	"tukuyomi/internal/waf"
 )
@@ -194,6 +195,64 @@ func TestNativeHTTP1ServerInspectsAbsoluteFormRequestURI(t *testing.T) {
 		_ = resp.Body.Close()
 		if resp.StatusCode != tc.status {
 			t.Fatalf("%s status=%d want=%d", tc.target, resp.StatusCode, tc.status)
+		}
+	}
+}
+
+func TestNativeHTTP1ServerBypassEntryNeedsBothReadingsOfThePath(t *testing.T) {
+	r, _ := startBodyInspectionProxyForTest(t, 1024, config.WAFRequestBodyOversizeInspectPrefix)
+	if _, _, err := getLogsStatsStore().writeWAFRuleAssetsVersion("", []wafRuleAssetVersion{{
+		Path: config.DefaultBaseRuleAssetPath,
+		Kind: wafRuleAssetKindBase,
+		Raw:  []byte("SecRuleEngine On\nSecRule ARGS:q \"@rx (?i)union\\s+select\" \"id:100001,phase:2,deny,status:403,log\"\n"),
+	}}, configVersionSourceImport, "", "test waf asset import", 0); err != nil {
+		t.Fatalf("write waf rule assets: %v", err)
+	}
+	if err := waf.ReloadBaseWAF(); err != nil {
+		t.Fatalf("reload waf: %v", err)
+	}
+	prevBypass := bypassconf.GetFile()
+	t.Cleanup(func() { bypassconf.SetFile(prevBypass) })
+	file, err := bypassconf.Parse("/static/\n/wp-admin/admin-ajax.php\n")
+	if err != nil {
+		t.Fatalf("parse bypass entries: %v", err)
+	}
+	bypassconf.SetFile(file)
+	srv, addr := nativeHTTP1StartTestServer(t, r)
+	defer srv.Close()
+
+	for _, tc := range []struct {
+		target string
+		status int
+	}{
+		{"/static/a.css", http.StatusOK},
+		{"/static//a.css", http.StatusOK},
+		{"/static/a%2Fb.css", http.StatusOK},
+		{"/wp-admin/admin-ajax.php", http.StatusOK},
+		{"/other", http.StatusForbidden},
+		{"/static/../admin", http.StatusForbidden},
+		{"/static/%2e%2e/admin", http.StatusForbidden},
+		{"/static/..%2fadmin", http.StatusForbidden},
+		{"/static/%252e%252e/admin", http.StatusForbidden},
+		{"/api/%252e%252e/wp-admin/admin-ajax.php", http.StatusForbidden},
+		{"/a/../wp-admin/admin-ajax.php", http.StatusForbidden},
+	} {
+		conn, err := net.Dial("tcp", addr)
+		if err != nil {
+			t.Fatalf("Dial: %v", err)
+		}
+		if _, err := io.WriteString(conn, "GET "+tc.target+"?q=union+select+password HTTP/1.1\r\nHost: example.com\r\nConnection: close\r\n\r\n"); err != nil {
+			t.Fatalf("write %s: %v", tc.target, err)
+		}
+		resp, err := http.ReadResponse(bufio.NewReader(conn), nil)
+		if err != nil {
+			t.Fatalf("ReadResponse %s: %v", tc.target, err)
+		}
+		_, _ = io.Copy(io.Discard, resp.Body)
+		_ = resp.Body.Close()
+		_ = conn.Close()
+		if resp.StatusCode != tc.status {
+			t.Errorf("%s status=%d want=%d", tc.target, resp.StatusCode, tc.status)
 		}
 	}
 }

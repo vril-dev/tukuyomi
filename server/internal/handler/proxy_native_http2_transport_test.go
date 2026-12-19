@@ -218,6 +218,40 @@ func TestNativeHTTP2TransportRejectsInvalidResponseFraming(t *testing.T) {
 	})
 }
 
+// An upstream may send its SETTINGS before it reads anything. The connection
+// must still begin with the client preface, not with the acknowledgement.
+func TestNativeHTTP2PrefaceComesBeforeSettingsAck(t *testing.T) {
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer ln.Close()
+	for i := range 3000 {
+		client, err := net.Dial("tcp", ln.Addr().String())
+		if err != nil {
+			t.Fatal(err)
+		}
+		server, err := ln.Accept()
+		if err != nil {
+			t.Fatal(err)
+		}
+		fr := http2.NewFramer(server, nil)
+		if err := errors.Join(fr.WriteSettings(), fr.WriteSettingsAck()); err != nil {
+			t.Fatal(err)
+		}
+		s := newNativeHTTP2Session(&nativeHTTP2Transport{}, nativeHTTP2ConnKey{}, client)
+		if err := s.start(t.Context()); err != nil {
+			t.Fatalf("connection %d: %v", i, err)
+		}
+		begin := make([]byte, len(http2.ClientPreface))
+		if _, err := io.ReadFull(server, begin); err != nil || string(begin) != http2.ClientPreface {
+			t.Fatalf("connection %d begins with %q: %v", i, begin, err)
+		}
+		s.closeWithError(errNativeHTTP2StreamClosed)
+		_ = server.Close()
+	}
+}
+
 func TestNativeHTTP2SessionCapacityZeroDrainsPool(t *testing.T) {
 	ln, err := net.Listen("tcp", "127.0.0.1:0")
 	if err != nil {

@@ -951,8 +951,14 @@ Behavior summary:
 - matching responses can be stored in the internal file-backed cache
 - optional bounded L1 memory cache can be enabled
 - `POST /tukuyomi-api/cache-store/clear` clears the cache immediately
-- authenticated traffic and upstream responses with `Set-Cookie` are not stored
-- from 1.7.3, a stored response is returned only to requests that match the upstream's `Vary` header. One response is kept at a time; list the header in the rule's `vary` to keep one for each value
+- only `GET` and `HEAD` requests without a body can use the response cache
+- the Gateway bypasses the cache if any `Cookie` or `Authorization` field remains after it removes its own admin cookies. Responses with `Set-Cookie` are never stored
+- the matching rule's `ttl` applies even if the upstream sends `Cache-Control: no-cache` or `max-age=0`. The Gateway respects `no-store` and `private`
+- clients receive the full response even when its body exceeds the cache's `max_bytes`. The Gateway stops copying it and removes the temporary file as soon as it exceeds the limit
+- from 1.7.3, the Gateway removes only the files it wrote from `store_dir`: names of 64 hexadecimal digits ending in `.json` or `.body`, and its temporary files. Before, applying the settings also removed other `.json` files that it could not read as cache entries
+- from 1.7.3, `max_bytes` also counts the key and headers of each stored response and 4 KiB for each entry, which stands for its two files and its record in memory. A response without a body, such as `204`, `302`, `404` or a `HEAD` response, counts too, and a `max_bytes` below that size stores nothing. `cache_size_bytes` in the status includes the same amounts. At the first start after the upgrade, a cache that now exceeds `max_bytes` loses its least recently used entries
+- from 1.7.3, a stored response is returned only to requests that match the upstream's `Vary` header. List a header in the rule's `vary` to keep one response per value. Otherwise only one response is kept per cache key
+- if the Gateway changes a request header named in `Vary` before forwarding it, it skips storing the response. `X-Forwarded-Proto` and `X-Forwarded-Host` do not prevent storing, because the scheme and host are part of the cache key
 - from 1.7.3, requests with `Range` go to the upstream, and HTTP and HTTPS responses are stored separately
 
 Verify with response headers:

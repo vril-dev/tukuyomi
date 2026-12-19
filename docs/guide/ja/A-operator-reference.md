@@ -864,11 +864,30 @@ no-DB fallback 実行時だけ意味を持ちます。
 - match した response は internal file-backed cache に保存可能
 - optional の bounded **L1 memory cache** を有効化可能
 - `POST /tukuyomi-api/cache-store/clear` で即時全削除
-- authenticated traffic や upstream response に `Set-Cookie` があるものは
-  保存しない
+- cache を使えるのは、body の無い `GET` と `HEAD` だけ
+- Gateway の管理画面用の cookie を取り除いた後、`Cookie` または
+  `Authorization` header が 1 つでも残っていれば cache を使わない。
+  `Set-Cookie` を含む response は保存しない
+- upstream が `Cache-Control: no-cache` や `max-age=0` を返しても、一致した
+  rule の `ttl` が有効期間になる。`no-store` または `private` があれば保存しない
+- response の body が cache の `max_bytes` を超えても、client は最後まで
+  受け取れる。Gateway は上限を超えた時点でコピーをやめ、一時ファイルを削除する
+- 1.7.3 から、Gateway が `store_dir` から削除するのは、自分が書いたファイル
+  だけ。16 進数 64 桁で `.json` または `.body` で終わる名前のファイルと、
+  一時ファイルが該当する。以前は、設定の適用時に、cache の entry として読めない
+  ほかの `.json` ファイルも削除していた。
+- 1.7.3 から、`max_bytes` には、保存した response ごとに、キーと header の
+  大きさと、1 件あたり 4 KiB（2 つのファイルとメモリー上の記録の分）も数える。
+  `204`、`302`、`404`、`HEAD` の response のように body の無いものも数える。
+  この大きさより小さい `max_bytes` では何も保存されない。status の
+  `cache_size_bytes` も同じ合計になる。アップグレード後の最初の起動で、
+  既存の cache が `max_bytes` を超えていれば、最近使われていないものから削除する
 - 1.7.3 から、保存した response は、upstream の `Vary` header の条件に合う
-  request にだけ返す。保存するのは一度に 1 つ。値ごとに保存するには、rule の
-  `vary` にその header を書く
+  request にだけ返す。値ごとに保存するには、rule の `vary` にその header を書く。
+  省略した場合は cache のキーごとに 1 つだけ保存する
+- Gateway が `Vary` にある request header の値を変えて upstream に送った場合、
+  その response は保存しない。`X-Forwarded-Proto` と `X-Forwarded-Host` は、
+  scheme と host が cache のキーに含まれているので、保存の妨げにならない
 - 1.7.3 から、`Range` 付きの request は upstream へ送る。HTTP と HTTPS の
   response は別々に保存する
 

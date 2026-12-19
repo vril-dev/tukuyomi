@@ -71,6 +71,10 @@ type proxyRequestContextState struct {
 	ResponseStatus         int
 	ResponseWritten        bool
 	ResponseBytes          int64
+	// CacheUpstreamRequest is the request sent to the upstream, and
+	// CacheUpstreamVary the header names its response varies on.
+	CacheUpstreamRequest *http.Request
+	CacheUpstreamVary    []string
 	// ResponseAborted is set when the response body could not be completed
 	// after the status was written. The server then aborts the response
 	// instead of finishing it, and the response cache does not store it.
@@ -788,6 +792,12 @@ func applyCacheHeaders(res *http.Response) {
 		for _, name := range proxyEffectiveResponseCacheVary(rule.Vary) {
 			proxycompression.AppendVaryHeader(h, name)
 		}
+	}
+	// The cache compares the headers sent upstream with the client's before
+	// it stores the response.
+	if state, ok := proxyRequestContextStateFromContext(res.Request.Context()); ok {
+		state.CacheUpstreamRequest = res.Request
+		state.CacheUpstreamVary = proxycompression.ParseVaryHeader(res.Header.Values("Vary"))
 	}
 }
 

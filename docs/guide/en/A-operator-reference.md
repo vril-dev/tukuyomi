@@ -920,6 +920,11 @@ Behavior:
   immediately.
 - Authenticated traffic and upstream responses with `Set-Cookie`
   are not stored.
+- From 1.7.3, a stored response is returned only to requests that match
+  the upstream's `Vary` header. One response is kept at a time; list the
+  header in the rule's `vary` to keep one for each value.
+- From 1.7.3, requests with `Range` go to the upstream, and HTTP and
+  HTTPS responses are stored separately.
 
 Diagnostic headers:
 

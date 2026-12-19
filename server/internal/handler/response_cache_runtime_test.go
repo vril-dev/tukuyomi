@@ -938,3 +938,137 @@ func TestServeProxyWithCacheDoesNotStoreResponseAfterClientDisconnect(t *testing
 	}
 	requireNoCacheTempBodies(t, cacheStoreDir)
 }
+
+// getThroughCacheForTest sends GET as example.com, so that several servers
+// share the cache key of a path, and returns the status, body and cache header.
+func getThroughCacheForTest(t *testing.T, srv *httptest.Server, path string, header http.Header) (int, string, string, http.Header) {
+	t.Helper()
+	req, err := http.NewRequest(http.MethodGet, srv.URL+path, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	req.Host = "example.com"
+	for name, values := range header {
+		req.Header[name] = values
+	}
+	res, err := srv.Client().Do(req)
+	if err != nil {
+		t.Fatalf("GET %s: %v", path, err)
+	}
+	defer res.Body.Close()
+	body, err := io.ReadAll(res.Body)
+	if err != nil {
+		t.Fatalf("read %s: %v", path, err)
+	}
+	return res.StatusCode, string(body), res.Header.Get(proxyResponseCacheHeader), res.Header
+}
+
+func TestServeProxyWithCacheSendsRangeRequestsUpstream(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+	const full = "0123456789"
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		http.ServeContent(w, r, "digits.txt", time.Time{}, strings.NewReader(full))
+	}))
+	defer upstream.Close()
+	initProxyRuntimeForShortBodyTest(t, shortBodyProxyConfig(upstream.URL, `"max_response_buffer_bytes": 0`))
+	initShortBodyResponseCacheForTest(t)
+	r := gin.New()
+	r.NoRoute(ProxyHandler)
+	srv := httptest.NewServer(r)
+	defer srv.Close()
+
+	part := http.Header{"Range": {"bytes=0-4"}}
+	for i, want := range []struct {
+		header http.Header
+		status int
+		body   string
+		cache  string
+	}{
+		{part, http.StatusPartialContent, "01234", ""},
+		{nil, http.StatusOK, full, "MISS"},
+		{part, http.StatusPartialContent, "01234", ""},
+		{nil, http.StatusOK, full, "HIT"},
+	} {
+		status, body, cache, _ := getThroughCacheForTest(t, srv, "/static/digits.txt", want.header)
+		if status != want.status || body != want.body || cache != want.cache {
+			t.Fatalf("request %d: %d %q cache=%q, want %d %q cache=%q", i+1, status, body, cache, want.status, want.body, want.cache)
+		}
+	}
+}
+
+func TestServeProxyWithCacheFollowsUpstreamVary(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/static/any" {
+			w.Header().Set("Vary", "*")
+		} else {
+			w.Header().Set("Vary", "Accept-Language")
+		}
+		_, _ = io.WriteString(w, "lang="+r.Header.Get("Accept-Language"))
+	}))
+	defer upstream.Close()
+	initProxyRuntimeForShortBodyTest(t, shortBodyProxyConfig(upstream.URL, `"max_response_buffer_bytes": 0`))
+	storeDir := initShortBodyResponseCacheForTest(t)
+	rs, err := cacheconf.LoadFromString(`ALLOW prefix=/static methods=GET,HEAD ttl=60 vary=X-Plan`)
+	if err != nil {
+		t.Fatalf("load cache rules: %v", err)
+	}
+	cacheconf.Set(rs)
+	r := gin.New()
+	r.NoRoute(ProxyHandler)
+	srv := httptest.NewServer(r)
+	defer srv.Close()
+
+	check := func(path, lang, cache string) {
+		t.Helper()
+		_, body, got, header := getThroughCacheForTest(t, srv, path, http.Header{"Accept-Language": {lang}})
+		if body != "lang="+lang || got != cache {
+			t.Fatalf("%s: body=%q cache=%q, want lang=%s cache=%q", lang, body, got, lang, cache)
+		}
+		if vary := header.Get("Vary"); path == "/static/a" && vary != "Accept-Language, X-Plan" {
+			t.Fatalf("Vary=%q", vary)
+		}
+	}
+	check("/static/a", "ja", "MISS")
+	check("/static/a", "ja", "HIT")
+	check("/static/a", "en", "MISS")
+	check("/static/a", "en", "HIT")
+
+	// The condition is kept when the store is read back from disk.
+	cfgPath := filepath.Join(t.TempDir(), "cache-store.json")
+	if err := os.WriteFile(cfgPath, []byte(`{"enabled":true,"store_dir":`+strconv.Quote(storeDir)+`,"max_bytes":16777216}`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := InitResponseCacheRuntime(cfgPath); err != nil {
+		t.Fatalf("init response cache runtime: %v", err)
+	}
+	check("/static/a", "en", "HIT")
+	check("/static/a", "ja", "MISS")
+
+	check("/static/any", "ja", "MISS")
+	check("/static/any", "ja", "MISS")
+}
+
+func TestServeProxyWithCacheKeepsHTTPAndHTTPSApart(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_, _ = io.WriteString(w, r.Header.Get("X-Forwarded-Proto"))
+	}))
+	defer upstream.Close()
+	initProxyRuntimeForShortBodyTest(t, shortBodyProxyConfig(upstream.URL, `"max_response_buffer_bytes": 0`))
+	initShortBodyResponseCacheForTest(t)
+	r := gin.New()
+	r.NoRoute(ProxyHandler)
+	plain := httptest.NewServer(r)
+	defer plain.Close()
+	secure := httptest.NewTLSServer(r)
+	defer secure.Close()
+
+	for _, cache := range []string{"MISS", "HIT"} {
+		for want, srv := range map[string]*httptest.Server{"http": plain, "https": secure} {
+			if _, body, got, _ := getThroughCacheForTest(t, srv, "/static/a", nil); body != want || got != cache {
+				t.Fatalf("%s: body=%q cache=%q, want cache=%q", want, body, got, cache)
+			}
+		}
+	}
+}

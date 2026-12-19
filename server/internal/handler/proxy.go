@@ -780,8 +780,8 @@ func applyCacheHeaders(res *http.Response) {
 		h := res.Header
 		h.Set("X-Tukuyomi-Cacheable", "1")
 		h.Set("X-Accel-Expires", strconv.Itoa(ttl))
-		if vary := proxyEffectiveResponseCacheVary(rule.Vary); len(vary) > 0 {
-			h.Set("Vary", strings.Join(vary, ", "))
+		for _, name := range proxyEffectiveResponseCacheVary(rule.Vary) {
+			proxycompression.AppendVaryHeader(h, name)
 		}
 	}
 }

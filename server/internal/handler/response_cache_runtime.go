@@ -27,6 +27,7 @@ import (
 	"tukuyomi/internal/adminauth"
 	"tukuyomi/internal/bypassconf"
 	"tukuyomi/internal/cacheconf"
+	"tukuyomi/internal/proxycompression"
 )
 
 const (
@@ -215,6 +216,7 @@ type proxyResponseCacheStore struct {
 
 type proxyResponseCacheEntry struct {
 	Key        string
+	VaryKey    string
 	Status     int
 	Header     http.Header
 	Size       int64
@@ -235,6 +237,7 @@ type proxyResponseCacheMemoryEntry struct {
 
 type proxyResponseCacheMeta struct {
 	Key        string      `json:"key"`
+	VaryKey    string      `json:"vary_key,omitempty"`
 	Status     int         `json:"status"`
 	Header     http.Header `json:"header"`
 	Size       int64       `json:"size"`
@@ -622,7 +625,7 @@ func ServeProxyWithCacheHTTP(w http.ResponseWriter, r *http.Request) {
 
 	vary := proxyEffectiveResponseCacheVary(rule.Vary)
 	key := proxyResponseCacheKey(r, vary)
-	if cached, ok := store.Load(key); ok {
+	if cached, ok := store.Load(key, r); ok {
 		if err := writeProxyCachedResponse(w, r, cached.Entry, cached.Body); err == nil {
 			return
 		}
@@ -631,7 +634,7 @@ func ServeProxyWithCacheHTTP(w http.ResponseWriter, r *http.Request) {
 	storeKey := key
 	if r.Method == http.MethodHead {
 		headKey := proxyResponseCacheKeyForMethod(r, vary, http.MethodHead)
-		if cached, ok := store.Load(headKey); ok {
+		if cached, ok := store.Load(headKey, r); ok {
 			if err := writeProxyCachedResponse(w, r, cached.Entry, cached.Body); err == nil {
 				return
 			}
@@ -674,7 +677,7 @@ func ServeProxyWithCacheHTTP(w http.ResponseWriter, r *http.Request) {
 	if ttl <= 0 {
 		ttl = 600
 	}
-	if err := store.Store(storeKey, ttl, statusCode, headerSnapshot, tmpPath, bodySize); err != nil {
+	if err := store.Store(storeKey, proxyResponseCacheVaryKey(r, headerSnapshot), ttl, statusCode, headerSnapshot, tmpPath, bodySize); err != nil {
 		store.DiscardTemp(tmpPath)
 	}
 }
@@ -838,7 +841,7 @@ func (s *proxyResponseCacheStore) Snapshot() proxyResponseCacheStats {
 	}
 }
 
-func (s *proxyResponseCacheStore) Load(key string) (proxyResponseCacheLoadResult, bool) {
+func (s *proxyResponseCacheStore) Load(key string, r *http.Request) (proxyResponseCacheLoadResult, bool) {
 	now := time.Now().UTC()
 	s.mu.Lock()
 	if !s.enabled {
@@ -856,6 +859,14 @@ func (s *proxyResponseCacheStore) Load(key string) (proxyResponseCacheLoadResult
 	}
 	if !entry.ExpiresAt.After(now) {
 		s.removeEntryLocked(entry)
+		s.misses++
+		if s.memEnabled {
+			s.memMisses++
+		}
+		s.mu.Unlock()
+		return proxyResponseCacheLoadResult{}, false
+	}
+	if entry.VaryKey != proxyResponseCacheVaryKey(r, entry.Header) {
 		s.misses++
 		if s.memEnabled {
 			s.memMisses++
@@ -902,7 +913,7 @@ func (s *proxyResponseCacheStore) Load(key string) (proxyResponseCacheLoadResult
 
 	s.mu.Lock()
 	current, ok := s.entries[key]
-	if !ok || current.BodyPath != entryClone.BodyPath || !current.ExpiresAt.After(time.Now().UTC()) {
+	if !ok || current != entry || !current.ExpiresAt.After(time.Now().UTC()) {
 		if ok && !current.ExpiresAt.After(time.Now().UTC()) {
 			s.removeEntryLocked(current)
 		}
@@ -951,7 +962,7 @@ func (s *proxyResponseCacheStore) DiscardTemp(path string) {
 	}
 }
 
-func (s *proxyResponseCacheStore) Store(key string, ttl int, status int, header http.Header, bodyPath string, bodySize int64) error {
+func (s *proxyResponseCacheStore) Store(key string, varyKey string, ttl int, status int, header http.Header, bodyPath string, bodySize int64) error {
 	if strings.TrimSpace(bodyPath) == "" || ttl <= 0 {
 		return nil
 	}
@@ -976,6 +987,7 @@ func (s *proxyResponseCacheStore) Store(key string, ttl int, status int, header 
 	s.enforceLimitLocked(bodySize)
 	meta := proxyResponseCacheMeta{
 		Key:        key,
+		VaryKey:    varyKey,
 		Status:     status,
 		Header:     cloneProxyHeader(header),
 		Size:       bodySize,
@@ -993,6 +1005,7 @@ func (s *proxyResponseCacheStore) Store(key string, ttl int, status int, header 
 	}
 	entry := &proxyResponseCacheEntry{
 		Key:        meta.Key,
+		VaryKey:    meta.VaryKey,
 		Status:     meta.Status,
 		Header:     cloneProxyHeader(meta.Header),
 		Size:       meta.Size,
@@ -1169,6 +1182,7 @@ func loadProxyResponseCacheEntries(cfg responseCacheConfig) (map[string]*proxyRe
 		}
 		entry := &proxyResponseCacheEntry{
 			Key:        meta.Key,
+			VaryKey:    meta.VaryKey,
 			Status:     meta.Status,
 			Header:     cloneProxyHeader(meta.Header),
 			Size:       meta.Size,
@@ -1283,6 +1297,7 @@ func cloneProxyResponseCacheEntry(entry *proxyResponseCacheEntry) proxyResponseC
 	}
 	return proxyResponseCacheEntry{
 		Key:        entry.Key,
+		VaryKey:    entry.VaryKey,
 		Status:     entry.Status,
 		Header:     cloneProxyHeader(entry.Header),
 		Size:       entry.Size,
@@ -1395,6 +1410,10 @@ func shouldBypassProxyResponseCache(r *http.Request) bool {
 		return true
 	}
 	if hasProxyResponseCacheConditionalRequestHeader(r.Header) {
+		return true
+	}
+	// The key has no range, so a partial response must not be stored under it.
+	if strings.TrimSpace(r.Header.Get("Range")) != "" {
 		return true
 	}
 	cacheControl := strings.ToLower(strings.Join(r.Header.Values("Cache-Control"), ","))
@@ -1519,7 +1538,7 @@ func hasProxyResponseCacheConditionalRequestHeader(header http.Header) bool {
 
 func shouldStoreProxyResponse(status int, header http.Header) bool {
 	switch status {
-	case http.StatusOK, http.StatusNonAuthoritativeInfo, http.StatusNoContent, http.StatusPartialContent, http.StatusMovedPermanently, http.StatusFound, http.StatusNotFound, http.StatusGone:
+	case http.StatusOK, http.StatusNonAuthoritativeInfo, http.StatusNoContent, http.StatusMovedPermanently, http.StatusFound, http.StatusNotFound, http.StatusGone:
 	default:
 		return false
 	}
@@ -1530,7 +1549,12 @@ func shouldStoreProxyResponse(status int, header http.Header) bool {
 	if strings.Contains(cacheControl, "no-store") || strings.Contains(cacheControl, "private") {
 		return false
 	}
-	return strings.TrimSpace(header.Get("Vary")) != "*"
+	for _, name := range proxycompression.ParseVaryHeader(header.Values("Vary")) {
+		if name == "*" {
+			return false
+		}
+	}
+	return true
 }
 
 func shouldStoreProxyResponseMethod(method string, bodySize int64) bool {
@@ -1556,11 +1580,31 @@ func proxyResponseCacheKeyForMethod(r *http.Request, vary []string, method strin
 	var b strings.Builder
 	b.WriteString(method)
 	b.WriteByte('\n')
+	// A site may answer HTTP with a redirect to HTTPS.
+	if r.TLS != nil {
+		b.WriteString("https://")
+	} else {
+		b.WriteString("http://")
+	}
 	b.WriteString(strings.ToLower(strings.TrimSpace(r.Host)))
 	b.WriteByte('\n')
 	if r.URL != nil {
 		b.WriteString(r.URL.RequestURI())
 	}
+	writeProxyResponseCacheVaryValues(&b, r, vary)
+	return b.String()
+}
+
+// proxyResponseCacheVaryKey holds the request values of the headers that the
+// Vary field of a response names. The headers that a cache rule lists are part
+// of the key; the upstream may name others.
+func proxyResponseCacheVaryKey(r *http.Request, responseHeader http.Header) string {
+	var b strings.Builder
+	writeProxyResponseCacheVaryValues(&b, r, proxycompression.ParseVaryHeader(responseHeader.Values("Vary")))
+	return b.String()
+}
+
+func writeProxyResponseCacheVaryValues(b *strings.Builder, r *http.Request, vary []string) {
 	for _, headerName := range vary {
 		name := http.CanonicalHeaderKey(strings.TrimSpace(headerName))
 		b.WriteByte('\n')
@@ -1568,7 +1612,6 @@ func proxyResponseCacheKeyForMethod(r *http.Request, vary []string, method strin
 		b.WriteByte(':')
 		b.WriteString(strings.Join(r.Header.Values(name), ","))
 	}
-	return b.String()
 }
 
 func writeProxyCachedResponse(w http.ResponseWriter, r *http.Request, entry proxyResponseCacheEntry, bodyBytes []byte) error {

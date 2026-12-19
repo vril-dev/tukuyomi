@@ -855,6 +855,11 @@ no-DB fallback 実行時だけ意味を持ちます。
 - `POST /tukuyomi-api/cache-store/clear` で即時全削除
 - authenticated traffic や upstream response に `Set-Cookie` があるものは
   保存しない
+- 1.7.3 から、保存した response は、upstream の `Vary` header の条件に合う
+  request にだけ返す。保存するのは一度に 1 つ。値ごとに保存するには、rule の
+  `vary` にその header を書く
+- 1.7.3 から、`Range` 付きの request は upstream へ送る。HTTP と HTTPS の
+  response は別々に保存する
 
 確認用 header:
 

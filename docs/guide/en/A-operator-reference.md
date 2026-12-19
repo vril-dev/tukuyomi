@@ -752,6 +752,19 @@ groups:
 
 ### A.5.3 Rate limit
 
+The in-memory state of rate limiting, quarantine, temporary IP blocks and
+pending bot challenges holds at most 65,536 entries per table. The request
+histories of semantic security and bot behavior, and the rate limit of the
+admin API, hold at most 4,096. A new key replaces an expired entry first. If
+the table is still full, the entry that would expire first is removed, so a
+count or temporary block can end early. Rate limits keyed by a session or
+JWT subject use a table of their own, so they never displace the counters of
+IP addresses and countries.
+
+Bot behavior checks count up to 4,096 distinct paths and 4,096 distinct
+`User-Agent` values per IP address per window. A `path_fanout_threshold`
+or `ua_churn_threshold` above that limit cannot be reached.
+
 `paths.rate_limit_file` defaults to `conf/rate-limit.json`.
 
 - JSON has `default_policy` and `rules`.
@@ -823,6 +836,13 @@ Major features:
 - Repeated-strike quarantine
 - Path-aware overrides
 - Global / per-flow `dry_run`
+
+The challenge, the signal checks and the behavior counting apply to
+`GET` requests only. A quarantine rejects a client with
+`quarantine.status_code` for every method. Before 1.7.3, a quarantined
+client could still send `POST`, `PUT`, `DELETE` and other requests that
+are not `GET`. `path_prefixes`, `exempt_cidrs` and `dry_run` limit the
+quarantine in the same way for every method.
 
 ### A.5.10 Semantic security
 

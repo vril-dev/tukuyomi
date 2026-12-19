@@ -3,6 +3,8 @@ package botdefensestate
 import (
 	"sync"
 	"time"
+
+	"tukuyomi/internal/requeststate"
 )
 
 type QuarantineConfig struct {
@@ -22,20 +24,20 @@ type QuarantineState struct {
 
 type QuarantineStoreSnapshot struct {
 	StateByIP map[string]QuarantineState
-	Sweep     int
+	index     requeststate.Index
 }
 
 var (
 	quarantineMu        sync.Mutex
 	quarantineStateByIP = map[string]QuarantineState{}
-	quarantineSweep     int
+	quarantineIndex     = requeststate.Index{Limit: requeststate.MaxCounters}
 )
 
 func ResetQuarantine() {
 	quarantineMu.Lock()
 	defer quarantineMu.Unlock()
 	quarantineStateByIP = map[string]QuarantineState{}
-	quarantineSweep = 0
+	quarantineIndex = requeststate.Index{Limit: requeststate.MaxCounters}
 }
 
 func QuarantineStatus(scopeKey string, cfg QuarantineConfig, ip string, now time.Time) (bool, int, time.Time) {
@@ -53,7 +55,7 @@ func QuarantineStatus(scopeKey string, cfg QuarantineConfig, ip string, now time
 		return true, cfg.StatusCode, state.BlockedUntil
 	}
 	if !state.BlockedUntil.IsZero() && !now.Before(state.BlockedUntil) {
-		delete(quarantineStateByIP, key)
+		requeststate.Delete(&quarantineIndex, quarantineStateByIP, key)
 	}
 	return false, 0, time.Time{}
 }
@@ -65,7 +67,6 @@ func MaybeEscalateQuarantine(scopeKey string, cfg QuarantineConfig, ip string, r
 	}
 	quarantineMu.Lock()
 	defer quarantineMu.Unlock()
-	quarantineSweep++
 	state := quarantineStateByIP[key]
 	if state.WindowEnd.IsZero() || now.After(state.WindowEnd) {
 		state = QuarantineState{
@@ -76,8 +77,11 @@ func MaybeEscalateQuarantine(scopeKey string, cfg QuarantineConfig, ip string, r
 	if state.Strikes >= cfg.StrikesRequired {
 		state.BlockedUntil = now.Add(cfg.TTL)
 	}
-	quarantineStateByIP[key] = state
-	sweepExpiredQuarantine(now)
+	expiresAt := state.BlockedUntil
+	if expiresAt.IsZero() {
+		expiresAt = state.WindowEnd.Add(time.Nanosecond)
+	}
+	requeststate.Store(&quarantineIndex, quarantineStateByIP, key, state, now, expiresAt)
 	return !state.BlockedUntil.IsZero() && now.Before(state.BlockedUntil)
 }
 
@@ -95,7 +99,7 @@ func ForceQuarantine(scopeKey string, cfg QuarantineConfig, ip string, now time.
 	}
 	state.WindowEnd = now.Add(cfg.StrikeWindow)
 	state.BlockedUntil = now.Add(cfg.TTL)
-	quarantineStateByIP[key] = state
+	requeststate.Store(&quarantineIndex, quarantineStateByIP, key, state, now, state.BlockedUntil)
 	return !alreadyBlocked
 }
 
@@ -104,7 +108,7 @@ func SnapshotQuarantineStore() QuarantineStoreSnapshot {
 	defer quarantineMu.Unlock()
 	return QuarantineStoreSnapshot{
 		StateByIP: cloneQuarantineStateByIP(quarantineStateByIP),
-		Sweep:     quarantineSweep,
+		index:     quarantineIndex.Clone(),
 	}
 }
 
@@ -112,22 +116,7 @@ func RestoreQuarantineStore(snapshot QuarantineStoreSnapshot) {
 	quarantineMu.Lock()
 	defer quarantineMu.Unlock()
 	quarantineStateByIP = cloneQuarantineStateByIP(snapshot.StateByIP)
-	quarantineSweep = snapshot.Sweep
-}
-
-func sweepExpiredQuarantine(now time.Time) {
-	if quarantineSweep%1024 != 0 {
-		return
-	}
-	for key, candidate := range quarantineStateByIP {
-		if !candidate.BlockedUntil.IsZero() && now.After(candidate.BlockedUntil) && now.After(candidate.WindowEnd) {
-			delete(quarantineStateByIP, key)
-			continue
-		}
-		if candidate.BlockedUntil.IsZero() && now.After(candidate.WindowEnd) {
-			delete(quarantineStateByIP, key)
-		}
-	}
+	quarantineIndex = snapshot.index.Clone()
 }
 
 func cloneQuarantineStateByIP(in map[string]QuarantineState) map[string]QuarantineState {

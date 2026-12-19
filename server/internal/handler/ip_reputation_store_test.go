@@ -1,10 +1,13 @@
 package handler
 
 import (
+	"fmt"
 	"net/http"
 	"path/filepath"
 	"testing"
 	"time"
+
+	"tukuyomi/internal/requeststate"
 )
 
 func TestIPReputationStoreApplyPenaltyExpires(t *testing.T) {
@@ -218,5 +221,21 @@ func TestEvaluateIPReputationForHost_FailOpenOnFeedErrorsUsesLocalListsOnly(t *t
 	blocked, status, scope := EvaluateIPReputationForHost("www.example.com", true, "203.0.113.12")
 	if !blocked || status != 451 || scope != ipReputationDefaultScope {
 		t.Fatalf("local blocklist should still apply during fail-open outage: blocked=%v status=%d scope=%q", blocked, status, scope)
+	}
+}
+
+func TestIPReputationStoreBoundsDynamicPenalties(t *testing.T) {
+	store, err := newIPReputationStore(ipReputationConfig{Enabled: true})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer store.Close()
+	const limit = requeststate.MaxCounters
+	now := time.Unix(1200, 0).UTC()
+	for i := range limit + 1 {
+		store.ApplyPenalty(fmt.Sprintf("2001:db8::%x:%x", i>>16, i&0xffff), time.Minute, now)
+	}
+	if len(store.dynamicBlock) != limit || store.isBlockedAt("2001:db8::", now) || !store.isBlockedAt("2001:db8::1", now) {
+		t.Fatalf("unexpected dynamic penalties after update, keys=%d", len(store.dynamicBlock))
 	}
 }

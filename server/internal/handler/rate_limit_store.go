@@ -21,6 +21,7 @@ import (
 	"tukuyomi/internal/policyhost"
 	"tukuyomi/internal/ratelimitidentity"
 	"tukuyomi/internal/requestmeta"
+	"tukuyomi/internal/requeststate"
 	"tukuyomi/internal/runtimefiles"
 )
 
@@ -160,7 +161,6 @@ type rateLimitScopeSelection struct {
 type rateCounter struct {
 	WindowID int64
 	Count    int
-	Updated  time.Time
 }
 
 type rateLimitDecision struct {
@@ -190,9 +190,12 @@ var (
 	rateLimitPath    string
 	rateLimitRuntime *runtimeRateLimitConfig
 
-	rateCounterMu    sync.Mutex
-	rateCounters     = map[string]rateCounter{}
-	rateCounterSweep int
+	// Session cookies and token subjects are the client's choice. Their
+	// counters have a table of their own: one client could otherwise fill
+	// the table and lose the counter of its address.
+	rateCounterMu       sync.Mutex
+	rateAddressCounters = newRateCounterTable()
+	rateSessionCounters = newRateCounterTable()
 
 	rateLimitRequestsTotal atomic.Uint64
 	rateLimitAllowedTotal  atomic.Uint64
@@ -354,13 +357,38 @@ func ReloadRateLimit() error {
 	rateLimitMu.Unlock()
 
 	// Start counters from clean state whenever settings are reloaded.
-	rateCounterMu.Lock()
-	rateCounters = map[string]rateCounter{}
-	rateCounterSweep = 0
-	rateCounterMu.Unlock()
+	resetRateCounters()
 	resetRateLimitFeedbackState()
 
 	return nil
+}
+
+func resetRateCounters() {
+	rateCounterMu.Lock()
+	defer rateCounterMu.Unlock()
+	rateAddressCounters = newRateCounterTable()
+	rateSessionCounters = newRateCounterTable()
+}
+
+type rateCounterTable struct {
+	counters map[string]rateCounter
+	index    requeststate.Index
+}
+
+func newRateCounterTable() *rateCounterTable {
+	return &rateCounterTable{
+		counters: map[string]rateCounter{},
+		index:    requeststate.Index{Limit: requeststate.MaxCounters},
+	}
+}
+
+func rateCounterTableFor(keyBy string) *rateCounterTable {
+	switch keyBy {
+	case rateLimitKeyBySession, rateLimitKeyByIPSession, rateLimitKeyByJWTSub, rateLimitKeyByIPJWTSub:
+		return rateSessionCounters
+	default:
+		return rateAddressCounters
+	}
 }
 
 func ValidateRateLimitRaw(raw string) (*runtimeRateLimitConfig, error) {
@@ -430,8 +458,8 @@ func EvaluateRateLimit(r *http.Request, clientIP, country string, riskScore int,
 	counterKey := scopedPolicyID + "|" + key
 
 	rateCounterMu.Lock()
-	rateCounterSweep++
-	c := rateCounters[counterKey]
+	table := rateCounterTableFor(effectivePolicy.KeyBy)
+	c := table.counters[counterKey]
 	if c.WindowID != windowID {
 		c.WindowID = windowID
 		c.Count = 0
@@ -441,17 +469,8 @@ func EvaluateRateLimit(r *http.Request, clientIP, country string, riskScore int,
 	if allowed {
 		c.Count++
 	}
-	c.Updated = now
-	rateCounters[counterKey] = c
-
-	if rateCounterSweep%1000 == 0 {
-		cleanupBefore := now.Add(-10 * time.Minute)
-		for k, v := range rateCounters {
-			if v.Updated.Before(cleanupBefore) {
-				delete(rateCounters, k)
-			}
-		}
-	}
+	windowEnd := time.Unix((windowID+1)*int64(effectivePolicy.WindowSeconds), 0)
+	requeststate.Store(&table.index, table.counters, counterKey, c, now, windowEnd)
 	rateCounterMu.Unlock()
 
 	if allowed {
@@ -462,8 +481,7 @@ func EvaluateRateLimit(r *http.Request, clientIP, country string, riskScore int,
 
 	retryAfter := effectivePolicy.Action.RetryAfterSeconds
 	if retryAfter <= 0 {
-		nextWindowUnix := (windowID + 1) * int64(effectivePolicy.WindowSeconds)
-		retryAfter = int(nextWindowUnix - now.Unix())
+		retryAfter = int(windowEnd.Unix() - now.Unix())
 		if retryAfter < 1 {
 			retryAfter = 1
 		}

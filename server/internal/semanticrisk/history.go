@@ -5,6 +5,8 @@ import (
 	"strings"
 	"sync"
 	"time"
+
+	"tukuyomi/internal/requeststate"
 )
 
 const (
@@ -38,6 +40,7 @@ type HistorySnapshot struct {
 
 type HistoryStore struct {
 	mu               sync.Mutex
+	index            requeststate.Index
 	window           time.Duration
 	maxEntriesPerKey int
 	byKey            map[string][]HistoryObservation
@@ -74,10 +77,14 @@ func (s *HistoryStore) Observe(key string, obs HistoryObservation, now time.Time
 	s.mu.Lock()
 	defer s.mu.Unlock()
 
+	latest := obs.At
 	cutoff := now.Add(-s.window)
 	existing := s.byKey[key]
 	kept := existing[:0]
 	for _, item := range existing {
+		if item.At.After(latest) {
+			latest = item.At
+		}
 		if !item.At.Before(cutoff) {
 			kept = append(kept, item)
 		}
@@ -89,7 +96,7 @@ func (s *HistoryStore) Observe(key string, obs HistoryObservation, now time.Time
 	if s.maxEntriesPerKey > 0 && len(kept) > s.maxEntriesPerKey {
 		kept = kept[len(kept)-s.maxEntriesPerKey:]
 	}
-	s.byKey[key] = kept
+	requeststate.Store(&s.index, s.byKey, key, kept, now, latest.Add(s.window+time.Nanosecond))
 
 	return snapshot
 }

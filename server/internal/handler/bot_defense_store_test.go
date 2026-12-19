@@ -2,6 +2,7 @@ package handler
 
 import (
 	"crypto/tls"
+	"fmt"
 	"io"
 	"net/http"
 	"net/http/httptest"
@@ -1351,6 +1352,87 @@ func TestEvaluateBotDefense_DryRunSkipsQuarantineEscalation(t *testing.T) {
 	}
 }
 
+// A quarantine rejects the client for every method. A challenge page and the
+// observation of behavior stay on GET: a script cannot answer a challenge
+// that interrupts a POST.
+func TestEvaluateBotDefense_QuarantineHoldsForEveryMethod(t *testing.T) {
+	const raw = `{
+  "enabled": true,
+  "dry_run": %s,
+  "mode": "suspicious",
+  "path_prefixes": ["/v1/"],
+  "exempt_cidrs": ["10.0.0.9/32"],
+  "suspicious_user_agents": ["curl"],
+  "challenge_cookie_name": "__tukuyomi_bot_ok",
+  "challenge_secret": "test-bot-defense-secret-12345",
+  "challenge_ttl_seconds": 3600,
+  "challenge_status_code": 429,
+  "quarantine": {
+    "enabled": true,
+    "threshold": 8,
+    "strikes_required": 2,
+    "strike_window_seconds": 300,
+    "ttl_seconds": 900,
+    "status_code": 403
+  }
+}`
+	now := time.Unix(1_700_003_100, 0).UTC()
+	for _, dryRun := range []string{"false", "true"} {
+		t.Run("dry_run="+dryRun, func(t *testing.T) {
+			rt, err := ValidateBotDefenseRaw(fmt.Sprintf(raw, dryRun))
+			if err != nil {
+				t.Fatalf("ValidateBotDefenseRaw() unexpected error: %v", err)
+			}
+			restore := saveBotDefenseStateForTest()
+			defer restore()
+			botDefenseMu.Lock()
+			botDefenseRuntime = rt
+			botDefenseMu.Unlock()
+			for _, ip := range []string{"10.0.0.8", "10.0.0.9"} {
+				forceBotDefenseQuarantine(rt, ip, now)
+			}
+
+			for _, method := range []string{http.MethodGet, http.MethodHead, http.MethodPost, http.MethodPut, http.MethodPatch, http.MethodDelete, http.MethodOptions} {
+				for _, tc := range []struct {
+					name, ip, path string
+					quarantined    bool
+				}{
+					{"quarantined client", "10.0.0.8", "/v1/orders", true},
+					{"outside path_prefixes", "10.0.0.8", "/health", false},
+					{"exempt client", "10.0.0.9", "/v1/orders", false},
+					{"other client", "10.0.0.10", "/v1/orders", false},
+				} {
+					req := httptest.NewRequest(method, "http://example.test"+tc.path, nil)
+					req.Header.Set("User-Agent", "curl/8.0")
+					got := EvaluateBotDefense(req, tc.ip, now.Add(time.Second))
+					switch {
+					case tc.quarantined:
+						if got.Action != botDefenseActionQuarantine || got.Status != http.StatusForbidden || got.DryRun != (dryRun == "true") || got.Allowed != (dryRun == "true") {
+							t.Fatalf("%s %s: %+v, want a quarantine (dry run %s)", method, tc.name, got, dryRun)
+						}
+					case method == http.MethodGet && tc.name == "other client":
+						if got.Action != botDefenseActionChallenge {
+							t.Fatalf("GET %s: %+v, want the challenge for a suspicious User-Agent", tc.name, got)
+						}
+					default:
+						if !got.Allowed || got.Action != "" {
+							t.Fatalf("%s %s: %+v, want it allowed without an action", method, tc.name, got)
+						}
+					}
+				}
+			}
+			// Other methods neither challenge nor count towards a quarantine.
+			for i := range 5 {
+				req := httptest.NewRequest(http.MethodPost, "http://example.test/v1/orders", nil)
+				req.Header.Set("User-Agent", "curl/8.0")
+				if got := EvaluateBotDefense(req, "10.0.0.11", now.Add(time.Duration(i)*time.Second)); got.Action != "" || got.RiskScore != 0 {
+					t.Fatalf("POST %d from a new client: %+v, want it untouched", i, got)
+				}
+			}
+		})
+	}
+}
+
 func TestEvaluateBotDefense_UsesHostScopePrecedence(t *testing.T) {
 	raw := `{
   "default": {
@@ -1684,7 +1766,7 @@ func saveBotDefenseStateForTest() func() {
 	for k, v := range botDefenseChallengeStateByKey {
 		oldChallengeState[k] = v
 	}
-	oldChallengeSweep := botDefenseChallengeStateSweep
+	oldChallengeIndex := botDefenseChallengeStateIndex.Clone()
 	botDefenseChallengeStateMu.Unlock()
 
 	return func() {
@@ -1696,7 +1778,7 @@ func saveBotDefenseStateForTest() func() {
 		botdefensestate.RestoreQuarantineStore(oldQuarantineState)
 		botDefenseChallengeStateMu.Lock()
 		botDefenseChallengeStateByKey = oldChallengeState
-		botDefenseChallengeStateSweep = oldChallengeSweep
+		botDefenseChallengeStateIndex = oldChallengeIndex
 		botDefenseChallengeStateMu.Unlock()
 	}
 }

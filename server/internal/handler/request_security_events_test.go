@@ -1,14 +1,17 @@
 package handler
 
 import (
+	"fmt"
 	"net/http"
 	"net/http/httptest"
+	"strings"
 	"testing"
 	"time"
 
 	"github.com/gin-gonic/gin"
 
 	"tukuyomi/internal/requestmeta"
+	"tukuyomi/internal/requeststate"
 )
 
 func saveRequestSecurityEventStatsForTest() func() {
@@ -636,5 +639,62 @@ func assertEventTypesAbsent(t *testing.T, events []requestSecurityEvent, forbidd
 				t.Fatalf("unexpected event type %q in %#v", eventType, events)
 			}
 		}
+	}
+}
+
+func TestBotDefenseChallengeStateBoundsKeys(t *testing.T) {
+	restoreBotDefense := saveBotDefenseStateForTest()
+	defer restoreBotDefense()
+	resetBotDefenseChallengeState()
+	const limit = requeststate.MaxCounters
+	now := time.Unix(1200, 0).UTC()
+	until := now.Add(time.Minute)
+	for i := range limit {
+		rememberBotDefenseChallengeState("", "192.0.2.1", fmt.Sprint(i), "", false, now, until)
+	}
+	rememberBotDefenseChallengeState("", "192.0.2.1", "1", "", false, now, now.Add(time.Second))
+	later := now.Add(time.Second)
+	rememberBotDefenseChallengeState("", "192.0.2.1", "next", "", false, later, until)
+	if len(botDefenseChallengeStateByKey) != limit {
+		t.Fatalf("challenge keys=%d want=%d", len(botDefenseChallengeStateByKey), limit)
+	}
+	if _, ok := currentBotDefenseChallengeState("", "192.0.2.1", "0", later); !ok {
+		t.Fatal("active challenge removed before expired challenge")
+	}
+	rememberBotDefenseChallengeState("", "192.0.2.1", "last", "", false, later, until)
+	if _, ok := currentBotDefenseChallengeState("", "192.0.2.1", "0", later); ok {
+		t.Fatal("oldest challenge retained")
+	}
+}
+
+func TestRateLimitFeedbackBoundsStrikes(t *testing.T) {
+	restoreBotDefense := saveBotDefenseStateForTest()
+	defer restoreBotDefense()
+	restoreRateLimit := saveRateLimitStateForTest()
+	defer restoreRateLimit()
+	if err := applyBotDefensePolicyRaw([]byte(`{"enabled":true,"mode":"always","challenge_secret":"test-bot-defense-secret-12345","quarantine":{"enabled":true}}`)); err != nil {
+		t.Fatal(err)
+	}
+	if err := applyRateLimitPolicyRaw([]byte(`{"enabled":true,"feedback":{"enabled":true,"strikes_required":2}}`)); err != nil {
+		t.Fatal(err)
+	}
+	const limit = requeststate.MaxCounters
+	now := time.Unix(1200, 0).UTC()
+	for i := range limit + 1 {
+		applyRateLimitFeedbackEvent(now, fmt.Sprintf("2001:db8::%x", i), "", false)
+	}
+	if len(rateLimitFeedbackStateByKey) != limit {
+		t.Fatalf("feedback keys=%d want=%d", len(rateLimitFeedbackStateByKey), limit)
+	}
+	if got := applyRateLimitFeedbackEvent(now, "2001:db8::0", "", false); got.Strikes != 1 {
+		t.Fatalf("oldest feedback strikes=%d want=1", got.Strikes)
+	}
+}
+
+func TestBotDefenseChallengeStateKeepsShortKeys(t *testing.T) {
+	ua := strings.Repeat("a", 1024)
+	key := botDefenseChallengeStateKey("", "192.0.2.1", ua)
+	if len(key) > 64 || key != botDefenseChallengeStateKey("", "192.0.2.1", strings.ToUpper(ua)) || key == botDefenseChallengeStateKey("", "192.0.2.1", ua+"b") {
+		t.Fatalf("unexpected challenge key, length=%d", len(key))
 	}
 }

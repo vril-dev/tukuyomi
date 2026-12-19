@@ -21,6 +21,7 @@ import (
 	"tukuyomi/internal/bypassconf"
 	"tukuyomi/internal/config"
 	"tukuyomi/internal/policyhost"
+	"tukuyomi/internal/requeststate"
 	"tukuyomi/internal/runtimefiles"
 )
 
@@ -94,6 +95,7 @@ type ipReputationStore struct {
 	feedBlock      []netip.Prefix
 	activeBlock    []netip.Prefix
 	dynamicBlock   map[string]time.Time
+	dynamicIndex   requeststate.Index
 	lastRefreshAt  time.Time
 	lastRefreshErr string
 
@@ -718,6 +720,7 @@ func newIPReputationStore(cfg ipReputationConfig) (*ipReputationStore, error) {
 		staticBlock:     block,
 		activeBlock:     applyIPAllowlist(block, allow),
 		dynamicBlock:    map[string]time.Time{},
+		dynamicIndex:    requeststate.Index{Limit: requeststate.MaxCounters},
 		ctx:             ctx,
 		cancel:          cancel,
 	}
@@ -768,7 +771,7 @@ func (s *ipReputationStore) isBlockedAt(ipStr string, now time.Time) bool {
 		if containsIPPrefix(s.configAllow, ip) {
 			return false
 		}
-		s.cleanupDynamicLocked(now)
+		requeststate.Expire(&s.dynamicIndex, s.dynamicBlock, now)
 		if until, ok := s.dynamicBlock[ip.Unmap().String()]; ok && now.Before(until) {
 			return true
 		}
@@ -780,7 +783,7 @@ func (s *ipReputationStore) isBlockedAt(ipStr string, now time.Time) bool {
 	if containsIPPrefix(s.effectiveAllow, ip) {
 		return false
 	}
-	s.cleanupDynamicLocked(now)
+	requeststate.Expire(&s.dynamicIndex, s.dynamicBlock, now)
 	if until, ok := s.dynamicBlock[ip.Unmap().String()]; ok && now.Before(until) {
 		return true
 	}
@@ -833,13 +836,12 @@ func (s *ipReputationStore) ApplyPenalty(ipStr string, ttl time.Duration, now ti
 	} else if containsIPPrefix(s.effectiveAllow, ip) {
 		return false
 	}
-	s.cleanupDynamicLocked(now)
 	key := ip.String()
 	until := now.Add(ttl)
 	if existing, ok := s.dynamicBlock[key]; ok && existing.After(until) {
 		until = existing
 	}
-	s.dynamicBlock[key] = until
+	requeststate.Store(&s.dynamicIndex, s.dynamicBlock, key, until, now, until)
 	return true
 }
 
@@ -991,17 +993,6 @@ func (s *ipReputationStore) recomputeLocked() {
 
 func (s *ipReputationStore) feedDecisionUnavailableLocked() bool {
 	return s != nil && s.enabled && len(s.feedURLs) > 0 && strings.TrimSpace(s.lastRefreshErr) != ""
-}
-
-func (s *ipReputationStore) cleanupDynamicLocked(now time.Time) {
-	if len(s.dynamicBlock) == 0 {
-		return
-	}
-	for key, until := range s.dynamicBlock {
-		if !now.Before(until) {
-			delete(s.dynamicBlock, key)
-		}
-	}
 }
 
 func parseIPPrefix(raw string) (netip.Prefix, error) {

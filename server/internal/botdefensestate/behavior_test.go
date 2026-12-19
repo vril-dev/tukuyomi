@@ -1,9 +1,13 @@
 package botdefensestate
 
 import (
+	"fmt"
 	"slices"
+	"strings"
 	"testing"
 	"time"
+
+	"tukuyomi/internal/ratelimitidentity"
 )
 
 func TestBehaviorTracksScopedSignals(t *testing.T) {
@@ -64,5 +68,68 @@ func TestBehaviorSnapshotRestoreClones(t *testing.T) {
 	fresh := SnapshotBehaviorStore()
 	if _, ok := fresh.StateByIP["default|10.0.0.2"].Paths["/later"]; ok {
 		t.Fatal("snapshot mutation escaped into store")
+	}
+}
+
+func TestBehaviorStoreBoundsClients(t *testing.T) {
+	ResetBehavior()
+	t.Cleanup(ResetBehavior)
+	const limit = 4096
+	cfg := BehaviorConfig{Enabled: true, WindowSeconds: 60}
+	now := time.Unix(1200, 0).UTC()
+	for i := range limit {
+		ObserveBehavior("", cfg, fmt.Sprintf("2001:db8::%x", i), "/", "", false, now)
+	}
+	RestoreBehaviorStore(SnapshotBehaviorStore())
+	ObserveBehavior("", cfg, "192.0.2.1", "/", "", false, now)
+	if len(behaviorStateByIP) != limit || behaviorStateByIP["default|2001:db8::0"].RequestCount != 0 || behaviorStateByIP["default|192.0.2.1"].RequestCount != 1 {
+		t.Fatalf("unexpected behavior state after update, keys=%d", len(behaviorStateByIP))
+	}
+}
+
+func TestBehaviorStoreBoundsDistinctValues(t *testing.T) {
+	ResetBehavior()
+	t.Cleanup(ResetBehavior)
+	const limit = 4096
+	cfg := BehaviorConfig{Enabled: true, WindowSeconds: 60}
+	now := time.Unix(1200, 0).UTC()
+	var snapshot BehaviorSnapshot
+	for i := range limit + 1 {
+		snapshot = ObserveBehavior("", cfg, "192.0.2.1", fmt.Sprintf("/%d", i), fmt.Sprintf("Agent-%d", i), false, now)
+	}
+	if snapshot.RequestCount != limit+1 || snapshot.PathFanout != limit || snapshot.UAChurn != limit {
+		t.Fatalf("unexpected bounded snapshot: %+v", snapshot)
+	}
+	state := behaviorStateByIP["default|192.0.2.1"]
+	if _, ok := state.Paths[ratelimitidentity.HashKey("/0")]; ok {
+		t.Fatal("oldest path retained")
+	}
+	if _, ok := state.UserAgents[ratelimitidentity.HashKey("agent-0")]; ok {
+		t.Fatal("oldest User-Agent retained")
+	}
+	next := ObserveBehavior("", cfg, "192.0.2.1", "/", "Agent", false, now.Add(time.Minute))
+	if next.PathFanout != 1 || next.UAChurn != 1 {
+		t.Fatalf("unexpected next window: %+v", next)
+	}
+}
+
+func TestBehaviorStoreKeepsShortKeys(t *testing.T) {
+	ResetBehavior()
+	t.Cleanup(ResetBehavior)
+	cfg := BehaviorConfig{Enabled: true, WindowSeconds: 60}
+	now := time.Unix(1200, 0).UTC()
+	value := strings.Repeat("a", 1024)
+	ObserveBehavior("", cfg, "192.0.2.1", "/"+value, value, false, now)
+	snapshot := ObserveBehavior("", cfg, "192.0.2.1", "/"+value+"b", strings.ToUpper(value), false, now)
+	if snapshot.PathFanout != 2 || snapshot.UAChurn != 1 {
+		t.Fatalf("unexpected behavior snapshot: %+v", snapshot)
+	}
+	state := behaviorStateByIP["default|192.0.2.1"]
+	for _, values := range []map[string]struct{}{state.Paths, state.UserAgents} {
+		for key := range values {
+			if len(key) > 64 {
+				t.Fatalf("behavior key length=%d", len(key))
+			}
+		}
 	}
 }

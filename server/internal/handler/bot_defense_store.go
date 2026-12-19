@@ -357,9 +357,6 @@ func EvaluateBotDefense(r *http.Request, clientIP string, now time.Time) botDefe
 	if scopeRT == nil || !scopeRT.Raw.Enabled {
 		return botDefenseDecision{Allowed: true}
 	}
-	if r.Method != http.MethodGet {
-		return botDefenseDecision{Allowed: true}
-	}
 
 	reqPath := strings.TrimSpace(r.URL.Path)
 	if reqPath == "" {
@@ -393,6 +390,12 @@ func EvaluateBotDefense(r *http.Request, clientIP string, now time.Time) botDefe
 			FlowPolicy: matchedBotDefensePolicyName(policy),
 			Signals:    []string{"quarantine_active_until:" + until.Format(time.RFC3339)},
 		}
+	}
+	// A challenge page answers a browser's page request, and the behavior of
+	// a client is observed on those requests. A quarantine holds for every
+	// method.
+	if r.Method != http.MethodGet {
+		return botDefenseDecision{Allowed: true}
 	}
 
 	userAgent := r.UserAgent()

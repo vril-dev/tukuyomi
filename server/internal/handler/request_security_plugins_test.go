@@ -212,6 +212,48 @@ func TestBotDefenseRequestSecurityPlugin_DryRunDoesNotAbort(t *testing.T) {
 	}
 }
 
+func TestBotDefenseRequestSecurityPlugin_QuarantineStopsNonGETRequest(t *testing.T) {
+	restoreLogDB := initRequestSecurityLogDBForTest(t)
+	defer restoreLogDB()
+	rt, err := ValidateBotDefenseRaw(`{
+  "enabled": true,
+  "mode": "suspicious",
+  "path_prefixes": ["/"],
+  "quarantine": {"enabled": true, "threshold": 8, "strikes_required": 2, "strike_window_seconds": 300, "ttl_seconds": 900, "status_code": 403}
+}`)
+	if err != nil {
+		t.Fatalf("ValidateBotDefenseRaw() unexpected error: %v", err)
+	}
+	restore := saveBotDefenseStateForTest()
+	defer restore()
+	resetBotDefenseDecisionHistory()
+	t.Cleanup(resetBotDefenseDecisionHistory)
+	botDefenseMu.Lock()
+	botDefenseRuntime = rt
+	botDefenseMu.Unlock()
+	now := time.Unix(1700004300, 0)
+	forceBotDefenseQuarantine(rt, "10.0.0.31", now)
+
+	gin.SetMode(gin.TestMode)
+	rec := httptest.NewRecorder()
+	c, _ := gin.CreateTestContext(rec)
+	c.Request = httptest.NewRequest(http.MethodPost, "http://example.test/v1/orders", nil)
+	ctx := newRequestSecurityPluginContext("req-quarantine", "10.0.0.31", "JP", now.Add(time.Second))
+	if ok := newBotDefenseRequestSecurityPlugin().Handle(newProxyServeContextFromGin(c), ctx); ok {
+		t.Fatal("a quarantined client's POST should stop")
+	}
+	if rec.Code != http.StatusForbidden {
+		t.Fatalf("status=%d want=%d", rec.Code, http.StatusForbidden)
+	}
+	if got := anyToString(readLastRequestSecurityLogEvent(t)["event"]); got != "bot_quarantine" {
+		t.Fatalf("event=%q want=bot_quarantine", got)
+	}
+	items := recentBotDefenseDecisions(1)
+	if len(items) != 1 || items[0].Action != botDefenseActionQuarantine || items[0].Path != "/v1/orders" {
+		t.Fatalf("recent bot decisions=%#v want the quarantine of the POST", items)
+	}
+}
+
 func TestSemanticRequestSecurityPlugin_ChallengeLogsEnforcingStatus(t *testing.T) {
 	restoreSemantic := saveSemanticStateForTest()
 	defer restoreSemantic()

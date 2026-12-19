@@ -1,6 +1,7 @@
 package adminguard
 
 import (
+	"fmt"
 	"net/http/httptest"
 	"net/netip"
 	"testing"
@@ -123,5 +124,30 @@ func TestAccessControlForwardedForFromAppendingProxyCannotClaimTrustedCIDR(t *te
 		if got := access.allowsEndpoint(req, endpointUI); got != tc.wantUI {
 			t.Fatalf("%s: admin UI allowed=%v want %v", tc.name, got, tc.wantUI)
 		}
+	}
+}
+
+func TestRateLimitBoundsPeerBuckets(t *testing.T) {
+	prevEnabled := config.AdminRateLimitEnabled
+	prevRPS := config.AdminRateLimitRPS
+	prevBurst := config.AdminRateLimitBurst
+	defer func() {
+		config.AdminRateLimitEnabled = prevEnabled
+		config.AdminRateLimitRPS = prevRPS
+		config.AdminRateLimitBurst = prevBurst
+	}()
+	config.AdminRateLimitEnabled = true
+	config.AdminRateLimitRPS = 1
+	config.AdminRateLimitBurst = 1
+
+	const limit = 4096
+	limiter := newRateLimiter()
+	req := httptest.NewRequest("GET", "/tukuyomi-ui", nil)
+	for i := range limit + 1 {
+		req.RemoteAddr = fmt.Sprintf("[2001:db8::%x]:12345", i)
+		limiter.Evaluate(req)
+	}
+	if len(limiter.buckets) != limit || limiter.buckets["2001:db8::0"] != nil || limiter.buckets["2001:db8::1"] == nil {
+		t.Fatalf("unexpected peer buckets after update, keys=%d", len(limiter.buckets))
 	}
 }

@@ -694,6 +694,18 @@ endpoint 群:
 
 ### A.5.3　Rate Limit
 
+rate limit、quarantine、一時的な IP の block、回答待ちの bot challenge が
+メモリー上に持つ状態は、表ごとに 65,536 件まで。semantic 検査と bot
+behavior の request 履歴、管理 API の rate limit は 4,096 件まで。新しい key
+を追加するときは、期限切れの entry から先に置き換える。それでも空きが
+なければ、期限が最も近い entry を削除するため、集計や一時的な block が期限
+より前に終わることがある。session や JWT の subject を key にする rate limit は
+別の表を使うので、IP address や国ごとの集計を押し出すことはない。
+
+bot behavior の判定では、1 つの IP address について、集計期間内の path と
+`User-Agent` をそれぞれ 4,096 種類まで数える。`path_fanout_threshold` と
+`ua_churn_threshold` にこれを超える値を指定すると、その条件は成立しない。
+
 `paths.rate_limit_file` の既定は `conf/rate-limit.json`。
 
 - JSON 形式で `default_policy` と `rules`
@@ -762,6 +774,12 @@ endpoint 群:
 - repeated-strike quarantine
 - path-aware override
 - global / per-flow `dry_run`
+
+challenge、signal の検査、behavior の集計は、`GET` request だけが対象。
+quarantine は、`quarantine.status_code` の status で client を拒否し、すべての
+method に効く。1.7.3 より前は、quarantine 中の client も、`POST`、`PUT`、
+`DELETE` など `GET` 以外の request は送れた。`path_prefixes`、`exempt_cidrs`、
+`dry_run` は、どの method でも同じように quarantine を限定する。
 
 ### A.5.10　Semantic Security
 

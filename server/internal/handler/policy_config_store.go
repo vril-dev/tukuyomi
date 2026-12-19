@@ -769,10 +769,7 @@ func applyRateLimitPolicyRaw(raw []byte) error {
 	rateLimitMu.Lock()
 	rateLimitRuntime = rt
 	rateLimitMu.Unlock()
-	rateCounterMu.Lock()
-	rateCounters = map[string]rateCounter{}
-	rateCounterSweep = 0
-	rateCounterMu.Unlock()
+	resetRateCounters()
 	resetRateLimitFeedbackState()
 	return nil
 }

@@ -9,6 +9,7 @@ import (
 	"net/http/httptest"
 	"strings"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/gin-gonic/gin"
@@ -71,30 +72,34 @@ func TestRemoteSSHRelayHubClosesIdlePair(t *testing.T) {
 		config.RemoteSSHIdleTimeout = oldIdleTimeout
 	})
 
-	hub := newRemoteSSHRelayHub()
-	gatewayClient, gatewayServer := net.Pipe()
-	operatorClient, operatorServer := net.Pipe()
-	defer gatewayClient.Close()
-	defer operatorClient.Close()
+	// The idle check runs on a one-second ticker. Run on the bubble's fake
+	// clock so a stalled machine cannot delay it past the test's own deadline.
+	synctest.Test(t, func(t *testing.T) {
+		hub := newRemoteSSHRelayHub()
+		gatewayClient, gatewayServer := net.Pipe()
+		operatorClient, operatorServer := net.Pipe()
+		defer gatewayClient.Close()
+		defer operatorClient.Close()
 
-	errCh := make(chan error, 2)
-	go func() {
-		errCh <- hub.attach(context.Background(), "idle-session-1", "gateway", gatewayServer)
-	}()
-	go func() {
-		errCh <- hub.attach(context.Background(), "idle-session-1", "operator", operatorServer)
-	}()
+		errCh := make(chan error, 2)
+		go func() {
+			errCh <- hub.attach(context.Background(), "idle-session-1", "gateway", gatewayServer)
+		}()
+		go func() {
+			errCh <- hub.attach(context.Background(), "idle-session-1", "operator", operatorServer)
+		}()
 
-	for i := 0; i < 2; i++ {
-		select {
-		case err := <-errCh:
-			if err == nil || !strings.Contains(err.Error(), "idle timeout") {
-				t.Fatalf("attach error=%v want idle timeout", err)
+		for i := 0; i < 2; i++ {
+			select {
+			case err := <-errCh:
+				if err == nil || !strings.Contains(err.Error(), "idle timeout") {
+					t.Fatalf("attach error=%v want idle timeout", err)
+				}
+			case <-time.After(2 * time.Second):
+				t.Fatal("idle relay attach did not return")
 			}
-		case <-time.After(2 * time.Second):
-			t.Fatal("idle relay attach did not return")
 		}
-	}
+	})
 }
 
 func TestRemoteSSHRelayHubTerminatesStartedPair(t *testing.T) {

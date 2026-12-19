@@ -978,6 +978,10 @@ func newRawUpgradeServer(t *testing.T, upgrade string, afterSwitch func(net.Conn
 			t.Errorf("hijack upstream: %v", err)
 			return
 		}
+		if n := brw.Reader.Buffered(); n > 0 || len(r.TransferEncoding) > 0 {
+			extra, _ := brw.Reader.Peek(n)
+			t.Errorf("upgrade request has a body: transfer encoding %v, %q", r.TransferEncoding, extra)
+		}
 		if afterSwitch == nil {
 			defer conn.Close()
 		}

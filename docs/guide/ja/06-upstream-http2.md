@@ -228,8 +228,10 @@ Status API では、現在の HTTP/2 / h2c 関連設定を次の field で確認
 - retry（`retry_attempts`、`retry_methods`）で request を送り直すのは、body
   をもう一度読める場合だけ。`buffer_request_body` を有効にした route か、body
   の無い request が当たる。それ以外は 1 回だけ送り、最初の response を返す。
-  長さを付けない HTTP/3 の request（browser の `GET` など）は長さの分からない
-  body として扱うので、retry するには `buffer_request_body` を有効にすること
+  1.7.3 からは、長さを付けない HTTP/3 の request（browser の `GET` など）も、
+  body が無いことを WAF が確かめていれば送り直す。WAF を通さない path では
+  長さの分からない body として扱うので、retry するには `buffer_request_body`
+  を有効にすること
 
 ## 6.5　次章への橋渡し
 

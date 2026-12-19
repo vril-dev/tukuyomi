@@ -1,7 +1,9 @@
 package handler
 
 import (
+	"bytes"
 	"context"
+	"io"
 	"net"
 	"net/http"
 	"net/http/httptest"
@@ -161,6 +163,79 @@ func TestPrepareTukuyomiProxyRequestDoesNotMutateSourceRequest(t *testing.T) {
 	}
 	if got := out.Header.Get("X-Remove"); got != "" {
 		t.Fatalf("outbound X-Remove=%q want empty", got)
+	}
+}
+
+func TestProxyRequestWithoutBodyIsSentWithoutBody(t *testing.T) {
+	const (
+		noFraming = ""
+		zero      = "Content-Length: 0\r\n"
+		chunked   = "Transfer-Encoding: chunked\r\n"
+		emptyBody = "0\r\n\r\n"
+	)
+	for _, tc := range []struct {
+		name, method, header, body string
+		framing, sent              string
+	}{
+		{"GET", "GET", "", "", noFraming, ""},
+		{"GET with a zero length", "GET", "Content-Length: 0\r\n", "", noFraming, ""},
+		{"HEAD", "HEAD", "", "", noFraming, ""},
+		{"DELETE", "DELETE", "", "", noFraming, ""},
+		{"OPTIONS", "OPTIONS", "", "", noFraming, ""},
+		{"WebSocket", "GET", "Connection: Upgrade\r\nUpgrade: websocket\r\n", "", noFraming, ""},
+		{"POST", "POST", "", "", zero, ""},
+		{"POST with a zero length", "POST", "Content-Length: 0\r\n", "", zero, ""},
+		{"PUT", "PUT", "", "", zero, ""},
+		{"PATCH", "PATCH", "", "", zero, ""},
+		{"empty chunked body", "POST", chunked, emptyBody, chunked, emptyBody},
+		{"chunked GET", "GET", chunked, "2\r\nhi\r\n0\r\n\r\n", chunked, "2\r\nhi\r\n0\r\n\r\n"},
+		{"DELETE with a body", "DELETE", "Content-Length: 2\r\n", "hi", "Content-Length: 2\r\n", "hi"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			in := nativeHTTP1BuildRequestFromString(t, tc.method+" /a HTTP/1.1\r\nHost: example.com\r\n"+tc.header+"\r\n"+tc.body)
+			in = attachProxyRequestBodyCounter(in)
+			out, _, err := prepareTukuyomiProxyRequest(in)
+			if err != nil {
+				t.Fatalf("prepareTukuyomiProxyRequest: %v", err)
+			}
+			var wire bytes.Buffer
+			if err := nativeHTTP1WriteRequest(&wire, out); err != nil {
+				t.Fatalf("nativeHTTP1WriteRequest: %v", err)
+			}
+			head, sent, _ := strings.Cut(wire.String(), "\r\n\r\n")
+			var framing string
+			for _, line := range strings.SplitAfter(head+"\r\n", "\r\n") {
+				if strings.HasPrefix(line, "Content-Length:") || strings.HasPrefix(line, "Transfer-Encoding:") {
+					framing += line
+				}
+			}
+			if framing != tc.framing || sent != tc.sent {
+				t.Fatalf("sent framing %q and body %q, want %q and %q", framing, sent, tc.framing, tc.sent)
+			}
+			if bodyless := tc.sent == ""; nativeHTTP2RequestHasBody(out) == bodyless {
+				t.Fatalf("HTTP/2 upstream gets a body = %v", bodyless)
+			}
+		})
+	}
+}
+
+// The HTTP/2 and HTTP/3 servers report ContentLength -1 while a body may
+// follow, so only a request known to be empty is sent without one.
+func TestProxyRequestOfUnknownLengthKeepsItsBody(t *testing.T) {
+	for _, tc := range []struct {
+		length  int64
+		hasBody bool
+	}{{-1, true}, {0, false}} {
+		in := httptest.NewRequest(http.MethodGet, "http://proxy.local/", io.NopCloser(strings.NewReader("")))
+		in.Proto, in.ProtoMajor, in.ProtoMinor = "HTTP/3.0", 3, 0
+		in.ContentLength = tc.length
+		out, _, err := prepareTukuyomiProxyRequest(in)
+		if err != nil {
+			t.Fatalf("prepareTukuyomiProxyRequest: %v", err)
+		}
+		if nativeHTTP2RequestHasBody(out) != tc.hasBody || out.ContentLength != tc.length {
+			t.Fatalf("ContentLength %d: has body = %v, length = %d", tc.length, !tc.hasBody, out.ContentLength)
+		}
 	}
 }
 

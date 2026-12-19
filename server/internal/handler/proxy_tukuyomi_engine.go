@@ -145,8 +145,13 @@ func prepareTukuyomiProxyRequest(r *http.Request) (*http.Request, string, error)
 	outReq := cloneTukuyomiProxyOutboundRequest(r)
 	outReq.RequestURI = ""
 	outReq.Close = false
-	if outReq.Body == nil {
+	if outReq.Body == nil || proxyRequestKnownBodyless(outReq) {
+		// An empty reader would be sent as a body: an empty chunk on
+		// HTTP/1, an empty DATA frame on HTTP/2. After an Upgrade request
+		// the upstream reads that chunk as data of the new protocol.
 		outReq.Body = http.NoBody
+		outReq.GetBody = nil
+		outReq.ContentLength = 0
 	}
 	removeProxyHopByHopHeaders(outReq.Header)
 	outReq = rewriteTukuyomiProxyRequest(r, outReq)

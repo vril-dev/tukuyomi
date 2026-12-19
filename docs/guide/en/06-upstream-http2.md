@@ -232,9 +232,11 @@ defaults:
 - Retries (`retry_attempts`, `retry_methods`) send a request again
   only when its body can be read again: on routes with
   `buffer_request_body`, or when the request has no body. Otherwise
-  the request is sent once and the first answer is returned. An HTTP/3
-  request without a length (for example a browser `GET`) counts as a
-  body of unknown length; enable `buffer_request_body` to retry it.
+  the request is sent once and the first answer is returned. From 1.7.3
+  this includes an HTTP/3 request without a length (for example a browser
+  `GET`) that the WAF found to have no body. Where the WAF is bypassed,
+  such a request counts as a body of unknown length; enable
+  `buffer_request_body` to retry it.
 
 ## 6.5 Bridge to the next chapter
 

@@ -691,6 +691,13 @@ func nativeHTTP1PrepareRequestWrite(req *http.Request) (nativeHTTP1RequestWriteP
 	}
 	if hasBody && req.ContentLength >= 0 {
 		plan.contentLength = req.ContentLength
+	} else if !hasBody {
+		// These methods normally have a body, so its absence is stated
+		// (RFC 9110 section 8.6).
+		switch method {
+		case http.MethodPost, http.MethodPut, http.MethodPatch:
+			plan.contentLength = 0
+		}
 	}
 	for name, values := range req.Header {
 		canonical := http.CanonicalHeaderKey(name)

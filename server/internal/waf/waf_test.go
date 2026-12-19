@@ -247,9 +247,10 @@ SecRule REQUEST_HEADERS:Content-Length "@eq 0" "id:100002,phase:1,deny,status:40
 		{"no type", "GET", "", "abc", "enforce", false, 1, 100001},
 		{"JSON", "POST", "application/json", "[1]", "enforce", false, 3, 100001},
 		{"body detect", "POST", "application/json", "[1]", "detect", false, 3, 100001},
-		{"body off", "POST", "application/json", "[1]", "off", false, 1, 100001},
-		{"route skip", "POST", "application/json", "[1]", "enforce", true, 1, 100001},
+		{"body off", "POST", "application/json", "[1]", "off", false, 0, 100001},
+		{"route skip", "POST", "application/json", "[1]", "enforce", true, 0, 100001},
 		{"stream", "POST", "application/grpc", "abc", "enforce", false, 0, 100001},
+		{"skipped stream", "POST", "application/grpc+json", "abc", "enforce", true, 0, 100001},
 		{"empty stream", "POST", "application/grpc", "", "enforce", false, 0, 100001},
 	} {
 		for _, major := range []int{2, 3} {

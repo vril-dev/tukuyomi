@@ -54,7 +54,7 @@ Container startup usually needs only:
   HTTP/1.1 server. The admin listener, HTTP redirect listener, and HTTP/3
   helper remain separate control/edge helpers.
 - `server.read_header_timeout_sec` applies only to the request line and headers.
-- `server.read_timeout_sec` is the total inbound read budget for request line, headers, and body.
+- `server.read_timeout_sec` limits the time to read the request line, headers and body. On HTTP/3, from 1.7.3, the limit applies to each request body separately and starts after the headers arrive.
 - `server.write_timeout_sec` bounds response writes. A slow client is closed
   rather than allowed to hold a data-plane goroutine indefinitely.
 - `server.idle_timeout_sec` bounds keep-alive idle time between requests.
@@ -485,7 +485,7 @@ DB `app_config` controls how request bodies reach the WAF under `waf.request_bod
 ```
 
 - `mode`: `enforce` (default) inspects bodies and blocks. `detect` records body-caused blocks as `waf_block_dry_run` events with action `would_block` and lets the request through. `off` skips inspection of the body contents.
-- From 1.7.3, rules on `Transfer-Encoding` also match HTTP/2 and HTTP/3 bodies without `Content-Length`. The Gateway supplies `Transfer-Encoding: chunked` only to the WAF. This includes custom rules and CRS rule 920171 for GET and HEAD. Even with `off` or a route set to `skip`, the Gateway reads up to one byte to distinguish a body from an empty stream and puts it back for the upstream. If `Content-Type` names a type outside the list below, the Gateway assumes a body is present without waiting for data.
+- From 1.7.3, rules on `Transfer-Encoding` also match HTTP/2 and HTTP/3 bodies without `Content-Length`. The Gateway supplies `Transfer-Encoding: chunked` only to the WAF. This includes custom rules and CRS rule 920171, which rejects `GET` and `HEAD` with `Transfer-Encoding`. The Gateway finds out whether a body is present from its inspection or, when it does not inspect the body, by checking for the first byte, which it puts back for the upstream. A `POST`, `PUT` or `PATCH` with a `Content-Type` is the exception: if inspection is off, skipped for the path by a bypass entry (`request_body: skip`) or unavailable for that type, the Gateway assumes a body without waiting for data, even if the request sends none.
 - Inspected content types: `application/x-www-form-urlencoded`, `multipart/form-data`, JSON (`application/json`, `*+json`, and `application/x-amz-json-1.0` / `-1.1` of the AWS JSON protocols) and XML (`application/xml`, `text/xml`, `*+xml`). The first `Content-Type` header decides. Other bodies, such as `application/octet-stream` or `text/plain`, are forwarded without body inspection.
 - `inspect_limit_bytes` (1024 to 1048576, default 16384): at most this many bytes are read and inspected. The rest of the body streams to the upstream unchanged, so memory per request stays bounded. Inspection cost grows with the inspected size: with CRS, plain text costs roughly 4 ms of CPU per KiB, so raise the limit only where the extra CPU per request is acceptable.
 - `oversize_action`: `inspect_prefix` (default) inspects the first `inspect_limit_bytes` and forwards the whole body. `reject` answers `413` without forwarding.

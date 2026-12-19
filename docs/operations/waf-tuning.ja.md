@@ -62,7 +62,7 @@ SecRule ARGS:q "@rx (?i)(<script|union([[:space:]]+all)?[[:space:]]+select|bench
 1. まず、その引数を対象に `extra_rule` や `ctl:ruleRemoveTargetById` でルールを調整します
 2. 大きなアップロードを受けるエンドポイントなど、ボディを検査しないパスには、`"request_body": "skip"` を指定したバイパスエントリを追加します。そのパスの URL、ヘッダー、Cookie の検査は続きます
 3. 調査中は `waf.request_body.mode = detect` にすると、ボディが原因の遮断を止めずに `waf_block_dry_run` イベントとして記録します。全ホストに効くため、期限を決めて使ってください
-4. `waf.request_body.mode = off` は 1.6.0 より前の動作に戻すもので、最終手段です
+4. `waf.request_body.mode = off` はリクエストボディの検査をやめるもので、最終手段です
 
 ## 4. CRS設定の見直し
 

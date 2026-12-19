@@ -160,6 +160,10 @@ Center を先に更新し、ルールを生成し直して配布してから Gat
 `application/octet-stream` などのアップロードにサイズの上限を適用するには、操作ごとに `body.require_content_length: true` を指定して `Content-Length` を必須にできます。
 どちらの検査でも、HTTP/2 や HTTP/3 で `Content-Length` の無いボディを検出するには、1.7.3 以降の Gateway が必要です。
 
+ボディが空であることを明示するには、`Content-Length: 0` を指定します。
+HTTP/2 や HTTP/3 の `POST`・`PUT`・`PATCH` で長さが分からず、`Content-Type` があり、WAF がボディを検査しない場合は、空のまま通信が終わっても、どちらの検査でもボディがあるものとして扱います。
+検査対象外の形式のほか、検査が `off` の場合や、バイパスエントリで `request_body` を `skip` にしたパスも同じです。
+
 ### 16.3.4　署名付きのアップロードと更新の順番
 
 設定スナップショット、ルールの artifact、アプリ配布の baseline、daemon のログアーカイブは、Gateway から Center への大きなアップロードです。1.6.7 から Gateway は、これらに **JSON の本文だけでなくリクエストヘッダーでも署名** します。Center は、**本文を読む前に** デバイスとその承認を確かめられます。Gateway と Center の間にリバースプロキシを置く場合は、`X-Tukuyomi-*` のリクエストヘッダーを変更せずに通してください。`center-protected` のルートは、そのまま通します。

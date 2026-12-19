@@ -2,6 +2,7 @@ package handler
 
 import (
 	"bufio"
+	"bytes"
 	"context"
 	"errors"
 	"fmt"
@@ -152,6 +153,18 @@ func prepareTukuyomiProxyRequest(r *http.Request) (*http.Request, string, error)
 		outReq.Body = http.NoBody
 		outReq.GetBody = nil
 		outReq.ContentLength = 0
+		if state, ok := proxyRequestContextStateFromContext(r.Context()); ok && state.RequestTrailer != nil {
+			outReq.Trailer = cloneProxyHeaderMap(*state.RequestTrailer)
+		}
+		// Both transports send trailers at the end of a body. HTTP/1
+		// needs chunked framing even when there are no data bytes.
+		if len(outReq.Trailer) > 0 {
+			outReq.Body = io.NopCloser(bytes.NewReader(nil))
+			outReq.GetBody = func() (io.ReadCloser, error) {
+				return io.NopCloser(bytes.NewReader(nil)), nil
+			}
+			outReq.ContentLength = -1
+		}
 	}
 	removeProxyHopByHopHeaders(outReq.Header)
 	outReq = rewriteTukuyomiProxyRequest(r, outReq)

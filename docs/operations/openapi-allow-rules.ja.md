@@ -54,17 +54,21 @@ Center の左のメニューで **OpenAPI Rules** を開きます。
 
 ## Content-Length の無いボディ
 
-1.7.3 以降の Gateway では、ボディが任意の操作でも、HTTP/2 や HTTP/3 で `Content-Length` も `Content-Type` も付けずに送られたボディを検出できます。操作に受け付けるメディアタイプを列挙していれば、enforce では `415` を返します。1.7.1 や 1.7.2 で生成して配布したルールは、そのまま使えます。
+1.7.3 以降の Gateway では、ボディを省略できる操作でも、HTTP/2 や HTTP/3 で `Content-Length` も `Content-Type` も付けずに送られたボディを検出できます。操作に受け付けるメディアタイプを列挙していれば、enforce では `415` を返します。1.7.1 や 1.7.2 で生成して配布したルールは、そのまま使えます。
 
-Gateway は、長さが分からないボディがあることを `Transfer-Encoding: chunked` で WAF に伝えます。アップストリームへの要求には、このヘッダーを追加しません。1.7.3 より前の Gateway では、HTTP/2 や HTTP/3 の要求に `Content-Length` が無いと、WAF はこれらのヘッダーからボディの有無を判断できません。
+Gateway は、長さが分からないボディがあることを `Transfer-Encoding: chunked` で WAF に伝えます。アップストリームへの要求には、このヘッダーを追加しません。1.7.3 より前の Gateway は、HTTP/2 や HTTP/3 で `Content-Length` の無いボディについて、`Content-Length` も `Transfer-Encoding` も WAF に渡さないので、ルールはボディがあることを判断できません。
 
-WAF がサイズを測らない形式のアップロードにも `max_bytes` の上限を適用するには、操作ごとに `body.require_content_length: true` を指定します。enforce では、HTTP/1 のチャンク形式を含め、`Content-Length` の無いボディに `411` を返します。既定は `false` です。ボディが任意の操作では、`true` にしてもボディを省けます。ヘッダーだけを見るので、`waf.request_body.mode` のどのモードでも働きます。HTTP/2 と HTTP/3 でこの検査を使うには、1.7.3 以降の Gateway が必要です。
+WAF がサイズを測らない形式のアップロードにも `max_bytes` の上限を適用するには、操作ごとに `body.require_content_length: true` を指定します。enforce では、HTTP/1 のチャンク形式を含め、`Content-Length` の無いボディに `411` を返します。既定は `false` です。ボディを省略できる操作では、`true` にしても、ボディを送らない要求は拒否しません。ヘッダーだけを見るので、`waf.request_body.mode` のどのモードでも働きます。HTTP/2 と HTTP/3 でこの検査を使うには、1.7.3 以降の Gateway が必要です。
+
+ボディが空であることを明示するには、`Content-Length: 0` を指定します。HTTP/2 や HTTP/3 の `POST`・`PUT`・`PATCH` で長さが分からず、`Content-Type` があり、WAF がボディを検査しない場合は、空のまま通信が終わってもボディがあるものとして扱います。検査対象外の形式のほか、検査が `off` の場合や、バイパスエントリで `request_body` を `skip` にしたパスも同じです。`body.require_content_length: true` なら、enforce で `411` を返します。
 
 `application/octet-stream` など、WAF がサイズを測らない形式には、ルールを生成するときに `BODY_SIZE_NOT_MEASURED` の警告が出ます。`Content-Length` を必須にすると警告は消えます。ストリーミングでは、送信が終わるまでサイズが分からないことがあります。設定する前に、クライアントが長さを指定できるか確認してください。
 
 ## ボディを定義していない操作
 
 `requestBody` の無い操作にボディが届いたときの扱いを、`policy.undeclared_body` で選べます。既定の `deny` では、enforce で `400` を返し、detect（既定）では記録だけして通します。enforce でも記録だけにするには `log`、この検査を省くには `pass` を指定します。ヘッダーだけを見るので、`waf.request_body.mode` のどのモードでも働きます。HTTP/2 や HTTP/3 で `Content-Length` の無いボディを検出するには、1.7.3 以降の Gateway が必要です。
+
+`policy.undeclared_body` でも、上で説明した条件に当てはまる空のボディを検出します。`deny` なら、enforce で `400` を返します。
 
 配布済みのルールセットにこの検査を加えるには、1.7.3 以降の Center または CLI でルールを生成し直し、配布します。新しいリビジョンを enforce で使う前に、まず detect でログを確認してください。ボディを受け付ける操作には、仕様書に `requestBody` を記載します。**Switch to enforce** も新しいリビジョンを作ります。1.7.2 以前に作ったルールセットでは、先に同じ名前で仕様書を取り込み直し、そのリビジョンを detect で配布してください。
 
@@ -81,7 +85,7 @@ CRS のルールが bundle にあっても、設定で CRS を無効にしてい
 detect では、enforce と同じルールを、`deny,status:NNN` を `pass,log` に置き換えて書きます。構造が同じなので、モードを切り替えても照合の結果は変わりません。どの検査も、トランザクション変数 `tx.tky_oas<base>_violation` も立てます。
 
 - ボディの中身を読む検査（スキーマ、フォームのフィールド、解析の失敗、実際に測ったサイズ）で拒否するのは、WAF のリクエストボディのモード（`waf.request_body.mode`）が `enforce`（既定）のときだけです。`detect` では、ボディを見るほかのルールと同じく、ドライランとして記録します。ボディを検査するのは `inspect_limit_bytes` までなので、操作ごとの `max_bytes` はこの範囲に収めてください。
-- ヘッダーだけを見る検査（`Content-Type`、`Content-Length` のサイズ、必須のボディが無いこと）は、リクエストボディのどのモードでも拒否します。
+- ヘッダーだけを見る検査（`Content-Type`、`Content-Length` のサイズ、必須のボディが無いこと、`requestBody` の無い操作に届いたボディ、`body.require_content_length`）は、リクエストボディのどのモードでも拒否します。
 - 解析できない JSON ボディは `400` で拒否します。tukuyomi が `inspect_limit_bytes` で切り詰めたボディも同じです。どちらもスキーマとサイズを検査できないためです。`max_bytes` は検査の上限の中に収めてください。上限を超える正しいボディも拒否されます。
 
 ## CRS の検査から外すもの
@@ -200,7 +204,7 @@ Center を使わない場合は、1.7.1 の `tukuyomi openapi-rules` で、同�
 
 - multipart、XML、そのほかの JSON でないボディは、メディアタイプとサイズだけを検査します（`BODY_NOT_VALIDATED`）。
 - `Content-Length` が無いとき、`max_bytes` でサイズを確認できるのは WAF が検査した範囲だけです。対象は JSON、XML、URL エンコードしたフォーム、multipart で、検査の上限までです。ほかの形式や、ボディの検査を無効にした場合にも上限を適用するには、`body.require_content_length` を使います。
-- HTTP/2 や HTTP/3 の要求に `Content-Length` が無いとき、Gateway は先頭の 1 バイトが届くかどうかでボディの有無を確かめます。gRPC など、WAF が読まない形式を `Content-Type` で指定した場合は、空のまま通信が終わってもボディがあるものとして扱います。クライアントがデータを送る前にアプリケーションが応答できるようにするためです。
+- HTTP/2 や HTTP/3 の要求に `Content-Length` が無いとき、Gateway は検査の結果でボディの有無を判断し、ボディを検査しない要求では先頭の 1 バイトが届くかどうかで確かめます。ただし、`Content-Type` のある `POST`・`PUT`・`PATCH` で検査しない場合は、ボディがあるものとして扱います。クライアントがデータを送る前にアプリケーションが応答できるようにするためです。
 - POST、PUT、PATCH でボディが空だと分かると、Gateway は WAF に `Content-Length: 0` を渡します。HTTP/2 や HTTP/3 のほかのメソッドでは、必須のボディが空であることを検出できるのは、クライアントが `Content-Length: 0` を送った場合だけです。
 - CRS は、受け付けるメディアタイプの一覧を別に持ち、一覧に無いものを `403` で拒否します。`application/octet-stream` のように一覧に無い形式を受け付ける操作があるときは、`crs-setup.conf` の `tx.allowed_request_content_type` に加えてください。
 - 一つのルールの長さは 65536 バイトまでです。Coraza 3.8.1（1.7.0 の Gateway）が読める一行の上限だからです。`enum` や `pattern` がこれより長くなるパラメーターがあると、操作の名前を示して生成を中止します。

@@ -47,7 +47,7 @@
 
 - 公開 HTTP/1.1 のデータプレーンリスナーは、Tukuyomi ネイティブの HTTP/1.1 サーバーが処理します。管理リスナー、HTTP リダイレクトリスナー、HTTP/3 ヘルパーは、引き続き分離したコントロール／エッジヘルパーです
 - `server.read_header_timeout_sec` はリクエストラインとヘッダーのみを対象とします
-- `server.read_timeout_sec` はリクエストライン＋ヘッダー＋ボディ全体に対する受信側の読み取り予算です
+- `server.read_timeout_sec` で、リクエストライン、ヘッダー、ボディを読み取る時間の上限を指定できます。1.7.3 から、HTTP/3 ではヘッダーを受け取った後、リクエストごとにボディの読み取りにこの上限を適用します
 - `server.write_timeout_sec` はレスポンス書き込みの上限です。slow client がデータプレーンの goroutine を保持し続けることなくクローズします
 - `server.idle_timeout_sec` は keep-alive のリクエスト間アイドル時間の上限です
 - `server.graceful_shutdown_timeout_sec` は、デプロイ／リロード時に稼働中のコネクションをドレインする上限時間です。超過後は強制クローズします
@@ -397,7 +397,7 @@ DB `app_config` の `waf.request_body` で、リクエストボディを WAF に
 ```
 
 - `mode`: `enforce`（既定）はボディを検査して遮断します。`detect` は、ボディが原因の遮断をアクション `would_block` の `waf_block_dry_run` イベントとして記録し、リクエストは通します。`off` はボディの中身を検査しません
-- 1.7.3 から、`Transfer-Encoding` を見るルールで、HTTP/2 や HTTP/3 の `Content-Length` の無いボディも検出できます。Gateway が WAF にだけ `Transfer-Encoding: chunked` を渡すためです。カスタムルールのほか、GET と HEAD を調べる CRS のルール 920171 も対象です。`off` のときや、ルートで `skip` を指定したときも、Gateway はボディの有無を確かめるために先頭の 1 バイトまでを読み、アップストリームへ送る前に元に戻します。`Content-Type` が次の一覧に無い形式を示すときは、データを待たずにボディがあるものとして扱います
+- 1.7.3 から、`Transfer-Encoding` を見るルールで、HTTP/2 や HTTP/3 の `Content-Length` の無いボディも検出できます。Gateway が WAF にだけ `Transfer-Encoding: chunked` を渡すためです。カスタムルールのほか、GET と HEAD に `Transfer-Encoding` があると拒否する CRS のルール 920171 も対象です。ボディの有無は検査の結果で判断します。ボディを検査しないリクエストでは、先頭の 1 バイトが届くかどうかを確かめ、読んだ分を元に戻してアップストリームに送ります。ただし、`Content-Type` のある `POST`・`PUT`・`PATCH` は、検査が `off` のとき、バイパスエントリで `"request_body": "skip"` を指定したパスのとき、検査対象外の形式のときは、データを待たずにボディがあるものとして扱います。データを送らずに終わった場合も同じです
 - 検査する Content-Type は `application/x-www-form-urlencoded`、`multipart/form-data`、JSON（`application/json`、`*+json`、AWS の JSON プロトコルの `application/x-amz-json-1.0`・`-1.1`）、XML（`application/xml`、`text/xml`、`*+xml`）です。判定には最初の `Content-Type` ヘッダーを使います。`application/octet-stream` や `text/plain` などのボディは、検査せずに転送します
 - `inspect_limit_bytes`（1024〜1048576、既定 16384）: 読み込んで検査するのは最大でこのバイト数までです。残りのボディはそのまま upstream へ流すため、リクエストごとのメモリー使用量は上限内に収まります。検査の負荷は検査するサイズに比例して増えます。CRS を使う場合、平文で 1 KiB あたりおよそ 4 ms の CPU を使うため、上限を上げるのは 1 リクエストあたりの CPU の増加を許容できる場合に限ってください
 - `oversize_action`: `inspect_prefix`（既定）は先頭の `inspect_limit_bytes` だけを検査し、ボディ全体を転送します。`reject` は転送せずに `413` を返します

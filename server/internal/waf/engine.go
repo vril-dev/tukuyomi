@@ -82,19 +82,10 @@ func (e corazaEngine) InspectRequest(req *http.Request) (Decision, error) {
 	}
 	var errs []error
 	sample, err := readInspectionBody(req, policy)
-	if req.ProtoMajor >= 2 && req.ContentLength == -1 {
-		// An open stream can end without data. A stream of an unsupported
-		// type (e.g. gRPC) may wait for a response before its first byte.
-		if sample.Eligible || req.Header.Get("Content-Type") == "" || wafengine.RequestBodyContentTypeSupported(req.Header.Values("Content-Type")) {
-			prefix := sample.Data
-			if !sample.Eligible && req.Body != nil {
-				prefix, err = readRequestBodyPrefix(req, 1)
-				replayRequestBodyPrefix(req, prefix)
-			}
-			if len(prefix) == 0 && err == nil {
-				req.ContentLength = 0
-			}
-		}
+	if !sample.Eligible {
+		err = CheckRequestBodyPresence(req)
+	} else if req.ProtoMajor >= 2 && req.ContentLength == -1 && len(sample.Data) == 0 && err == nil {
+		req.ContentLength = 0
 	}
 	if err != nil {
 		errs = append(errs, fmt.Errorf("body read: %w", err))

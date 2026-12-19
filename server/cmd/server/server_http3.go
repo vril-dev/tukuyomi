@@ -42,7 +42,7 @@ func buildManagedServerHTTP3ServerForAddr(listenAddr string, tlsConfig *tls.Conf
 	}
 	srv := &http3.Server{
 		Addr:           listenAddr,
-		Handler:        handler.WithProxyResponseAbort(dropHTTP3HostField(appHandler)),
+		Handler:        handler.WithProxyResponseAbort(wrapHTTP3RequestHandler(appHandler, config.ServerReadTimeout)),
 		TLSConfig:      tlsConfig.Clone(),
 		MaxHeaderBytes: config.ServerMaxHeaderBytes,
 		IdleTimeout:    config.ServerIdleTimeout,
@@ -51,11 +51,13 @@ func buildManagedServerHTTP3ServerForAddr(listenAddr string, tlsConfig *tls.Conf
 	return srv, altSvc, nil
 }
 
-// dropHTTP3HostField removes the Host field that quic-go keeps in
-// Request.Header. Its value is in Request.Host, and the HTTP/1 and HTTP/2
-// servers remove the field too.
-func dropHTTP3HostField(next http.Handler) http.Handler {
+func wrapHTTP3RequestHandler(next http.Handler, readTimeout time.Duration) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if readTimeout > 0 {
+			_ = http.NewResponseController(w).SetReadDeadline(time.Now().Add(readTimeout))
+		}
+		// quic-go keeps Host in Request.Header as well as Request.Host.
+		// The HTTP/1 and HTTP/2 servers remove the field.
 		delete(r.Header, "Host")
 		next.ServeHTTP(w, r)
 	})

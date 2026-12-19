@@ -233,6 +233,12 @@ For uploads such as `application/octet-stream`, you can require
 to enforce the size limit. For HTTP/2 and HTTP/3, both body checks need
 Gateway 1.7.3 or later to detect bodies without `Content-Length`.
 
+Send `Content-Length: 0` to mark an empty body explicitly. When an HTTP/2
+or HTTP/3 `POST`, `PUT` or `PATCH` of unknown length has a `Content-Type`
+and the WAF does not inspect the body, both checks count the body as
+present even if the stream ends empty. This includes unsupported types, inspection set
+to `off` and paths whose bypass entry sets `request_body` to `skip`.
+
 ### 16.3.4 Signed uploads and the upgrade order
 
 Configuration snapshots, rule artifacts, app deployment baselines, and

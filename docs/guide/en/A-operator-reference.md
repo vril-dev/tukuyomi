@@ -65,7 +65,8 @@ Env typically required for container startup:
   helpers.
 - `server.read_header_timeout_sec`: request line and headers only.
 - `server.read_timeout_sec`: inbound read budget for request line +
-  headers + body in total.
+  headers + body in total. On HTTP/3, from 1.7.3, the limit applies
+  to each request body separately and starts after the headers arrive.
 - `server.write_timeout_sec`: upper bound for response write.
 - `server.idle_timeout_sec`: upper bound for keep-alive idle between
   requests.
@@ -516,11 +517,14 @@ Request body inspection (since 1.6.0, applied after a restart):
 
 - `mode`: `enforce` (default) inspects and blocks, `detect` records
   body-caused blocks as `waf_block_dry_run` without stopping requests,
-  `off` skips body inspection as releases before 1.6.0 did.
+  `off` skips inspection of the body contents.
 - From 1.7.3 the WAF sees `Transfer-Encoding: chunked` for HTTP/2 and
-  HTTP/3 bodies without `Content-Length`. Even with `off` or `skip`, the
-  Gateway checks for the first byte. If `Content-Type` names a type the
-  WAF does not inspect, it assumes a body is present without reading.
+  HTTP/3 bodies without `Content-Length`. The Gateway finds out whether
+  a body is present from its inspection or, when it does not inspect
+  the body, by checking for the first byte. A `POST`, `PUT` or `PATCH`
+  with a `Content-Type` is the exception: if inspection is off, skipped
+  for the path by a bypass entry (`request_body: skip`) or unavailable
+  for that type, the Gateway assumes a body without waiting for data.
 - Form, multipart, JSON and XML bodies are inspected up to
   `inspect_limit_bytes` (1 KiB to 1 MiB); the rest streams through.
   `oversize_action: reject` answers `413` instead.

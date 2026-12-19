@@ -60,7 +60,8 @@ container 起動で通常必要になる env:
   control / edge helper のまま。
 - `server.read_header_timeout_sec`: request line と header のみ
 - `server.read_timeout_sec`: request line + header + body 全体の inbound
-  read budget
+  read budget。1.7.3 から、HTTP/3 では header を受け取った後、request
+  ごとに body の読み取りにこの上限を適用する
 - `server.write_timeout_sec`: response write の上限
 - `server.idle_timeout_sec`: keep-alive の request 間 idle 時間の上限
 - `server.graceful_shutdown_timeout_sec`: deploy / reload 時に live
@@ -478,12 +479,13 @@ request body の検査（1.6.0 から。再起動後に反映）:
 ```
 
 - `mode`: `enforce`（既定）は検査して遮断、`detect` は body が原因の遮断を
-  止めずに `waf_block_dry_run` として記録、`off` は 1.6.0 より前と同じく
-  body を検査しない
+  止めずに `waf_block_dry_run` として記録、`off` は body の中身を検査しない
 - 1.7.3 から、HTTP/2 や HTTP/3 の body に `Content-Length` が無いときは
-  WAF にだけ `Transfer-Encoding: chunked` を渡す。`off` や `skip` のときも
-  先頭の 1 バイトが届くかどうかを確かめる。`Content-Type` が WAF の検査対象外の
-  形式を示すときは、先に読まずに body があるものとして扱う
+  WAF にだけ `Transfer-Encoding: chunked` を渡す。body の有無は検査の結果で
+  判断し、検査しない request では先頭の 1 バイトが届くかどうかで確かめる。
+  ただし、`Content-Type` のある `POST`・`PUT`・`PATCH` は、検査が `off` の
+  とき、bypass entry の `"request_body": "skip"` で path の検査を止めている
+  とき、検査対象外の形式のときは、データを待たずに body があるものとして扱う
 - form、multipart、JSON、XML の body を `inspect_limit_bytes`（1 KiB〜
   1 MiB）まで検査し、残りはそのまま流す。`oversize_action: reject` なら
   代わりに `413` を返す

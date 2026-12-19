@@ -62,6 +62,7 @@ type proxyRequestContextState struct {
 	WAFHit                 bool
 	WAFRuleIDs             string
 	BodyCounter            *proxyRequestBodyCounter
+	RequestTrailer         *http.Header
 	RouteClassification    proxyRouteClassification
 	HasRouteClassification bool
 	RouteSelection         proxyRouteTransportSelection
@@ -351,6 +352,10 @@ func proxyContextResponseAborted(ctx context.Context) bool {
 func WithProxyResponseAbort(next http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		ctx, state := withNewProxyRequestContextState(r.Context())
+		// quic-go replaces the original request's Trailer at EOF.
+		if r.ProtoMajor == 3 {
+			state.RequestTrailer = &r.Trailer
+		}
 		next.ServeHTTP(w, r.WithContext(ctx))
 		if state.ResponseAborted {
 			panic(http.ErrAbortHandler)
@@ -1406,6 +1411,10 @@ func serveProxyRequest(c *proxyServeContext) {
 	reqPath := c.Request.URL.Path
 	wafEngine := selectWAFEngine(c.Request.Host, reqPath, c.Request.TLS != nil)
 	if wafEngine == nil {
+		if err := waf.CheckRequestBodyPresence(c.Request); err != nil {
+			writeProxyRequestBodyReadError(c.Writer, c.Request, err)
+			return
+		}
 		if err := maybeBufferProxyRequestBody(c.Request); err != nil {
 			c.JSON(bufferedProxyRequestBodyErrorStatus(err), map[string]any{"error": err.Error()})
 			return

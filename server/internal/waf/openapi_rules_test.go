@@ -624,3 +624,54 @@ func TestGeneratedOpenAPIOptionalBodyWithoutTypeOrLength(t *testing.T) {
 		}
 	}
 }
+
+func TestGeneratedOpenAPIRulesEmptyStreamWithContentType(t *testing.T) {
+	spec, err := os.ReadFile("../openapirules/testdata/edge-api.yaml")
+	if err != nil {
+		t.Fatal(err)
+	}
+	const overrides = `
+policy: {mode: enforce}
+operations:
+  POST /uploads:
+    body: {required: false, require_content_length: true}
+`
+	out, err := openapirules.Generate(openapirules.Input{
+		Files:     []openapirules.File{{Path: "edge-api.yaml", Data: spec}},
+		Overrides: []byte(overrides),
+		Options:   openapirules.Options{AssetDir: oasTestAssetDir},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	engine := openAPITestEngine(t, out)
+	for _, c := range []oasEdgeCase{
+		{name: "no headers", method: "POST", target: "/api/uploads"},
+		{name: "zero length", method: "POST", target: "/api/uploads", contentType: "application/octet-stream", length: "0"},
+		{name: "optional", method: "POST", target: "/api/uploads", contentType: "application/octet-stream", status: 411},
+		{name: "undeclared", method: "POST", target: "/api/files/doc:cancel", contentType: "text/plain", status: 400},
+		{name: "empty GET", method: "GET", target: "/api/files/doc", contentType: "text/plain"},
+		{name: "empty GET, inspection off", method: "GET", target: "/api/files/doc", contentType: "application/json"},
+		{name: "GET with a body", method: "GET", target: "/api/files/doc", contentType: "application/json", body: "{}", status: 400},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			setRequestBodyPolicy(t, config.WAFRequestBodyModeOff, config.DefaultWAFRequestBodyInspectLimit, config.WAFRequestBodyOversizeInspectPrefix)
+			req := c.request()
+			req.Proto, req.ProtoMajor, req.ProtoMinor = "HTTP/3.0", 3, 0
+			if c.length == "" {
+				req.ContentLength = -1
+			}
+			d, err := engine.InspectRequest(req)
+			if err != nil {
+				t.Fatal(err)
+			}
+			status := 0
+			if d.Interruption != nil {
+				status = d.Interruption.Status
+			}
+			if status != c.status {
+				t.Fatalf("interruption=%+v, want status %d", d.Interruption, c.status)
+			}
+		})
+	}
+}

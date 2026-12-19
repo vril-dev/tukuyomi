@@ -82,7 +82,9 @@ boundary**:
 - `server.read_header_timeout_sec` covers the **request line and
   headers only**.
 - `server.read_timeout_sec` is the inbound read budget for **the
-  request line + headers + body in total**.
+  request line + headers + body in total**. On HTTP/3, from 1.7.3,
+  the limit applies to each request body separately and starts after
+  the headers arrive.
 - `server.write_timeout_sec` is the **upper bound on response
   write**. A slow client does not hold a data-plane goroutine open
   forever; the connection is closed.

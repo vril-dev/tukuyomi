@@ -1,6 +1,7 @@
 package handler
 
 import (
+	"bufio"
 	"bytes"
 	"context"
 	"io"
@@ -9,6 +10,8 @@ import (
 	"net/http/httptest"
 	"strings"
 	"testing"
+
+	"tukuyomi/internal/waf"
 )
 
 func TestCloneProxyTransportRequestWithContextIsolatesHeaderMap(t *testing.T) {
@@ -288,5 +291,53 @@ func TestPrepareTukuyomiProxyRequestKeepsProxyHeadersListedInConnection(t *testi
 	}
 	if got := out.Header.Get("Connection"); got != "" {
 		t.Fatalf("outbound Connection=%q want removed", got)
+	}
+}
+
+func TestProxyRequestWithEmptyBodyKeepsTrailers(t *testing.T) {
+	for _, tc := range []struct {
+		major  int
+		length int64
+	}{{2, -1}, {2, 0}, {3, -1}, {3, 0}} {
+		req := httptest.NewRequest(http.MethodPost, "http://proxy.local/upload", nil)
+		req.ProtoMajor, req.ProtoMinor = tc.major, 0
+		req.Trailer = http.Header{"X-End": nil}
+		req.ContentLength = tc.length
+		if tc.length == 0 {
+			req.Header.Set("Content-Length", "0")
+		}
+		req.Body = io.NopCloser(readerFunc(func([]byte) (int, error) {
+			// At EOF HTTP/2 fills the map, while HTTP/3 replaces it.
+			if tc.major == 3 {
+				req.Trailer = make(http.Header)
+			}
+			req.Trailer.Set("X-End", "done")
+			return 0, io.EOF
+		}))
+		WithProxyResponseAbort(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			if err := waf.CheckRequestBodyPresence(r); err != nil {
+				t.Fatal(err)
+			}
+			out, _, err := prepareTukuyomiProxyRequest(r)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if !nativeHTTP2RequestHasBody(out) || out.Trailer.Get("X-End") != "done" {
+				t.Fatalf("HTTP/%d to HTTP/2: body=%T trailers=%v", tc.major, out.Body, out.Trailer)
+			}
+			var wire bytes.Buffer
+			if err := nativeHTTP1WriteRequest(&wire, out); err != nil {
+				t.Fatal(err)
+			}
+			upstream, err := http.ReadRequest(bufio.NewReader(&wire))
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer upstream.Body.Close()
+			body, err := io.ReadAll(upstream.Body)
+			if err != nil || len(body) != 0 || upstream.Trailer.Get("X-End") != "done" {
+				t.Fatalf("HTTP/%d to HTTP/1: body=%q trailers=%v err=%v", tc.major, body, upstream.Trailer, err)
+			}
+		})).ServeHTTP(httptest.NewRecorder(), req)
 	}
 }

@@ -110,15 +110,25 @@ If the operation lists the accepted media types, enforce mode returns
 
 The Gateway presents `Transfer-Encoding: chunked` to the WAF for a body
 of unknown length. It adds no such header to the upstream request.
-Earlier Gateways give the WAF no indication of a body in these headers
-on HTTP/2 or HTTP/3 without `Content-Length`.
+Earlier Gateways give the WAF neither `Content-Length` nor
+`Transfer-Encoding` for a body without `Content-Length` on HTTP/2 or
+HTTP/3, so the rules cannot tell that a body is present.
 
 To enforce `max_bytes` even for uploads the WAF does not measure, set
 `body.require_content_length: true` on the operation. In enforce mode
 a body without `Content-Length` gets `411`, including a chunked HTTP/1
 upload. The setting defaults to `false`. Even when it is enabled, clients
-can omit an optional body. The check uses only headers in every `waf.request_body.mode`.
-On HTTP/2 and HTTP/3 it requires Gateway 1.7.3 or later.
+can omit an optional body. The check reads only headers, so it works in
+every `waf.request_body.mode`. On HTTP/2 and HTTP/3 it requires Gateway
+1.7.3 or later.
+
+To mark an empty request explicitly, send `Content-Length: 0`. On HTTP/2
+and HTTP/3, when a `POST`, `PUT` or `PATCH` of unknown length carries
+`Content-Type` and the WAF does not inspect the body, the Gateway counts
+the body as present even if the stream ends empty. This applies to unsupported types, inspection
+set to `off` and paths whose bypass entry sets `request_body` to `skip`.
+In enforce mode such a request gets `411` with
+`body.require_content_length: true`.
 
 The generator reports `BODY_SIZE_NOT_MEASURED` for media types such as
 `application/octet-stream` until you require `Content-Length`. Check
@@ -133,7 +143,8 @@ operation that declares no `requestBody`. The default, `deny`, returns
 Choose `log` to keep logging in enforce mode, or `pass` to omit the check.
 The rule reads only headers, so it works in every `waf.request_body.mode`.
 For HTTP/2 and HTTP/3 bodies without `Content-Length` it needs Gateway
-1.7.3 or later.
+1.7.3 or later. The same empty streams described above count as bodies
+for `policy.undeclared_body`, so `deny` returns `400` in enforce mode.
 
 To add this check to a deployed rule set, generate and deploy it again
 with Center or the CLI from 1.7.3 or later. Review detections before
@@ -173,8 +184,9 @@ Every check also sets the transaction variable `tx.tky_oas<base>_violation`.
   body. Bodies are inspected up to `inspect_limit_bytes`; set `max_bytes` for
   an operation within that limit.
 - Checks that read only headers (`Content-Type`, the size in
-  `Content-Length`, and a required body that is missing) reject in every
-  request body mode.
+  `Content-Length`, a required body that is missing, a body sent to an
+  operation without `requestBody`, and `body.require_content_length`)
+  reject in every request body mode.
 - A JSON body that cannot be parsed is rejected with `400`, and so is a body
   that tukuyomi cut at `inspect_limit_bytes`, because neither can be checked
   against its schema or its size. Keep `max_bytes` within the inspection
@@ -350,10 +362,12 @@ the appendix. Until then the same `404` applies.
   inspects. This covers JSON, XML, URL-encoded forms and multipart bodies
   up to the inspection limit. For other types, or when body inspection is
   off or skipped, use `body.require_content_length` to enforce the limit.
-- On HTTP/2 and HTTP/3 without `Content-Length`, the Gateway checks for a
-  first byte before reporting a body. For a type the WAF does not read,
-  such as gRPC, it assumes a body is present even if the stream ends empty.
-  This lets the application respond before the client sends any data.
+- On HTTP/2 and HTTP/3 without `Content-Length`, the Gateway finds out
+  whether a body is present from its inspection or, when it does not
+  inspect the body, by checking for a first byte. For a `POST`, `PUT` or
+  `PATCH` with a `Content-Type` that it does not inspect, it assumes a
+  body is present, so that the application can respond before the client
+  sends any data.
 - For an empty POST, PUT or PATCH, the Gateway supplies `Content-Length: 0`
   to the WAF. For other methods on HTTP/2 or HTTP/3, the required body
   check can only detect an empty body if the client sends `Content-Length: 0`.

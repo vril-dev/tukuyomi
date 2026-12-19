@@ -874,3 +874,43 @@ func TestHTTP3RequestWithHostFieldReachesHTTP2Upstream(t *testing.T) {
 		})
 	}
 }
+
+type http3ReadDeadlineWriter struct {
+	*httptest.ResponseRecorder
+	deadline time.Time
+}
+
+func (w *http3ReadDeadlineWriter) SetReadDeadline(deadline time.Time) error {
+	w.deadline = deadline
+	return nil
+}
+
+func TestHTTP3RequestReadDeadline(t *testing.T) {
+	restore := setServerTLSGlobalsForTest(t)
+	defer restore()
+	defer serverruntime.ResetHTTP3Status()
+	config.ServerTLSEnabled, config.ServerHTTP3Enabled = true, true
+	prev := config.ServerReadTimeout
+	defer func() { config.ServerReadTimeout = prev }()
+	for _, timeout := range []time.Duration{time.Second, 0} {
+		config.ServerReadTimeout = timeout
+		srv, _, err := buildManagedServerHTTP3ServerForAddr(":443", &tls.Config{}, http.NotFoundHandler())
+		if err != nil {
+			t.Fatal(err)
+		}
+		for range 2 {
+			req := httptest.NewRequest(http.MethodGet, "https://example.com/", nil)
+			req.Proto, req.ProtoMajor, req.ProtoMinor = "HTTP/3.0", 3, 0
+			w := &http3ReadDeadlineWriter{ResponseRecorder: httptest.NewRecorder()}
+			start := time.Now()
+			srv.Handler.ServeHTTP(w, req)
+			if timeout == 0 {
+				if !w.deadline.IsZero() {
+					t.Fatalf("unexpected read deadline %v", w.deadline)
+				}
+			} else if w.deadline.Before(start.Add(timeout)) || w.deadline.After(time.Now().Add(timeout)) {
+				t.Fatalf("read deadline %v, want %s from the start of the request", w.deadline, timeout)
+			}
+		}
+	}
+}

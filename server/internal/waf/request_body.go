@@ -163,6 +163,42 @@ func readInspectionBody(req *http.Request, policy requestBodyPolicy) (requestBod
 	return sample, err
 }
 
+// CheckRequestBodyPresence marks an empty HTTP/2 or HTTP/3 stream when
+// the body was not inspected. A POST, PUT or PATCH stream with a Content-Type
+// may wait for a response before it sends its first byte, as gRPC clients do,
+// so it counts as a body without reading. Browsers also put a Content-Type
+// on a GET that has no body.
+func CheckRequestBodyPresence(req *http.Request) error {
+	if req == nil || req.ProtoMajor < 2 {
+		return nil
+	}
+	// A declared zero length leaves only the announced trailers to read.
+	// The server sets their values at EOF.
+	if req.ContentLength == 0 && len(req.Trailer) > 0 && req.Body != nil {
+		_, err := io.Copy(io.Discard, req.Body)
+		return err
+	}
+	if req.ContentLength != -1 {
+		return nil
+	}
+	switch req.Method {
+	case http.MethodPost, http.MethodPut, http.MethodPatch:
+		if len(req.Header.Values("Content-Type")) > 0 {
+			return nil
+		}
+	}
+	if req.Body == nil {
+		req.ContentLength = 0
+		return nil
+	}
+	prefix, err := readRequestBodyPrefix(req, 1)
+	replayRequestBodyPrefix(req, prefix)
+	if len(prefix) == 0 && err == nil {
+		req.ContentLength = 0
+	}
+	return err
+}
+
 // readRequestBodyPrefix reads at most limit bytes. A declared Content-Length
 // sizes the buffer once instead of letting it grow while reading.
 func readRequestBodyPrefix(req *http.Request, limit int64) ([]byte, error) {

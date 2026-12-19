@@ -154,9 +154,9 @@ protocol. To narrow by host name, use `REQUEST_HEADERS:Host`.
 
 From 1.7.3, a rule on `REQUEST_HEADERS:Transfer-Encoding` can also detect
 a body without `Content-Length` on HTTP/2 and HTTP/3. The Gateway supplies
-`chunked` to the WAF alone. Check custom rules on this header and CRS
-rule 920171 if GET or HEAD requests with a body start matching after an
-upgrade.
+`chunked` to the WAF alone. After an upgrade, check custom rules on this
+header and CRS rule 920171 (`GET` or `HEAD` with `Transfer-Encoding`).
+They can now match a `GET` or `HEAD` that has a body.
 
 ### 7.4.3 Wider bypass as a last resort
 

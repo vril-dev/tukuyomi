@@ -79,7 +79,8 @@ TLS とは直接の関係は薄いですが、HTTPS / HTTP/3 を direct entrypoi
 - `server.read_header_timeout_sec` は **request line と header のみ** に
   対する timeout。
 - `server.read_timeout_sec` は **request line + header + body 全体** の
-  inbound read budget。
+  inbound read budget。1.7.3 から、HTTP/3 では header を受け取った後、
+  request ごとに body の読み取りにこの上限を適用する。
 - `server.write_timeout_sec` は **response write の上限**。slow client は
   data-plane goroutine を保持し続けず close する。
 - `server.idle_timeout_sec` は keep-alive の **request 間 idle 時間** の

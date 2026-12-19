@@ -244,13 +244,15 @@ func (s *Supervisor) ensureProcess(spec Spec, explicit bool) error {
 	current := s.processes[spec.AppID]
 	if current != nil {
 		current.desired = true
+		if current.signature == signature {
+			// Under the same lock, so that an exit is not reported as running.
+			s.updateStatusLocked(spec, &identity, true, current.cmd.Process.Pid, "running", "")
+			s.mu.Unlock()
+			return nil
+		}
 	}
 	s.mu.Unlock()
 
-	if current != nil && current.signature == signature {
-		s.updateStatus(spec, &identity, true, current.cmd.Process.Pid, "running", "")
-		return nil
-	}
 	if current != nil {
 		if err := s.stop(spec.AppID, false); err != nil {
 			s.updateStatus(spec, &identity, false, 0, "restart_failed", err.Error())

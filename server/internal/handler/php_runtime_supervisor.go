@@ -787,15 +787,17 @@ func (s *phpRuntimeSupervisor) ensureRuntime(mat PHPRuntimeMaterializedStatus) e
 	manualStop := s.manuallyStopped[mat.RuntimeID]
 	if current != nil {
 		current.desired = true
+		if current.signature == signature {
+			// Under the same lock, so that an exit is not reported as running.
+			s.updateStatusLocked(mat, &identity, true, current.cmd.Process.Pid, "running", "")
+			s.mu.Unlock()
+			return nil
+		}
 	}
 	s.mu.Unlock()
 
 	if manualStop && current == nil {
 		s.updateStatus(mat, &identity, false, 0, "manual_stopped", "")
-		return nil
-	}
-	if current != nil && current.signature == signature {
-		s.updateStatus(mat, &identity, true, current.cmd.Process.Pid, "running", "")
 		return nil
 	}
 	if current != nil {
@@ -1367,19 +1369,22 @@ func (s *psgiRuntimeSupervisor) ensureProcess(mat PSGIRuntimeMaterializedStatus)
 	manualStop := s.manuallyStopped[mat.ProcessID]
 	if current != nil {
 		current.desired = true
+		if current.signature == signature {
+			// Under the same lock, so that a process that becomes ready or
+			// exits at this moment does not get the older status.
+			action := "starting"
+			if current.ready {
+				action = "running"
+			}
+			s.updateStatusLocked(mat, &identity, current.ready, current.cmd.Process.Pid, action, "")
+			s.mu.Unlock()
+			return nil
+		}
 	}
 	s.mu.Unlock()
 
 	if manualStop && current == nil {
 		s.updateStatus(mat, &identity, false, 0, "manual_stopped", "")
-		return nil
-	}
-	if current != nil && current.signature == signature {
-		action := "starting"
-		if current.ready {
-			action = "running"
-		}
-		s.updateStatus(mat, &identity, current.ready, current.cmd.Process.Pid, action, "")
 		return nil
 	}
 	if current != nil {

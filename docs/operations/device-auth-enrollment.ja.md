@@ -45,6 +45,8 @@ Center runtime build は、Center host 側の builder support を前提にしま
 
 runtime request は配信キューです。Gateway が取得する前であれば取り消せます。dispatch 後は、Gateway 側の apply status と runtime inventory を正とします。runtime 削除は Center と Gateway の両側で安全確認を行います。Center は最新の usage state から削除可能な場合だけ操作を有効化し、Gateway も local runtime file を削除する直前に Runtime App 参照と実行中プロセスを再確認します。
 
+runtime が稼働中のとき、Gateway はインストールのために一度停止し、完了後に起動し直します。停止後にインストールが失敗した場合も runtime を起動し直し、失敗は apply status として報告します。
+
 `Runtime App Deploy` は、`php-fpm`、`psgi`、`daemon` の Runtime Apps へ小さなアプリケーションパッケージを配信する試験的なデバイス画面です。Center は deployment profile、変更不可の ZIP package、file manifest、差分 preview、配備履歴を保存します。Gateway はポーリングで pending app deploy request を 1 件ずつ取得し、署名付き package をダウンロードして洗い替え用の release として展開します。その後、アプリ単位の `current` symlink を切り替え、指定に応じて runtime を reload / restart します。
 
 各 profile は複数の論理ルートを持てますが、Gateway が切り替える symlink はアプリ単位で 1 つです。

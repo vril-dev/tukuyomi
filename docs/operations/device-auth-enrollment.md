@@ -80,6 +80,10 @@ only enables removal from the latest reported usage state, and Gateway checks
 Runtime App references plus running processes again immediately before deleting
 local runtime files.
 
+When a runtime is running, Gateway stops it for the installation and starts it
+again afterwards. If the installation fails after the stop, Gateway starts the
+runtime again and reports the failure in the apply status.
+
 `Runtime App Deploy` is an experimental selected-device page for small
 application package delivery to `php-fpm`, `psgi`, and `daemon` Runtime Apps.
 Center stores deployment profiles, immutable ZIP packages, package file

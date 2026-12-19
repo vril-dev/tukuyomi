@@ -17,8 +17,10 @@ import (
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"slices"
 	"strconv"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -1192,6 +1194,223 @@ func TestApplyEdgeRuntimeInstallKeepsRunningPHPRuntimeWhenDownloadFails(t *testi
 		t.Fatalf("runtime after failed download=%+v, want the same process still running (pid %d)", after, before[0].PID)
 	}
 	waitForTCPState(t, listenAddr, true)
+}
+
+type recordingRuntimeInstallController struct {
+	localRuntimeAppProcessController
+	mu           sync.Mutex
+	calls        []string
+	stopErr      error
+	reconcileErr error
+}
+
+func (c *recordingRuntimeInstallController) record(call string) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	c.calls = append(c.calls, call)
+}
+
+func (c *recordingRuntimeInstallController) PHPRuntimeProcessSnapshot() []PHPRuntimeProcessStatus {
+	return []PHPRuntimeProcessStatus{{RuntimeID: "php83", Running: true}}
+}
+
+func (c *recordingRuntimeInstallController) StopPHPRuntimeProcess(runtimeID string) error {
+	c.record("stop " + runtimeID)
+	return c.stopErr
+}
+
+func (c *recordingRuntimeInstallController) ReconcilePHPRuntimeSupervisor() error {
+	return c.reconcileErr
+}
+
+func (c *recordingRuntimeInstallController) StartPHPRuntimeProcess(runtimeID string) error {
+	c.record("start " + runtimeID)
+	return nil
+}
+
+func (c *recordingRuntimeInstallController) PSGIRuntimeProcessSnapshot() []PSGIRuntimeProcessStatus {
+	return []PSGIRuntimeProcessStatus{{ProcessID: "app", RuntimeID: "perl538", Running: true}}
+}
+
+func (c *recordingRuntimeInstallController) StopPSGIProcess(processID string) error {
+	c.record("stop " + processID)
+	return c.stopErr
+}
+
+func (c *recordingRuntimeInstallController) ReconcilePSGIRuntimeSupervisor() error {
+	return c.reconcileErr
+}
+
+func (c *recordingRuntimeInstallController) StartPSGIProcess(processID string) error {
+	c.record("start " + processID)
+	return nil
+}
+
+func TestApplyEdgeRuntimeInstallStartsStoppedRuntimeAgainOnlyWhenInstallFails(t *testing.T) {
+	cases := []struct {
+		name       string
+		family     string
+		runtimeID  string
+		processID  string
+		binaryMode int64
+		stopErr    error
+		reconErr   error
+		wantState  string
+		wantError  string
+	}{
+		{"php-fpm installed", "php-fpm", "php83", "php83", 0o755, nil, nil, "installed", ""},
+		{"php-fpm install fails", "php-fpm", "php83", "php83", 0o644, nil, nil, "failed", "not executable"},
+		{"php-fpm reconcile fails after the install", "php-fpm", "php83", "php83", 0o755, nil, errors.New("reconcile boom"), "failed", "reconcile boom"},
+		{"php-fpm stop fails", "php-fpm", "php83", "php83", 0o755, errors.New("stop boom"), nil, "failed", "stop boom"},
+		{"psgi installed", "psgi", "perl538", "app", 0o755, nil, nil, "installed", ""},
+		{"psgi install fails", "psgi", "perl538", "app", 0o644, nil, nil, "failed", "not executable"},
+		{"psgi reconcile fails after the install", "psgi", "perl538", "app", 0o755, nil, errors.New("reconcile boom"), "failed", "reconcile boom"},
+		{"psgi stop fails", "psgi", "perl538", "app", 0o755, errors.New("stop boom"), nil, "failed", "stop boom"},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			restoreRuntime := resetPHPFoundationRuntimesForTest(t)
+			defer restoreRuntime()
+			restoreAssignments := resetEdgeRuntimeAssignmentStateForTest(t)
+			defer restoreAssignments()
+			controller := &recordingRuntimeInstallController{stopErr: tc.stopErr, reconcileErr: tc.reconErr}
+			SetRuntimeAppProcessController(controller)
+			defer ResetRuntimeAppProcessController()
+
+			t.Chdir(t.TempDir())
+			inventoryPath := filepath.Join("data", tc.family, "inventory.json")
+			if err := os.MkdirAll(filepath.Dir(inventoryPath), 0o755); err != nil {
+				t.Fatalf("mkdir inventory: %v", err)
+			}
+			var artifact runtimeartifactbundle.Build
+			if tc.family == "psgi" {
+				if err := os.WriteFile(inventoryPath, []byte(defaultPSGIRuntimeInventoryRaw), 0o600); err != nil {
+					t.Fatalf("write inventory: %v", err)
+				}
+				if err := InitPSGIRuntimeInventoryRuntime(inventoryPath, 2); err != nil {
+					t.Fatalf("InitPSGIRuntimeInventoryRuntime: %v", err)
+				}
+				artifact = buildGatewayPSGIRuntimeArtifactWithBinaryModeForTest(t, tc.runtimeID, tc.binaryMode)
+			} else {
+				if err := os.WriteFile(inventoryPath, []byte(defaultPHPRuntimeInventoryRaw), 0o600); err != nil {
+					t.Fatalf("write inventory: %v", err)
+				}
+				if err := InitPHPRuntimeInventoryRuntime(inventoryPath, 2); err != nil {
+					t.Fatalf("InitPHPRuntimeInventoryRuntime: %v", err)
+				}
+				artifact = buildGatewayRuntimeArtifactWithBinaryModeForTest(t, tc.runtimeID, tc.binaryMode)
+			}
+			center := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				_, _ = w.Write(artifact.Compressed)
+			}))
+			defer center.Close()
+			identity := newEdgeDeviceIdentityForTest(t)
+			identity.CenterURL = center.URL
+
+			if tc.family == "psgi" {
+				applyEdgePSGIRuntimeInstall(context.Background(), identity, assignmentForRuntimeArtifactForTest(artifact), tc.runtimeID)
+			} else {
+				applyEdgePHPRuntimeInstall(context.Background(), identity, assignmentForRuntimeArtifactForTest(artifact), tc.runtimeID)
+			}
+
+			status := edgeRuntimeApplyStatusSnapshot()[edgeRuntimeAssignmentKey(tc.family, tc.runtimeID)]
+			if status.ApplyState != tc.wantState {
+				t.Fatalf("apply status=%+v want state %q", status, tc.wantState)
+			}
+			if !strings.Contains(status.ApplyError, tc.wantError) {
+				t.Fatalf("apply error=%q want it to keep %q", status.ApplyError, tc.wantError)
+			}
+			controller.mu.Lock()
+			calls := append([]string(nil), controller.calls...)
+			controller.mu.Unlock()
+			if want := []string{"stop " + tc.processID, "start " + tc.processID}; !slices.Equal(calls, want) {
+				t.Fatalf("calls=%v want %v", calls, want)
+			}
+		})
+	}
+}
+
+// threePSGIProcessController runs three processes of one runtime; starting one
+// of them fails.
+type threePSGIProcessController struct {
+	localRuntimeAppProcessController
+	mu      sync.Mutex
+	calls   []string
+	startAt string
+}
+
+func (c *threePSGIProcessController) PSGIRuntimeProcessSnapshot() []PSGIRuntimeProcessStatus {
+	return []PSGIRuntimeProcessStatus{
+		{ProcessID: "a", RuntimeID: "perl538", Running: true},
+		{ProcessID: "b", RuntimeID: "perl538", Running: true},
+		{ProcessID: "c", RuntimeID: "perl538", Running: true},
+	}
+}
+
+func (c *threePSGIProcessController) StopPSGIProcess(processID string) error {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	c.calls = append(c.calls, "stop "+processID)
+	return nil
+}
+
+func (c *threePSGIProcessController) ReconcilePSGIRuntimeSupervisor() error { return nil }
+
+func (c *threePSGIProcessController) StartPSGIProcess(processID string) error {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	c.calls = append(c.calls, "start "+processID)
+	if processID == c.startAt {
+		return errors.New("start boom " + processID)
+	}
+	return nil
+}
+
+func TestApplyEdgePSGIRuntimeInstallStartsEveryProcessWhenOneDoesNotStart(t *testing.T) {
+	for _, failing := range []string{"a", "b", "c"} {
+		t.Run("start of "+failing+" fails", func(t *testing.T) {
+			restoreRuntime := resetPHPFoundationRuntimesForTest(t)
+			defer restoreRuntime()
+			restoreAssignments := resetEdgeRuntimeAssignmentStateForTest(t)
+			defer restoreAssignments()
+			controller := &threePSGIProcessController{startAt: failing}
+			SetRuntimeAppProcessController(controller)
+			defer ResetRuntimeAppProcessController()
+
+			t.Chdir(t.TempDir())
+			inventoryPath := filepath.Join("data", "psgi", "inventory.json")
+			if err := os.MkdirAll(filepath.Dir(inventoryPath), 0o755); err != nil {
+				t.Fatalf("mkdir inventory: %v", err)
+			}
+			if err := os.WriteFile(inventoryPath, []byte(defaultPSGIRuntimeInventoryRaw), 0o600); err != nil {
+				t.Fatalf("write inventory: %v", err)
+			}
+			if err := InitPSGIRuntimeInventoryRuntime(inventoryPath, 2); err != nil {
+				t.Fatalf("InitPSGIRuntimeInventoryRuntime: %v", err)
+			}
+			artifact := buildGatewayPSGIRuntimeArtifactWithBinaryModeForTest(t, "perl538", 0o755)
+			center := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				_, _ = w.Write(artifact.Compressed)
+			}))
+			defer center.Close()
+			identity := newEdgeDeviceIdentityForTest(t)
+			identity.CenterURL = center.URL
+
+			applyEdgePSGIRuntimeInstall(context.Background(), identity, assignmentForRuntimeArtifactForTest(artifact), "perl538")
+
+			status := edgeRuntimeApplyStatusSnapshot()[edgeRuntimeAssignmentKey("psgi", "perl538")]
+			if status.ApplyState != "failed" || !strings.Contains(status.ApplyError, "start boom "+failing) {
+				t.Fatalf("apply status=%+v, want failed with the error of %s", status, failing)
+			}
+			controller.mu.Lock()
+			calls := append([]string(nil), controller.calls...)
+			controller.mu.Unlock()
+			want := []string{"stop a", "stop b", "stop c", "start a", "start b", "start c"}
+			if !slices.Equal(calls, want) {
+				t.Fatalf("calls=%v want %v", calls, want)
+			}
+		})
+	}
 }
 
 func TestInstallEdgePHPRuntimeArtifactRejectsTargetMismatch(t *testing.T) {
@@ -2876,6 +3095,11 @@ func publicKeyFromEdgeIdentityForTest(t *testing.T, identity edgeDeviceIdentityR
 
 func buildGatewayRuntimeArtifactForTest(t *testing.T, runtimeID string) runtimeartifactbundle.Build {
 	t.Helper()
+	return buildGatewayRuntimeArtifactWithBinaryModeForTest(t, runtimeID, 0o755)
+}
+
+func buildGatewayRuntimeArtifactWithBinaryModeForTest(t *testing.T, runtimeID string, binaryMode int64) runtimeartifactbundle.Build {
+	t.Helper()
 	platform := currentEdgeGatewayPlatformMetadata()
 	if platform.OS != "linux" || platform.Arch == "" || platform.DistroID == "" || platform.DistroVersion == "" {
 		t.Skipf("runtime artifact install test requires linux platform metadata, got %+v", platform)
@@ -2904,7 +3128,7 @@ func buildGatewayRuntimeArtifactForTest(t *testing.T, runtimeID string) runtimea
 				Body:        []byte(`{"runtime_id":"` + runtimeID + `","display_name":"` + defaultDisplayNameForRuntimeID(runtimeID) + `","detected_version":"8.3.30","binary_path":"data/php-fpm/binaries/` + runtimeID + `/php-fpm","cli_binary_path":"data/php-fpm/binaries/` + runtimeID + `/php","source":"center"}`),
 			},
 			{ArchivePath: "modules.json", FileKind: "metadata", Mode: 0o644, Body: []byte(`["core","date"]`)},
-			{ArchivePath: "php-fpm", FileKind: "binary", Mode: 0o755, Body: []byte("#!/bin/sh\n")},
+			{ArchivePath: "php-fpm", FileKind: "binary", Mode: binaryMode, Body: []byte("#!/bin/sh\n")},
 			{ArchivePath: "php", FileKind: "binary", Mode: 0o755, Body: []byte("#!/bin/sh\n")},
 			{ArchivePath: "rootfs/usr/local/sbin/php-fpm", FileKind: "rootfs", Mode: 0o755, Body: []byte("php-fpm-binary")},
 			{ArchivePath: "rootfs/usr/bin/php", FileKind: "rootfs", Mode: 0o755, Body: []byte("php-binary")},
@@ -2918,6 +3142,11 @@ func buildGatewayRuntimeArtifactForTest(t *testing.T, runtimeID string) runtimea
 }
 
 func buildGatewayPSGIRuntimeArtifactForTest(t *testing.T, runtimeID string) runtimeartifactbundle.Build {
+	t.Helper()
+	return buildGatewayPSGIRuntimeArtifactWithBinaryModeForTest(t, runtimeID, 0o755)
+}
+
+func buildGatewayPSGIRuntimeArtifactWithBinaryModeForTest(t *testing.T, runtimeID string, binaryMode int64) runtimeartifactbundle.Build {
 	t.Helper()
 	platform := currentEdgeGatewayPlatformMetadata()
 	if platform.OS != "linux" || platform.Arch == "" || platform.DistroID == "" || platform.DistroVersion == "" {
@@ -2948,7 +3177,7 @@ func buildGatewayPSGIRuntimeArtifactForTest(t *testing.T, runtimeID string) runt
 			},
 			{ArchivePath: "modules.json", FileKind: "metadata", Mode: 0o644, Body: []byte(`["plack","starman"]`)},
 			{ArchivePath: "perl", FileKind: "binary", Mode: 0o755, Body: []byte("#!/bin/sh\n")},
-			{ArchivePath: "starman", FileKind: "binary", Mode: 0o755, Body: []byte("#!/bin/sh\n")},
+			{ArchivePath: "starman", FileKind: "binary", Mode: binaryMode, Body: []byte("#!/bin/sh\n")},
 			{ArchivePath: "rootfs/usr/bin/perl", FileKind: "rootfs", Mode: 0o755, Body: []byte("perl-binary")},
 			{ArchivePath: "rootfs/usr/bin/starman", FileKind: "rootfs", Mode: 0o755, Body: []byte("starman-binary")},
 			{ArchivePath: "rootfs/usr/lib/x86_64-linux-gnu/ld-linux-x86-64.so.2", FileKind: "rootfs", Mode: 0o755, Body: []byte("loader")},

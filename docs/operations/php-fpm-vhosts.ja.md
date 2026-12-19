@@ -286,6 +286,7 @@ PHP ランタイムの詳細は `/runtime-apps` で管理し、公開トラフ�
 - 最後に参照している `php-fpm` Runtime App を削除すると、そのランタイムは停止する
 - ランタイムの状態は `/options` で確認できる
 - slow request logging が有効な場合、生成された slowlog path も runtime state から確認できる
+- `php-fpm` master が自分で終了した場合、tukuyomi は 2 秒待ってから起動し直す。1 分間に 5 回起動し直しても終了するときは、ランタイムの状態が `restart_limited` になり、その 1 分が過ぎてから次の起動を試みる。原因を直した後は、`make php-fpm-up` ですぐに起動できる。次の起動を待っているランタイムには `make php-fpm-reload` も同じように働くが、`make php-fpm-down` で止めたランタイムは起動しない。master 自身の出力は、ランタイムのディレクトリにある `php-fpm-supervisor.log` に残る
 
 必要なら明示的に制御できます。
 
@@ -303,7 +304,9 @@ make php-fpm-down RUNTIME=php83
 make php-fpm-remove RUNTIME=php83
 ```
 
-ランタイムは、設定に応じて専用の非 root ユーザー / グループで起動します。
+ランタイムは、設定に応じて専用の非 root ユーザー / グループで起動します。Gateway が root で動いていてそのユーザーに切り替えるときは、設定したグループだけを持たせ、Gateway プロセスの補助グループは引き継ぎません。PSGI と daemon の Runtime App でも同じです。
+
+このとき Gateway は、ランタイムの起動時に、生成したランタイムのディレクトリ（`data/.../runtime/<id>`）もそのユーザーに渡し、ディレクトリの外へ出られないパスだけで中を読み書きします。ランタイムのユーザーが置いたシンボリックリンクは、生成ファイルを書き直すときに置き換えられます。`php-fpm-supervisor.log` や `starman-supervisor.log` がディレクトリ外のファイルへのリンクになっているランタイムは起動しません。ディレクトリの外は何も変更されません。
 
 daemon Runtime App は `name` 単位で監視されます。`/runtime-apps` から `Start`、`Restart`、`Stop` を実行できます。App Deploy の restart behavior から、package 切り替え後に daemon を reload / restart することもできます。
 

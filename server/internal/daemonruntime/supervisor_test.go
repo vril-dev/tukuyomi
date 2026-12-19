@@ -5,6 +5,7 @@ import (
 	"io"
 	"os"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"testing"
 	"time"
@@ -62,6 +63,46 @@ func TestSupervisorManualStopSurvivesReconcile(t *testing.T) {
 	waitDaemonStatus(t, sup, "manual-stop", func(status ProcessStatus) bool {
 		return status.Running && status.PID > 0 && status.PID != firstPID
 	})
+}
+
+// Switching users needs root, and the check only means something when root
+// has supplementary groups (docker run --group-add 1234); otherwise skip.
+func TestSupervisorStartDropsSupplementaryGroupsOfRoot(t *testing.T) {
+	if os.Geteuid() != 0 {
+		t.Skip("switching to another user needs root")
+	}
+	if groups, err := os.Getgroups(); err != nil || len(groups) == 0 {
+		t.Skip("root has no supplementary groups; run with docker --group-add")
+	}
+	withTempCWD(t)
+	root := writeTestDaemonApp(t, "groups")
+	for _, dir := range []string{root, filepath.Dir(root)} {
+		if err := os.Chmod(dir, 0o755); err != nil {
+			t.Fatalf("chmod: %v", err)
+		}
+	}
+	sup := New(Options{})
+	t.Cleanup(func() { _ = sup.Shutdown() })
+	spec := Spec{AppID: "groups", ProcessID: "groups", Enabled: true, AppRoot: root, Command: "bin/daemon"}
+	if err := sup.start(spec, "sig", Identity{UID: 65534, GID: 65534}); err != nil {
+		t.Fatalf("start: %v", err)
+	}
+	sup.mu.Lock()
+	pid := sup.processes[spec.AppID].cmd.Process.Pid
+	sup.mu.Unlock()
+	raw, err := os.ReadFile("/proc/" + strconv.Itoa(pid) + "/status")
+	if err != nil {
+		t.Fatalf("read process status: %v", err)
+	}
+	for _, line := range strings.Split(string(raw), "\n") {
+		if value, ok := strings.CutPrefix(line, "Groups:"); ok {
+			if got := strings.TrimSpace(value); got != "" {
+				t.Fatalf("daemon kept supplementary groups %q of the parent", got)
+			}
+			return
+		}
+	}
+	t.Fatal("process status has no Groups line")
 }
 
 func TestSupervisorCapturesDaemonLogTail(t *testing.T) {

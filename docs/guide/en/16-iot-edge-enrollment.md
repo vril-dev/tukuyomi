@@ -145,6 +145,11 @@ Center UI disables unsafe requests from the latest inventory, and the
 Gateway checks Runtime App references and running processes again
 before deleting local runtime files.
 
+When a runtime is running, the Gateway stops it for the installation and
+starts it again afterwards. If the installation fails after the stop,
+the Gateway starts the runtime again and reports the failure in the
+apply status.
+
 `Runtime App Deploy` is an **experimental** Center device page for
 small application package delivery to `php-fpm`, `psgi`, and `daemon`
 Runtime Apps. Operators define deployment roots, upload a ZIP package

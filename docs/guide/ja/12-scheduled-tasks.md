@@ -109,6 +109,10 @@ bundled PHP runtime を使いたければ、その `php` wrapper を **command l
 - status は **外部 scheduler が one-shot runner を起動したとき** に更新
   されます（UI から手動で打鍵すると更新される、という挙動ではない点に注意）。
 - UI に出る log path は `data/scheduled-tasks/logs/` 配下です。
+- task が `timeout_sec` に達すると、tukuyomi は shell と、その shell が起動した
+  すべての process（同じ process group で動く）を止め、結果を `timeout` と記録
+  します。`setsid` などで新しい session に切り離された process はこの group の
+  外にあり、止まりません。
 
 ## 12.5　Runner Command
 
@@ -128,6 +132,10 @@ bundled PHP runtime を使いたければ、その `php` wrapper を **command l
 - 各 task を **`/bin/sh -lc`** で起動する
 - task status を `scheduled_task_runtime_state` に記録する
 - lock / log artifact を `data/scheduled-tasks/` に記録する
+- `SIGINT` / `SIGTERM`（Ctrl-C、`systemctl stop`）を受けると、実行中の task を、
+  その task が起動した process ごと止め、`failed`（error は
+  `execution interrupted`）として記録し、次の task は起動せず、エラーで終了する。
+  2 回目の signal では command がすぐに終了する
 
 繰り返しになりますが、tukuyomi 自体は **cron daemon を持ちません**。
 platform 側の scheduler から起動してください。

@@ -26,6 +26,9 @@ import (
 const (
 	runtimeAppProcessControlSnapshotTimeout = 5 * time.Second
 	runtimeAppProcessControlMutationTimeout = 60 * time.Second
+	phpRuntimeMaxRestart                    = 5
+	phpRuntimeRestartWindow                 = time.Minute
+	phpRuntimeRestartDelay                  = 2 * time.Second
 )
 
 type DaemonRuntimeProcessStatus = daemonruntime.ProcessStatus
@@ -574,10 +577,19 @@ type phpRuntimeManagedProcess struct {
 	stopping  bool
 }
 
+type phpRuntimeRestartState struct {
+	windowStart time.Time
+	count       int
+}
+
 type phpRuntimeSupervisor struct {
+	// opMu lets one start, stop or reconcile run at a time; mu guards the maps
+	// and is never held while waiting for a process.
+	opMu            sync.Mutex
 	mu              sync.Mutex
 	processes       map[string]*phpRuntimeManagedProcess
 	statuses        map[string]PHPRuntimeProcessStatus
+	restarts        map[string]phpRuntimeRestartState
 	manuallyStopped map[string]bool
 }
 
@@ -590,6 +602,7 @@ func InitPHPRuntimeSupervisor() error {
 	sup := &phpRuntimeSupervisor{
 		processes:       map[string]*phpRuntimeManagedProcess{},
 		statuses:        map[string]PHPRuntimeProcessStatus{},
+		restarts:        map[string]phpRuntimeRestartState{},
 		manuallyStopped: map[string]bool{},
 	}
 	phpRuntimeSupervisorMu.Lock()
@@ -689,6 +702,8 @@ func localReloadPHPRuntimeProcess(runtimeID string) error {
 }
 
 func (s *phpRuntimeSupervisor) reconcile(desired []PHPRuntimeMaterializedStatus) error {
+	s.opMu.Lock()
+	defer s.opMu.Unlock()
 	desiredMap := make(map[string]PHPRuntimeMaterializedStatus, len(desired))
 	runtimeIDs := make([]string, 0, len(desired))
 	for _, mat := range desired {
@@ -697,9 +712,17 @@ func (s *phpRuntimeSupervisor) reconcile(desired []PHPRuntimeMaterializedStatus)
 	}
 	sort.Strings(runtimeIDs)
 
+	// A runtime that exited has a status but no process until it is started again.
 	s.mu.Lock()
-	existingIDs := make([]string, 0, len(s.processes))
+	known := make(map[string]struct{}, len(s.processes)+len(s.statuses))
 	for runtimeID := range s.processes {
+		known[runtimeID] = struct{}{}
+	}
+	for runtimeID := range s.statuses {
+		known[runtimeID] = struct{}{}
+	}
+	existingIDs := make([]string, 0, len(known))
+	for runtimeID := range known {
 		existingIDs = append(existingIDs, runtimeID)
 	}
 	s.mu.Unlock()
@@ -726,6 +749,8 @@ func (s *phpRuntimeSupervisor) reconcile(desired []PHPRuntimeMaterializedStatus)
 }
 
 func (s *phpRuntimeSupervisor) shutdown() error {
+	s.opMu.Lock()
+	defer s.opMu.Unlock()
 	s.mu.Lock()
 	runtimeIDs := make([]string, 0, len(s.processes))
 	for runtimeID := range s.processes {
@@ -791,6 +816,8 @@ func (s *phpRuntimeSupervisor) startRuntime(runtimeID string) error {
 	if !ok {
 		return fmt.Errorf("runtime %q is not materialized; bind it from Runtime Apps first", runtimeID)
 	}
+	s.opMu.Lock()
+	defer s.opMu.Unlock()
 	s.mu.Lock()
 	delete(s.manuallyStopped, runtimeID)
 	s.mu.Unlock()
@@ -802,6 +829,8 @@ func (s *phpRuntimeSupervisor) stopRuntime(runtimeID string) error {
 	if !ok {
 		return fmt.Errorf("runtime %q is not materialized", runtimeID)
 	}
+	s.opMu.Lock()
+	defer s.opMu.Unlock()
 	s.mu.Lock()
 	s.manuallyStopped[runtimeID] = true
 	s.mu.Unlock()
@@ -822,15 +851,20 @@ func (s *phpRuntimeSupervisor) reloadRuntime(runtimeID string) error {
 	if !ok {
 		return fmt.Errorf("runtime %q is not materialized", runtimeID)
 	}
+	s.opMu.Lock()
+	defer s.opMu.Unlock()
 	s.mu.Lock()
 	proc := s.processes[runtimeID]
-	delete(s.manuallyStopped, runtimeID)
+	stoppedByOperator := proc == nil && s.manuallyStopped[runtimeID]
 	s.mu.Unlock()
-	if proc == nil {
+	if stoppedByOperator {
 		return fmt.Errorf("runtime %q is not running", runtimeID)
 	}
-	if err := s.stop(runtimeID, false); err != nil {
-		return err
+	// A runtime that crashed and waits for its next start is started now.
+	if proc != nil {
+		if err := s.stop(runtimeID, false); err != nil {
+			return err
+		}
 	}
 	return s.ensureRuntime(mat)
 }
@@ -845,7 +879,7 @@ func (s *phpRuntimeSupervisor) start(mat PHPRuntimeMaterializedStatus, signature
 	binaryPath := absoluteRuntimePath(mat.BinaryPath)
 	configPath := absoluteRuntimePath(mat.ConfigFile)
 	logPath := filepath.Join(filepath.Dir(mat.ConfigFile), "php-fpm-supervisor.log")
-	logFile, err := os.OpenFile(logPath, os.O_CREATE|os.O_WRONLY|os.O_APPEND, 0o644)
+	logFile, err := runtimefiles.OpenAppend(filepath.Dir(logPath), logPath, 0o644)
 	if err != nil {
 		return err
 	}
@@ -855,9 +889,8 @@ func (s *phpRuntimeSupervisor) start(mat PHPRuntimeMaterializedStatus, signature
 	if uint32(os.Geteuid()) != identity.UID || uint32(os.Getegid()) != identity.GID {
 		cmd.SysProcAttr = &syscall.SysProcAttr{
 			Credential: &syscall.Credential{
-				Uid:         identity.UID,
-				Gid:         identity.GID,
-				NoSetGroups: true,
+				Uid: identity.UID,
+				Gid: identity.GID,
 			},
 		}
 	}
@@ -896,6 +929,7 @@ func (s *phpRuntimeSupervisor) stop(runtimeID string, deleteStatus bool) error {
 	if proc == nil {
 		if deleteStatus {
 			delete(s.statuses, runtimeID)
+			delete(s.restarts, runtimeID)
 			delete(s.manuallyStopped, runtimeID)
 		}
 		s.mu.Unlock()
@@ -938,6 +972,7 @@ func (s *phpRuntimeSupervisor) stop(runtimeID string, deleteStatus bool) error {
 	if deleteStatus {
 		s.mu.Lock()
 		delete(s.statuses, runtimeID)
+		delete(s.restarts, runtimeID)
 		delete(s.manuallyStopped, runtimeID)
 		s.mu.Unlock()
 	} else {
@@ -973,11 +1008,41 @@ func (s *phpRuntimeSupervisor) handleExit(mat PHPRuntimeMaterializedStatus, proc
 		s.statuses[mat.RuntimeID] = status
 	}
 	delete(s.processes, mat.RuntimeID)
+	var delay time.Duration
+	if restart {
+		var limited bool
+		if delay, limited = s.restartDelayLocked(mat.RuntimeID); limited {
+			status := s.statuses[mat.RuntimeID]
+			status.LastAction = "restart_limited"
+			status.LastError = fmt.Sprintf("php-fpm runtime restart limit reached, next start in %s", delay.Round(time.Second))
+			s.statuses[mat.RuntimeID] = status
+		}
+	}
 	s.mu.Unlock()
 
 	if restart {
-		_ = ReconcilePHPRuntimeSupervisor()
+		go func() {
+			time.Sleep(delay)
+			_ = ReconcilePHPRuntimeSupervisor()
+		}()
 	}
+}
+
+// restartDelayLocked returns how long to wait before the next start. After too
+// many restarts it is the rest of the window, so that a runtime that failed for
+// a passing reason comes back without an operator.
+func (s *phpRuntimeSupervisor) restartDelayLocked(runtimeID string) (time.Duration, bool) {
+	now := time.Now()
+	state := s.restarts[runtimeID]
+	if now.Sub(state.windowStart) >= phpRuntimeRestartWindow {
+		state = phpRuntimeRestartState{windowStart: now}
+	}
+	state.count++
+	s.restarts[runtimeID] = state
+	if state.count <= phpRuntimeMaxRestart {
+		return phpRuntimeRestartDelay, false
+	}
+	return max(phpRuntimeRestartWindow-now.Sub(state.windowStart), phpRuntimeRestartDelay), true
 }
 
 func (s *phpRuntimeSupervisor) updateStatus(mat PHPRuntimeMaterializedStatus, identity *phpRuntimeResolvedIdentity, running bool, pid int, action string, lastErr string) {
@@ -1104,6 +1169,9 @@ type psgiRuntimeManagedProcess struct {
 }
 
 type psgiRuntimeSupervisor struct {
+	// opMu lets one start, stop or reconcile run at a time; mu guards the maps
+	// and is never held while waiting for a process.
+	opMu            sync.Mutex
 	mu              sync.Mutex
 	processes       map[string]*psgiRuntimeManagedProcess
 	statuses        map[string]PSGIRuntimeProcessStatus
@@ -1214,6 +1282,8 @@ func localReloadPSGIProcess(vhostName string) error {
 }
 
 func (s *psgiRuntimeSupervisor) reconcile(desired []PSGIRuntimeMaterializedStatus) error {
+	s.opMu.Lock()
+	defer s.opMu.Unlock()
 	desiredMap := make(map[string]PSGIRuntimeMaterializedStatus, len(desired))
 	processIDs := make([]string, 0, len(desired))
 	for _, mat := range desired {
@@ -1222,9 +1292,17 @@ func (s *psgiRuntimeSupervisor) reconcile(desired []PSGIRuntimeMaterializedStatu
 	}
 	sort.Strings(processIDs)
 
+	// A process that exited has a status but no process until it is started again.
 	s.mu.Lock()
-	existingIDs := make([]string, 0, len(s.processes))
+	known := make(map[string]struct{}, len(s.processes)+len(s.statuses))
 	for processID := range s.processes {
+		known[processID] = struct{}{}
+	}
+	for processID := range s.statuses {
+		known[processID] = struct{}{}
+	}
+	existingIDs := make([]string, 0, len(known))
+	for processID := range known {
 		existingIDs = append(existingIDs, processID)
 	}
 	s.mu.Unlock()
@@ -1251,6 +1329,8 @@ func (s *psgiRuntimeSupervisor) reconcile(desired []PSGIRuntimeMaterializedStatu
 }
 
 func (s *psgiRuntimeSupervisor) shutdown() error {
+	s.opMu.Lock()
+	defer s.opMu.Unlock()
 	s.mu.Lock()
 	processIDs := make([]string, 0, len(s.processes))
 	for processID := range s.processes {
@@ -1320,10 +1400,15 @@ func (s *psgiRuntimeSupervisor) startProcess(vhostName string) error {
 	if !ok {
 		return fmt.Errorf("psgi process %q is not materialized; bind it from Runtime Apps first", vhostName)
 	}
-	s.mu.Lock()
-	delete(s.manuallyStopped, mat.ProcessID)
-	s.mu.Unlock()
-	if err := s.ensureProcess(mat); err != nil {
+	err := func() error {
+		s.opMu.Lock()
+		defer s.opMu.Unlock()
+		s.mu.Lock()
+		delete(s.manuallyStopped, mat.ProcessID)
+		s.mu.Unlock()
+		return s.ensureProcess(mat)
+	}()
+	if err != nil {
 		return err
 	}
 	return s.waitForExplicitStartup(mat)
@@ -1334,6 +1419,8 @@ func (s *psgiRuntimeSupervisor) stopProcess(vhostName string) error {
 	if !ok {
 		return fmt.Errorf("psgi process %q is not materialized", vhostName)
 	}
+	s.opMu.Lock()
+	defer s.opMu.Unlock()
 	s.mu.Lock()
 	s.manuallyStopped[mat.ProcessID] = true
 	s.mu.Unlock()
@@ -1354,17 +1441,25 @@ func (s *psgiRuntimeSupervisor) reloadProcess(vhostName string) error {
 	if !ok {
 		return fmt.Errorf("psgi process %q is not materialized", vhostName)
 	}
-	s.mu.Lock()
-	proc := s.processes[mat.ProcessID]
-	delete(s.manuallyStopped, mat.ProcessID)
-	s.mu.Unlock()
-	if proc == nil {
-		return fmt.Errorf("psgi process %q is not running", mat.ProcessID)
-	}
-	if err := s.stop(mat.ProcessID, false); err != nil {
-		return err
-	}
-	if err := s.ensureProcess(mat); err != nil {
+	err := func() error {
+		s.opMu.Lock()
+		defer s.opMu.Unlock()
+		s.mu.Lock()
+		proc := s.processes[mat.ProcessID]
+		stoppedByOperator := proc == nil && s.manuallyStopped[mat.ProcessID]
+		s.mu.Unlock()
+		if stoppedByOperator {
+			return fmt.Errorf("psgi process %q is not running", mat.ProcessID)
+		}
+		// A process that failed is started now.
+		if proc != nil {
+			if err := s.stop(mat.ProcessID, false); err != nil {
+				return err
+			}
+		}
+		return s.ensureProcess(mat)
+	}()
+	if err != nil {
 		return err
 	}
 	return s.waitForExplicitStartup(mat)
@@ -1406,7 +1501,7 @@ func (s *psgiRuntimeSupervisor) start(mat PSGIRuntimeMaterializedStatus, signatu
 		return err
 	}
 	logPath := filepath.Join(mat.RuntimeDir, "starman-supervisor.log")
-	logFile, err := os.OpenFile(logPath, os.O_CREATE|os.O_WRONLY|os.O_APPEND, 0o644)
+	logFile, err := runtimefiles.OpenAppend(mat.RuntimeDir, logPath, 0o644)
 	if err != nil {
 		return err
 	}
@@ -1418,9 +1513,8 @@ func (s *psgiRuntimeSupervisor) start(mat PSGIRuntimeMaterializedStatus, signatu
 	if uint32(os.Geteuid()) != identity.UID || uint32(os.Getegid()) != identity.GID {
 		cmd.SysProcAttr = &syscall.SysProcAttr{
 			Credential: &syscall.Credential{
-				Uid:         identity.UID,
-				Gid:         identity.GID,
-				NoSetGroups: true,
+				Uid: identity.UID,
+				Gid: identity.GID,
 			},
 		}
 	}
@@ -1812,12 +1906,7 @@ func ensurePSGIRuntimeDirAccess(mat PSGIRuntimeMaterializedStatus, identity phpR
 		return err
 	}
 	if os.Geteuid() == 0 && (identity.UID != 0 || identity.GID != 0) {
-		if err := filepath.Walk(runtimeDir, func(path string, info os.FileInfo, err error) error {
-			if err != nil {
-				return err
-			}
-			return os.Chown(path, int(identity.UID), int(identity.GID))
-		}); err != nil {
+		if err := runtimefiles.ChownTree(runtimeDir, int(identity.UID), int(identity.GID)); err != nil {
 			return fmt.Errorf("psgi process %q runtime_dir ownership update failed: %w", mat.ProcessID, err)
 		}
 	}

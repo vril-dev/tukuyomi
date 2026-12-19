@@ -150,12 +150,7 @@ func ensurePHPRuntimeRuntimeDirAccess(mat PHPRuntimeMaterializedStatus, identity
 		return err
 	}
 	if os.Geteuid() == 0 && (identity.UID != 0 || identity.GID != 0) {
-		if err := filepath.Walk(runtimeDir, func(path string, info os.FileInfo, err error) error {
-			if err != nil {
-				return err
-			}
-			return os.Chown(path, int(identity.UID), int(identity.GID))
-		}); err != nil {
+		if err := runtimefiles.ChownTree(runtimeDir, int(identity.UID), int(identity.GID)); err != nil {
 			return fmt.Errorf("runtime %q runtime_dir ownership update failed: %w", mat.RuntimeID, err)
 		}
 	}

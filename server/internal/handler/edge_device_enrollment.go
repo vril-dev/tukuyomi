@@ -4413,7 +4413,14 @@ func applyEdgePHPRuntimeInstall(ctx context.Context, identity edgeDeviceIdentity
 		return
 	}
 	wasRunning := edgePHPRuntimeRunningState()[runtimeID]
+	stopped := false
+	defer func() {
+		if stopped && status.ApplyState == "failed" {
+			_ = StartPHPRuntimeProcess(runtimeID)
+		}
+	}()
 	if wasRunning {
+		stopped = true
 		status.ApplyState = "stopping"
 		setEdgeRuntimeApplyStatus(status)
 		if err := StopPHPRuntimeProcess(runtimeID); err != nil {
@@ -4442,6 +4449,7 @@ func applyEdgePHPRuntimeInstall(ctx context.Context, identity edgeDeviceIdentity
 		return
 	}
 	if wasRunning {
+		stopped = false
 		if err := StartPHPRuntimeProcess(runtimeID); err != nil {
 			status.ApplyState = "failed"
 			status.ApplyError = err.Error()
@@ -4602,7 +4610,16 @@ func applyEdgePSGIRuntimeInstall(ctx context.Context, identity edgeDeviceIdentit
 		return
 	}
 	runningProcesses := runningEdgePSGIProcessIDs(runtimeID)
+	stopped := false
+	defer func() {
+		if stopped && status.ApplyState == "failed" {
+			for _, processID := range runningProcesses {
+				_ = StartPSGIProcess(processID)
+			}
+		}
+	}()
 	if len(runningProcesses) > 0 {
+		stopped = true
 		status.ApplyState = "stopping"
 		setEdgeRuntimeApplyStatus(status)
 		for _, processID := range runningProcesses {
@@ -4632,13 +4649,20 @@ func applyEdgePSGIRuntimeInstall(ctx context.Context, identity edgeDeviceIdentit
 		setEdgeRuntimeApplyStatus(status)
 		return
 	}
+	stopped = false
+	// Start every process that ran before, then report the first error: one that
+	// does not start must not leave the others stopped.
+	var startErr error
 	for _, processID := range runningProcesses {
-		if err := StartPSGIProcess(processID); err != nil {
-			status.ApplyState = "failed"
-			status.ApplyError = err.Error()
-			setEdgeRuntimeApplyStatus(status)
-			return
+		if err := StartPSGIProcess(processID); err != nil && startErr == nil {
+			startErr = err
 		}
+	}
+	if startErr != nil {
+		status.ApplyState = "failed"
+		status.ApplyError = startErr.Error()
+		setEdgeRuntimeApplyStatus(status)
+		return
 	}
 	status.ArtifactRevision = artifact.Parsed.Revision
 	status.ArtifactHash = artifact.Parsed.ArtifactHash

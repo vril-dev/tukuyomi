@@ -1088,3 +1088,82 @@ func TestRuntimeMaterializationRequiresDirectChildDirectories(t *testing.T) {
 		t.Fatalf("unexpected runtime files: %v err=%v", entries, err)
 	}
 }
+
+// The runtime directory belongs to the user the runtime runs as. That user can
+// plant links in it, and the Gateway (root) must not write through them.
+func TestRuntimeMaterializationReplacesLinkedFilesInsteadOfWritingThroughThem(t *testing.T) {
+	restore := resetPHPProxyFoundationForTest(t)
+	defer restore()
+	t.Chdir(t.TempDir())
+	outside := t.TempDir()
+	newVictim := func(name string) string {
+		path := filepath.Join(outside, name)
+		if err := os.WriteFile(path, []byte("keep"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		return path
+	}
+	readVictim := func(path string) string {
+		raw, err := os.ReadFile(path)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return string(raw)
+	}
+
+	phpDir := filepath.Join("data", "php-fpm", "runtime", "php82")
+	if err := os.MkdirAll(filepath.Join(phpDir, "pools"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	phpConfigVictim, poolVictim := newVictim("php-fpm.conf"), newVictim("app-php.conf")
+	phpConfig := filepath.Join(phpDir, "php-fpm.conf")
+	poolFile := filepath.Join(phpDir, "pools", "app-php.conf")
+	for link, target := range map[string]string{phpConfig: phpConfigVictim, poolFile: poolVictim} {
+		if err := os.Symlink(target, link); err != nil {
+			t.Fatal(err)
+		}
+	}
+	php := phpRuntimeMaterialization{
+		RuntimeID:  "php82",
+		RuntimeDir: phpDir,
+		ConfigFile: phpConfig,
+		PoolFiles:  []string{poolFile},
+		ConfigBody: "[global]\n",
+		Pools:      map[string]string{poolFile: "[app-php]\n"},
+	}
+	if err := writePHPRuntimeMaterialization(php); err != nil {
+		t.Fatalf("writePHPRuntimeMaterialization: %v", err)
+	}
+	for path, want := range map[string]string{phpConfig: "[global]\n", poolFile: "[app-php]\n"} {
+		if info, err := os.Lstat(path); err != nil || !info.Mode().IsRegular() {
+			t.Fatalf("%s should be replaced by a regular file: info=%v err=%v", path, info, err)
+		}
+		if got := readVictim(path); got != want {
+			t.Fatalf("%s=%q want %q", path, got, want)
+		}
+	}
+	for _, victim := range []string{phpConfigVictim, poolVictim} {
+		if got := readVictim(victim); got != "keep" {
+			t.Fatalf("%s was written through a link: %q", victim, got)
+		}
+	}
+
+	psgiDir := filepath.Join("data", "psgi", "runtime", "app")
+	if err := os.MkdirAll(psgiDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	manifestVictim := newVictim("process.json")
+	manifest := filepath.Join(psgiDir, "process.json")
+	if err := os.Symlink(manifestVictim, manifest); err != nil {
+		t.Fatal(err)
+	}
+	if err := writePSGIRuntimeMaterialization(PSGIRuntimeMaterializedStatus{ProcessID: "app", RuntimeDir: psgiDir, ManifestFile: manifest}); err != nil {
+		t.Fatalf("writePSGIRuntimeMaterialization: %v", err)
+	}
+	if info, err := os.Lstat(manifest); err != nil || !info.Mode().IsRegular() {
+		t.Fatalf("manifest should be replaced by a regular file: info=%v err=%v", info, err)
+	}
+	if got := readVictim(manifestVictim); got != "keep" {
+		t.Fatalf("manifest victim was written through a link: %q", got)
+	}
+}

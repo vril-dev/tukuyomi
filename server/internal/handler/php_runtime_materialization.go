@@ -244,7 +244,7 @@ func writePHPRuntimeMaterialization(mat phpRuntimeMaterialization) error {
 	if err := runtimefiles.ValidateChildDir(mat.RuntimeDir, "pools", poolDir); err != nil {
 		return err
 	}
-	if err := os.MkdirAll(poolDir, 0o755); err != nil {
+	if err := runtimefiles.MkdirAll(mat.RuntimeDir, poolDir, 0o755); err != nil {
 		return err
 	}
 	if len(mat.SlowLogFiles) > 0 {
@@ -252,15 +252,15 @@ func writePHPRuntimeMaterialization(mat phpRuntimeMaterialization) error {
 		if err := runtimefiles.ValidateChildDir(mat.RuntimeDir, "slowlogs", slowLogDir); err != nil {
 			return err
 		}
-		if err := os.MkdirAll(slowLogDir, 0o755); err != nil {
+		if err := runtimefiles.MkdirAll(mat.RuntimeDir, slowLogDir, 0o755); err != nil {
 			return err
 		}
 	}
-	if err := os.WriteFile(mat.ConfigFile, []byte(mat.ConfigBody), 0o644); err != nil {
+	if err := runtimefiles.WriteFile(mat.RuntimeDir, mat.ConfigFile, []byte(mat.ConfigBody), 0o644); err != nil {
 		return err
 	}
 	for poolFile, body := range mat.Pools {
-		if err := os.WriteFile(poolFile, []byte(body), 0o644); err != nil {
+		if err := runtimefiles.WriteFile(mat.RuntimeDir, poolFile, []byte(body), 0o644); err != nil {
 			return err
 		}
 	}
@@ -272,7 +272,7 @@ func deleteStalePoolFiles(mat phpRuntimeMaterialization) error {
 	if err := runtimefiles.ValidateChildDir(mat.RuntimeDir, "pools", poolDir); err != nil {
 		return err
 	}
-	entries, err := os.ReadDir(poolDir)
+	entries, err := runtimefiles.ReadDir(mat.RuntimeDir, poolDir)
 	if err != nil {
 		return err
 	}
@@ -287,7 +287,7 @@ func deleteStalePoolFiles(mat phpRuntimeMaterialization) error {
 		if _, ok := keep[entry.Name()]; ok {
 			continue
 		}
-		if err := os.Remove(filepath.Join(poolDir, entry.Name())); err != nil {
+		if err := runtimefiles.Remove(mat.RuntimeDir, filepath.Join(poolDir, entry.Name())); err != nil {
 			return err
 		}
 	}
@@ -574,10 +574,7 @@ func buildPSGIRuntimeMaterializations(inventory PSGIRuntimeInventoryFile, vhosts
 }
 
 func writePSGIRuntimeMaterialization(mat PSGIRuntimeMaterializedStatus) error {
-	if err := os.MkdirAll(mat.RuntimeDir, 0o755); err != nil {
-		return err
-	}
-	return os.WriteFile(mat.ManifestFile, []byte(mustJSON(mat)), 0o644)
+	return runtimefiles.WriteFile(mat.RuntimeDir, mat.ManifestFile, []byte(mustJSON(mat)), 0o644)
 }
 
 func currentMaterializedPSGIProcess(vhostName string) (PSGIRuntimeMaterializedStatus, bool) {

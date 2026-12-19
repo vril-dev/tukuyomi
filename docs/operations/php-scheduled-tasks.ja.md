@@ -94,6 +94,7 @@ stdout / stderr は、自動的に `data/scheduled-tasks/logs/` へ保存され�
 - 実行結果のぶれを避けるため、パスは絶対パスで指定することを推奨します
 - ステータスは、外部スケジューラーが 1 回実行の runner を起動したタイミングで更新されます
 - UI に表示されるログパスは `data/scheduled-tasks/logs/` 配下です
+- タスクが `timeout_sec` に達すると、シェルと、そのシェルが起動したすべてのプロセス（同じプロセスグループ）を停止し、結果を `timeout` と記録します。`setsid` などで新しいセッションに切り離されたプロセスは停止しません
 
 ## 実行コマンド
 
@@ -112,6 +113,7 @@ stdout / stderr は、自動的に `data/scheduled-tasks/logs/` へ保存され�
 - 各タスクを `/bin/sh -lc` 経由で起動する
 - タスクステータスを `scheduled_task_runtime_state` に記録する
 - ロック / ログの成果物を `data/scheduled-tasks/` に記録する
+- `SIGINT` / `SIGTERM`（Ctrl-C、`systemctl stop`）を受けると、実行中のタスクをそのタスクが起動したプロセスごと停止し、`failed`（エラーは `execution interrupted`）として記録し、次のタスクは起動せず、エラーで終了する。2 回目のシグナルではコマンドがすぐに終了する
 
 cron daemon 自体は内蔵しません。OS やコンテナ基盤側のスケジューラーから起動してください。
 

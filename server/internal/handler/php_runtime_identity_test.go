@@ -5,6 +5,7 @@ import (
 	"path/filepath"
 	"strconv"
 	"strings"
+	"syscall"
 	"testing"
 )
 
@@ -62,6 +63,64 @@ func TestRuntimeDirectoryAccessRequiresDirectChild(t *testing.T) {
 	psgi := PSGIRuntimeMaterializedStatus{ProcessID: filepath.Base(dir), RuntimeDir: dir, ManifestFile: file}
 	if err := ensurePSGIRuntimeDirAccess(psgi, identity); err == nil {
 		t.Error("expected PSGI runtime directory error")
+	}
+}
+
+func TestRuntimeDirectoryAccessHandsOnlyTheRuntimeDirectoryToTheRuntimeUser(t *testing.T) {
+	if os.Geteuid() != 0 {
+		t.Skip("handing files to another user needs root")
+	}
+	restore := resetPHPFoundationRuntimesForTest(t)
+	defer restore()
+	t.Chdir(t.TempDir())
+	const runtimeUID, runtimeGID = 65534, 65534
+	identity := phpRuntimeResolvedIdentity{UID: runtimeUID, GID: runtimeGID}
+	outside := filepath.Join(t.TempDir(), "outside")
+	if err := os.WriteFile(outside, []byte("x"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	ownerOf := func(path string) (int, int) {
+		info, err := os.Lstat(path)
+		if err != nil {
+			t.Fatal(err)
+		}
+		stat := info.Sys().(*syscall.Stat_t)
+		return int(stat.Uid), int(stat.Gid)
+	}
+
+	phpDir := filepath.Join("data", "php-fpm", "runtime", "php82")
+	psgiDir := filepath.Join("data", "psgi", "runtime", "app")
+	for _, dir := range []string{filepath.Join(phpDir, "pools"), psgiDir} {
+		if err := os.MkdirAll(dir, 0o755); err != nil {
+			t.Fatal(err)
+		}
+	}
+	phpConfig, psgiManifest := filepath.Join(phpDir, "php-fpm.conf"), filepath.Join(psgiDir, "process.json")
+	for _, path := range []string{phpConfig, psgiManifest, filepath.Join(phpDir, "pools", "app.conf")} {
+		if err := os.WriteFile(path, []byte("x"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+	for _, dir := range []string{phpDir, psgiDir} {
+		if err := os.Symlink(outside, filepath.Join(dir, "link")); err != nil {
+			t.Fatal(err)
+		}
+	}
+	php := PHPRuntimeMaterializedStatus{RuntimeID: "php82", RuntimeDir: phpDir, ConfigFile: phpConfig}
+	if err := ensurePHPRuntimeRuntimeDirAccess(php, identity); err != nil {
+		t.Fatalf("ensurePHPRuntimeRuntimeDirAccess: %v", err)
+	}
+	psgi := PSGIRuntimeMaterializedStatus{ProcessID: "app", RuntimeDir: psgiDir, ManifestFile: psgiManifest}
+	if err := ensurePSGIRuntimeDirAccess(psgi, identity); err != nil {
+		t.Fatalf("ensurePSGIRuntimeDirAccess: %v", err)
+	}
+	for _, path := range []string{phpDir, filepath.Join(phpDir, "pools", "app.conf"), filepath.Join(phpDir, "link"), psgiDir, psgiManifest, filepath.Join(psgiDir, "link")} {
+		if uid, gid := ownerOf(path); uid != runtimeUID || gid != runtimeGID {
+			t.Errorf("%s owner=%d:%d want %d:%d", path, uid, gid, runtimeUID, runtimeGID)
+		}
+	}
+	if uid, gid := ownerOf(outside); uid == runtimeUID || gid == runtimeGID {
+		t.Errorf("file outside the runtime directories was handed over: %d:%d", uid, gid)
 	}
 }
 

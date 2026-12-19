@@ -31,6 +31,7 @@ import (
 	"tukuyomi/internal/bypassconf"
 	"tukuyomi/internal/config"
 	"tukuyomi/internal/edgeartifactbundle"
+	"tukuyomi/internal/edgeconfigsnapshot"
 	"tukuyomi/internal/openapirules"
 	"tukuyomi/internal/runtimeartifactbundle"
 	"tukuyomi/internal/waf"
@@ -3766,4 +3767,222 @@ func buildTestRuntimeArtifactWithHardlink(t *testing.T) runtimeartifactbundle.Bu
 func quoteJSON(value string) string {
 	raw, _ := json.Marshal(value)
 	return string(raw)
+}
+
+func TestEdgeConfigSnapshotRedactsStoredPolicySecrets(t *testing.T) {
+	store := initConfigDBStoreForTest(t)
+	for domain, raw := range map[string]string{
+		notificationConfigBlobKey: `{"enabled":true,"sinks":[
+			{"name":"hook","type":"webhook","enabled":true,"webhook_url":"https://hooks.example/LEAK-WEBHOOK","headers":{"X-Token":"LEAK-HEADER"}},
+			{"name":"mail","type":"email","enabled":true,"smtp_address":"smtp.example:587","smtp_username":"SMTP-USER","smtp_password":"SMTP-PASS","from":"a@example.com","to":["b@example.com"]}]}`,
+		botDefenseConfigBlobKey:   `{"default":{"enabled":true,"mode":"suspicious","challenge_secret":"LEAK-CHALLENGE"}}`,
+		ipReputationConfigBlobKey: `{"default":{"enabled":true,"feed_urls":["https://feed.example/list.txt?token=FEED-TOKEN"]}}`,
+	} {
+		spec := mustPolicyJSONSpec(domain)
+		var normalized []byte
+		var err error
+		switch domain {
+		case notificationConfigBlobKey:
+			normalized, err = normalizeNotificationPolicyRaw(raw)
+		case botDefenseConfigBlobKey:
+			normalized, err = normalizeBotDefensePolicyRaw(raw)
+		default:
+			normalized, err = normalizeIPReputationPolicyRaw(raw)
+		}
+		if err != nil {
+			t.Fatalf("normalize %s: %v", domain, err)
+		}
+		if _, err := store.writePolicyJSONConfigVersion("", spec, normalized, configVersionSourceImport, "", "test import", 0); err != nil {
+			t.Fatalf("write %s: %v", domain, err)
+		}
+	}
+
+	build, err := buildEdgeConfigSnapshot(newEdgeDeviceIdentityForTest(t))
+	if err != nil {
+		t.Fatalf("buildEdgeConfigSnapshot: %v", err)
+	}
+	payload := string(build.PayloadRaw)
+	for _, secret := range []string{"LEAK-WEBHOOK", "LEAK-HEADER", "SMTP-USER", "SMTP-PASS", "LEAK-CHALLENGE", "FEED-TOKEN"} {
+		if strings.Contains(payload, secret) {
+			t.Errorf("config snapshot leaked %s: %s", secret, payload)
+		}
+	}
+	for _, keep := range []string{"smtp.example:587", "a@example.com", "feed.example/list.txt"} {
+		if !strings.Contains(payload, keep) {
+			t.Errorf("config snapshot lost %s: %s", keep, payload)
+		}
+	}
+	var decoded struct {
+		Domains       map[string]struct{ Error string } `json:"domains"`
+		RedactedPaths []string                          `json:"redacted_paths"`
+	}
+	if err := json.Unmarshal(build.PayloadRaw, &decoded); err != nil {
+		t.Fatalf("decode snapshot: %v", err)
+	}
+	for name, domain := range decoded.Domains {
+		// app_config and upstream_runtime need files that this test does not set up.
+		if strings.Contains(domain.Error, "not listed") {
+			t.Errorf("domain %s failed: %s", name, domain.Error)
+		}
+		if domain.Error != "" && !strings.HasPrefix(domain.Error, "the configuration ") {
+			t.Errorf("domain %s: the error text is not the generic one: %s", name, domain.Error)
+		}
+	}
+	for _, path := range []string{
+		"notification_rules.sinks.*.smtp_password",
+		"bot_defense_rules.default.challenge_secret",
+		"ip_reputation_rules.default.feed_urls.*",
+	} {
+		if !slices.Contains(decoded.RedactedPaths, path) {
+			t.Errorf("redacted path %s is missing in %v", path, decoded.RedactedPaths)
+		}
+	}
+}
+
+func TestEdgeConfigSnapshotRedactsSecretsOfRuntimeDomains(t *testing.T) {
+	tasks, err := json.Marshal(ScheduledTaskConfigFile{Tasks: []ScheduledTaskRecord{{
+		Name: "nightly", Enabled: true, Schedule: "0 3 * * *", Command: "run.sh --token LEAK-TASK-COMMAND", Args: []string{"LEAK-TASK-ARG"}, Env: map[string]string{"DB_PASSWORD": "LEAK-TASK-ENV"},
+	}}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	vhosts, err := json.Marshal(VhostConfigFile{Vhosts: []VhostConfig{{
+		Name: "app", Env: map[string]string{"APP_SECRET": "LEAK-VHOST-ENV"},
+		Args:           []string{"--token", "LEAK-VHOST-ARG"},
+		PHPValues:      map[string]string{"mysqli.default_pw": "LEAK-PHP-VALUE"},
+		PHPAdminValues: map[string]string{"auto_prepend_file": "LEAK-PHP-ADMIN-VALUE"},
+		BasicAuth:      &VhostBasicAuth{Users: []VhostBasicAuthUser{{Username: "u", PasswordHash: "LEAK-BASIC-HASH"}}},
+		AccessRules:    []VhostAccessRule{{PathPattern: "/admin", BasicAuth: &VhostBasicAuth{Users: []VhostBasicAuthUser{{Username: "w", PasswordHash: "LEAK-RULE-HASH"}}}}},
+	}}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	proxy, err := json.Marshal(ProxyRulesConfig{
+		Upstreams:          []ProxyUpstream{{Name: "a", URL: "https://u:LEAK-URL-PASS@up.example/?key=LEAK-URL-KEY", Enabled: true}},
+		HealthCheckHeaders: map[string]string{"Authorization": "LEAK-HEALTH-AUTH"},
+		Routes: []ProxyRoute{{Name: "r", Action: ProxyRouteAction{
+			HashKey:        "X-User",
+			RequestHeaders: &ProxyRouteHeaderOperations{Set: map[string]string{"X-Api-Key": "LEAK-ROUTE-HEADER", "X-Env": "prod"}},
+			QueryRewrite:   &ProxyRouteQueryOperations{Set: map[string]string{"access_token": "LEAK-ROUTE-QUERY"}},
+		}}},
+		DefaultRoute: &ProxyDefaultRoute{Action: ProxyRouteAction{RequestHeaders: &ProxyRouteHeaderOperations{Add: map[string]string{"Cookie": "LEAK-DEFAULT-COOKIE"}}}},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	var appCfg config.AppConfigFile
+	appCfg.FPTuner.Endpoint = "https://user:LEAK-FP-ENDPOINT@fp.example/v1"
+	appCfg.Observability.Tracing.OTLPEndpoint = "https://u:LEAK-OTLP@otel.example:4318"
+	appCfg.Persistent.S3.Endpoint = "https://AKIA:LEAK-S3-ENDPOINT@s3.example"
+	appCfg.Persistent.AzureBlob.Endpoint = "https://acct.blob.example/?sig=LEAK-AZURE-SAS"
+	appCfg.Admin.SessionSecret = "LEAK-SESSION"
+	appRaw, err := json.Marshal(appCfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	builder := edgeconfigsnapshot.New("edge-1", "default", "test", "go-test")
+	builder.AddRawDomain(appConfigDomain, "etag", appRaw)
+	builder.AddRawDomain(scheduledTaskConfigDomain, "etag", tasks)
+	builder.AddRawDomain(vhostConfigDomain, "etag", vhosts)
+	builder.AddRawDomain(proxyConfigDomain, "etag", proxy)
+	build, err := builder.Build()
+	if err != nil {
+		t.Fatalf("Build: %v", err)
+	}
+	payload := string(build.PayloadRaw)
+	if strings.Contains(payload, "LEAK-") {
+		t.Errorf("config snapshot leaked a secret: %s", payload)
+	}
+	if !strings.Contains(payload, "fp.example/v1") || !strings.Contains(payload, "s3.example") || !strings.Contains(payload, "otel.example:4318") {
+		t.Errorf("config snapshot lost the host of an endpoint: %s", payload)
+	}
+	if !strings.Contains(payload, `"X-Env":"prod"`) || !strings.Contains(payload, `"name":"nightly"`) || !strings.Contains(payload, `"X-User"`) {
+		t.Errorf("config snapshot lost a value that is not a secret: %s", payload)
+	}
+}
+
+func TestEdgeConfigSnapshotDomainsHaveRedactionPolicy(t *testing.T) {
+	for _, domain := range []string{
+		appConfigDomain, proxyConfigDomain, siteConfigDomain, tlsBindingConfigDomain, vhostConfigDomain,
+		phpRuntimeInventoryConfigDomain, psgiRuntimeInventoryConfigDomain, scheduledTaskConfigDomain,
+		responseCacheConfigBlobKey, upstreamRuntimeConfigDomain,
+		cacheConfigBlobKey, bypassConfigBlobKey, countryBlockConfigBlobKey, rateLimitConfigBlobKey,
+		botDefenseConfigBlobKey, semanticConfigBlobKey, notificationConfigBlobKey, ipReputationConfigBlobKey,
+		crsDisabledConfigDomain, overrideRulesConfigDomain, wafRuleAssetsConfigDomain,
+		requestCountryGeoIPConfigDomain, requestCountryMMDBConfigDomain,
+	} {
+		if !edgeconfigsnapshot.HasRedactionPolicy(domain) {
+			t.Errorf("config snapshot domain %q has no redaction policy", domain)
+		}
+	}
+}
+
+func TestNormalizeProxyRulesRawStandaloneRefusesRedactedValues(t *testing.T) {
+	for _, raw := range []string{
+		`{"upstreams":[{"name":"a","url":"http://127.0.0.1:8080"}],"health_check_path":"/healthz","health_check_headers":{"Authorization":"[redacted]"}}`,
+		`{"upstreams":[{"name":"a","url":"http://127.0.0.1:8080"}],"default_route":{"action":{"upstream":"a","request_headers":{"set":{"X-Api-Key":"[redacted]"}}}}}`,
+		`{"upstreams":[{"name":"a","url":"http://[redacted]@127.0.0.1:8080/"}]}`,
+	} {
+		_, _, _, err := NormalizeProxyRulesRawStandalone(raw)
+		if !errors.Is(err, ErrProxyRulesRedacted) {
+			t.Errorf("NormalizeProxyRulesRawStandalone(%s) err=%v want ErrProxyRulesRedacted", raw, err)
+		}
+	}
+	raw := `{"upstreams":[{"name":"a","url":"http://127.0.0.1:8080"}],"health_check_path":"/healthz","health_check_headers":{"Authorization":"Bearer real"}}`
+	if _, _, _, err := NormalizeProxyRulesRawStandalone(raw); err != nil {
+		t.Fatalf("NormalizeProxyRulesRawStandalone(real value): %v", err)
+	}
+	// The text is a legal value in fields that the snapshot does not redact.
+	for _, raw := range []string{
+		`{"upstreams":[{"name":"a","url":"http://127.0.0.1:8080"}],"routes":[{"name":"keep [redacted] logs","match":{"path":{"type":"prefix","value":"/x"}},"action":{"upstream":"a"}}]}`,
+		`{"upstreams":[{"name":"a","url":"http://127.0.0.1:8080"}],"default_route":{"action":{"upstream":"a","response_headers":{"set":{"X-Audit":"[redacted]"}}}}}`,
+		`{"upstreams":[{"name":"a","url":"http://127.0.0.1:8080"}],"health_check_path":"/healthz","health_check_expected_body":"[redacted]"}`,
+	} {
+		if _, _, _, err := NormalizeProxyRulesRawStandalone(raw); err != nil {
+			t.Errorf("NormalizeProxyRulesRawStandalone(%s): %v, want it to be accepted", raw, err)
+		}
+	}
+}
+
+func TestEdgeProxyRuleAssignmentRefusesRedactedBundle(t *testing.T) {
+	proxyPath := filepath.Join(t.TempDir(), "proxy.json")
+	currentRaw := `{"upstreams":[{"name":"a","url":"http://127.0.0.1:8080","weight":1,"enabled":true}],"health_check_path":"/healthz","health_check_headers":{"Authorization":"Bearer real"}}`
+	if err := os.WriteFile(proxyPath, []byte(currentRaw), 0o600); err != nil {
+		t.Fatalf("write proxy: %v", err)
+	}
+	initConfigDBStoreForTest(t)
+	importProxyRuntimeDBForTest(t, currentRaw)
+	if err := InitProxyRuntime(proxyPath, 2); err != nil {
+		t.Fatalf("InitProxyRuntime: %v", err)
+	}
+	_, currentETag, _, _, _ := ProxyRulesSnapshot()
+
+	body := []byte(`{"upstreams":[{"name":"a","url":"http://127.0.0.1:8080","weight":1,"enabled":true}],"health_check_path":"/healthz","health_check_headers":{"Authorization":"[redacted]"}}`)
+	sum := sha256.Sum256(body)
+	center := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path != "/v1/proxy-rules-bundle-download" {
+			t.Errorf("path=%q", r.URL.Path)
+		}
+		_, _ = w.Write(body)
+	}))
+	defer center.Close()
+	identity := newEdgeDeviceIdentityForTest(t)
+	identity.CenterURL = center.URL
+
+	applyEdgeProxyRuleAssignment(context.Background(), identity, &edgeProxyRuleDeviceAssignment{
+		BundleRevision:  strings.Repeat("a", 64),
+		PayloadHash:     hex.EncodeToString(sum[:]),
+		PayloadETag:     bypassconf.ComputeETag(body),
+		SourceProxyETag: currentETag,
+		SizeBytes:       int64(len(body)),
+	})
+
+	status := edgeProxyRuleApplyStatusSnapshot()
+	if status == nil || status.ApplyState != "failed" || !strings.Contains(status.ApplyError, "redacted") {
+		t.Fatalf("apply status = %+v, want failed because of redacted values", status)
+	}
+	raw, etag, _, _, _ := ProxyRulesSnapshot()
+	if etag != currentETag || !strings.Contains(raw, "Bearer real") {
+		t.Fatalf("the proxy rules of the Gateway were replaced: etag=%q raw=%s", etag, raw)
+	}
 }

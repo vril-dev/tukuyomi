@@ -185,6 +185,22 @@ Center は登録済みデバイスごとに最新のスナップショットを�
 
 スナップショットのペイロードは 2 MiB が上限です。fleet 検査に必要なランタイム／設定ドメインは含めますが、登録トークンやローカルのデバイス秘密鍵は含めません。
 
+Gateway は、スナップショットを送る前に、シークレットを `[redacted]` に置き換えます。マスクのルールがない設定ドメインは送信しません。ルールの対象は次のとおりです。
+
+- `app_config`: 管理画面のセッションシークレット、セキュリティ監査の鍵、FP Tuner の API キー、データベースの DSN、FP Tuner・トレーシング・S3・Azure Blob ストレージの各エンドポイントのユーザー情報とクエリ
+- `proxy`: アップストリーム URL とエラー時のリダイレクト URL のユーザー情報とクエリ。ヘルスチェックのヘッダー、ルートが設定または追加するリクエストヘッダー、ルートが設定または追加するクエリパラメーターは、名前が認証情報らしい場合にその値。名前は大文字小文字を区別せずに比較し、`auth`、`token`、`secret`、`key`、`pass`、`pwd`、`pw`、`credential`、`cookie`、`session`、`sig`、`bearer`、`jwt`、`hmac`、`code`、`otp`、`private`、`sas`、`verify` のいずれかを含むとマスクします。名前が似ているだけの値もマスクされるので、その場合は値を入力し直してください
+- `notification_rules`: Webhook の URL、ヘッダーの値、SMTP のユーザー名とパスワード
+- `bot_defense_rules`: `challenge_secret`
+- `ip_reputation_rules`: フィード URL のユーザー情報とクエリ
+- `scheduled_tasks`: `env` の値、`command`、`args`
+- `vhosts`: `env`、`php_value`、`php_admin_value` の値、daemon の `args`、Basic 認証のパスワードハッシュ
+
+URL のスキーム、ホスト、パスは残します。設定の名前は大文字小文字を区別せずに照合します。Gateway が設定のドメインを読めなかったときは、スナップショットにエラーの内容ではなく短い定型の文を入れます。設定のエラーには設定値が含まれることがあるためです。
+
+これらのフィールドをマスクするバージョンへ Gateway を更新すると、スナップショットの内容が変わるため、その Gateway は新しいスナップショットを 1 回送信します。Center は過去のスナップショットを保持し、削除する機能はありません。以前のバージョンの Gateway が送ったスナップショットには、シークレットが平文で残っている可能性があります。Center に登録した Gateway に設定していた SMTP のパスワード、Webhook の URL とトークン、bot defense の challenge secret、環境変数のシークレットは、更新後に変更してください。
+
+`Proxy Rules > Import current` では、シークレットを除いた箇所が `[redacted]` と表示されます。`[redacted]` を含んだままのプロキシルールを、Center はバンドルとして作成も割り当てもしません。検証でフィールドが示されるので、`[redacted]` を実際の値に置き換えてください。Gateway も同様のバンドルを拒否するため、Gateway が保持するシークレットが `[redacted]` で上書きされることはありません。
+
 この Center snapshot は、Gateway Status の `Download config` で取得するファイルとは別物です。Status export は seed／restore 用の `config-bundle.json` artifact で、Center snapshot はデバイス identity、revision metadata、domain ごとの `etag`／`raw` を持つ署名付き fleet status payload です。
 
 ## 署名付きのデバイスアップロード

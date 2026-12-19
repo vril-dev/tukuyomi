@@ -31,6 +31,7 @@ import (
 
 	"tukuyomi/internal/bypassconf"
 	"tukuyomi/internal/config"
+	"tukuyomi/internal/edgeconfigsnapshot"
 	"tukuyomi/internal/observability"
 	"tukuyomi/internal/proxyaccesslog"
 	"tukuyomi/internal/proxycompression"
@@ -906,7 +907,29 @@ func ValidateProxyRulesRaw(raw string) (ProxyRulesConfig, error) {
 	return prepared.cfg, nil
 }
 
+// ErrProxyRulesRedacted reports proxy rules that still hold the marker which
+// the configuration snapshot puts in place of a secret.
+var ErrProxyRulesRedacted = errors.New("proxy rules contain a redacted value")
+
+// checkProxyRulesNotRedacted refuses proxy rules taken from a configuration
+// snapshot without the secrets filled in again. Applying them would replace the
+// real secret of the Gateway with the marker.
+func checkProxyRulesNotRedacted(raw []byte) error {
+	// Rules that are not JSON hold no marker; the validation that follows reports
+	// them.
+	path, found, _ := edgeconfigsnapshot.RedactedMarker(proxyConfigDomain, raw)
+	if found {
+		return fmt.Errorf("%w at %s; enter the actual value", ErrProxyRulesRedacted, path)
+	}
+	return nil
+}
+
 func NormalizeProxyRulesRawStandalone(raw string) (string, string, ProxyRulesConfig, error) {
+	// A marker can make the rules invalid in other ways (a URL with the marker as
+	// user information does not parse), so look for it before validating.
+	if err := checkProxyRulesNotRedacted([]byte(raw)); err != nil {
+		return "", "", ProxyRulesConfig{}, err
+	}
 	prepared, err := prepareProxyRulesRawWithSitesAndVhosts(raw, SiteConfigFile{}, VhostConfigFile{})
 	if err != nil {
 		return "", "", ProxyRulesConfig{}, err

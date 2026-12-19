@@ -3784,3 +3784,31 @@ func writeCenterTLSFilesForTest(t *testing.T) (string, string) {
 	}
 	return certFile, keyFile
 }
+
+func TestCenterProxyRulesRefuseRedactedValues(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+	raw := `{"upstreams":[{"name":"a","url":"http://127.0.0.1:8080"}],"health_check_path":"/healthz","health_check_headers":{"Authorization":"[redacted]"}}`
+
+	router := gin.New()
+	router.POST("/devices/:device_id/proxy-rules/validate", postCenterDeviceProxyRulesValidate)
+	body, err := json.Marshal(map[string]string{"raw": raw})
+	if err != nil {
+		t.Fatal(err)
+	}
+	rec := httptest.NewRecorder()
+	router.ServeHTTP(rec, httptest.NewRequest(http.MethodPost, "/devices/proxy-rule-device/proxy-rules/validate", bytes.NewReader(body)))
+	if rec.Code != http.StatusUnprocessableEntity || !strings.Contains(rec.Body.String(), "health_check_headers.Authorization") {
+		t.Fatalf("validate code=%d body=%s, want 422 naming the redacted value", rec.Code, rec.Body.String())
+	}
+
+	_, err = normalizeProxyRuleBundleBuild(ProxyRuleBundleBuild{DeviceID: "proxy-rule-device", SourceProxyETag: "etag", Raw: raw})
+	if !errors.Is(err, ErrProxyRuleInvalid) || !errors.Is(err, handler.ErrProxyRulesRedacted) {
+		t.Fatalf("normalizeProxyRuleBundleBuild err=%v, want invalid proxy rules because of a redacted value", err)
+	}
+	rec = httptest.NewRecorder()
+	c, _ := gin.CreateTestContext(rec)
+	respondProxyRuleError(c, err)
+	if rec.Code != http.StatusBadRequest || !strings.Contains(rec.Body.String(), "health_check_headers.Authorization") {
+		t.Fatalf("respondProxyRuleError code=%d body=%s, want 400 naming the redacted value", rec.Code, rec.Body.String())
+	}
+}

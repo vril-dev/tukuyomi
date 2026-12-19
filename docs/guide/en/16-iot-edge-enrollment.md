@@ -120,6 +120,20 @@ details reported by the Gateway, and the config snapshot history. The
 snapshot table is the place to view or download the bounded, redacted
 Gateway JSON payload.
 
+The Gateway replaces secrets with `[redacted]` before it sends a snapshot:
+notification credentials and header values, the bot defense challenge secret,
+`env` values and arguments of scheduled tasks and virtual hosts, commands of
+scheduled tasks, PHP settings of virtual hosts, credentials in upstream, feed
+and endpoint URLs, credential-like proxy headers and query parameters, and the
+secrets of the application settings. When the Gateway cannot read a
+configuration, the snapshot says so in general terms and does not quote the
+error. Snapshots that an older Gateway sent can still hold secrets in clear
+text, and Center does not delete snapshots, so rotate those secrets after the
+upgrade. When you import the current proxy rules on the `Proxy Rules` page, the
+removed values appear as `[redacted]`. Replace each marker with the actual value
+before you validate and assign the rules; Center and the Gateway both refuse
+rules that still contain the marker.
+
 This Center snapshot is not the same file as the Gateway Status
 `Download config` export. The Status export is a seed/restore
 `config-bundle.json` artifact; the Center snapshot is a signed

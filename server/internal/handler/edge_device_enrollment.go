@@ -1689,13 +1689,7 @@ func addGatewayConfigSnapshotDomains(builder *edgeconfigsnapshot.Builder, ruleAr
 	}
 
 	if raw, etag, _, err := loadAppConfigStorage(false); err == nil {
-		redacted, paths, redactErr := edgeconfigsnapshot.RedactAppConfigRaw(raw)
-		if redactErr != nil {
-			builder.AddDomainError(appConfigDomain, redactErr)
-		} else {
-			builder.AddRedactedPaths(paths...)
-			builder.AddRawDomain(appConfigDomain, etag, redacted)
-		}
+		builder.AddRawDomain(appConfigDomain, etag, []byte(raw))
 	} else {
 		builder.AddDomainError(appConfigDomain, err)
 	}
@@ -2797,6 +2791,13 @@ func applyEdgeProxyRuleAssignment(ctx context.Context, identity edgeDeviceIdenti
 
 	raw, err := downloadEdgeProxyRuleBundle(ctx, identity, normalized)
 	if err != nil {
+		status.ApplyState = "failed"
+		status.LocalProxyETag = currentETag
+		status.ApplyError = err.Error()
+		setEdgeProxyRuleApplyStatus(status)
+		return
+	}
+	if err := checkProxyRulesNotRedacted(raw); err != nil {
 		status.ApplyState = "failed"
 		status.LocalProxyETag = currentETag
 		status.ApplyError = err.Error()

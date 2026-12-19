@@ -2053,6 +2053,8 @@ func respondProxyRuleError(c *gin.Context, err error) {
 		c.JSON(http.StatusNotFound, gin.H{"error": "proxy rules bundle not found"})
 	case errors.Is(err, ErrProxyRuleAssignmentDispatched):
 		c.JSON(http.StatusConflict, gin.H{"error": "proxy rules assignment has already been dispatched"})
+	case errors.Is(err, handler.ErrProxyRulesRedacted):
+		c.JSON(http.StatusBadRequest, gin.H{"error": err.Error()})
 	case errors.Is(err, ErrProxyRuleInvalid):
 		c.JSON(http.StatusBadRequest, gin.H{"error": "invalid proxy rules payload"})
 	default:

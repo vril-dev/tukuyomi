@@ -112,6 +112,8 @@ Gateway は更新後のステータスが `approved` 以外であれば、プロ
 `Device Status` では、承認状態、最後のステータス確認時刻、Gateway から報告されたプラットフォーム情報、設定スナップショットの履歴を確認できます。
 スナップショット表には、マスク済みの Gateway JSON ペイロードが上限付きで保存され、必要に応じて表示またはダウンロードできます。
 
+Gateway は、スナップショットを送る前に、シークレットを `[redacted]` に置き換えます。対象は、通知の認証情報とヘッダーの値、bot defense の challenge secret、定期タスクと仮想ホストの `env` の値と引数、定期タスクのコマンド、仮想ホストの PHP 設定、アップストリーム URL・フィード URL・各エンドポイント URL の認証情報、認証情報らしい名前のプロキシヘッダーとクエリパラメーター、アプリケーション設定のシークレットです。Gateway が設定を読めなかったときは、スナップショットにエラーを引用せず、定型の文だけを入れます。以前のバージョンの Gateway が送ったスナップショットにはシークレットが平文で残っている可能性があり、Center はスナップショットを削除しないため、更新後にそれらのシークレットを変更してください。`Proxy Rules` 画面で現在のプロキシルールを取り込むと、除かれた値が `[redacted]` と表示されます。検証と割り当ての前に、`[redacted]` を実際の値に置き換えてください。`[redacted]` を含んだままのルールは、Center も Gateway も受け付けません。
+
 この Center スナップショットは、Gateway Status の `Download config` で取得するファイルとは別物です。`Download config` の出力は seed／restore に使う `config-bundle.json` artifact です。一方、Center スナップショットはデバイス identity、revision metadata、domain ごとの `etag`／`raw` を持つ署名付き fleet status payload です。
 
 ![Center の Runtime 画面](../../images/ui-samples/27-center-runtime.png)

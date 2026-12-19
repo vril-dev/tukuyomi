@@ -496,7 +496,7 @@ func normalizeProxyRuleBundleBuild(in ProxyRuleBundleBuild) (ProxyRuleBundleReco
 	}
 	normalizedRaw, payloadETag, _, err := handler.NormalizeProxyRulesRawStandalone(raw)
 	if err != nil {
-		return ProxyRuleBundleRecord{}, fmt.Errorf("%w: %v", ErrProxyRuleInvalid, err)
+		return ProxyRuleBundleRecord{}, fmt.Errorf("%w: %w", ErrProxyRuleInvalid, err)
 	}
 	payload := []byte(normalizedRaw)
 	if len(payload) == 0 || len(payload) > MaxProxyRulePayloadBytes {

@@ -1103,6 +1103,19 @@ func (s *nativeHTTP2Session) roundTrip(req *http.Request, st *nativeHTTP2Stream)
 		}
 		return err
 	}
+	// The connection can end right after the answer: return what the stream
+	// received before that, the response or the reason why it has none.
+	ended := func() (*http.Response, error) {
+		select {
+		case resp := <-st.responseCh:
+			return nativeHTTP2ResponseForCaller(ctx, resp, st), nil
+		default:
+		}
+		if err := st.terminalError(); err != nil {
+			return nil, err
+		}
+		return nil, s.error()
+	}
 	select {
 	case err := <-st.headersWritten:
 		if err != nil {
@@ -1112,7 +1125,7 @@ func (s *nativeHTTP2Session) roundTrip(req *http.Request, st *nativeHTTP2Stream)
 	case <-ctx.Done():
 		return nil, abort(http2.ErrCodeCancel, ctx.Err())
 	case <-s.done:
-		return nil, s.error()
+		return ended()
 	}
 	bodySent := make(chan error, 1)
 	if nativeHTTP2RequestHasBody(req) {
@@ -1168,12 +1181,7 @@ func (s *nativeHTTP2Session) roundTrip(req *http.Request, st *nativeHTTP2Stream)
 		case <-ctx.Done():
 			return nil, abort(http2.ErrCodeCancel, ctx.Err())
 		case <-s.done:
-			select {
-			case resp := <-st.responseCh:
-				return nativeHTTP2ResponseForCaller(ctx, resp, st), nil
-			default:
-			}
-			return nil, s.error()
+			return ended()
 		}
 	}
 }

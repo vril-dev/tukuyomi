@@ -218,6 +218,42 @@ func TestNativeHTTP2TransportRejectsInvalidResponseFraming(t *testing.T) {
 	})
 }
 
+// An upstream that retires a connection can answer, or refuse, a request and
+// close the connection before the request's goroutine runs again.
+func TestNativeHTTP2ConnectionEndsRightAfterTheAnswer(t *testing.T) {
+	for range 100 {
+		for _, answered := range []bool{true, false} {
+			conn, peer := net.Pipe()
+			defer peer.Close()
+			s := newNativeHTTP2Session(nil, nativeHTTP2ConnKey{}, conn)
+			req := httptest.NewRequest(http.MethodPost, "http://upstream.test/", strings.NewReader("body"))
+			st, ok, err := s.tryOpenStream(req)
+			if err != nil || !ok {
+				t.Fatalf("open stream: ok=%v err=%v", ok, err)
+			}
+			headersWritten := make(chan error, 1)
+			headersWritten <- nil
+			st.headersWritten = headersWritten
+			if answered {
+				st.queueResponse(&http.Response{StatusCode: http.StatusOK})
+				st.markRemoteClosed()
+			} else { // as after a GOAWAY with a lower last stream ID
+				s.releaseStream(st, nativeHTTP2StreamError{StreamID: st.id, Unprocessed: true})
+			}
+			s.closeWithError(io.EOF)
+			close(s.done)
+
+			resp, err := s.roundTrip(req, st)
+			if answered && (err != nil || resp.StatusCode != http.StatusOK) {
+				t.Fatalf("a complete response was lost: %v", err)
+			}
+			if !answered && !nativeHTTP2RequestUnprocessed(err) {
+				t.Fatalf("err=%v, want one that allows the request to be sent again", err)
+			}
+		}
+	}
+}
+
 // An upstream may send its SETTINGS before it reads anything. The connection
 // must still begin with the client preface, not with the acknowledgement.
 func TestNativeHTTP2PrefaceComesBeforeSettingsAck(t *testing.T) {

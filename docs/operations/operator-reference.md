@@ -382,6 +382,10 @@ Upstream failure response behavior:
 - If `error_html_file` is set, HTML-capable clients receive that page and other clients receive plain text `503`.
 - If `error_redirect_url` is set, `GET` / `HEAD` requests are redirected there and other methods receive plain text `503`.
 
+Clients using HTTP/1, HTTP/2 or HTTP/3 receive the HTTP/1 upstream's response, such as `413`, even when it rejects an upload before reading the whole body. `response_header_timeout` starts when tukuyomi finishes sending the request.
+
+Once tukuyomi has read the request body, or immediately for a request without one, an HTTP/1 client can cancel the upstream request or leave the connection queue by disconnecting. Closing just the sending side also cancels the request. tukuyomi does not retry a cancelled request or count the cancellation against the upstream for passive health or the circuit breaker.
+
 An upstream response whose body ends before its declared `Content-Length`, or before the end of a chunked body, is an upstream failure when the response is buffered (`max_response_buffer_bytes` above `0`), and is answered as above. When the response is streamed, the client already has the status, so tukuyomi aborts the response instead: HTTP/1 closes the connection before the end of the body, and HTTP/2 and HTTP/3 reset the stream. A response aborted this way, or one the client disconnects from, is not stored in the response cache.
 
 A request that tukuyomi cannot write for the upstream is never sent, so it is not counted against the upstream for passive health and the circuit breaker. When the method, query, `Host` or trailer names sent by the client are the cause, tukuyomi answers `400` and does not retry. Otherwise it answers as above: check the route (`host_rewrite`, `request_headers`), the query in the upstream URL, and, for HTTP/2 upstreams, whether the request uses `CONNECT` or HTTP/1.1 `Upgrade`, or exceeds the header list size the upstream accepts.

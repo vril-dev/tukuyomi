@@ -3,7 +3,9 @@ package handler
 import (
 	"bufio"
 	"context"
+	"crypto/tls"
 	"errors"
+	"fmt"
 	"io"
 	"net"
 	"net/http"
@@ -664,4 +666,523 @@ func (ln *nativeHTTP1DelayedAcceptListener) Accept() (net.Conn, error) {
 		<-ln.release
 	}
 	return conn, err
+}
+
+func nativeHTTP1PipeClient(t *testing.T, srv *nativeHTTP1Server, cfg *tls.Config) net.Conn {
+	t.Helper()
+	server, client := net.Pipe()
+	srv.wg.Add(1)
+	go srv.serveConn(context.Background(), server, cfg, false)
+	t.Cleanup(func() {
+		_ = client.Close()
+		_ = srv.Close()
+		srv.wg.Wait()
+	})
+	_ = client.SetDeadline(time.Now().Add(10 * time.Second))
+	if cfg != nil {
+		return tls.Client(client, &tls.Config{InsecureSkipVerify: true})
+	}
+	return client
+}
+
+func TestNativeHTTP1DisconnectStopsUpstream(t *testing.T) {
+	cert := nativeHTTP1TestCertificate(t)
+	for _, encrypted := range []bool{false, true} {
+		for _, tc := range []struct{ name, request, body string }{
+			{"get", "GET / HTTP/1.1\r\nHost: example.com\r\n\r\n", ""},
+			{"fixed", "POST / HTTP/1.1\r\nHost: example.com\r\nContent-Length: 3\r\n\r\nabc", "abc"},
+			{"chunked", "POST / HTTP/1.1\r\nHost: example.com\r\nTransfer-Encoding: chunked\r\nTrailer: X-End\r\n\r\n3\r\nabc\r\n0\r\nX-End: yes\r\n\r\n", "abc"},
+		} {
+			t.Run(fmt.Sprintf("tls=%t/%s", encrypted, tc.name), func(t *testing.T) {
+				started, canceled := make(chan struct{}), make(chan struct{})
+				upstream := &http.Server{Handler: http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+					body, err := io.ReadAll(r.Body)
+					if err != nil || string(body) != tc.body {
+						t.Errorf("body = %q, err = %v", body, err)
+					}
+					close(started)
+					<-r.Context().Done()
+					close(canceled)
+				})}
+				conn, peer := net.Pipe()
+				defer conn.Close()
+				defer peer.Close()
+				ln := &nativeHTTP1SingleConnListener{conn: peer, done: make(chan struct{})}
+				go upstream.Serve(ln)
+				defer upstream.Close()
+
+				rt := nativeHTTP1PipeTransport(t, conn)
+				srv := &nativeHTTP1Server{Handler: http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+					r.URL.Scheme, r.URL.Host = "http", "example.com"
+					if tc.body == "" {
+						r.Body = http.NoBody
+					}
+					if resp, err := rt.RoundTrip(r); err == nil {
+						resp.Body.Close()
+						t.Error("received an unexpected response")
+					} else if !errors.Is(err, context.Canceled) {
+						t.Errorf("RoundTrip = %v, want client cancellation", err)
+					}
+				})}
+				var cfg *tls.Config
+				if encrypted {
+					cfg = &tls.Config{Certificates: []tls.Certificate{cert}}
+				}
+				client := nativeHTTP1PipeClient(t, srv, cfg)
+				if _, err := io.WriteString(client, tc.request); err != nil {
+					t.Fatal(err)
+				}
+				select {
+				case <-started:
+				case <-time.After(5 * time.Second):
+					t.Fatal("upstream did not receive the request")
+				}
+				if encrypted && tc.name == "chunked" {
+					if err := client.(*tls.Conn).CloseWrite(); err != nil {
+						t.Fatal(err)
+					}
+				} else if encrypted {
+					_ = client.(*tls.Conn).NetConn().Close()
+				} else {
+					_ = client.Close()
+				}
+				select {
+				case <-canceled:
+				case <-time.After(time.Second):
+					t.Fatal("upstream still running a second after client disconnect")
+				}
+			})
+		}
+	}
+}
+
+// acquireConn selects on Done after it has added the waiter to the queue.
+type nativeHTTP1QueueContext struct {
+	context.Context
+	queued chan struct{}
+	once   sync.Once
+}
+
+func (c *nativeHTTP1QueueContext) Done() <-chan struct{} {
+	c.once.Do(func() { close(c.queued) })
+	return c.Context.Done()
+}
+
+func TestNativeHTTP1DisconnectWhileQueued(t *testing.T) {
+	const health = `"passive_health_enabled": true, "passive_failure_threshold": 1,
+		"circuit_breaker_enabled": true, "circuit_breaker_open_sec": 30, "retry_attempts": 1`
+	for name, raw := range map[string]string{
+		"single": shortBodyProxyConfig("http://example.com", health),
+		"pool": `{
+			"upstreams": [
+				{"name":"a","url":"http://example.com","weight":1,"enabled":true},
+				{"name":"b","url":"http://example.com","weight":1,"enabled":true}
+			],
+			"backend_pools":[{"name":"origin","members":["a","b"]}],
+			"default_route":{"name":"fallback","action":{"backend_pool":"origin"}},
+			` + health + `}`,
+	} {
+		t.Run(name, func(t *testing.T) {
+			cacheDir := initShortBodyResponseCacheForTest(t)
+			initConfigDBStoreForTest(t)
+			importProxyRuntimeDBForTest(t, raw)
+			initProxyRuntimeForShortBodyTest(t, raw)
+			rt, err := buildProxyNativeHTTP1Transport(ProxyRulesConfig{MaxConnsPerHost: 1}, proxyTransportProfile{})
+			if err != nil {
+				t.Fatal(err)
+			}
+			key := nativeHTTP1ConnKey{scheme: "http", address: "example.com:80", serverName: "example.com"}
+			rt.active[key] = 1
+			queued := make(chan struct{})
+			attempts := 0
+			transport := proxyRuntimeInstance().transport
+			transport.mu.Lock()
+			original := transport.transports
+			t.Cleanup(func() {
+				transport.mu.Lock()
+				transport.transports = original
+				transport.mu.Unlock()
+			})
+			transport.transports = map[string]http.RoundTripper{"test": testRoundTripperFunc(func(req *http.Request) (*http.Response, error) {
+				attempts++
+				if attempts != 1 {
+					return nil, errors.New("retried after disconnect")
+				}
+				ctx := &nativeHTTP1QueueContext{Context: req.Context(), queued: queued}
+				return rt.RoundTrip(req.WithContext(ctx))
+			})}
+			transport.mu.Unlock()
+			done := make(chan struct{})
+			srv := &nativeHTTP1Server{Handler: http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				defer close(done)
+				ServeProxyHTTP(w, r)
+			})}
+			client := nativeHTTP1PipeClient(t, srv, nil)
+			if _, err := io.WriteString(client, "GET /static/queued HTTP/1.1\r\nHost: example.com\r\n\r\n"); err != nil {
+				t.Fatal(err)
+			}
+			select {
+			case <-queued:
+			case <-time.After(5 * time.Second):
+				t.Fatal("request was not queued")
+			}
+			rt.mu.Lock()
+			n := len(rt.waiters[key])
+			rt.mu.Unlock()
+			if n != 1 {
+				t.Fatalf("waiters = %d, want 1", n)
+			}
+			_ = client.Close()
+			select {
+			case <-done:
+			case <-time.After(time.Second):
+				t.Fatal("client still queued after disconnect")
+			}
+			if attempts != 1 || len(rt.waiters) != 0 {
+				t.Fatalf("attempts = %d, waiters = %v", attempts, rt.waiters)
+			}
+			if failures, open := proxyBackendHealthForTest(t); failures != 0 || open {
+				t.Fatalf("passive failures = %d, circuit open = %v", failures, open)
+			}
+			for _, backend := range transport.tracker.Snapshot().Backends {
+				if backend.InFlight != 0 {
+					t.Fatalf("in flight = %d", backend.InFlight)
+				}
+			}
+			events := readProxyLogEvents(t)
+			if countProxyLogEvents(events, "proxy_access") != 1 || countProxyLogEvents(events, "proxy_error") != 0 {
+				t.Fatal("want one access log entry and no proxy error")
+			}
+			if evt := findLastProxyLogEvent(t, events, "proxy_access"); intValue(evt["status"]) != proxyStatusClientClosedRequest {
+				t.Fatalf("access status = %v, want 499", evt["status"])
+			}
+			requireNoCacheTempBodies(t, cacheDir)
+			if _, _, _, stats := ResponseCacheSnapshot(); stats.EntryCount != 0 {
+				t.Fatal("cached a cancelled request")
+			}
+		})
+	}
+}
+
+func TestNativeHTTP1DisconnectPipelining(t *testing.T) {
+	for _, tc := range []struct{ name, first string }{
+		{"get", "GET /one HTTP/1.1\r\nHost: example.com\r\n\r\n"},
+		{"continue", "POST /one HTTP/1.1\r\nHost: example.com\r\nExpect: 100-continue\r\nContent-Length: 3\r\n\r\n"},
+		{"chunked", "POST /one HTTP/1.1\r\nHost: example.com\r\nTransfer-Encoding: chunked\r\n\r\n3\r\nabc\r\n0\r\nX-End: yes\r\n\r\n"},
+		{"unread", "POST /one HTTP/1.1\r\nHost: example.com\r\nContent-Length: 3\r\n\r\nabc"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ready, finish := make(chan struct{}), make(chan struct{})
+			srv := &nativeHTTP1Server{ReadTimeout: 5 * time.Second, IdleTimeout: 5 * time.Second, Handler: http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				if r.URL.Path == "/one" {
+					if tc.name != "unread" {
+						if _, err := io.Copy(io.Discard, r.Body); err != nil {
+							t.Error(err)
+						}
+					}
+					close(ready)
+					select {
+					case <-finish:
+					case <-r.Context().Done():
+						return
+					}
+				}
+				if r.Context().Err() != nil {
+					t.Error("pipelined request cancelled")
+				}
+				_, _ = io.WriteString(w, r.URL.Path)
+			})}
+			client := nativeHTTP1PipeClient(t, srv, nil)
+			br := bufio.NewReader(client)
+			if _, err := io.WriteString(client, tc.first); err != nil {
+				t.Fatal(err)
+			}
+			if tc.name == "continue" {
+				resp, err := http.ReadResponse(br, nil)
+				if err != nil || resp.StatusCode != 100 {
+					t.Fatalf("continue = %v, err = %v", resp, err)
+				}
+				if _, err := io.WriteString(client, "abc"); err != nil {
+					t.Fatal(err)
+				}
+			}
+			select {
+			case <-ready:
+			case <-time.After(5 * time.Second):
+				t.Fatal("handler did not start")
+			}
+			next := "GET /two HTTP/1.1\r\nHost: example.com\r\nConnection: close\r\n\r\n"
+			if tc.name != "unread" {
+				// net.Pipe acknowledges the byte only after the background read.
+				if _, err := io.WriteString(client, next[:1]); err != nil {
+					t.Fatal(err)
+				}
+				next = next[1:]
+			}
+			close(finish)
+			sent := make(chan error, 1)
+			go func() { _, err := io.WriteString(client, next); sent <- err }()
+			for _, path := range []string{"/one", "/two"} {
+				resp, err := http.ReadResponse(br, nil)
+				if err != nil {
+					t.Fatal(err)
+				}
+				body, err := io.ReadAll(resp.Body)
+				resp.Body.Close()
+				if err != nil || string(body) != path {
+					t.Fatalf("body = %q, err = %v, want %q", body, err, path)
+				}
+			}
+			if err := <-sent; err != nil {
+				t.Fatal(err)
+			}
+		})
+	}
+}
+
+func TestNativeHTTP1DisconnectWebSocketFirstFrame(t *testing.T) {
+	const handshake = "GET / HTTP/1.1\r\nHost: example.com\r\nConnection: Upgrade\r\nUpgrade: websocket\r\nSec-WebSocket-Version: 13\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n\r\n"
+	const frame = "\x81\x82\x01\x02\x03\x04ik"
+	for _, together := range []bool{true, false} {
+		t.Run(fmt.Sprint(together), func(t *testing.T) {
+			ready, start := make(chan struct{}), make(chan struct{})
+			got := make(chan string, 1)
+			srv := &nativeHTTP1Server{Handler: http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				close(ready)
+				select {
+				case <-start:
+				case <-r.Context().Done():
+					return
+				}
+				conn, rw, err := http.NewResponseController(w).Hijack()
+				if err != nil {
+					t.Error(err)
+					return
+				}
+				defer conn.Close()
+				reader := io.Reader(conn)
+				if rw.Reader.Buffered() > 0 {
+					reader = rw.Reader
+				}
+				b := make([]byte, len(frame))
+				if _, err := io.ReadFull(reader, b); err != nil {
+					t.Error(err)
+				}
+				got <- string(b)
+			})}
+			client := nativeHTTP1PipeClient(t, srv, nil)
+			wire := handshake
+			if together {
+				wire += frame
+			}
+			if _, err := io.WriteString(client, wire); err != nil {
+				t.Fatal(err)
+			}
+			select {
+			case <-ready:
+			case <-time.After(5 * time.Second):
+				t.Fatal("handshake did not reach the handler")
+			}
+			if !together {
+				if _, err := io.WriteString(client, frame[:1]); err != nil {
+					t.Fatal(err)
+				}
+			}
+			close(start)
+			if !together {
+				if _, err := io.WriteString(client, frame[1:]); err != nil {
+					t.Fatal(err)
+				}
+			}
+			select {
+			case b := <-got:
+				if b != frame {
+					t.Fatalf("frame = %x, want %x", b, frame)
+				}
+			case <-time.After(5 * time.Second):
+				t.Fatal("frame missing")
+			}
+		})
+	}
+}
+
+// Report the deadline in effect at the start of each connection read.
+type nativeHTTP1ReadDeadlineConn struct {
+	net.Conn
+	mu       sync.Mutex
+	deadline time.Time
+	reads    chan time.Time
+}
+
+func (c *nativeHTTP1ReadDeadlineConn) SetReadDeadline(d time.Time) error {
+	c.mu.Lock()
+	c.deadline = d
+	c.mu.Unlock()
+	return c.Conn.SetReadDeadline(d)
+}
+
+func (c *nativeHTTP1ReadDeadlineConn) Read(p []byte) (int, error) {
+	c.mu.Lock()
+	d := c.deadline
+	c.mu.Unlock()
+	c.reads <- d
+	return c.Conn.Read(p)
+}
+
+func TestNativeHTTP1DisconnectReadDeadlines(t *testing.T) {
+	server, client := net.Pipe()
+	defer client.Close()
+	_ = client.SetDeadline(time.Now().Add(5 * time.Second))
+	conn := &nativeHTTP1ReadDeadlineConn{Conn: server, reads: make(chan time.Time, 8)}
+	srv := &nativeHTTP1Server{ReadTimeout: time.Minute, ReadHeaderTimeout: time.Minute, IdleTimeout: time.Minute,
+		Handler: http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			if _, err := io.Copy(io.Discard, r.Body); err != nil {
+				t.Error(err)
+			}
+			select {
+			case d := <-conn.reads:
+				if !d.IsZero() {
+					t.Errorf("background read kept deadline %v", d)
+				}
+			case <-time.After(5 * time.Second):
+				t.Error("no background read")
+			}
+			if r.Context().Err() != nil {
+				t.Error("previous read cancelled the request")
+			}
+			w.WriteHeader(http.StatusNoContent)
+		})}
+	srv.wg.Add(1)
+	go srv.serveConn(context.Background(), conn, nil, false)
+	defer srv.wg.Wait()
+	defer srv.Close()
+	br := bufio.NewReader(client)
+	for range 2 {
+		select {
+		case d := <-conn.reads:
+			if d.IsZero() {
+				t.Fatal("missing header or idle deadline")
+			}
+		case <-time.After(5 * time.Second):
+			t.Fatal("server did not read another request")
+		}
+		if _, err := io.WriteString(client, "POST / HTTP/1.1\r\nHost: example.com\r\nContent-Length: 1\r\n\r\nx"); err != nil {
+			t.Fatal(err)
+		}
+		resp, err := http.ReadResponse(br, nil)
+		if err != nil || resp.StatusCode != http.StatusNoContent {
+			t.Fatalf("response = %v, err = %v", resp, err)
+		}
+		resp.Body.Close()
+	}
+	select {
+	case <-conn.reads: // The server is idle and waiting for the next request.
+	case <-time.After(5 * time.Second):
+		t.Fatal("server did not become idle")
+	}
+	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+	defer cancel()
+	if err := srv.Shutdown(ctx); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func TestNativeHTTP1DisconnectHalfClose(t *testing.T) {
+	started, stopped := make(chan struct{}), make(chan struct{})
+	srv, addr := nativeHTTP1StartConfiguredTestServer(t, &nativeHTTP1Server{Handler: http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		close(started)
+		<-r.Context().Done()
+		close(stopped)
+	})})
+	defer srv.Close()
+	conn, err := net.Dial("tcp", addr)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer conn.Close()
+	if _, err := io.WriteString(conn, "GET / HTTP/1.1\r\nHost: example.com\r\n\r\n"); err != nil {
+		t.Fatal(err)
+	}
+	select {
+	case <-started:
+	case <-time.After(5 * time.Second):
+		t.Fatal("handler did not start")
+	}
+	if err := conn.(*net.TCPConn).CloseWrite(); err != nil {
+		t.Fatal(err)
+	}
+	select {
+	case <-stopped:
+	case <-time.After(time.Second):
+		t.Fatal("client half-close did not cancel handler")
+	}
+}
+
+// Cancellation and the notification that a connection is available can
+// arrive together. The next request must not wait for another release.
+func TestNativeHTTP1DisconnectAsConnectionBecomesAvailable(t *testing.T) {
+	for _, protocol := range []string{"http1", "http2"} {
+		t.Run(protocol, func(t *testing.T) {
+			first, second := make(chan struct{}), make(chan struct{})
+			switch protocol {
+			case "http1":
+				key := nativeHTTP1ConnKey{}
+				rt := &nativeHTTP1Transport{waiters: map[nativeHTTP1ConnKey][]chan struct{}{key: {first, second}}}
+				rt.signalWaiterLocked(key)
+				rt.removeConnWaiter(key, first)
+			case "http2":
+				key := nativeHTTP2ConnKey{}
+				rt := &nativeHTTP2Transport{waiters: map[nativeHTTP2ConnKey][]chan struct{}{key: {first, second}}}
+				rt.signalWaiterLocked(key)
+				rt.removeSessionWaiter(key, first)
+			}
+			select {
+			case <-second:
+			default:
+				t.Fatal("second request left waiting after the first disconnected")
+			}
+		})
+	}
+}
+
+// A sender can still be blocked in Read when the upstream has answered.
+// endHandler must interrupt that read before the connection reader is pooled.
+func TestNativeHTTP1DisconnectPendingBodyRead(t *testing.T) {
+	server, client := net.Pipe()
+	defer client.Close()
+	_ = client.SetDeadline(time.Now().Add(5 * time.Second))
+	conn := &nativeHTTP1ReadDeadlineConn{Conn: server, reads: make(chan time.Time, 8)}
+	readErr := make(chan error, 1)
+	srv := &nativeHTTP1Server{Handler: http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		<-conn.reads // request headers
+		go func() {
+			_, err := r.Body.Read(make([]byte, 1))
+			readErr <- err
+		}()
+		<-conn.reads // blocked waiting for the first byte of the body
+		w.WriteHeader(http.StatusRequestEntityTooLarge)
+	})}
+	srv.wg.Add(1)
+	go srv.serveConn(context.Background(), conn, nil, false)
+	defer srv.wg.Wait()
+	defer srv.Close()
+	if _, err := io.WriteString(client, "POST / HTTP/1.1\r\nHost: example.com\r\nContent-Length: 100\r\n\r\n"); err != nil {
+		t.Fatal(err)
+	}
+	resp, err := http.ReadResponse(bufio.NewReader(client), nil)
+	if err != nil || resp.StatusCode != http.StatusRequestEntityTooLarge {
+		t.Fatalf("response = %v, err = %v", resp, err)
+	}
+	if _, err := io.ReadAll(resp.Body); err != nil {
+		t.Fatal(err)
+	}
+	_ = resp.Body.Close()
+	select {
+	case err := <-readErr:
+		if !nativeHTTP1IsTimeoutError(err) {
+			t.Fatalf("pending read = %v, want deadline exceeded", err)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("request body reader did not stop")
+	}
 }

@@ -21,6 +21,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/quic-go/quic-go/http3"
 	"golang.org/x/net/http2"
 	"golang.org/x/net/http2/hpack"
 )
@@ -800,4 +801,168 @@ func TestNativeHTTP1RequestHeaderNames(t *testing.T) {
 	if _, err := io.ReadAll(req.Body); err != nil {
 		t.Fatalf("ReadAll: %v", err)
 	}
+}
+
+func TestProxyHTTP1UpstreamDuringUpload(t *testing.T) {
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer ln.Close()
+	upstream := ln.(*net.TCPListener)
+	initProxyRuntimeForShortBodyTest(t, shortBodyProxyConfig("http://"+ln.Addr().String(), `"buffer_request_body": false`))
+	handler := http.HandlerFunc(ServeProxyHTTP)
+	srv, addr := nativeHTTP1StartConfiguredTestServer(t, &nativeHTTP1Server{Handler: handler})
+	defer srv.Close()
+	tlsConfig := &tls.Config{Certificates: []tls.Certificate{nativeHTTP1TestCertificate(t)}}
+	tlsSrv, tlsAddr := nativeHTTP1StartConfiguredTLSHTTP2Server(t, &nativeHTTP1Server{Handler: handler}, tlsConfig)
+	defer tlsSrv.Close()
+	h2 := &http2.Transport{TLSClientConfig: &tls.Config{InsecureSkipVerify: true}}
+	defer h2.CloseIdleConnections()
+
+	pc, err := net.ListenPacket("udp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer pc.Close()
+	h3Srv := &http3.Server{TLSConfig: tlsConfig.Clone(), Handler: WithProxyResponseAbort(handler)}
+	go func() {
+		if err := h3Srv.Serve(pc); err != nil && !errors.Is(err, http.ErrServerClosed) {
+			t.Errorf("Serve: %v", err)
+		}
+	}()
+	defer h3Srv.Close()
+	h3 := &http3.Transport{TLSClientConfig: &tls.Config{InsecureSkipVerify: true}}
+	defer h3.Close()
+
+	upload := strings.Repeat("x", 8<<20)
+	for _, client := range []struct {
+		name, url string
+		major     int
+		transport http.RoundTripper
+	}{
+		{"http1", "http://" + addr, 1, nil},
+		{"http2", "https://" + tlsAddr, 2, h2},
+		{"http3", "https://" + pc.LocalAddr().String(), 3, h3},
+	} {
+		for _, framing := range []string{"content-length", "unknown-length"} {
+			for _, tc := range []struct {
+				name string
+				want int
+			}{
+				{"answer and close", 413},
+				{"answer and stop reading", 413},
+				{"answer after part", 413},
+				{"close without an answer", 502},
+				{"reset", 502},
+			} {
+				t.Run(client.name+"/"+framing+"/"+tc.name, func(t *testing.T) {
+					req, err := http.NewRequest(http.MethodPost, client.url+"/upload", strings.NewReader(upload))
+					if err != nil {
+						t.Fatal(err)
+					}
+					if framing == "unknown-length" {
+						req.ContentLength = -1
+					}
+					done := make(chan struct{})
+					go func(length int64) {
+						defer close(done)
+						nativeHTTP1ServeUpload(t, upstream, tc.name, length)
+					}(req.ContentLength)
+					t.Cleanup(func() {
+						_ = upstream.SetDeadline(time.Unix(1, 0))
+						<-done
+						_ = upstream.SetDeadline(time.Time{})
+					})
+
+					var resp *http.Response
+					if client.major == 1 {
+						resp = nativeHTTP1SendUpload(t, req)
+					} else {
+						resp, err = (&http.Client{Transport: client.transport, Timeout: 10 * time.Second}).Do(req)
+						if err != nil {
+							t.Fatal(err)
+						}
+					}
+					defer resp.Body.Close()
+					body, err := io.ReadAll(resp.Body)
+					if err != nil || resp.ProtoMajor != client.major || resp.StatusCode != tc.want {
+						t.Fatalf("response=%s %d err=%v, want HTTP/%d %d", resp.Proto, resp.StatusCode, err, client.major, tc.want)
+					}
+					if tc.want == 413 && (resp.Header.Get("X-Origin") != "upload" || string(body) != "too large") {
+						t.Fatalf("upstream response changed: headers=%v body=%q", resp.Header, body)
+					}
+				})
+			}
+		}
+	}
+}
+
+func nativeHTTP1ServeUpload(t *testing.T, ln *net.TCPListener, action string, length int64) {
+	t.Helper()
+	conn, err := ln.AcceptTCP()
+	if err != nil {
+		t.Error(err)
+		return
+	}
+	defer conn.Close()
+	_ = conn.SetDeadline(time.Now().Add(10 * time.Second))
+	req, err := http.ReadRequest(bufio.NewReader(conn))
+	if err != nil {
+		t.Error(err)
+		return
+	}
+	if req.ProtoMajor != 1 || req.ContentLength != length {
+		t.Errorf("upstream request=%s length=%d, want HTTP/1 length=%d", req.Proto, req.ContentLength, length)
+	}
+	switch action {
+	case "reset":
+		if err := conn.SetLinger(0); err != nil {
+			t.Error(err)
+		}
+		return
+	case "close without an answer":
+		// Send a FIN. Closing with unread data would send another reset.
+		if err := conn.CloseWrite(); err != nil {
+			t.Error(err)
+		}
+		_, _ = io.Copy(io.Discard, conn)
+		return
+	case "answer after part":
+		if _, err := io.CopyN(io.Discard, req.Body, 64<<10); err != nil {
+			t.Error(err)
+			return
+		}
+	}
+	if _, err := io.WriteString(conn, "HTTP/1.1 413 Content Too Large\r\nX-Origin: upload\r\nContent-Length: 9\r\n\r\ntoo large"); err != nil {
+		t.Error(err)
+	}
+	if action == "answer and stop reading" {
+		// The client must receive the response before the upstream closes.
+		<-t.Context().Done()
+	}
+}
+
+// Read the response even if the proxy closes the connection during the write.
+func nativeHTTP1SendUpload(t *testing.T, req *http.Request) *http.Response {
+	t.Helper()
+	conn, err := net.Dial("tcp", req.URL.Host)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_ = conn.SetDeadline(time.Now().Add(10 * time.Second))
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		_ = req.Write(conn)
+	}()
+	t.Cleanup(func() {
+		_ = conn.Close()
+		<-done
+	})
+	resp, err := http.ReadResponse(bufio.NewReader(conn), nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return resp
 }

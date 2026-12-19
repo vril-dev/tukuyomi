@@ -651,6 +651,10 @@ func rewriteTukuyomiProxyRequest(in *http.Request, out *http.Request) *http.Requ
 }
 
 func handleProxyRoundTripError(w http.ResponseWriter, r *http.Request, err error) {
+	if r.Context().Err() == context.Canceled {
+		markProxyResponseAborted(r.Context())
+		return
+	}
 	currentProxyErrorResponse().Write(w, r)
 	evt := map[string]any{
 		"ts":       time.Now().UTC().Format(time.RFC3339Nano),
@@ -2510,6 +2514,9 @@ func (d *dynamicProxyTransport) RoundTrip(req *http.Request) (*http.Response, er
 		metrics = tracker.metrics
 	}
 	baseCtx := req.Context()
+	if err := baseCtx.Err(); err != nil {
+		return nil, err
+	}
 	ctx := baseCtx
 	var span oteltrace.Span
 	traceUpstream := observability.TracingEnabled()
@@ -2570,6 +2577,10 @@ func (d *dynamicProxyTransport) RoundTrip(req *http.Request) (*http.Response, er
 	bodyReplayable := req.Body == nil || req.GetBody != nil || proxyRequestKnownBodyless(req)
 	sentAttempts := 0
 	for attempt := 0; attempt < maxAttempts; attempt++ {
+		if err := baseCtx.Err(); err != nil {
+			lastErr = err
+			break
+		}
 		candidate := targets[attempt]
 		if normalizeProxyHTTP2Mode(candidate.HTTP2Mode) == proxyHTTP2ModeDefault && selection.SelectedHTTP2Mode != "" {
 			candidate.HTTP2Mode = selection.SelectedHTTP2Mode
@@ -2604,10 +2615,15 @@ func (d *dynamicProxyTransport) RoundTrip(req *http.Request) (*http.Response, er
 		if metrics != nil {
 			metrics.RecordAttempt(candidate.Name, candidate.Target, candidate.Managed, time.Since(attemptStarted))
 		}
-		if err != nil && (proxyRequestBodyReadError(req) != nil || proxyClientRequestBuildError(req, err) != nil) {
-			// The client did not finish its body, or sent a request that
-			// cannot be forwarded: not the upstream's failure, and not
-			// worth another attempt.
+		// A per-attempt timeout still counts against the upstream.
+		clientCanceled := baseCtx.Err() == context.Canceled
+		if clientCanceled {
+			closeProxyResponseBody(resp)
+			err = context.Canceled
+		}
+		if err != nil && (clientCanceled || proxyRequestBodyReadError(req) != nil || proxyClientRequestBuildError(req, err) != nil) {
+			// The client cancelled, did not finish its body or sent a
+			// request that cannot be forwarded.
 			if tracker != nil && candidate.Key != "" {
 				tracker.ReleaseTarget(candidate.Key)
 			}
@@ -2636,7 +2652,10 @@ func (d *dynamicProxyTransport) RoundTrip(req *http.Request) (*http.Response, er
 			lastErr = err
 			if attempt+1 < maxAttempts && retryPolicy.Enabled() && bodyReplayable {
 				if retryPolicy.Backoff > 0 {
-					time.Sleep(retryPolicy.Backoff)
+					select {
+					case <-baseCtx.Done():
+					case <-time.After(retryPolicy.Backoff):
+					}
 				}
 				continue
 			}
@@ -2668,7 +2687,10 @@ func (d *dynamicProxyTransport) RoundTrip(req *http.Request) (*http.Response, er
 				cancel()
 			}
 			if retryPolicy.Backoff > 0 {
-				time.Sleep(retryPolicy.Backoff)
+				select {
+				case <-baseCtx.Done():
+				case <-time.After(retryPolicy.Backoff):
+				}
 			}
 			lastErr = fmt.Errorf("retryable status code: %d", resp.StatusCode)
 			continue
@@ -2759,9 +2781,13 @@ func roundTripSingleProxyTargetFast(req *http.Request, candidate proxyRouteTarge
 	if metrics != nil {
 		metrics.RecordAttempt(candidate.Name, candidate.Target, candidate.Managed, time.Since(attemptStarted))
 	}
-	if err != nil && (proxyRequestBodyReadError(req) != nil || proxyClientRequestBuildError(req, err) != nil) {
-		// The client did not finish its body, or sent a request that cannot
-		// be forwarded: not the upstream's failure.
+	clientCanceled := req.Context().Err() == context.Canceled
+	if clientCanceled {
+		closeProxyResponseBody(resp)
+		err = context.Canceled
+	}
+	if err != nil && (clientCanceled || proxyRequestBodyReadError(req) != nil || proxyClientRequestBuildError(req, err) != nil) {
+		// Client errors and cancellations do not count against the upstream.
 		if tracker != nil && candidate.Key != "" {
 			tracker.ReleaseTarget(candidate.Key)
 		}

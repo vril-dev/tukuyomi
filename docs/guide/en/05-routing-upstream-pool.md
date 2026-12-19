@@ -186,6 +186,16 @@ What is returned on upstream failure depends on the route's
 - `error_redirect_url` set: `GET` / `HEAD` are redirected; everything
   else gets plain-text `503`.
 
+Clients receive the HTTP/1 upstream's response, such as `413`, even if
+it rejects an upload before reading the whole request body. This works
+for HTTP/1, HTTP/2 and HTTP/3 clients.
+
+An HTTP/1 client can cancel a request in progress or waiting for an
+upstream connection by disconnecting once the Gateway has read the
+request body. For a request without a body this applies as soon as the
+Gateway has read the headers. Closing just the sending side counts as
+a disconnect.
+
 An upstream response whose body ends before its declared
 `Content-Length`, or before the end of a chunked body, is an upstream
 failure when the response is buffered (`max_response_buffer_bytes`

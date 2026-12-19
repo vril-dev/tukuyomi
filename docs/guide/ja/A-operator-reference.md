@@ -390,6 +390,15 @@ upstream failure 時の応答は次の 3 通りです。
 - `error_redirect_url` 設定時: `GET` / `HEAD` を redirect、その他は
   plain text `503`
 
+client は、HTTP/1 の upstream が body をすべて読む前にアップロードを
+拒否した場合も、`413` などの応答をそのまま受け取れる。
+`response_header_timeout` は、request を body まで送り終えてからの待ち時間。
+
+Gateway が request を読み終えた後に HTTP/1 の client が接続を切ると、
+Gateway は upstream への request や接続待ちを取り消す。送信側だけを閉じた
+場合も切断として扱う。retry は行わず、passive health と circuit breaker で
+upstream の failure に数えない。
+
 buffer する upstream の response（`max_response_buffer_bytes` が `0` より
 大きい）で、宣言した `Content-Length` より body が短い、または chunked body
 が終わりまで届かないものは failure として扱う。buffer しない response は

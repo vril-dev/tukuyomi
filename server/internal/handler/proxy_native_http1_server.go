@@ -295,7 +295,9 @@ func (s *nativeHTTP1Server) serveConn(baseCtx context.Context, conn net.Conn, tl
 		return
 	}
 
-	br := nativeHTTP1AcquireServerReader(conn)
+	cr := &nativeHTTP1ConnReader{conn: conn, cancel: cancel}
+	br := nativeHTTP1AcquireServerReader(cr)
+	cr.br = br
 	defer func() {
 		if !sc.isHijacked() {
 			nativeHTTP1ReleaseServerReader(br)
@@ -355,6 +357,8 @@ func (s *nativeHTTP1Server) serveConn(baseCtx context.Context, conn net.Conn, tl
 		var rw *nativeHTTP1ResponseWriter
 		body = &nativeHTTP1ServerRequestBody{
 			ReadCloser:     req.Body,
+			reader:         cr,
+			remaining:      req.ContentLength,
 			expectContinue: strings.EqualFold(strings.TrimSpace(req.Header.Get("Expect")), "100-continue"),
 			sendContinue: func() (bool, error) {
 				if rw == nil {
@@ -363,18 +367,30 @@ func (s *nativeHTTP1Server) serveConn(baseCtx context.Context, conn net.Conn, tl
 				return rw.writeBareContinue()
 			},
 		}
+		if proxyRequestKnownBodyless(req) {
+			cr.startBackgroundRead()
+		}
 		req.Body = body
 		reqCtx, reqState := withNewProxyRequestContextState(ctx)
 		req = req.WithContext(reqCtx)
 		rw = newNativeHTTP1ResponseWriter(conn, br, req, &s.scrubbedHeaders, cancel, s.isClosing, func() {
+			body.endHandler(conn)
+			// The tunnel reads the raw connection unless br has data.
+			if cr.hasByte {
+				_, _ = br.Peek(1)
+			}
+			_ = conn.SetDeadline(time.Time{})
 			sc.setIdle(false, &s.idleConnections)
 			if sc.markHijacked() {
 				release()
 			}
 		})
 		s.Handler.ServeHTTP(rw, req)
-		bodyInterrupted := !rw.isHijacked() && !body.endHandler(conn)
-		if reqState.ResponseAborted && !rw.isHijacked() {
+		if rw.isHijacked() {
+			return
+		}
+		bodyInterrupted := !body.endHandler(conn)
+		if reqState.ResponseAborted {
 			// Close without the final chunk, so the client does not take
 			// the response as complete.
 			return
@@ -388,7 +404,7 @@ func (s *nativeHTTP1Server) serveConn(baseCtx context.Context, conn net.Conn, tl
 			}
 			return
 		}
-		if !rw.isHijacked() && !nativeHTTP1DrainUnreadRequestBody(body, nativeHTTP1MaxUnreadRequestBodyDrainBytes) {
+		if !nativeHTTP1DrainUnreadRequestBody(body, nativeHTTP1MaxUnreadRequestBodyDrainBytes) {
 			rw.closeAfter = true
 		}
 		if body.timedOut() {
@@ -399,10 +415,7 @@ func (s *nativeHTTP1Server) serveConn(baseCtx context.Context, conn net.Conn, tl
 		}
 		_ = conn.SetWriteDeadline(time.Time{})
 		_ = conn.SetReadDeadline(time.Time{})
-		if rw.isHijacked() {
-			return
-		}
-		if !rw.keepAlive() || s.isClosing() {
+		if !rw.keepAlive() || s.isClosing() || ctx.Err() != nil {
 			return
 		}
 		reused = true
@@ -444,7 +457,64 @@ func (s *nativeHTTP1Server) serveHTTP2Conn(ctx context.Context, conn net.Conn) {
 	})
 }
 
-func nativeHTTP1AcquireServerReader(conn net.Conn) *bufio.Reader {
+// The server and the request body read through br. Between the end of
+// the body and endHandler only backgroundRead may read conn. It never
+// touches br. abortPendingRead joins it before reuse, pooling or hijack.
+type nativeHTTP1ConnReader struct {
+	conn    net.Conn
+	cancel  context.CancelFunc
+	br      *bufio.Reader
+	done    chan struct{}
+	aborted atomic.Bool
+	hasByte bool
+	byteBuf [1]byte
+}
+
+func (cr *nativeHTTP1ConnReader) Read(p []byte) (int, error) {
+	if cr.hasByte && len(p) > 0 {
+		p[0] = cr.byteBuf[0]
+		cr.hasByte = false
+		return 1, nil
+	}
+	return cr.conn.Read(p)
+}
+
+func (cr *nativeHTTP1ConnReader) startBackgroundRead() {
+	if cr.done != nil || cr.br.Buffered() > 0 {
+		return
+	}
+	_ = cr.conn.SetReadDeadline(time.Time{})
+	cr.done = make(chan struct{})
+	go cr.backgroundRead()
+}
+
+func (cr *nativeHTTP1ConnReader) backgroundRead() {
+	defer close(cr.done)
+	n, err := cr.conn.Read(cr.byteBuf[:])
+	if n > 0 {
+		cr.hasByte = true
+	} else if err != nil && !(cr.aborted.Load() && nativeHTTP1IsTimeoutError(err)) {
+		cr.cancel()
+	}
+}
+
+func (cr *nativeHTTP1ConnReader) abortPendingRead() {
+	if cr.done == nil {
+		return
+	}
+	select {
+	case <-cr.done:
+	default:
+		cr.aborted.Store(true)
+		_ = cr.conn.SetReadDeadline(time.Unix(1, 0))
+		<-cr.done
+		_ = cr.conn.SetReadDeadline(time.Time{})
+		cr.aborted.Store(false)
+	}
+	cr.done = nil
+}
+
+func nativeHTTP1AcquireServerReader(conn io.Reader) *bufio.Reader {
 	br, _ := nativeHTTP1ServerReaderPool.Get().(*bufio.Reader)
 	if br == nil {
 		return bufio.NewReaderSize(conn, 4096)
@@ -1271,6 +1341,8 @@ func nativeHTTP1WriteRequestTimeout(conn net.Conn) {
 // the server calls endHandler before it touches that reader again.
 type nativeHTTP1ServerRequestBody struct {
 	io.ReadCloser
+	reader         *nativeHTTP1ConnReader
+	remaining      int64
 	mu             sync.Mutex // held while reading
 	handlerDone    atomic.Bool
 	timeout        atomic.Bool
@@ -1302,7 +1374,15 @@ func (b *nativeHTTP1ServerRequestBody) Read(p []byte) (int, error) {
 			return 0, b.continueErr
 		}
 	}
-	return b.readConn(p)
+	n, err := b.readConn(p)
+	if b.remaining > 0 {
+		b.remaining -= int64(n)
+	}
+	// A reader of exactly Content-Length need not ask for EOF.
+	if err == io.EOF || (err == nil && b.remaining == 0) {
+		b.reader.startBackgroundRead()
+	}
+	return n, err
 }
 
 func (b *nativeHTTP1ServerRequestBody) readConn(p []byte) (int, error) {
@@ -1320,12 +1400,22 @@ func (b *nativeHTTP1ServerRequestBody) endHandler(conn net.Conn) bool {
 	if b == nil || b.handlerDone.Swap(true) {
 		return true
 	}
-	interrupt := time.AfterFunc(nativeHTTP1BodyReaderWait, func() {
-		_ = conn.SetReadDeadline(time.Unix(1, 0))
-	})
-	b.mu.Lock()
+	finished := true
+	if !b.mu.TryLock() {
+		done := make(chan struct{})
+		interrupt := time.AfterFunc(nativeHTTP1BodyReaderWait, func() {
+			_ = conn.SetReadDeadline(time.Unix(1, 0))
+			close(done)
+		})
+		b.mu.Lock()
+		if !interrupt.Stop() {
+			<-done
+			finished = false
+		}
+	}
 	defer b.mu.Unlock()
-	return interrupt.Stop()
+	b.reader.abortPendingRead()
+	return finished
 }
 
 func nativeHTTP1DrainUnreadRequestBody(body *nativeHTTP1ServerRequestBody, maxBytes int64) bool {

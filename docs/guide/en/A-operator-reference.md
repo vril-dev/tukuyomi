@@ -419,6 +419,16 @@ Three patterns for the response on upstream failure:
 - `error_redirect_url` set: redirect `GET` / `HEAD`, plain-text `503`
   for everything else.
 
+Clients receive an HTTP/1 upstream's rejection, such as `413`, even
+during an upload. `response_header_timeout` starts after the whole
+request has been sent.
+
+An HTTP/1 client disconnect after the Gateway has read the request
+cancels the upstream request or the wait for a connection. A client that
+closes only its sending side counts as disconnected. The Gateway does
+not retry the request or count the cancellation against the upstream
+for passive health or the circuit breaker.
+
 A buffered upstream response (`max_response_buffer_bytes` above `0`)
 whose body ends before its declared `Content-Length`, or before the end
 of a chunked body, is an upstream failure. A streamed one is aborted

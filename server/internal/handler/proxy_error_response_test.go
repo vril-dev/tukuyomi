@@ -511,7 +511,7 @@ func TestProxyClientUploadCutIsNotChargedToUpstream(t *testing.T) {
   ` + health + `
 }`,
 	}
-	send := func(t *testing.T, addr, header, body string) int {
+	send := func(t *testing.T, addr, header, body string, cut bool) int {
 		t.Helper()
 		conn, err := net.Dial("tcp", addr)
 		if err != nil {
@@ -519,7 +519,9 @@ func TestProxyClientUploadCutIsNotChargedToUpstream(t *testing.T) {
 		}
 		defer conn.Close()
 		_, _ = io.WriteString(conn, "POST /upload HTTP/1.1\r\nHost: example.com\r\n"+header+"\r\n"+body)
-		_ = conn.(*net.TCPConn).CloseWrite()
+		if cut {
+			_ = conn.(*net.TCPConn).CloseWrite()
+		}
 		_ = conn.SetReadDeadline(time.Now().Add(3 * time.Second))
 		resp, err := http.ReadResponse(bufio.NewReader(conn), nil)
 		if err != nil {
@@ -544,17 +546,17 @@ func TestProxyClientUploadCutIsNotChargedToUpstream(t *testing.T) {
 				srv, addr := nativeHTTP1StartConfiguredTestServer(t, &nativeHTTP1Server{Handler: r})
 				defer srv.Close()
 
-				if got := send(t, addr, tc.header, tc.body); got != http.StatusBadRequest {
+				if got := send(t, addr, tc.header, tc.body, true); got != http.StatusBadRequest {
 					t.Fatalf("cut upload: status=%d want 400", got)
 				}
 				if failures, open := proxyBackendHealthForTest(t); failures != 0 || open {
 					t.Fatalf("after a cut upload: passive failures=%d open circuit=%v, want 0 and none", failures, open)
 				}
-				if got := send(t, addr, "Content-Length: 2\r\n", "ok"); got != http.StatusOK {
+				if got := send(t, addr, "Content-Length: 2\r\n", "ok", false); got != http.StatusOK {
 					t.Fatalf("complete upload: status=%d want 200", got)
 				}
 				failUpstream.Store(true)
-				if got := send(t, addr, "Content-Length: 2\r\n", "ok"); got != http.StatusBadGateway {
+				if got := send(t, addr, "Content-Length: 2\r\n", "ok", false); got != http.StatusBadGateway {
 					t.Fatalf("failing upstream: status=%d want 502", got)
 				}
 				if failures, _ := proxyBackendHealthForTest(t); failures != 1 {

@@ -657,7 +657,7 @@ func ServeProxyWithCacheHTTP(w http.ResponseWriter, r *http.Request) {
 	ctx, state := withNewProxyRequestContextState(r.Context())
 	r = r.WithContext(ctx)
 	ServeProxy(cw, r)
-	if state.ResponseAborted {
+	if state.ResponseAborted || r.Context().Err() != nil {
 		_ = cw.closeTemp()
 		store.DiscardTemp(tmpPath)
 		return

@@ -518,8 +518,32 @@ func buildPSGIVhostResponse(r *http.Request, vhost VhostConfig, resolved vhostRe
 	return resp, nil
 }
 
+// openVhostStaticFile opens a file that was resolved below the document root.
+// The application can replace the file or a parent directory with a link, or
+// the file with a FIFO, after that check. The kernel reports the path that was
+// really opened. It marks a file removed since then as deleted, and a file system
+// without regard to case may report another spelling.
+func openVhostStaticFile(resolvedPath string) (*os.File, error) {
+	file, err := os.OpenFile(resolvedPath, os.O_RDONLY|syscall.O_NONBLOCK|syscall.O_NOFOLLOW, 0)
+	if err != nil {
+		return nil, err
+	}
+	opened, err := os.Readlink(fmt.Sprintf("/proc/self/fd/%d", file.Fd()))
+	if err != nil { // without /proc
+		opened, err = filepath.EvalSymlinks(resolvedPath)
+	}
+	if err == nil && !strings.EqualFold(opened, resolvedPath) && !strings.EqualFold(opened, resolvedPath+" (deleted)") {
+		err = fmt.Errorf("%w for %q", errVhostPathEscapesDocumentRoot, resolvedPath)
+	}
+	if err != nil {
+		_ = file.Close()
+		return nil, err
+	}
+	return file, nil
+}
+
 func buildStaticVhostResponse(r *http.Request, resolved vhostResolvedRequest) (*http.Response, error) {
-	file, err := os.Open(resolved.FilePath)
+	file, err := openVhostStaticFile(resolved.FilePath)
 	if err != nil {
 		return nil, err
 	}
@@ -528,9 +552,9 @@ func buildStaticVhostResponse(r *http.Request, resolved vhostResolvedRequest) (*
 		_ = file.Close()
 		return nil, err
 	}
-	if info.IsDir() {
+	if !info.Mode().IsRegular() {
 		_ = file.Close()
-		return nil, fmt.Errorf("static path %q is a directory", resolved.FilePath)
+		return nil, fmt.Errorf("static path %q is not a regular file", resolved.FilePath)
 	}
 	contentType, err := detectStaticVhostContentType(file, resolved.FilePath)
 	if err != nil {

@@ -430,6 +430,12 @@ Three patterns for the response on upstream failure:
 - `error_redirect_url` set: redirect `GET` / `HEAD`, plain-text `503`
   for everything else.
 
+`error_html_file` must name a regular file of at most 1 MiB whose name
+ends in `.html` or `.htm` (any letter case); a symbolic link must point to
+such a file. The Gateway reads it when it applies the configuration.
+Validation, saving, rollback and startup reject any other setting, and a
+stored configuration that breaks the rule keeps the Gateway from starting.
+
 Clients receive an HTTP/1 upstream's rejection, such as `413`, even
 during an upload. `response_header_timeout` starts after the whole
 request has been sent.
@@ -546,6 +552,15 @@ Request body inspection (since 1.6.0, applied after a restart):
 
 ### A.3.3 Runtime backend operations
 
+- PSGI app names, PHP-FPM `runtime_id` values and Supervisor worker
+  generations are used as directory names, so each must be a single name:
+  neither `.` nor `..`, and no `/` or `\`. Its directory must be a direct
+  child of its root and cannot be a symbolic link. The Gateway refuses to
+  start with a stored app name or `runtime_id` that breaks this rule.
+- Device enrollment follows redirects only on the original scheme, host and
+  port; any other redirect fails the enrollment. A health check follows
+  the same redirects. For any other redirect it uses the backend's own
+  3xx answer, which counts as healthy.
 - The normalized `upstream_runtime` DB domain holds **opt-in runtime
   overrides per backend key** materialized from direct upstreams /
   DNS discovery. `data/conf/upstream-runtime.json` is seed / export
@@ -784,6 +799,11 @@ or `ua_churn_threshold` above that limit cannot be reached.
 
 - Supports local files and HTTP / HTTPS feeds.
 - Inline allowlist takes precedence over feed-based blocks.
+- Validating, reading or exporting the configuration does not fetch
+  feeds. The Gateway fetches them when it applies the configuration
+  (save or startup) and then refreshes them every
+  `refresh_interval_sec`. Applying a new configuration stops the refresh
+  of the previous one.
 - Request-time security order: **`ip_reputation → bot_defense →
   semantic`**.
 
@@ -824,6 +844,10 @@ or `ua_churn_threshold` above that limit cannot be reached.
 - Notifications are about **aggregate state transitions**, not
   per-request events.
 - `webhook` and `email` are supported.
+- Webhook redirects must keep the original scheme, host and port.
+  Otherwise delivery fails.
+- Set the email subject prefix (`subject_prefix`) on one line. Line breaks
+  cause both configuration validation and mail delivery to fail.
 - Test notifications via `/notifications/test`.
 - Sink / runtime status via `/notifications/status`.
 
@@ -1016,6 +1040,9 @@ Behavior:
 - The bounded **L1 memory cache** can be enabled.
 - `POST /tukuyomi-api/cache-store/clear` clears everything
   immediately.
+- Validating the cache store settings does not create `store_dir`. The
+  Gateway creates it when it applies enabled settings, and rejects the
+  settings if it cannot.
 - Only `GET` and `HEAD` requests without a body can use the cache.
 - The Gateway bypasses the cache if any `Cookie` or `Authorization` field
   remains after it removes its own admin cookies. Responses with

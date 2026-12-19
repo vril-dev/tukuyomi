@@ -15,6 +15,7 @@ import (
 
 	"github.com/gin-gonic/gin"
 	"tukuyomi/internal/bypassconf"
+	"tukuyomi/internal/runtimefiles"
 )
 
 var (
@@ -557,6 +558,9 @@ func validatePHPRuntimeInventoryFile(cfg PHPRuntimeInventoryFile) error {
 		}
 		if !isValidConfigToken(runtime.RuntimeID) {
 			return fmt.Errorf("%s.runtime_id must contain only [a-z0-9._-]", field)
+		}
+		if !runtimefiles.ValidDirectoryName(runtime.RuntimeID) {
+			return fmt.Errorf("%s.runtime_id must be a single directory name", field)
 		}
 		if _, exists := seen[runtime.RuntimeID]; exists {
 			return fmt.Errorf("%s.runtime_id duplicates %q", field, runtime.RuntimeID)
@@ -1840,9 +1844,8 @@ func defaultDisplayNameForPSGIRuntimeID(runtimeID string) string {
 }
 
 func currentPSGIRuntimeInventoryPath() string {
-	if rt := psgiRuntimeInventoryInstance(); rt != nil {
-		rt.mu.RLock()
-		defer rt.mu.RUnlock()
+	rt := psgiRuntimeInventoryInstance()
+	if rt != nil {
 		return rt.configPath
 	}
 	return "data/psgi/inventory.json"

@@ -5670,6 +5670,7 @@ func sendEdgeDeviceEnrollment(ctx context.Context, enrollURL string, token strin
 	if err != nil {
 		return 0, nil, err
 	}
+	client.CheckRedirect = checkSameOriginRedirect
 	res, err := client.Do(req)
 	if err != nil {
 		return 0, nil, err

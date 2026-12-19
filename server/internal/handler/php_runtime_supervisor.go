@@ -20,6 +20,7 @@ import (
 	"time"
 
 	"tukuyomi/internal/daemonruntime"
+	"tukuyomi/internal/runtimefiles"
 )
 
 const (
@@ -1805,6 +1806,10 @@ func ensurePSGIRuntimeDirAccess(mat PSGIRuntimeMaterializedStatus, identity phpR
 	runtimeDir := strings.TrimSpace(mat.RuntimeDir)
 	if runtimeDir == "" {
 		return fmt.Errorf("psgi process %q runtime_dir is empty", mat.ProcessID)
+	}
+	rootDir := filepath.Join(psgiRuntimeRootDirFromInventoryPath(currentPSGIRuntimeInventoryPath()), "runtime")
+	if err := runtimefiles.ValidateChildDir(rootDir, mat.ProcessID, runtimeDir); err != nil {
+		return err
 	}
 	if os.Geteuid() == 0 && (identity.UID != 0 || identity.GID != 0) {
 		if err := filepath.Walk(runtimeDir, func(path string, info os.FileInfo, err error) error {

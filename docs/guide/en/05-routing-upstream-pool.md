@@ -186,6 +186,15 @@ What is returned on upstream failure depends on the route's
 - `error_redirect_url` set: `GET` / `HEAD` are redirected; everything
   else gets plain-text `503`.
 
+`error_html_file` must name a regular file whose name ends in `.html` or
+`.htm` (any letter case) and that is at most 1 MiB. If it is a symbolic
+link, the file it points to must meet the same rules. The Gateway reads
+the file when it applies the configuration, so apply the configuration
+again after you change the file. Validation, saving, rollback and startup
+reject a setting that breaks these rules. A stored configuration that
+breaks them keeps the Gateway from starting until you correct it, as with
+any other invalid proxy setting.
+
 Clients receive the HTTP/1 upstream's response, such as `413`, even if
 it rejects an upload before reading the whole request body. This works
 for HTTP/1, HTTP/2 and HTTP/3 clients.

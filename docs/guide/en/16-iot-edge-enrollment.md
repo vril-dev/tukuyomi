@@ -318,6 +318,10 @@ The Center URL accepted by the Gateway has constraints:
 - The path must be empty, `/`, or `/v1/enroll`.
 - The Gateway **normalizes the enrollment-request destination to
   `/v1/enroll`** on the Center.
+- The Gateway follows a redirect only to the **same scheme, host and
+  port** as the Center URL. Any other redirect fails the enrollment, so
+  if an `http://` address redirects to `https://`, enter the `https://`
+  URL.
 
 Outside local previews and trusted test networks, **use HTTPS**.
 

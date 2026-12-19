@@ -851,6 +851,7 @@ func applyIPReputationPolicyRaw(raw []byte) error {
 	if err != nil {
 		return err
 	}
+	startRuntimeIPReputation(&rt)
 	ipReputationMu.Lock()
 	closeRuntimeIPReputation(ipReputationRuntime)
 	ipReputationRuntime = &rt

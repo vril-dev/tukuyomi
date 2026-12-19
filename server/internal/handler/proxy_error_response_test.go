@@ -5,6 +5,7 @@ import (
 	"crypto/tls"
 	"errors"
 	"io"
+	"log"
 	"net"
 	"net/http"
 	"net/http/httptest"
@@ -889,4 +890,115 @@ func TestProxyHTTP2UpstreamAnswersBeforeReadingRequests(t *testing.T) {
 			wg.Wait()
 		})
 	}
+}
+
+func TestProxyConfigRejectsErrorHTMLFileThatIsNotAHTMLFile(t *testing.T) {
+	dir := t.TempDir()
+	secret := filepath.Join(dir, "secret.conf")
+	if err := os.WriteFile(secret, []byte("password=hunter2"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	raw := `{
+  "upstreams": [
+    { "name": "primary", "url": "http://127.0.0.1:8080", "weight": 1, "enabled": true }
+  ],
+  "error_html_file": "` + secret + `"
+}`
+	const rule = "error_html_file must name a regular .html or .htm file of at most 1 MiB"
+	if _, err := ValidateProxyRulesRaw(raw); err == nil || !strings.Contains(err.Error(), rule) {
+		t.Fatalf("validate: err=%v", err)
+	}
+	if _, _, _, err := NormalizeProxyRulesRawStandalone(raw); err == nil || !strings.Contains(err.Error(), rule) {
+		t.Fatalf("standalone normalize (Center): err=%v", err)
+	}
+	// A stored configuration that breaks the rule stops the Gateway at startup,
+	// like any other invalid proxy setting.
+	path := filepath.Join(dir, "proxy.json")
+	if err := os.WriteFile(path, []byte(raw), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	err := InitProxyRuntime(path, 1)
+	if err == nil || !strings.Contains(err.Error(), "invalid proxy config") || !strings.Contains(err.Error(), rule) {
+		t.Fatalf("startup: err=%v", err)
+	}
+	if strings.Contains(err.Error(), "hunter2") {
+		t.Fatalf("startup error carries the file content: %v", err)
+	}
+}
+
+// A malformed header line of an upstream response may be a cookie or another
+// credential. The error that reaches the log must not carry it.
+func TestProxyUpstreamMalformedHeaderLineIsNotLogged(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer ln.Close()
+	const secret = "sid-4f9c2d71-secret"
+	go func() {
+		for {
+			conn, err := ln.Accept()
+			if err != nil {
+				return
+			}
+			go func() {
+				defer conn.Close()
+				_ = conn.SetDeadline(time.Now().Add(5 * time.Second))
+				_, _ = bufio.NewReader(conn).ReadString('\n')
+				_, _ = io.WriteString(conn, "HTTP/1.1 200 OK\r\nSet-Cookie sid="+secret+"\r\nContent-Length: 0\r\n\r\n")
+			}()
+		}
+	}()
+	initProxyRuntimeForShortBodyTest(t, shortBodyProxyConfig("http://"+ln.Addr().String(), `"max_response_buffer_bytes": 0`))
+
+	logged := &lockedLogBuffer{}
+	prev := log.Writer()
+	log.SetOutput(logged)
+	defer log.SetOutput(prev)
+
+	r := gin.New()
+	r.NoRoute(ProxyHandler)
+	srv := httptest.NewServer(r)
+	defer srv.Close()
+	res, err := http.Get(srv.URL + "/page")
+	if err != nil {
+		t.Fatal(err)
+	}
+	body, _ := io.ReadAll(res.Body)
+	res.Body.Close()
+	if res.StatusCode != http.StatusBadGateway {
+		t.Fatalf("status=%d body=%q, want 502", res.StatusCode, body)
+	}
+	// The failure is logged after the response is written, and the event is
+	// written asynchronously.
+	for deadline := time.Now().Add(3 * time.Second); time.Now().Before(deadline); time.Sleep(10 * time.Millisecond) {
+		if text := logged.String(); strings.Contains(text, "upstream unavailable") && strings.Contains(text, `"event":"proxy_error"`) {
+			break
+		}
+	}
+	if !strings.Contains(logged.String(), "upstream unavailable") || !strings.Contains(logged.String(), `"event":"proxy_error"`) {
+		t.Fatalf("the failure was not logged: %q", logged.String())
+	}
+	if strings.Contains(logged.String(), secret) || strings.Contains(string(body), secret) {
+		t.Fatalf("a header line of the upstream response reached the log or the response:\n%s", logged.String())
+	}
+}
+
+// lockedLogBuffer collects log output that asynchronous writers also append to.
+type lockedLogBuffer struct {
+	mu  sync.Mutex
+	buf strings.Builder
+}
+
+func (b *lockedLogBuffer) Write(p []byte) (int, error) {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return b.buf.Write(p)
+}
+
+func (b *lockedLogBuffer) String() string {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return b.buf.String()
 }

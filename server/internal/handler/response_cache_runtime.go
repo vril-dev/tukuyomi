@@ -784,9 +784,6 @@ func validateResponseCacheConfig(cfg responseCacheConfig) error {
 			return fmt.Errorf("cache.memory_max_entries must be > 0 when memory_enabled=true")
 		}
 	}
-	if err := os.MkdirAll(cfg.StoreDir, 0o755); err != nil {
-		return fmt.Errorf("prepare cache.store_dir: %w", err)
-	}
 	return nil
 }
 
@@ -1182,7 +1179,7 @@ func loadProxyResponseCacheEntries(cfg responseCacheConfig) (map[string]*proxyRe
 	entries := make(map[string]*proxyResponseCacheEntry)
 	lru := list.New()
 	if err := os.MkdirAll(cfg.StoreDir, 0o755); err != nil {
-		return nil, 0, nil, err
+		return nil, 0, nil, fmt.Errorf("prepare cache.store_dir: %w", err)
 	}
 	matches, err := filepath.Glob(filepath.Join(cfg.StoreDir, "*.json"))
 	if err != nil {

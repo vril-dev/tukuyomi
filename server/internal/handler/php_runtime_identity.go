@@ -9,6 +9,8 @@ import (
 	"strconv"
 	"strings"
 	"syscall"
+
+	"tukuyomi/internal/runtimefiles"
 )
 
 type phpRuntimeResolvedIdentity struct {
@@ -142,6 +144,10 @@ func ensurePHPRuntimeRuntimeDirAccess(mat PHPRuntimeMaterializedStatus, identity
 	}
 	if runtimeDir == "" {
 		return fmt.Errorf("runtime %q runtime_dir is empty", mat.RuntimeID)
+	}
+	rootDir := filepath.Join(phpRuntimeRootDirFromInventoryPath(currentPHPRuntimeInventoryPath()), "runtime")
+	if err := runtimefiles.ValidateChildDir(rootDir, mat.RuntimeID, runtimeDir); err != nil {
+		return err
 	}
 	if os.Geteuid() == 0 && (identity.UID != 0 || identity.GID != 0) {
 		if err := filepath.Walk(runtimeDir, func(path string, info os.FileInfo, err error) error {

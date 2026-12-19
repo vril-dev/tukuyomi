@@ -1,12 +1,21 @@
 package proxyerror
 
 import (
+	"errors"
 	"fmt"
+	"io"
 	"net/http"
 	"net/url"
 	"os"
+	"path/filepath"
 	"strings"
+	"syscall"
 )
+
+// maxHTMLFileBytes bounds the maintenance page, which the Gateway keeps in memory.
+const maxHTMLFileBytes = 1 << 20
+
+var errHTMLFileRule = errors.New("error_html_file must name a regular .html or .htm file of at most 1 MiB")
 
 type Config struct {
 	HTMLFile    string
@@ -29,9 +38,9 @@ func New(cfg Config) (Response, error) {
 		return Response{}, fmt.Errorf("error_html_file and error_redirect_url are mutually exclusive")
 	}
 	if resp.htmlFile != "" {
-		body, err := os.ReadFile(resp.htmlFile)
+		body, err := readHTMLFile(resp.htmlFile)
 		if err != nil {
-			return Response{}, fmt.Errorf("error_html_file read error: %w", err)
+			return Response{}, err
 		}
 		resp.htmlBody = body
 		resp.htmlEnabled = true
@@ -42,6 +51,49 @@ func New(cfg Config) (Response, error) {
 		}
 	}
 	return resp, nil
+}
+
+func hasHTMLFileName(name string) bool {
+	name = strings.ToLower(name)
+	return strings.HasSuffix(name, ".html") || strings.HasSuffix(name, ".htm")
+}
+
+// readHTMLFile reads the maintenance page. The name is checked before the
+// file system is touched, so that the result does not tell whether other
+// files exist. The file is opened once, without following a link in its last
+// element and without blocking on a FIFO or a device, and then checked
+// through the descriptor.
+func readHTMLFile(name string) ([]byte, error) {
+	if !hasHTMLFileName(name) {
+		return nil, errHTMLFileRule
+	}
+	resolved, err := filepath.EvalSymlinks(name)
+	if err != nil {
+		return nil, fmt.Errorf("error_html_file read error: %w", err)
+	}
+	if !hasHTMLFileName(resolved) {
+		return nil, errHTMLFileRule
+	}
+	f, err := os.OpenFile(resolved, os.O_RDONLY|syscall.O_NONBLOCK|syscall.O_NOFOLLOW, 0)
+	if err != nil {
+		return nil, fmt.Errorf("error_html_file read error: %w", err)
+	}
+	defer f.Close()
+	info, err := f.Stat()
+	if err != nil {
+		return nil, fmt.Errorf("error_html_file read error: %w", err)
+	}
+	if !info.Mode().IsRegular() || info.Size() > maxHTMLFileBytes {
+		return nil, errHTMLFileRule
+	}
+	body, err := io.ReadAll(io.LimitReader(f, maxHTMLFileBytes+1))
+	if err != nil {
+		return nil, fmt.Errorf("error_html_file read error: %w", err)
+	}
+	if len(body) > maxHTMLFileBytes {
+		return nil, errHTMLFileRule
+	}
+	return body, nil
 }
 
 func (r Response) Write(w http.ResponseWriter, req *http.Request) {

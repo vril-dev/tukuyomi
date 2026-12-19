@@ -1024,3 +1024,67 @@ func findProxyRouteByName(in []ProxyRoute, name string) (ProxyRoute, bool) {
 	}
 	return ProxyRoute{}, false
 }
+
+func TestPHPRuntimeDirectoryUsesOneRuntimeID(t *testing.T) {
+	restore := resetPHPProxyFoundationForTest(t)
+	defer restore()
+	t.Chdir(t.TempDir())
+	for _, id := range []string{".", "..", "php/82", `php\82`} {
+		inventory := PHPRuntimeInventoryFile{Runtimes: []PHPRuntimeRecord{{RuntimeID: id, BinaryPath: "php-fpm", Available: true}}}
+		cfg := VhostConfigFile{Vhosts: []VhostConfig{{
+			Name: "app", Mode: "php-fpm", Hostname: "127.0.0.1", ListenPort: 9081,
+			DocumentRoot: "apps/app/public", RuntimeID: id, GeneratedTarget: "app-php",
+		}}}
+		if err := validatePHPRuntimeInventoryFile(inventory); err == nil {
+			t.Errorf("accepted runtime_id %q", id)
+		}
+		if err := validateVhostConfigFileWithInventories(cfg, inventory, PSGIRuntimeInventoryFile{}); err == nil {
+			t.Errorf("accepted app runtime_id %q", id)
+		}
+		if _, _, err := buildPHPRuntimeMaterializations(inventory, cfg); err == nil {
+			t.Errorf("built directory for runtime_id %q", id)
+		}
+	}
+}
+
+func TestPSGIRuntimeDirectoryUsesOneAppName(t *testing.T) {
+	restore := resetPHPProxyFoundationForTest(t)
+	defer restore()
+	t.Chdir(t.TempDir())
+	inventory := PSGIRuntimeInventoryFile{Runtimes: []PSGIRuntimeRecord{{RuntimeID: "perl538", Available: true}}}
+	for _, name := range []string{".", " .. ", "app/site", `app\site`} {
+		cfg := normalizeVhostConfigFile(VhostConfigFile{Vhosts: []VhostConfig{{
+			Name: name, Mode: "psgi", Hostname: "127.0.0.1", ListenPort: 9501,
+			DocumentRoot: "apps/app/public", AppRoot: "apps/app", PSGIFile: "app.psgi",
+			RuntimeID: "perl538", GeneratedTarget: "app-psgi",
+		}}})
+		if err := validateVhostConfigFileWithInventories(cfg, PHPRuntimeInventoryFile{}, inventory); err == nil {
+			t.Errorf("accepted PSGI name %q", name)
+		}
+		if _, _, err := buildPSGIRuntimeMaterializations(inventory, cfg); err == nil {
+			t.Errorf("built directory for PSGI name %q", name)
+		}
+	}
+}
+
+func TestRuntimeMaterializationRequiresDirectChildDirectories(t *testing.T) {
+	restore := resetPHPProxyFoundationForTest(t)
+	defer restore()
+	t.Chdir(t.TempDir())
+	root := filepath.Join("data", "php-fpm", "runtime")
+	if err := os.MkdirAll(root, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	target := t.TempDir()
+	if err := os.Symlink(target, filepath.Join(root, "php82")); err != nil {
+		t.Fatal(err)
+	}
+	inventory := PHPRuntimeInventoryFile{Runtimes: []PHPRuntimeRecord{{RuntimeID: "php82", BinaryPath: "php-fpm", Available: true}}}
+	cfg := VhostConfigFile{Vhosts: []VhostConfig{{Name: "app", Mode: "php-fpm", RuntimeID: "php82", GeneratedTarget: "app-php"}}}
+	if err := refreshPHPRuntimeMaterializationWithConfig(inventory, cfg); err == nil {
+		t.Error("expected runtime directory error")
+	}
+	if entries, err := os.ReadDir(target); err != nil || len(entries) != 0 {
+		t.Fatalf("unexpected runtime files: %v err=%v", entries, err)
+	}
+}

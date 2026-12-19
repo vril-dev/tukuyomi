@@ -4373,7 +4373,14 @@ func checkProxyBackendHealthContext(parent context.Context, cfg ProxyRulesConfig
 	}
 	defer closeIdleProxyRoundTripper(transport)
 
-	client := &http.Client{Transport: transport}
+	client := &http.Client{Transport: transport, CheckRedirect: func(req *http.Request, via []*http.Request) error {
+		err := checkSameOriginRedirect(req, via)
+		if err != nil && !errors.Is(err, errTooManyRedirects) {
+			// The backend answered. Another server is not part of its health.
+			return http.ErrUseLastResponse
+		}
+		return err
+	}}
 	start := time.Now()
 	resp, err := client.Do(req)
 	if err != nil {

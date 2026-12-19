@@ -7,7 +7,9 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"syscall"
 	"testing"
+	"time"
 )
 
 func TestResponseZeroValueWritesBadGateway(t *testing.T) {
@@ -122,5 +124,97 @@ func TestNewRejectsInvalidConfiguration(t *testing.T) {
 				t.Fatal("expected error")
 			}
 		})
+	}
+}
+
+func TestNewReadsOnlyHTMLFilesOfBoundedSize(t *testing.T) {
+	dir := t.TempDir()
+	write := func(name string, size int) string {
+		t.Helper()
+		path := filepath.Join(dir, name)
+		if err := os.WriteFile(path, []byte(strings.Repeat("a", size)), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		return path
+	}
+	link := func(name, target string) string {
+		t.Helper()
+		path := filepath.Join(dir, name)
+		if err := os.Symlink(target, path); err != nil {
+			t.Fatal(err)
+		}
+		return path
+	}
+	fifo := filepath.Join(dir, "fifo.html")
+	if err := syscall.Mkfifo(fifo, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Mkdir(filepath.Join(dir, "dir.html"), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	plain := write("plain.txt", 1)
+	page := write("page.html", 1)
+	for _, tc := range []struct {
+		name string
+		path string
+		ok   bool
+	}{
+		{"html", page, true},
+		{"htm", write("page.htm", 1), true},
+		{"upper case", write("PAGE.HTML", 1), true},
+		{"empty", write("empty.html", 0), true},
+		{"exactly 1 MiB", write("limit.html", maxHTMLFileBytes), true},
+		{"over 1 MiB", write("big.html", maxHTMLFileBytes+1), false},
+		{"other extension", plain, false},
+		{"no extension", write("page", 1), false},
+		{"extension after the name", write("page.html.txt", 1), false},
+		{"trailing slash", page + "/", false},
+		{"link to html", link("ok.html", page), true},
+		{"link to other extension", link("bad.html", plain), false},
+		{"link to a link to other extension", link("bad2.html", filepath.Join(dir, "bad.html")), false},
+		{"link with other extension", link("link.txt", page), false},
+		{"directory", filepath.Join(dir, "dir.html"), false},
+		{"fifo", fifo, false},
+		{"device", "/dev/null", false},
+		{"link to device", link("null.html", "/dev/null"), false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			done := make(chan error, 1)
+			go func() {
+				_, err := New(Config{HTMLFile: tc.path})
+				done <- err
+			}()
+			select {
+			case err := <-done:
+				if (err == nil) != tc.ok {
+					t.Fatalf("New(%q) err=%v want ok=%t", tc.path, err, tc.ok)
+				}
+				if err != nil && !strings.Contains(err.Error(), "error_html_file") {
+					t.Fatalf("error does not name the setting: %v", err)
+				}
+			case <-time.After(5 * time.Second):
+				t.Fatalf("New(%q) blocked", tc.path)
+			}
+		})
+	}
+}
+
+func TestNewDoesNotRevealOtherFilesThroughTheName(t *testing.T) {
+	dir := t.TempDir()
+	existing := filepath.Join(dir, "secret.conf")
+	if err := os.WriteFile(existing, []byte("password=hunter2"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	_, existsErr := New(Config{HTMLFile: existing})
+	_, missingErr := New(Config{HTMLFile: filepath.Join(dir, "missing.conf")})
+	_, noDirErr := New(Config{HTMLFile: filepath.Join(dir, "no", "such", "dir.conf")})
+	if existsErr == nil || missingErr == nil || noDirErr == nil {
+		t.Fatalf("errors: %v %v %v", existsErr, missingErr, noDirErr)
+	}
+	if existsErr.Error() != missingErr.Error() || existsErr.Error() != noDirErr.Error() {
+		t.Fatalf("messages differ: %q %q %q", existsErr, missingErr, noDirErr)
+	}
+	if strings.Contains(existsErr.Error(), "hunter2") || strings.Contains(existsErr.Error(), dir) {
+		t.Fatalf("message names the file or its content: %v", existsErr)
 	}
 }

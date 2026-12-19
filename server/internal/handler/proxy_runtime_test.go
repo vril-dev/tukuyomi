@@ -2,6 +2,7 @@ package handler
 
 import (
 	"bytes"
+	"context"
 	"crypto/tls"
 	"fmt"
 	"net"
@@ -872,6 +873,45 @@ func TestProxyHealthCheckRequestSupportsExpectedBodyRegex(t *testing.T) {
 	}
 	if statusCode != http.StatusOK {
 		t.Fatalf("status=%d want=%d", statusCode, http.StatusOK)
+	}
+}
+
+func TestEnrollmentAndHealthCheckRedirectsStayOnOrigin(t *testing.T) {
+	other := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		t.Error("unexpected request to another origin")
+		w.WriteHeader(http.StatusOK)
+	}))
+	defer other.Close()
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/local":
+			http.Redirect(w, r, "/ready", http.StatusTemporaryRedirect)
+		case "/other":
+			http.Redirect(w, r, other.URL, http.StatusTemporaryRedirect)
+		case "/loop":
+			http.Redirect(w, r, "/loop", http.StatusTemporaryRedirect)
+		default:
+			w.WriteHeader(http.StatusOK)
+		}
+	}))
+	defer server.Close()
+	for _, path := range []string{"/local", "/other", "/loop"} {
+		status, _, err := sendEdgeDeviceEnrollment(context.Background(), server.URL+path, "test", edgeDeviceEnrollmentWireRequest{})
+		if (err == nil) != (path == "/local") || (err == nil && status != http.StatusOK) {
+			t.Errorf("enrollment %s status=%d err=%v", path, status, err)
+		}
+		cfg := normalizeProxyRulesConfig(ProxyRulesConfig{HealthCheckPath: path})
+		status, _, err = checkProxyBackendHealth(cfg, mustURL(server.URL), proxyGlobalTransportProfile(cfg, proxyHTTP2ModeDefault))
+		want := http.StatusOK
+		if path == "/other" {
+			want = http.StatusTemporaryRedirect // the backend's own answer
+		}
+		if path == "/loop" {
+			want = 0 // the checks never reach an answer
+		}
+		if (err != nil) != (want == 0) || status != want {
+			t.Errorf("health check %s status=%d err=%v, want %d", path, status, err, want)
+		}
 	}
 }
 

@@ -391,6 +391,7 @@ Upstream failure response behavior:
 - If `error_html_file` and `error_redirect_url` are both unset, the proxy returns the default `502 Bad Gateway`.
 - If `error_html_file` is set, HTML-capable clients receive that page and other clients receive plain text `503`.
 - If `error_redirect_url` is set, `GET` / `HEAD` requests are redirected there and other methods receive plain text `503`.
+- `error_html_file` must name a regular file of at most 1 MiB whose name ends in `.html` or `.htm` (any letter case). If it is a symbolic link, the file it points to must meet the same rules. tukuyomi reads the file when it applies the configuration. Validation, saving, rollback and startup reject a setting that breaks the rules, and a stored configuration that breaks them keeps tukuyomi from starting until you correct it.
 
 Clients using HTTP/1, HTTP/2 or HTTP/3 receive the HTTP/1 upstream's response, such as `413`, even when it rejects an upload before reading the whole body. `response_header_timeout` starts when tukuyomi finishes sending the request.
 
@@ -508,6 +509,15 @@ DB `app_config` controls how request bodies reach the WAF under `waf.request_bod
 
 ### Runtime Backend Operations
 
+- PSGI app names, PHP-FPM `runtime_id` values and Supervisor worker
+  generations are used as directory names, so each must be a single name:
+  neither `.` nor `..`, and no `/` or `\`. Its directory must be a direct
+  child of its root and cannot be a symbolic link. The Gateway refuses to
+  start with a stored app name or `runtime_id` that breaks this rule.
+- Device enrollment follows redirects only on the original scheme, host and
+  port; any other redirect fails the enrollment. A health check follows
+  the same redirects. For any other redirect it uses the backend's own
+  3xx answer, which counts as healthy.
 - The normalized `upstream_runtime` DB domain stores opt-in runtime overrides for backend keys materialized from direct upstreams and DNS discovery; `data/conf/upstream-runtime.json` is only an empty-DB seed/export path.
 - `Backends` lists direct upstream backend objects, not backend pools.
 - `Backends` is the runtime operations panel for:
@@ -871,6 +881,7 @@ Key ideas:
 
 - supports local files and HTTP/HTTPS feeds
 - inline allowlist always wins over feed-sourced block entries
+- validating, reading or exporting the configuration does not fetch feeds. tukuyomi fetches them when it applies the configuration (save or startup) and then refreshes them every `refresh_interval_sec`; applying a new configuration stops the refresh of the previous one
 - request-time security order is `ip_reputation -> bot_defense -> semantic`
 
 ### WebSocket Scope
@@ -897,6 +908,10 @@ Key ideas:
 
 - aggregate state transitions instead of per-request alerts
 - supports `webhook` and `email`
+- Webhook redirects must keep the original scheme, host and port.
+  Otherwise delivery fails.
+- Set the email subject prefix (`subject_prefix`) on one line. Line breaks
+  cause both configuration validation and mail delivery to fail.
 - `/notifications/test` sends a test notification
 - `/notifications/status` shows sink/runtime state
 
@@ -1005,6 +1020,7 @@ Behavior summary:
 - matching responses can be stored in the internal file-backed cache
 - optional bounded L1 memory cache can be enabled
 - `POST /tukuyomi-api/cache-store/clear` clears the cache immediately
+- validating the cache store settings does not create `store_dir`. The Gateway creates it when it applies enabled settings, and rejects the settings if it cannot
 - only `GET` and `HEAD` requests without a body can use the response cache
 - the Gateway bypasses the cache if any `Cookie` or `Authorization` field remains after it removes its own admin cookies. Responses with `Set-Cookie` are never stored
 - the matching rule's `ttl` applies even if the upstream sends `Cache-Control: no-cache` or `max-age=0`. The Gateway respects `no-store` and `private`

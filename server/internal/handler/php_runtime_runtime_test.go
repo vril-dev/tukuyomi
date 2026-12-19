@@ -1025,6 +1025,40 @@ func TestApplyPHPRuntimeInventoryRawDoesNotDeadlockOnMaterializationRefresh(t *t
 	}
 }
 
+func TestApplyPSGIRuntimeInventoryRawDoesNotDeadlockOnMaterializationRefresh(t *testing.T) {
+	restore := resetPHPFoundationRuntimesForTest(t)
+	defer restore()
+
+	inventoryPath := filepath.Join(t.TempDir(), "inventory.json")
+	initConfigDBStoreForTest(t)
+	prepared, err := preparePSGIRuntimeInventoryRaw(defaultPSGIRuntimeInventoryRaw, inventoryPath)
+	if err != nil {
+		t.Fatalf("prepare psgi runtime inventory: %v", err)
+	}
+	if _, err := getLogsStatsStore().writePSGIRuntimeInventoryPreparedConfigVersion("", prepared, configVersionSourceImport, "", "test psgi runtime inventory import", 0); err != nil {
+		t.Fatalf("write psgi runtime inventory config: %v", err)
+	}
+	if err := InitPSGIRuntimeInventoryRuntime(inventoryPath, 2); err != nil {
+		t.Fatalf("InitPSGIRuntimeInventoryRuntime: %v", err)
+	}
+
+	_, etag, _, _ := PSGIRuntimeInventorySnapshot()
+	done := make(chan error, 1)
+	go func() {
+		_, _, err := ApplyPSGIRuntimeInventoryRaw(etag, "{}")
+		done <- err
+	}()
+
+	select {
+	case err := <-done:
+		if err != nil {
+			t.Fatalf("ApplyPSGIRuntimeInventoryRaw: %v", err)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("ApplyPSGIRuntimeInventoryRaw timed out while refreshing materialization")
+	}
+}
+
 func TestApplyAndRollbackVhostConfigRaw(t *testing.T) {
 	restore := resetPHPFoundationRuntimesForTest(t)
 	defer restore()

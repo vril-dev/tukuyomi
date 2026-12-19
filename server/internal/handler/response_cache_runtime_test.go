@@ -1433,6 +1433,61 @@ func TestServeProxyWithCacheUsesRuleTTL(t *testing.T) {
 	}
 }
 
+func TestResponseCacheDirectoryIsCreatedOnlyWhenAConfigurationIsApplied(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+	store := initConfigDBStoreForTest(t)
+	base := t.TempDir()
+	if _, _, err := store.writeResponseCacheConfigVersion("", responseCacheConfig{StoreDir: filepath.Join(base, "seed")}, configVersionSourceImport, "", "test seed", 0); err != nil {
+		t.Fatal(err)
+	}
+	if err := InitResponseCacheRuntime(filepath.Join(base, "cache-store.json")); err != nil {
+		t.Fatal(err)
+	}
+	dir := filepath.Join(base, "validate", "response")
+	raw := `{"enabled":true,"store_dir":` + strconv.Quote(dir) + `,"max_bytes":1048576}`
+
+	if _, err := ValidateResponseCacheRaw(raw); err != nil {
+		t.Fatal(err)
+	}
+	rec := httptest.NewRecorder()
+	c, _ := gin.CreateTestContext(rec)
+	c.Request = httptest.NewRequest(http.MethodPost, "/cache-store/validate", strings.NewReader(mustJSON(map[string]string{"raw": raw})))
+	c.Request.Header.Set("Content-Type", "application/json")
+	ValidateResponseCacheStore(c)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("validate: %d %s", rec.Code, rec.Body)
+	}
+	if _, err := os.Lstat(filepath.Join(base, "validate")); !os.IsNotExist(err) {
+		t.Fatalf("validation created the cache directory: %v", err)
+	}
+
+	_, etag, _, _ := ResponseCacheSnapshot()
+	if _, _, err := ApplyResponseCacheRaw(etag, raw); err != nil {
+		t.Fatal(err)
+	}
+	if info, err := os.Stat(dir); err != nil || !info.IsDir() {
+		t.Fatalf("applying did not create the cache directory: %v", err)
+	}
+
+	// A directory that cannot be created is reported when the configuration is
+	// applied, and nothing is saved.
+	blocker := filepath.Join(base, "file")
+	if err := os.WriteFile(blocker, nil, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	bad := `{"enabled":true,"store_dir":` + strconv.Quote(filepath.Join(blocker, "response")) + `,"max_bytes":1048576}`
+	if _, err := ValidateResponseCacheRaw(bad); err != nil {
+		t.Fatalf("validation reports the path: %v", err)
+	}
+	_, etag, _, _ = ResponseCacheSnapshot()
+	if _, _, err := ApplyResponseCacheRaw(etag, bad); err == nil || !strings.Contains(err.Error(), "prepare cache.store_dir") {
+		t.Fatalf("apply: %v", err)
+	}
+	if _, after, cfg, _ := ResponseCacheSnapshot(); after != etag || cfg.StoreDir != dir {
+		t.Fatalf("a rejected configuration was saved: etag=%q dir=%q", after, cfg.StoreDir)
+	}
+}
+
 // Early Hints and other informational answers come before the final status.
 // The final status, not the first one, is what the client and the cache see.
 func TestServeProxyWithCacheKeepsFinalStatusAfterInformationalResponse(t *testing.T) {

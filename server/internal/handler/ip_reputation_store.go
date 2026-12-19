@@ -144,6 +144,7 @@ func ReloadIPReputation() error {
 	if err != nil {
 		return err
 	}
+	startRuntimeIPReputation(&rt)
 
 	ipReputationMu.Lock()
 	defer ipReputationMu.Unlock()
@@ -651,6 +652,13 @@ func mustMarshalIPReputationObject(value map[string]any) []byte {
 	return raw
 }
 
+func startRuntimeIPReputation(rt *runtimeIPReputationConfig) {
+	rt.Default.Store.start()
+	for _, scope := range rt.Hosts {
+		scope.Store.start()
+	}
+}
+
 func closeRuntimeIPReputation(rt *runtimeIPReputationConfig) {
 	if rt == nil {
 		return
@@ -724,13 +732,21 @@ func newIPReputationStore(cfg ipReputationConfig) (*ipReputationStore, error) {
 		ctx:             ctx,
 		cancel:          cancel,
 	}
-	if store.enabled && len(store.feedURLs) > 0 {
-		if err := store.refresh(ctx); err != nil {
-			store.lastRefreshErr = err.Error()
-		}
-		go store.refreshLoop()
-	}
 	return store, nil
+}
+
+// start fetches the feeds once and then keeps refreshing them. Validating or
+// reading a configuration builds stores without starting them, so only a
+// configuration that is applied fetches feeds. The caller starts the store
+// before it becomes visible, and closes it when it is replaced.
+func (s *ipReputationStore) start() {
+	if s == nil || !s.enabled || len(s.feedURLs) == 0 {
+		return
+	}
+	if err := s.refresh(s.ctx); err != nil {
+		s.lastRefreshErr = err.Error()
+	}
+	go s.refreshLoop()
 }
 
 func (s *ipReputationStore) Close() {

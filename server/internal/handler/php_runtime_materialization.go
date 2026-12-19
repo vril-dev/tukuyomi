@@ -9,6 +9,8 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+
+	"tukuyomi/internal/runtimefiles"
 )
 
 type PHPRuntimeMaterializedStatus struct {
@@ -141,7 +143,11 @@ func refreshPHPRuntimeMaterializationWithConfig(inventory PHPRuntimeInventoryFil
 			if _, ok := desired[runtimeID]; ok {
 				continue
 			}
-			if err := os.RemoveAll(filepath.Join(rootDir, runtimeID)); err != nil {
+			dir := filepath.Join(rootDir, runtimeID)
+			if err := runtimefiles.ValidateChildDir(rootDir, runtimeID, dir); err != nil {
+				return err
+			}
+			if err := os.RemoveAll(dir); err != nil {
 				return err
 			}
 		}
@@ -186,6 +192,9 @@ func buildPHPRuntimeMaterializations(inventory PHPRuntimeInventoryFile, vhosts V
 		mat, ok := out[vhost.RuntimeID]
 		if !ok {
 			runtimeDir := filepath.Join(rootDir, vhost.RuntimeID)
+			if err := runtimefiles.ValidateChildDir(rootDir, vhost.RuntimeID, runtimeDir); err != nil {
+				return nil, rootDir, err
+			}
 			mat = phpRuntimeMaterialization{
 				RuntimeID:       vhost.RuntimeID,
 				BinaryPath:      runtime.BinaryPath,
@@ -231,11 +240,19 @@ func buildPHPRuntimeMaterializations(inventory PHPRuntimeInventoryFile, vhosts V
 }
 
 func writePHPRuntimeMaterialization(mat phpRuntimeMaterialization) error {
-	if err := os.MkdirAll(filepath.Join(mat.RuntimeDir, "pools"), 0o755); err != nil {
+	poolDir := filepath.Join(mat.RuntimeDir, "pools")
+	if err := runtimefiles.ValidateChildDir(mat.RuntimeDir, "pools", poolDir); err != nil {
+		return err
+	}
+	if err := os.MkdirAll(poolDir, 0o755); err != nil {
 		return err
 	}
 	if len(mat.SlowLogFiles) > 0 {
-		if err := os.MkdirAll(filepath.Join(mat.RuntimeDir, "slowlogs"), 0o755); err != nil {
+		slowLogDir := filepath.Join(mat.RuntimeDir, "slowlogs")
+		if err := runtimefiles.ValidateChildDir(mat.RuntimeDir, "slowlogs", slowLogDir); err != nil {
+			return err
+		}
+		if err := os.MkdirAll(slowLogDir, 0o755); err != nil {
 			return err
 		}
 	}
@@ -252,6 +269,9 @@ func writePHPRuntimeMaterialization(mat phpRuntimeMaterialization) error {
 
 func deleteStalePoolFiles(mat phpRuntimeMaterialization) error {
 	poolDir := filepath.Join(mat.RuntimeDir, "pools")
+	if err := runtimefiles.ValidateChildDir(mat.RuntimeDir, "pools", poolDir); err != nil {
+		return err
+	}
 	entries, err := os.ReadDir(poolDir)
 	if err != nil {
 		return err
@@ -477,7 +497,11 @@ func refreshPSGIRuntimeMaterializationWithConfig(inventory PSGIRuntimeInventoryF
 			if _, ok := desired[processID]; ok {
 				continue
 			}
-			if err := os.RemoveAll(filepath.Join(rootDir, processID)); err != nil {
+			dir := filepath.Join(rootDir, processID)
+			if err := runtimefiles.ValidateChildDir(rootDir, processID, dir); err != nil {
+				return err
+			}
+			if err := os.RemoveAll(dir); err != nil {
 				return err
 			}
 		}
@@ -519,6 +543,9 @@ func buildPSGIRuntimeMaterializations(inventory PSGIRuntimeInventoryFile, vhosts
 			includeExtlib = *vhost.IncludeExtlib
 		}
 		runtimeDir := filepath.Join(rootDir, processID)
+		if err := runtimefiles.ValidateChildDir(rootDir, processID, runtimeDir); err != nil {
+			return nil, rootDir, err
+		}
 		psgiPath := filepath.Join(vhost.AppRoot, filepath.FromSlash(vhost.PSGIFile))
 		out[processID] = PSGIRuntimeMaterializedStatus{
 			ProcessID:       processID,

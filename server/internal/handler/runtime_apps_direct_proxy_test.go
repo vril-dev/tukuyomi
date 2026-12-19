@@ -676,6 +676,61 @@ func TestServeProxyStaticVhostBlocksSymlinkEscape(t *testing.T) {
 	}
 }
 
+// The application owns the document root and can change it between the check of
+// a path and the open.
+func TestStaticVhostResponseChecksOpenedFile(t *testing.T) {
+	for _, tc := range []struct {
+		name    string
+		replace func(dir, file, outside string) error
+		ok      bool
+	}{
+		{"unchanged", func(string, string, string) error { return nil }, true},
+		{"removed", func(_, file, _ string) error { return os.Rename(file, file+".old") }, false},
+		{"file becomes a link", func(_, file, outside string) error {
+			return errors.Join(os.Remove(file), os.Symlink(filepath.Join(outside, "page.txt"), file))
+		}, false},
+		{"directory becomes a link", func(dir, _, outside string) error {
+			return errors.Join(os.Rename(dir, dir+".old"), os.Symlink(outside, dir))
+		}, false},
+		{"file becomes a FIFO", func(_, file, _ string) error {
+			return errors.Join(os.Remove(file), syscall.Mkfifo(file, 0o600))
+		}, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			tmp, err := filepath.EvalSymlinks(t.TempDir())
+			if err != nil {
+				t.Fatal(err)
+			}
+			docroot, outside := filepath.Join(tmp, "docroot"), filepath.Join(tmp, "outside")
+			dir := filepath.Join(docroot, "docs")
+			file := filepath.Join(dir, "page.txt")
+			if err := errors.Join(
+				os.MkdirAll(dir, 0o755), os.MkdirAll(outside, 0o755),
+				os.WriteFile(file, []byte("page"), 0o600), os.WriteFile(filepath.Join(outside, "page.txt"), []byte("private"), 0o600),
+			); err != nil {
+				t.Fatal(err)
+			}
+			resolvedPath, _, err := resolveVhostFilesystemPath(docroot, "/docs/page.txt")
+			if err != nil {
+				t.Fatal(err)
+			}
+			if err := tc.replace(dir, file, outside); err != nil {
+				t.Fatal(err)
+			}
+			resp, err := buildStaticVhostResponse(httptest.NewRequest(http.MethodGet, "/docs/page.txt", nil), vhostResolvedRequest{FilePath: resolvedPath})
+			if (err == nil) != tc.ok {
+				t.Fatalf("err=%v, want ok=%t", err, tc.ok)
+			}
+			if err == nil {
+				defer resp.Body.Close()
+				if body, err := io.ReadAll(resp.Body); err != nil || string(body) != "page" {
+					t.Fatalf("body=%q err=%v", body, err)
+				}
+			}
+		})
+	}
+}
+
 func TestServeProxyStaticVhostBlocksHiddenPathsByDefault(t *testing.T) {
 	restore := resetPHPProxyFoundationForTest(t)
 	defer restore()

@@ -189,6 +189,10 @@ Gateway accepts an HTTP or HTTPS Center URL with no userinfo credentials. The
 path must be empty, `/`, or `/v1/enroll`; Gateway normalizes the enrollment
 request to Center `/v1/enroll`.
 
+Gateway follows a redirect only to the same scheme, host and port as the
+Center URL. Any other redirect fails the enrollment, so if an `http://`
+address redirects to `https://`, enter the `https://` URL.
+
 Use HTTPS outside local preview or other trusted test networks.
 
 ## Identity and Fingerprint

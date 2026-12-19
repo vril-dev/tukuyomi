@@ -401,6 +401,12 @@ upstream failure 時の応答は次の 3 通りです。
 - `error_redirect_url` 設定時: `GET` / `HEAD` を redirect、その他は
   plain text `503`
 
+`error_html_file` には、名前が `.html` または `.htm` で終わり（大文字小文字は
+問わない）、1 MiB 以下の通常のファイルを指定する。symbolic link の場合は、
+リンク先が同じ条件を満たす必要がある。Gateway は設定の適用時にファイルを読む。
+検証・保存・ロールバック・起動時の読み込みでは、この条件に合わない設定を拒否する。
+保存済みの設定が条件に合わない場合、Gateway は起動しない。
+
 client は、HTTP/1 の upstream が body をすべて読む前にアップロードを
 拒否した場合も、`413` などの応答をそのまま受け取れる。
 `response_header_timeout` は、request を body まで送り終えてからの待ち時間。
@@ -505,6 +511,15 @@ request body の検査（1.6.0 から。再起動後に反映）:
 
 ### A.3.3　Runtime Backend Operations
 
+- PSGI の app 名、PHP-FPM の `runtime_id`、Supervisor の worker の世代名は、
+  directory 名として使われるため、1 つの名前にする。`.` と `..` は使えず、
+  `/` や `\` も含められない。directory はそれぞれの root 直下に置く必要が
+  あり、symbolic link は使えない。この規則に合わない app 名や `runtime_id` が
+  設定に残っていると、Gateway は起動しない
+- device enrollment でたどる redirect は、scheme、host、port が元の URL と
+  同じものだけ。それ以外の redirect では enrollment に失敗する。health
+  check も同じ redirect をたどり、それ以外の redirect では、backend 自身が
+  返した 3xx の response で判定する。3xx は正常として扱う
 - normalized `upstream_runtime` DB domain が direct upstream / DNS discovery
   から materialize された backend key ごとの **opt-in runtime override** を
   保持する。`data/conf/upstream-runtime.json` は空 DB の seed / export
@@ -724,6 +739,9 @@ bot behavior の判定では、1 つの IP address について、集計期間�
 
 - local file と HTTP / HTTPS feed をサポート
 - inline allowlist が feed 由来 block より優先
+- 設定の検証・参照・エクスポートでは feed を取得しない。feed は設定の適用時
+  （保存・起動）に取得し、以後は `refresh_interval_sec` ごとに更新する。
+  新しい設定を適用すると、前の設定の更新は止まる
 - request-time security の順序: **`ip_reputation → bot_defense → semantic`**
 
 ### A.5.5　WebSocket Scope
@@ -761,6 +779,10 @@ bot behavior の判定では、1 つの IP address について、集計期間�
 
 - per-request ではなく **aggregate state transition** を通知
 - `webhook`、`email` をサポート
+- Webhook の通知先が redirect を返したとき、たどるのは、元の URL と scheme、
+  host、port がすべて同じ場合だけ。それ以外への redirect では通知に失敗する
+- メールの件名の接頭辞（`subject_prefix`）は 1 行で指定する。改行があると、
+  設定の検証もメールの送信も失敗する
 - `/notifications/test` で test 通知
 - `/notifications/status` で sink / runtime 状態確認
 
@@ -944,6 +966,8 @@ no-DB fallback 実行時だけ意味を持ちます。
 - match した response は internal file-backed cache に保存可能
 - optional の bounded **L1 memory cache** を有効化可能
 - `POST /tukuyomi-api/cache-store/clear` で即時全削除
+- cache store 設定の検証では `store_dir` を作らない。有効な設定を適用するときに
+  Gateway が作成し、作成できなければ設定を拒否する
 - cache を使えるのは、body の無い `GET` と `HEAD` だけ
 - Gateway の管理画面用の cookie を取り除いた後、`Cookie` または
   `Authorization` header が 1 つでも残っていれば cache を使わない。

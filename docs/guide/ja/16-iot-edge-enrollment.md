@@ -231,6 +231,10 @@ Gateway が受け付ける Center URL には、いくつかの制約がありま
 - path は **空 / `/` / `/v1/enroll` のみ** 受け付ける
 - Gateway は enrollment request の送信先を Center の **`/v1/enroll`** へ
   正規化する
+- Gateway は、Center URL と **scheme、host、port が同じ** redirect だけを
+  たどる。それ以外の redirect では enrollment に失敗する。`http://` の URL
+  が `https://` へ redirect する場合は、最初から `https://` の URL を指定
+  すること
 
 local preview や信頼済み test network 以外では、**HTTPS を使ってください**。
 

@@ -3,6 +3,7 @@ package handler
 import (
 	"bytes"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"net/http"
@@ -692,6 +693,27 @@ func (m *notificationManager) sendWebhook(sink notificationSinkConfig, dispatch 
 	return nil
 }
 
+var errTooManyRedirects = errors.New("stopped after 10 redirects")
+
+func checkSameOriginRedirect(req *http.Request, via []*http.Request) error {
+	if len(via) >= 10 {
+		return errTooManyRedirects
+	}
+	origin := via[0].URL
+	from, err := proxyDialAddress(origin)
+	if err != nil {
+		return err
+	}
+	to, err := proxyDialAddress(req.URL)
+	if err != nil {
+		return err
+	}
+	if !strings.EqualFold(origin.Scheme, req.URL.Scheme) || !strings.EqualFold(from, to) {
+		return fmt.Errorf("redirect must use the same scheme, host and port")
+	}
+	return nil
+}
+
 func (m *notificationManager) httpClient(timeoutSec int) *http.Client {
 	if timeoutSec <= 0 {
 		timeoutSec = defaultNotificationWebhookTimeout
@@ -701,12 +723,18 @@ func (m *notificationManager) httpClient(timeoutSec int) *http.Client {
 	if c := m.httpClients[timeoutSec]; c != nil {
 		return c
 	}
-	c := &http.Client{Timeout: time.Duration(timeoutSec) * time.Second}
+	c := &http.Client{
+		Timeout:       time.Duration(timeoutSec) * time.Second,
+		CheckRedirect: checkSameOriginRedirect,
+	}
 	m.httpClients[timeoutSec] = c
 	return c
 }
 
 func sendNotificationEmail(sink notificationSinkConfig, dispatch notificationDispatch) error {
+	if strings.ContainsAny(sink.SubjectPrefix, "\r\n") {
+		return fmt.Errorf("subject_prefix must not contain line breaks")
+	}
 	host, _, found := strings.Cut(strings.TrimSpace(sink.SMTPAddress), ":")
 	if !found || strings.TrimSpace(host) == "" {
 		return fmt.Errorf("smtp_address must include host:port")
@@ -853,7 +881,9 @@ func normalizeNotificationSink(cfg notificationSinkConfig, idx int) notification
 	cfg.SMTPUsername = strings.TrimSpace(cfg.SMTPUsername)
 	cfg.SMTPPassword = strings.TrimSpace(cfg.SMTPPassword)
 	cfg.From = strings.TrimSpace(cfg.From)
-	cfg.SubjectPrefix = strings.TrimSpace(cfg.SubjectPrefix)
+	if !strings.ContainsAny(cfg.SubjectPrefix, "\r\n") {
+		cfg.SubjectPrefix = strings.TrimSpace(cfg.SubjectPrefix)
+	}
 	if cfg.SubjectPrefix == "" {
 		cfg.SubjectPrefix = defaultNotificationEmailSubjectPrefix
 	}
@@ -922,6 +952,9 @@ func validateNotificationTrigger(field string, cfg notificationTriggerConfig) er
 
 func validateNotificationSink(idx int, sink notificationSinkConfig) error {
 	field := fmt.Sprintf("sinks[%d]", idx)
+	if strings.ContainsAny(sink.SubjectPrefix, "\r\n") {
+		return fmt.Errorf("%s.subject_prefix must not contain line breaks", field)
+	}
 	if sink.Type != notificationSinkTypeWebhook && sink.Type != notificationSinkTypeEmail {
 		return fmt.Errorf("%s.type must be webhook|email", field)
 	}

@@ -529,15 +529,10 @@ func newNativeHTTP2Session(t *nativeHTTP2Transport, key nativeHTTP2ConnKey, conn
 }
 
 func (s *nativeHTTP2Session) start(ctx context.Context) error {
-	s.wg.Add(2)
-	go s.writerLoop()
-	go s.readerLoop()
-	go func() {
-		s.wg.Wait()
-		close(s.done)
-	}()
-
-	if err := s.writeFrame(ctx, func(fr *http2.Framer) error {
+	// Queue the preface before the reader runs: it acknowledges the SETTINGS
+	// of the upstream, which can arrive first, and the upstream closes a
+	// connection that does not begin with the preface.
+	written, err := s.queueFrame(ctx, func(fr *http2.Framer) error {
 		if _, err := io.WriteString(s.conn, http2.ClientPreface); err != nil {
 			return err
 		}
@@ -548,7 +543,18 @@ func (s *nativeHTTP2Session) start(ctx context.Context) error {
 			http2.Setting{ID: http2.SettingMaxFrameSize, Val: nativeHTTP2DefaultMaxFrameSize},
 			http2.Setting{ID: http2.SettingMaxHeaderListSize, Val: nativeHTTP2MaxHeaderListBytes},
 		)
-	}); err != nil {
+	})
+	if err != nil {
+		return err
+	}
+	s.wg.Add(2)
+	go s.writerLoop()
+	go s.readerLoop()
+	go func() {
+		s.wg.Wait()
+		close(s.done)
+	}()
+	if err := s.waitFrame(ctx, written); err != nil {
 		return err
 	}
 	wait := s.transport.headerWait

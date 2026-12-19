@@ -115,6 +115,10 @@ Notes:
   one-shot runner**, not from someone clicking around the UI.
 - The log paths shown in the UI live under
   `data/scheduled-tasks/logs/`.
+- When a task reaches `timeout_sec`, tukuyomi stops the shell and every
+  process it started (they run in one process group), and records the
+  result as `timeout`. A command that detaches itself into a new session
+  (for example with `setsid`) is outside that group and keeps running.
 
 ## 12.5 The runner command
 
@@ -135,6 +139,10 @@ This command:
 - Launches each task with **`/bin/sh -lc`**.
 - Records task status in `scheduled_task_runtime_state`.
 - Records lock / log artifacts under `data/scheduled-tasks/`.
+- On `SIGINT` or `SIGTERM` (Ctrl-C, `systemctl stop`), stops the running
+  task together with everything it started, records it as `failed` with
+  the error `execution interrupted`, starts no further task, and exits
+  with an error. A second signal ends the command at once.
 
 Once again, **tukuyomi has no cron daemon of its own**. Drive it from
 the platform-side scheduler.

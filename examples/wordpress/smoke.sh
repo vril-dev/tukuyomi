@@ -67,7 +67,7 @@ if [[ "${status:-}" != "200" && "${status:-}" != "302" ]]; then
 fi
 
 admin_login
-status="$(curl -sS -o "${tmp_dir}/status.body" -w "%{http_code}" -b "${admin_cookie_jar}" -c "${admin_cookie_jar}" "${curl_common[@]}" "${BASE_URL}/tukuyomi-api/status" || true)"
+status="$(curl -sS -o "${tmp_dir}/status.body" -w "%{http_code}" -b "${admin_cookie_jar}" -c "${admin_cookie_jar}" "${BASE_URL}/tukuyomi-api/status" || true)"
 if [[ "${status}" != "200" ]]; then
   echo "[wordpress-smoke][ERROR] admin status failed: ${status}" >&2
   cat "${tmp_dir}/status.body" >&2 || true

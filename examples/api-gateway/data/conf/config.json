@@ -11,5 +11,8 @@
     "device_auth": {
       "enabled": true
     }
+  },
+  "admin": {
+    "session_secret": "api-gateway-example-session-secret-12345"
   }
 }

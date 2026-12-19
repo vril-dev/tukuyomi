@@ -313,6 +313,107 @@ operations:
 	}
 }
 
+func TestUndeclaredBodyPolicy(t *testing.T) {
+	const key = "op GET /users/{id} | undeclared_body"
+	first := generateFromFile(t, "device-api.yaml", []byte("policy:\n  undeclared_body: pass\n"), nil)
+	before := lockRules(t, first)
+	if before[key] != 0 || strings.Contains(string(first.Conf), "undeclared request body") {
+		t.Fatal("undeclared_body: pass emitted a check")
+	}
+	second := generateFromFile(t, "device-api.yaml", nil, first.Lock)
+	after := lockRules(t, second)
+	if after[key] == 0 || !bytes.Contains(second.IRYAML, []byte("undeclared_body: deny")) {
+		t.Fatal("missing default undeclared body check")
+	}
+	for k, id := range before {
+		if after[k] != id {
+			t.Fatalf("%s moved from %d to %d", k, id, after[k])
+		}
+	}
+	if after["op POST /users | undeclared_body"] != 0 || after["op PUT /devices/{device-id}/settings | undeclared_body"] != 0 {
+		t.Fatal("undeclared body check emitted for a declared body")
+	}
+	_, err := Generate(Input{
+		Files:     []File{{Path: "a.yaml", Data: readTestFile(t, "device-api.yaml")}},
+		Overrides: []byte("policy:\n  undeclared_body: block\n"),
+		Options:   Options{AssetDir: testAssetDir},
+	})
+	if err == nil || !strings.Contains(err.Error(), "policy.undeclared_body must be deny, log or pass") {
+		t.Fatalf("undeclared_body: block: %v", err)
+	}
+}
+
+func TestRequireContentLengthOverride(t *testing.T) {
+	const key = "op POST /uploads | body | require_content_length"
+	first := generateFromFile(t, "edge-api.yaml", nil, nil)
+	if lockRules(t, first)[key] != 0 {
+		t.Fatal("Content-Length is required by default")
+	}
+	if warningAt(first.Warnings, "POST /uploads body", WarnBodySizeNotMeasured) == nil {
+		t.Fatal("missing BODY_SIZE_NOT_MEASURED for the default size limit")
+	}
+	overrides := []byte(`
+policy:
+  mode: enforce
+operations:
+  POST /uploads:
+    body:
+      max_bytes: 2048
+      require_content_length: true
+  GET /search:
+    body:
+      require_content_length: true
+`)
+	out := generateFromFile(t, "edge-api.yaml", overrides, first.Lock)
+	after := lockRules(t, out)
+	if after[key] == 0 || !bytes.Contains(out.Conf, []byte("deny,status:411")) || !bytes.Contains(out.IRYAML, []byte("require_content_length: true")) {
+		t.Fatal("require_content_length override not applied")
+	}
+	for k, id := range lockRules(t, first) {
+		if after[k] != id {
+			t.Fatalf("%s moved from %d to %d", k, id, after[k])
+		}
+	}
+	if !bytes.Contains(out.Conf, []byte(`"@gt 2048"`)) || warningAt(out.Warnings, "POST /uploads body", WarnNoMaxBodyBytes) != nil {
+		t.Fatal("max_bytes override not applied")
+	}
+	if warningAt(out.Warnings, "POST /uploads body", WarnBodySizeNotMeasured) != nil || warningAt(out.Warnings, "POST /uploads body", WarnBodyNotValidated) == nil {
+		t.Fatalf("unexpected warnings: %+v", out.Warnings)
+	}
+	if warningAt(out.Warnings, "GET /search body", WarnOverrideUnmatched) == nil {
+		t.Fatal("missing OVERRIDE_UNMATCHED")
+	}
+}
+
+func TestBodySizeNotMeasured(t *testing.T) {
+	spec := string(readTestFile(t, "edge-api.yaml"))
+	for _, tc := range []struct {
+		contentType string
+		warn        bool
+	}{
+		{"application/octet-stream", true},
+		{"text/plain", true},
+		{"application/*", true},
+		{"application/xml", false},
+		{"application/problem+json", false},
+		{"application/x-amz-json-1.1", false},
+	} {
+		data := strings.Replace(spec, "application/octet-stream", tc.contentType, 1)
+		out, err := Generate(Input{
+			Files:     []File{{Path: "a.yaml", Data: []byte(data)}},
+			Overrides: []byte("operations:\n  POST /uploads:\n    body: {max_bytes: 100, require_content_length: false}\n"),
+			Options:   Options{AssetDir: testAssetDir},
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		w := warningAt(out.Warnings, "POST /uploads body", WarnBodySizeNotMeasured)
+		if (w != nil) != tc.warn || w != nil && !strings.Contains(w.Message, tc.contentType) {
+			t.Fatalf("%s: warning = %+v, want warning = %v", tc.contentType, w, tc.warn)
+		}
+	}
+}
+
 func TestOverridesRejectTyposAndBadValues(t *testing.T) {
 	for _, overrides := range []string{
 		"policy:\n  mod: enforce\n",

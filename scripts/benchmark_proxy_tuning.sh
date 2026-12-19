@@ -944,6 +944,7 @@ build_preset_raw() {
     balanced)
       jq --arg upstream "${upstream}" --arg path "${BENCH_PATH}" --arg access_log_mode "${BENCH_ACCESS_LOG_MODE}" '
         .upstreams = [{"name":"primary","url":$upstream,"weight":1,"enabled":true}]
+        | .default_route = {"name":"bench-default","enabled":true,"action":{"upstream":"primary"}}
         | .access_log_mode = $access_log_mode
         | .force_http2 = false
         | .disable_compression = false
@@ -956,6 +957,7 @@ build_preset_raw() {
     low-latency)
       jq --arg upstream "${upstream}" --arg path "${BENCH_PATH}" --arg access_log_mode "${BENCH_ACCESS_LOG_MODE}" '
         .upstreams = [{"name":"primary","url":$upstream,"weight":1,"enabled":true}]
+        | .default_route = {"name":"bench-default","enabled":true,"action":{"upstream":"primary"}}
         | .access_log_mode = $access_log_mode
         | .force_http2 = false
         | .disable_compression = true
@@ -968,6 +970,7 @@ build_preset_raw() {
     buffered-guard)
       jq --arg upstream "${upstream}" --arg path "${BENCH_PATH}" --arg access_log_mode "${BENCH_ACCESS_LOG_MODE}" '
         .upstreams = [{"name":"primary","url":$upstream,"weight":1,"enabled":true}]
+        | .default_route = {"name":"bench-default","enabled":true,"action":{"upstream":"primary"}}
         | .access_log_mode = $access_log_mode
         | .force_http2 = false
         | .disable_compression = false

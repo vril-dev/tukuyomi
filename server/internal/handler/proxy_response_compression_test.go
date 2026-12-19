@@ -16,6 +16,8 @@ import (
 	"github.com/andybalholm/brotli"
 	"github.com/gin-gonic/gin"
 	"github.com/klauspost/compress/zstd"
+	"golang.org/x/net/http2"
+	"golang.org/x/net/http2/h2c"
 
 	"tukuyomi/internal/cacheconf"
 )
@@ -90,6 +92,116 @@ func TestProxyResponseCompressionGzip(t *testing.T) {
 	}
 	if got := upstreamRequests.Load(); got != 1 {
 		t.Fatalf("unexpected upstream count: %d", got)
+	}
+}
+
+// The client's Accept-Encoding decides whether the Gateway compresses, not the
+// one sent to the upstream, which a route may set or remove.
+func TestProxyResponseCompressionFollowsClientAcceptEncoding(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+	payload := `{"payload":"` + strings.Repeat("hello proxy compression ", 32) + `"}`
+	for _, tc := range []struct {
+		name         string
+		route        string
+		client       string
+		wantUpstream string
+		wantEncoding string
+	}{
+		{"route sets it, client sent none", `"set": {"Accept-Encoding": "gzip"}`, "", "gzip", ""},
+		{"route sets it, client refuses", `"set": {"Accept-Encoding": "gzip"}`, "gzip;q=0", "gzip", ""},
+		{"route removes it, client accepts", `"remove": ["Accept-Encoding"]`, "gzip", "", "gzip"},
+		{"route leaves it", `"set": {"X-Route": "api"}`, "gzip", "gzip", "gzip"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			seen := make(chan string, 1)
+			upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				seen <- r.Header.Get("Accept-Encoding")
+				w.Header().Set("Content-Type", "application/json")
+				_, _ = w.Write([]byte(payload))
+			}))
+			defer upstream.Close()
+			initProxyRuntimeForShortBodyTest(t, `{
+  "upstreams": [{ "name": "primary", "url": `+strconv.Quote(upstream.URL)+`, "weight": 1, "enabled": true }],
+  "routes": [{ "name": "api", "match": {"path": {"type": "prefix", "value": "/v1/"}},
+    "action": {"upstream": "primary", "request_headers": {`+tc.route+`}} }],
+  "default_route": {"name":"fallback","action":{"upstream":"primary"}},
+  "max_response_buffer_bytes": 1048576,
+  "response_compression": {"enabled": true, "algorithms": ["gzip"], "min_bytes": 1, "mime_types": ["application/json"]}
+}`)
+			r := gin.New()
+			r.NoRoute(ProxyHandler)
+			srv := httptest.NewServer(r)
+			defer srv.Close()
+
+			req, _ := http.NewRequest(http.MethodGet, srv.URL+"/v1/products", nil)
+			if tc.client != "" {
+				req.Header.Set("Accept-Encoding", tc.client)
+			}
+			res, err := (&http.Client{Transport: &http.Transport{DisableCompression: true}}).Do(req)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer res.Body.Close()
+			body, _ := io.ReadAll(res.Body)
+			if got := <-seen; got != tc.wantUpstream {
+				t.Fatalf("the upstream got Accept-Encoding %q, want %q", got, tc.wantUpstream)
+			}
+			if got := res.Header.Get("Content-Encoding"); got != tc.wantEncoding {
+				t.Fatalf("Content-Encoding=%q want %q", got, tc.wantEncoding)
+			}
+			if tc.wantEncoding == "" && string(body) != payload {
+				t.Fatalf("body=%q, want it as the upstream sent it", body)
+			}
+		})
+	}
+}
+
+// disable_compression is kept in the configuration, but no transport reads
+// it: the upstream transports never ask for compression on their own and
+// never decode a response. The request and the response are the same for both values.
+func TestProxyDisableCompressionHasNoEffect(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+	var gzipped bytes.Buffer
+	gz := gzip.NewWriter(&gzipped)
+	_, _ = gz.Write([]byte(strings.Repeat("hello proxy compression ", 32)))
+	_ = gz.Close()
+	for _, mode := range []string{proxyHTTP2ModeDefault, proxyHTTP2ModeH2C} {
+		for _, clientEncoding := range []string{"", "br"} {
+			var results []string
+			for _, disable := range []string{"false", "true"} {
+				seen := make(chan string, 1)
+				upstream := httptest.NewServer(h2c.NewHandler(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+					seen <- r.Header.Get("Accept-Encoding")
+					w.Header().Set("Content-Type", "application/json")
+					w.Header().Set("Content-Encoding", "gzip")
+					_, _ = w.Write(gzipped.Bytes())
+				}), &http2.Server{}))
+				initProxyRuntimeForShortBodyTest(t, `{
+  "upstreams": [{ "name": "primary", "url": `+strconv.Quote(upstream.URL)+`, "weight": 1, "enabled": true, "http2_mode": `+strconv.Quote(mode)+` }],
+  "default_route": {"name":"fallback","action":{"upstream":"primary"}},
+  "disable_compression": `+disable+`
+}`)
+				r := gin.New()
+				r.NoRoute(ProxyHandler)
+				srv := httptest.NewServer(r)
+				req, _ := http.NewRequest(http.MethodGet, srv.URL+"/v1/products", nil)
+				if clientEncoding != "" {
+					req.Header.Set("Accept-Encoding", clientEncoding)
+				}
+				res, err := (&http.Client{Transport: &http.Transport{DisableCompression: true}}).Do(req)
+				if err != nil {
+					t.Fatal(err)
+				}
+				body, _ := io.ReadAll(res.Body)
+				_ = res.Body.Close()
+				srv.Close()
+				upstream.Close()
+				results = append(results, "upstream="+<-seen+" encoding="+res.Header.Get("Content-Encoding")+" same="+strconv.FormatBool(bytes.Equal(body, gzipped.Bytes())))
+			}
+			if results[0] != results[1] || !strings.Contains(results[0], "upstream="+clientEncoding+" ") || !strings.HasSuffix(results[0], "encoding=gzip same=true") {
+				t.Fatalf("%s, client %q: disable_compression=false gave %q, true gave %q, want the same and the client's Accept-Encoding", mode, clientEncoding, results[0], results[1])
+			}
+		}
 	}
 }
 

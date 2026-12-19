@@ -112,6 +112,8 @@ Gateway は更新後のステータスが `approved` 以外であれば、プロ
 `Device Status` では、承認状態、最後のステータス確認時刻、Gateway から報告されたプラットフォーム情報、設定スナップショットの履歴を確認できます。
 スナップショット表には、マスク済みの Gateway JSON ペイロードが上限付きで保存され、必要に応じて表示またはダウンロードできます。
 
+Gateway は、スナップショットを送る前に、シークレットを `[redacted]` に置き換えます。対象は、通知の認証情報とヘッダーの値、bot defense の challenge secret、定期タスクと仮想ホストの `env` の値と引数、定期タスクのコマンド、仮想ホストの PHP 設定、アップストリーム URL・フィード URL・各エンドポイント URL の認証情報、認証情報らしい名前のプロキシヘッダーとクエリパラメーター、アプリケーション設定のシークレットです。Gateway が設定を読めなかったときは、スナップショットにエラーを引用せず、定型の文だけを入れます。以前のバージョンの Gateway が送ったスナップショットにはシークレットが平文で残っている可能性があり、Center はスナップショットを削除しないため、更新後にそれらのシークレットを変更してください。`Proxy Rules` 画面で現在のプロキシルールを取り込むと、除かれた値が `[redacted]` と表示されます。検証と割り当ての前に、`[redacted]` を実際の値に置き換えてください。`[redacted]` を含んだままのルールは、Center も Gateway も受け付けません。
+
 この Center スナップショットは、Gateway Status の `Download config` で取得するファイルとは別物です。`Download config` の出力は seed／restore に使う `config-bundle.json` artifact です。一方、Center スナップショットはデバイス identity、revision metadata、domain ごとの `etag`／`raw` を持つ署名付き fleet status payload です。
 
 ![Center の Runtime 画面](../../images/ui-samples/27-center-runtime.png)
@@ -123,7 +125,9 @@ Runtime の変更は、Center UI/API の操作だけでは Gateway に即時反�
 Gateway は、受け取った変更要求の artifact metadata とプラットフォームターゲットを検証し、圧縮済み artifact をダウンロードしたうえで、Gateway ローカルの runtime をインストールまたは削除します。pending request は、Gateway が取得する前であれば Center から取り消せます。
 runtime の削除は、Center と Gateway の両側で安全確認を行います。Center UI は最新の `Runtime inventory` をもとに危険な削除要求を無効化し、Gateway 側でもローカルの runtime ファイルを削除する直前に、Runtime App からの参照と実行中プロセスの有無を再確認します。
 
-`Runtime App Deploy` は、`php-fpm`、`psgi`、`daemon` の Runtime Apps へ小さなアプリケーションパッケージを配信する試験的なデバイス画面です。運用者は deployment root（配備ルート）を定義し、ZIP package を Center へアップロードし、package 間の差分を確認してから、1 回限りの deploy または rollback request を作成します。必要に応じて、切り替え前後に Gateway 上でシェルスクリプトを実行できます。
+runtime が稼働中のとき、Gateway はインストールのために一度停止し、完了後に起動し直します。停止後にインストールが失敗した場合も runtime を起動し直し、失敗は apply status として報告します。
+
+`Runtime App Deploy` は、`php-fpm`、`psgi`、`daemon` の Runtime Apps へ小さなアプリケーションパッケージを配信する試験的なデバイス画面です。運用者は deployment root（配備ルート）を定義し、ZIP package を Center へアップロードし、package 間の差分を確認してから、1 回限りの deploy または rollback request を作成します。必要に応じて、切り替え前後に Gateway 上でシェルスクリプトを実行できます。各スクリプトは専用のプロセスグループでタイムアウト付き（既定は 60 秒、最大 900 秒）で実行され、タイムアウトになると Gateway は子プロセスを含むグループ全体を停止します。スクリプトが終了した後に Gateway が出力を読む時間は最大 5 秒です。スクリプトが残した子プロセスがステータス更新を止めることはありませんが、常駐サービスの起動にスクリプトは使わないでください。
 
 この画面は Center 管理を前提にしています。package 履歴、deployment profile、差分 preview、手動 rollback の選択は Center に残り、Gateway は検証済み request を実行します。baseline adoption（初回採用）は明示的な操作です。デバイスが登録された、または Runtime App を報告しただけで、Center が Gateway のソースを黙って取得することはありません。
 
@@ -152,6 +156,17 @@ Center がルールファイルとリクエストボディ用の JSON Schema を
 検査の内容、上書き設定、ルール ID の割り当ては `docs/operations/openapi-allow-rules.ja.md` にまとめています。
 1.7.0 で生成したルールは、1.7.1 以降の Gateway では宣言したパスに合わず、enforce ではスコープの下が `404` になります。
 Center を先に更新し、ルールを生成し直して配布してから Gateway を更新してください（同じ文書の「1.7.0 からの更新」）。
+
+1.7.3 以降で生成したルールでは、`requestBody` の無い操作に届いたボディを検出できます。
+既定の `policy.undeclared_body: deny` では、enforce で `400` を返します。
+ルールを生成し直したら、enforce に切り替える前に detect のログを見て、仕様書に `requestBody` の記載漏れがないか確認してください。
+
+`application/octet-stream` などのアップロードにサイズの上限を適用するには、操作ごとに `body.require_content_length: true` を指定して `Content-Length` を必須にできます。
+どちらの検査でも、HTTP/2 や HTTP/3 で `Content-Length` の無いボディを検出するには、1.7.3 以降の Gateway が必要です。
+
+ボディが空であることを明示するには、`Content-Length: 0` を指定します。
+HTTP/2 や HTTP/3 の `POST`・`PUT`・`PATCH` で長さが分からず、`Content-Type` があり、WAF がボディを検査しない場合は、空のまま通信が終わっても、どちらの検査でもボディがあるものとして扱います。
+検査対象外の形式のほか、検査が `off` の場合や、バイパスエントリで `request_body` を `skip` にしたパスも同じです。
 
 ### 16.3.4　署名付きのアップロードと更新の順番
 
@@ -220,6 +235,15 @@ Gateway が受け付ける Center URL には、いくつかの制約がありま
 - path は **空 / `/` / `/v1/enroll` のみ** 受け付ける
 - Gateway は enrollment request の送信先を Center の **`/v1/enroll`** へ
   正規化する
+- Gateway は、Center URL と **scheme、host、port が同じ** redirect だけを
+  たどる。それ以外の redirect では enrollment に失敗する。`http://` の URL
+  が `https://` へ redirect する場合は、最初から `https://` の URL を指定
+  すること
+- enrollment の後、Gateway は status、upload、download の request について、
+  scheme、host、port が同じ redirect と、同じ host 名で `http://` から
+  `https://` への redirect だけをたどる。別の host への redirect では request
+  が失敗する。POST request への `301`、`302`、`303` の redirect も、本文のない
+  request として届いてしまうため失敗する
 
 local preview や信頼済み test network 以外では、**HTTPS を使ってください**。
 

@@ -52,6 +52,10 @@ if [[ "${login_status}" != "200" ]]; then
   cat "${tmp_body}" >&2
   exit 1
 fi
+if jq -e '.must_change_password == true' "${tmp_body}" >/dev/null; then
+  echo "[php-fpm-ctl][ERROR] change the initial password of ${admin_username} in the admin UI, then set WAF_ADMIN_PASSWORD to the new password" >&2
+  exit 1
+fi
 csrf_token="$(
   awk 'NF >= 7 && $6 == "tukuyomi_admin_csrf" { token = $7 } END { if (token != "") print token }' "${cookie_jar}"
 )"

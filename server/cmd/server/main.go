@@ -6,9 +6,11 @@ import (
 	"log"
 	"net/http"
 	"os"
+	"os/signal"
 	"runtime"
 	"runtime/debug"
 	"strings"
+	"syscall"
 	"time"
 
 	"github.com/gin-gonic/gin"
@@ -673,9 +675,23 @@ func runScheduledTasksCommand() {
 	if err := handler.InitScheduledTaskRuntime(config.ScheduledTaskConfigFile, config.ProxyRollbackMax); err != nil {
 		log.Fatalf("[SCHEDULE][FATAL] initialize scheduled task runtime: %v", err)
 	}
-	if err := handler.RunDueScheduledTasks(time.Now()); err != nil {
+	ctx, stop := scheduledTaskInterruptContext()
+	defer stop()
+	if err := handler.RunDueScheduledTasks(ctx, time.Now()); err != nil {
 		log.Fatalf("[SCHEDULE][FATAL] %v", err)
 	}
+}
+
+// scheduledTaskInterruptContext is done when the command gets SIGINT or SIGTERM,
+// which stops the running task and lets its result be recorded. The first
+// signal restores the default, so a second one ends the command at once.
+func scheduledTaskInterruptContext() (context.Context, context.CancelFunc) {
+	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+	go func() {
+		<-ctx.Done()
+		stop()
+	}()
+	return ctx, stop
 }
 
 func runBootstrapScheduledTaskDefaultsCommand() {

@@ -85,6 +85,12 @@ func (t *nativeHTTP1Transport) RoundTrip(req *http.Request) (*http.Response, err
 	if err == nil {
 		return resp, nil
 	}
+	if bodyErr, ok := err.(nativeHTTP1RequestBodyError); ok {
+		return nil, bodyErr.error
+	}
+	if req != nil && req.Context().Err() != nil {
+		return nil, req.Context().Err()
+	}
 	if !nativeHTTP1RetryableConnError(err) {
 		return nil, err
 	}
@@ -96,6 +102,9 @@ func (t *nativeHTTP1Transport) RoundTrip(req *http.Request) (*http.Response, err
 		return nil, err
 	}
 	resp, retryErr := t.roundTripOnce(replayReq, true)
+	if bodyErr, ok := retryErr.(nativeHTTP1RequestBodyError); ok {
+		return nil, bodyErr.error
+	}
 	if retryErr != nil {
 		return nil, fmt.Errorf("native http1 retry after closed connection failed: first=%v; retry=%w", err, retryErr)
 	}
@@ -124,6 +133,9 @@ func (t *nativeHTTP1Transport) roundTripOnce(req *http.Request, skipIdle bool) (
 	}
 
 	ctx := req.Context()
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
 	pc, err := t.acquireConn(ctx, key, req.URL.Hostname(), skipIdle)
 	if err != nil {
 		return nil, err
@@ -141,32 +153,143 @@ func (t *nativeHTTP1Transport) roundTripOnce(req *http.Request, skipIdle bool) (
 	} else {
 		pc.bw.Reset(pc.conn)
 	}
-	if err := nativeHTTP1WriteRequestBuffered(pc.bw, req); err != nil {
-		stopContextWatch()
-		return nil, err
-	}
-	if t.headerWait > 0 {
-		_ = pc.conn.SetReadDeadline(time.Now().Add(t.headerWait))
-	}
 	if pc.br == nil {
 		pc.br = bufio.NewReader(pc.conn)
 	}
+	var upload *nativeHTTP1Upload
+	if req.Body != nil && req.Body != http.NoBody && req.ContentLength != 0 && proxyUpgradeType(req.Header) == "" {
+		plan, err := nativeHTTP1PrepareRequestWrite(req)
+		if err != nil {
+			stopContextWatch()
+			return nil, nativeRequestBuildError{Err: err}
+		}
+		body := req.Body
+		upload = &nativeHTTP1Upload{
+			done:      make(chan struct{}),
+			closeBody: sync.OnceFunc(func() { _ = body.Close() }),
+		}
+		go upload.write(pc, plan, body, t.headerWait)
+	} else {
+		if err := nativeHTTP1WriteRequestBuffered(pc.bw, req); err != nil {
+			stopContextWatch()
+			return nil, err
+		}
+		if t.headerWait > 0 {
+			_ = pc.conn.SetReadDeadline(time.Now().Add(t.headerWait))
+		}
+	}
 	resp, err := nativeHTTP1ReadFinalResponse(pc.br, req)
+	if upload != nil {
+		err = upload.finishHeaders(req, pc.conn, err)
+	}
 	if err != nil {
 		stopContextWatch()
 		return nil, err
 	}
 	_ = pc.conn.SetReadDeadline(time.Time{})
 
-	if resp.StatusCode == http.StatusSwitchingProtocols {
+	if resp.StatusCode == http.StatusSwitchingProtocols && upload == nil {
 		resp.Body = &nativeHTTP1UpgradeBody{transport: t, pc: pc, br: pc.br, stopContextWatch: stopContextWatch}
 		releaseConn = false
 		return resp, nil
 	}
 
-	resp.Body = nativeHTTP1ResponseBody(t, resp, pc, stopContextWatch)
+	body := nativeHTTP1ResponseBody(t, resp, pc, stopContextWatch)
+	body.upload = upload
+	resp.Body = body
 	releaseConn = false
 	return resp, nil
+}
+
+// The upstream may have sent an answer just before it stopped reading.
+const nativeHTTP1ResponseAfterWriteErrorWait = 500 * time.Millisecond
+
+// Only the sender writes to bw and reads the request body. Either side
+// may close the body. The response reader takes over the read deadline
+// under mu after the final headers. Closing done publishes err and ends
+// the sender's use of the connection.
+type nativeHTTP1Upload struct {
+	mu          sync.Mutex
+	headersRead bool
+	closeBody   func()
+	done        chan struct{}
+	err         error
+}
+
+type nativeHTTP1RequestBodyError struct{ error }
+
+func (u *nativeHTTP1Upload) write(pc *nativeHTTP1PooledConn, plan nativeHTTP1RequestWritePlan, body io.Reader, wait time.Duration) {
+	err := nativeHTTP1WritePlannedRequest(pc.bw, plan, body)
+	// Another attempt can read the body again if it was empty or the
+	// connection failed before the first read. It may start once done closes.
+	if counter, ok := body.(*proxyRequestBodyCounter); !ok || counter.bytes.Load() > 0 {
+		defer u.closeBody()
+	}
+	u.mu.Lock()
+	defer u.mu.Unlock()
+	u.err = err
+	if _, failedRead := err.(nativeHTTP1RequestBodyError); failedRead {
+		_ = pc.conn.Close()
+	} else if !u.headersRead {
+		if err != nil {
+			wait = nativeHTTP1ResponseAfterWriteErrorWait
+		}
+		if wait > 0 {
+			_ = pc.conn.SetReadDeadline(time.Now().Add(wait))
+		}
+	}
+	close(u.done)
+}
+
+func (u *nativeHTTP1Upload) finishHeaders(req *http.Request, conn net.Conn, readErr error) error {
+	u.mu.Lock()
+	u.headersRead = true
+	writeErr := u.err
+	u.mu.Unlock()
+	if _, failedRead := writeErr.(nativeHTTP1RequestBodyError); failedRead {
+		return writeErr
+	}
+	if readErr == nil {
+		return nil
+	}
+	if writeErr != nil {
+		return writeErr
+	}
+	_ = conn.Close()
+	// Now only a pending read of the body can hold up the sender.
+	select {
+	case <-u.done:
+		return readErr
+	case <-time.After(nativeHTTP1BodyReaderWait):
+		u.closeBody()
+	}
+	// An interrupted read may need the handler to return. Wait only
+	// when another attempt could inspect or replay the request body.
+	if nativeHTTP1RetryableConnError(readErr) && nativeHTTP1RequestReplayable(req) {
+		select {
+		case <-u.done:
+		case <-req.Context().Done():
+			return req.Context().Err()
+		}
+	}
+	return readErr
+}
+
+// Interrupt a pending write. The upstream may have read the last byte
+// before the sender reported success, as in net/http's wroteRequest.
+func (u *nativeHTTP1Upload) sent(conn net.Conn) bool {
+	select {
+	case <-u.done:
+		return u.err == nil
+	default:
+	}
+	_ = conn.SetWriteDeadline(time.Unix(1, 0))
+	select {
+	case <-u.done:
+		return u.err == nil && conn.SetWriteDeadline(time.Time{}) == nil
+	case <-time.After(nativeHTTP1BodyReaderWait):
+		return false
+	}
 }
 
 func nativeHTTP1RequestReplayable(req *http.Request) bool {
@@ -309,9 +432,11 @@ func (t *nativeHTTP1Transport) acquireConn(ctx context.Context, key nativeHTTP1C
 		}
 		select {
 		case <-ctx.Done():
-			t.removeConnWaiter(key, waiter)
-			return nil, ctx.Err()
 		case <-waiter:
+		}
+		if err := ctx.Err(); err != nil {
+			t.removeConnWaiter(key, waiter)
+			return nil, err
 		}
 	}
 }
@@ -409,6 +534,14 @@ func (t *nativeHTTP1Transport) reserveConnOrWait(ctx context.Context, key native
 func (t *nativeHTTP1Transport) removeConnWaiter(key nativeHTTP1ConnKey, waiter chan struct{}) {
 	t.mu.Lock()
 	defer t.mu.Unlock()
+	// If the slot was offered to this request as it was cancelled,
+	// pass the notification to the next waiter.
+	select {
+	case <-waiter:
+		t.signalWaiterLocked(key)
+		return
+	default:
+	}
 	waiters := t.waiters[key]
 	for i, candidate := range waiters {
 		if candidate == waiter {
@@ -535,6 +668,10 @@ func nativeHTTP1WriteRequestBuffered(bw *bufio.Writer, req *http.Request) error 
 	if err != nil {
 		return nativeRequestBuildError{Err: err}
 	}
+	return nativeHTTP1WritePlannedRequest(bw, plan, req.Body)
+}
+
+func nativeHTTP1WritePlannedRequest(bw *bufio.Writer, plan nativeHTTP1RequestWritePlan, body io.Reader) error {
 	if _, err := bw.WriteString(plan.method); err != nil {
 		return err
 	}
@@ -573,15 +710,12 @@ func nativeHTTP1WriteRequestBuffered(bw *bufio.Writer, req *http.Request) error 
 	if _, err := io.WriteString(bw, "\r\n"); err != nil {
 		return err
 	}
-	if plan.hasBody {
-		if plan.useChunked {
-			if err := nativeHTTP1WriteChunkedBody(bw, req.Body, plan.trailers); err != nil {
-				return err
-			}
-		} else if plan.contentLength > 0 {
-			if _, err := io.CopyN(bw, req.Body, plan.contentLength); err != nil {
-				return err
-			}
+	if plan.hasBody && (plan.useChunked || plan.contentLength > 0) {
+		if err := bw.Flush(); err != nil {
+			return err
+		}
+		if err := nativeHTTP1WriteRequestBody(bw, body, plan); err != nil {
+			return err
 		}
 	}
 	return bw.Flush()
@@ -691,6 +825,13 @@ func nativeHTTP1PrepareRequestWrite(req *http.Request) (nativeHTTP1RequestWriteP
 	}
 	if hasBody && req.ContentLength >= 0 {
 		plan.contentLength = req.ContentLength
+	} else if !hasBody {
+		// These methods normally have a body, so its absence is stated
+		// (RFC 9110 section 8.6).
+		switch method {
+		case http.MethodPost, http.MethodPut, http.MethodPatch:
+			plan.contentLength = 0
+		}
 	}
 	for name, values := range req.Header {
 		canonical := http.CanonicalHeaderKey(name)
@@ -735,37 +876,53 @@ func nativeHTTP1ValidateTrailers(trailer http.Header) (http.Header, error) {
 	return out, nil
 }
 
-func nativeHTTP1WriteChunkedBody(w *bufio.Writer, body io.Reader, trailer http.Header) error {
+// Flush each piece before asking the client for more. It may wait for
+// the upstream's answer to that piece before it sends the next one.
+func nativeHTTP1WriteRequestBody(w *bufio.Writer, body io.Reader, plan nativeHTTP1RequestWritePlan) error {
 	buf := proxybuffer.GetCopyBuffer()
 	defer proxybuffer.PutCopyBuffer(buf)
-	for {
+	remaining := plan.contentLength
+	for remaining != 0 {
+		if remaining > 0 && remaining < int64(len(buf)) {
+			buf = buf[:remaining]
+		}
 		n, readErr := body.Read(buf)
+		if readErr != nil && (readErr != io.EOF || remaining > int64(n)) {
+			return nativeHTTP1RequestBodyError{readErr}
+		}
 		if n > 0 {
-			var chunkSize [32]byte
-			if _, err := w.Write(strconv.AppendInt(chunkSize[:0], int64(n), 16)); err != nil {
-				return err
-			}
-			if _, err := io.WriteString(w, "\r\n"); err != nil {
-				return err
+			if plan.useChunked {
+				var chunkSize [32]byte
+				line := strconv.AppendInt(chunkSize[:0], int64(n), 16)
+				if _, err := w.Write(append(line, '\r', '\n')); err != nil {
+					return err
+				}
+			} else {
+				remaining -= int64(n)
 			}
 			if _, err := w.Write(buf[:n]); err != nil {
 				return err
 			}
-			if _, err := io.WriteString(w, "\r\n"); err != nil {
+			if plan.useChunked {
+				if _, err := w.WriteString("\r\n"); err != nil {
+					return err
+				}
+			}
+			if err := w.Flush(); err != nil {
 				return err
 			}
 		}
-		if readErr != nil {
-			if readErr != io.EOF {
-				return readErr
-			}
+		if readErr == io.EOF {
 			break
 		}
+	}
+	if !plan.useChunked {
+		return nil
 	}
 	if _, err := io.WriteString(w, "0\r\n"); err != nil {
 		return err
 	}
-	for name, values := range trailer {
+	for name, values := range plan.trailers {
 		for _, value := range values {
 			if err := nativeHTTP1WriteHeaderField(w, name, value); err != nil {
 				return err
@@ -994,7 +1151,7 @@ func nativeHTTP1ParseSmallDecimal(raw []byte) (int, bool) {
 	return n, true
 }
 
-func nativeHTTP1ResponseBody(t *nativeHTTP1Transport, resp *http.Response, pc *nativeHTTP1PooledConn, stopContextWatch func() bool) io.ReadCloser {
+func nativeHTTP1ResponseBody(t *nativeHTTP1Transport, resp *http.Response, pc *nativeHTTP1PooledConn, stopContextWatch func() bool) *nativeHTTP1Body {
 	if resp == nil || resp.Request == nil || resp.Request.Method == http.MethodHead || resp.StatusCode == http.StatusNoContent || resp.StatusCode == http.StatusNotModified {
 		return &nativeHTTP1Body{
 			reader:           bytes.NewReader(nil),
@@ -1041,6 +1198,7 @@ func nativeHTTP1CanReuseResponse(resp *http.Response) bool {
 }
 
 type nativeHTTP1Body struct {
+	upload           *nativeHTTP1Upload
 	reader           io.Reader
 	transport        *nativeHTTP1Transport
 	pc               *nativeHTTP1PooledConn
@@ -1073,12 +1231,17 @@ func (b *nativeHTTP1Body) Close() error {
 func (b *nativeHTTP1Body) release() {
 	b.once.Do(func() {
 		reusable := b.reusable && b.exhausted
+		if reusable && b.upload != nil {
+			reusable = b.upload.sent(b.pc.conn)
+		}
 		if b.stopContextWatch != nil && !b.stopContextWatch() {
 			reusable = false
 		}
 		if b.transport != nil {
 			b.transport.releaseConn(b.pc, reusable)
-			return
+		}
+		if b.upload != nil && !reusable {
+			b.upload.closeBody()
 		}
 	})
 }

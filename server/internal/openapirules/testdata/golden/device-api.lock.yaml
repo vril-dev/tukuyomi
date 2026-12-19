@@ -1,27 +1,30 @@
 # Rule ID lock. Keep it with the overrides; it keeps rule IDs stable when the rules are generated again.
 # source sha256: 02ce9c1f314c8c01d47bdefe0d2934a1fc794183958f320b9a9e148aa3e590aa
-# generator: tukuyomi-openapi-rules/2
+# generator: tukuyomi-openapi-rules/3
 # mode: detect
 lock_version: 1
 rule_id_base: 60000
 rules:
+  global | encoded_separator: 60002
   global | unknown_endpoint: 60001
   op DELETE /users/{id}: 60420
   op DELETE /users/{id} | crs_exclusion: 60429
-  op DELETE /users/{id} | crs_exclusion_guard: 60426
+  op DELETE /users/{id} | crs_exclusion_guard: 60427
   op DELETE /users/{id} | path:id | maximum: 60425
   op DELETE /users/{id} | path:id | minimum: 60424
   op DELETE /users/{id} | path:id | value: 60423
   op DELETE /users/{id} | security: 60421
+  op DELETE /users/{id} | undeclared_body: 60426
   op DELETE /users/{id} | unknown_query: 60422
   op GET /files/{name}.json: 60310
   op GET /files/{name}.json | path:name | max_length: 60314
   op GET /files/{name}.json | path:name | pattern: 60313
   op GET /files/{name}.json | security: 60311
+  op GET /files/{name}.json | undeclared_body: 60315
   op GET /files/{name}.json | unknown_query: 60312
   op GET /users/{id}: 60410
   op GET /users/{id} | crs_exclusion: 60419
-  op GET /users/{id} | crs_exclusion_guard: 69014
+  op GET /users/{id} | crs_exclusion_guard: 69015
   op GET /users/{id} | duplicate: 60414
   op GET /users/{id} | header:X-Device-Id | value: 69013
   op GET /users/{id} | path:id | maximum: 60417
@@ -34,16 +37,18 @@ rules:
   op GET /users/{id} | query:limit | value: 69010
   op GET /users/{id} | required: 60412
   op GET /users/{id} | security: 60411
+  op GET /users/{id} | undeclared_body: 69014
   op GET /users/{id} | unknown_query: 60413
   op GET /users/me: 60210
   op GET /users/me | security: 60211
+  op GET /users/me | undeclared_body: 60213
   op GET /users/me | unknown_query: 60212
   op POST /users: 60510
   op POST /users | body | content_type: 60514
   op POST /users | body | content_type_missing: 60515
   op POST /users | body | parse_error: 60518
   op POST /users | body | required: 60513
-  op POST /users | body | schema: 69015
+  op POST /users | body | schema: 69016
   op POST /users | body | size: 60516
   op POST /users | body | size_json: 60517
   op POST /users | security: 60511

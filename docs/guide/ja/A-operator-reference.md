@@ -60,7 +60,8 @@ container 起動で通常必要になる env:
   control / edge helper のまま。
 - `server.read_header_timeout_sec`: request line と header のみ
 - `server.read_timeout_sec`: request line + header + body 全体の inbound
-  read budget
+  read budget。1.7.3 から、HTTP/3 では header を受け取った後、request
+  ごとに body の読み取りにこの上限を適用する
 - `server.write_timeout_sec`: response write の上限
 - `server.idle_timeout_sec`: keep-alive の request 間 idle 時間の上限
 - `server.graceful_shutdown_timeout_sec`: deploy / reload 時に live
@@ -260,6 +261,20 @@ MinIO integration test は通常回帰では skip されます。実行する場
 - CLI / automation は user ごとの **personal access token** を使う
 - Gateway と Center の管理 UI は username / password login と
   DB-backed session cookie を使う
+- seed ファイル（`make setup`）から作った管理者は、Gateway と Center の
+  どちらでも、初回の sign-in で password を変更し、新しい password で
+  sign-in し直す。`TUKUYOMI_ADMIN_BOOTSTRAP_*` で作った管理者は、指定した
+  password をそのまま使える。ただし、1.7.2 以前に作ってから password を一度も
+  変えていない場合は、更新後に 1 回だけ変更が必要になる
+- `must_change_password` が有効な間にできるのは、session の確認、password
+  の変更、sign-in に必要な MFA、sign-out だけ。それ以外の管理 API は、
+  その user の personal access token を使っても `403` を返す。変更後はその
+  token がまた使えるので、覚えの無いものは失効させる。Gateway と Center は
+  `admin.read_only=true` でも、この初回の password 変更はできる
+- Center は `admin.read_only=true` のとき、参照以外の管理 API の request を
+  すべて `403`（`read_only: true`）で拒否する。enrollment の承認、device の
+  失効、rule・runtime・アプリ配布の割り当て、Remote SSH の session などが
+  対象。sign-in と sign-out、proxy rules の検証はできる
 - sign-in と MFA の body は 8 KiB まで読む。password の確認は argon2id
   （1 回あたり 64 MiB と CPU core 1 つの約 0.1 秒）なので、sign-in の確認は
   同時に 2 件まで、さらに 8 件まで最長 5 秒待たせ、超えると `503`
@@ -390,6 +405,25 @@ upstream failure 時の応答は次の 3 通りです。
 - `error_redirect_url` 設定時: `GET` / `HEAD` を redirect、その他は
   plain text `503`
 
+`error_html_file` には、名前が `.html` または `.htm` で終わり（大文字小文字は
+問わない）、1 MiB 以下の通常のファイルを指定する。symbolic link の場合は、
+リンク先が同じ条件を満たす必要がある。Gateway は設定の適用時にファイルを読む。
+検証・保存・ロールバック・起動時の読み込みでは、この条件に合わない設定を拒否する。
+保存済みの設定が条件に合わない場合、Gateway は起動しない。
+
+client は、HTTP/1 の upstream が body をすべて読む前にアップロードを
+拒否した場合も、`413` などの応答をそのまま受け取れる。
+`response_header_timeout` は、request を body まで送り終えてからの待ち時間。
+
+Gateway が request を読み終えた後に HTTP/1 の client が接続を切ると、
+Gateway は upstream への request や接続待ちを取り消す。送信側だけを閉じた
+場合も切断として扱う。retry は行わず、passive health と circuit breaker で
+upstream の failure に数えない。
+
+1.7.3 から、HTTP/1 の client に返す `HEAD` の response には、upstream が返した
+`Content-Length` が付く。response を buffer する場合も同じで、値が
+`max_response_buffer_bytes` を超えていても付く。
+
 buffer する upstream の response（`max_response_buffer_bytes` が `0` より
 大きい）で、宣言した `Content-Length` より body が短い、または chunked body
 が終わりまで届かないものは failure として扱う。buffer しない response は
@@ -422,6 +456,13 @@ routing model:
 - `action.host_rewrite` / `action.path_rewrite.prefix` /
   `action.query_rewrite`: outbound rewrite
 - `action.request_headers` / `action.response_headers`: bounded header 制御
+- route の `request_headers` で `Accept-Encoding` を設定または削除しても、
+  変わるのは upstream への request だけ。1.7.3 から、Gateway は client の
+  request の `Accept-Encoding` で response を圧縮するかどうかを決める。
+  以前は upstream へ送る側の値を使っていたため、route で設定すると、圧縮を
+  受け付けない client にも圧縮して返し、route で削除すると、圧縮しなく
+  なっていた。この header のために upstream が圧縮した response は、今まで
+  どおり、どの client にもそのまま届く。
 - `response_header_sanitize`: 最終 response-header safety gate
 - structured editor は次の順で workflow を見せる
   1. `Upstreams`
@@ -469,8 +510,13 @@ request body の検査（1.6.0 から。再起動後に反映）:
 ```
 
 - `mode`: `enforce`（既定）は検査して遮断、`detect` は body が原因の遮断を
-  止めずに `waf_block_dry_run` として記録、`off` は 1.6.0 より前と同じく
-  body を検査しない
+  止めずに `waf_block_dry_run` として記録、`off` は body の中身を検査しない
+- 1.7.3 から、HTTP/2 や HTTP/3 の body に `Content-Length` が無いときは
+  WAF にだけ `Transfer-Encoding: chunked` を渡す。body の有無は検査の結果で
+  判断し、検査しない request では先頭の 1 バイトが届くかどうかで確かめる。
+  ただし、`Content-Type` のある `POST`・`PUT`・`PATCH` は、検査が `off` の
+  とき、bypass entry の `"request_body": "skip"` で path の検査を止めている
+  とき、検査対象外の形式のときは、データを待たずに body があるものとして扱う
 - form、multipart、JSON、XML の body を `inspect_limit_bytes`（1 KiB〜
   1 MiB）まで検査し、残りはそのまま流す。`oversize_action: reject` なら
   代わりに `413` を返す
@@ -480,6 +526,15 @@ request body の検査（1.6.0 から。再起動後に反映）:
 
 ### A.3.3　Runtime Backend Operations
 
+- PSGI の app 名、PHP-FPM の `runtime_id`、Supervisor の worker の世代名は、
+  directory 名として使われるため、1 つの名前にする。`.` と `..` は使えず、
+  `/` や `\` も含められない。directory はそれぞれの root 直下に置く必要が
+  あり、symbolic link は使えない。この規則に合わない app 名や `runtime_id` が
+  設定に残っていると、Gateway は起動しない
+- device enrollment でたどる redirect は、scheme、host、port が元の URL と
+  同じものだけ。それ以外の redirect では enrollment に失敗する。health
+  check も同じ redirect をたどり、それ以外の redirect では、backend 自身が
+  返した 3xx の response で判定する。3xx は正常として扱う
 - normalized `upstream_runtime` DB domain が direct upstream / DNS discovery
   から materialize された backend key ごとの **opt-in runtime override** を
   保持する。`data/conf/upstream-runtime.json` は空 DB の seed / export
@@ -652,6 +707,8 @@ endpoint 群:
   `"request_body_inspect_limit_bytes"` で検査の上限を上書きできる
   （1 KiB〜1 MiB、`skip` とは併用不可）。これらを指定した entry では WAF は
   有効のまま。`extra_rule` も body の指定もない entry だけが完全 bypass
+- entry が request に適用されるのは、request path の読み方
+  （A.5.14）がすべて entry に合うときだけ
 
 ### A.5.2　Country Block
 
@@ -669,9 +726,23 @@ endpoint 群:
 
 ### A.5.3　Rate Limit
 
+rate limit、quarantine、一時的な IP の block、回答待ちの bot challenge が
+メモリー上に持つ状態は、表ごとに 65,536 件まで。semantic 検査と bot
+behavior の request 履歴、管理 API の rate limit は 4,096 件まで。新しい key
+を追加するときは、期限切れの entry から先に置き換える。それでも空きが
+なければ、期限が最も近い entry を削除するため、集計や一時的な block が期限
+より前に終わることがある。session や JWT の subject を key にする rate limit は
+別の表を使うので、IP address や国ごとの集計を押し出すことはない。
+
+bot behavior の判定では、1 つの IP address について、集計期間内の path と
+`User-Agent` をそれぞれ 4,096 種類まで数える。`path_fanout_threshold` と
+`ua_churn_threshold` にこれを超える値を指定すると、その条件は成立しない。
+
 `paths.rate_limit_file` の既定は `conf/rate-limit.json`。
 
 - JSON 形式で `default_policy` と `rules`
+- rule は、request path の読み方（A.5.14）のいずれかが合えば
+  その request に適用する。読み方ごとに、順に試して最初に合ったものを使う
 - `key_by`: `ip` / `country` / `ip_country` / `session` / `ip_session` /
   `jwt_sub` / `ip_jwt_sub`
 - adaptive throttling で bot / semantic risk を利用可能
@@ -683,6 +754,9 @@ endpoint 群:
 
 - local file と HTTP / HTTPS feed をサポート
 - inline allowlist が feed 由来 block より優先
+- 設定の検証・参照・エクスポートでは feed を取得しない。feed は設定の適用時
+  （保存・起動）に取得し、以後は `refresh_interval_sec` ごとに更新する。
+  新しい設定を適用すると、前の設定の更新は止まる
 - request-time security の順序: **`ip_reputation → bot_defense → semantic`**
 
 ### A.5.5　WebSocket Scope
@@ -720,6 +794,10 @@ endpoint 群:
 
 - per-request ではなく **aggregate state transition** を通知
 - `webhook`、`email` をサポート
+- Webhook の通知先が redirect を返したとき、たどるのは、元の URL と scheme、
+  host、port がすべて同じ場合だけ。それ以外への redirect では通知に失敗する
+- メールの件名の接頭辞（`subject_prefix`）は 1 行で指定する。改行があると、
+  設定の検証もメールの送信も失敗する
 - `/notifications/test` で test 通知
 - `/notifications/status` で sink / runtime 状態確認
 
@@ -738,11 +816,24 @@ endpoint 群:
 - path-aware override
 - global / per-flow `dry_run`
 
+challenge、signal の検査、behavior の集計は、`GET` request だけが対象。
+quarantine は、`quarantine.status_code` の status で client を拒否し、すべての
+method に効く。1.7.3 より前は、quarantine 中の client も、`POST`、`PUT`、
+`DELETE` など `GET` 以外の request は送れた。`path_prefixes`、`exempt_cidrs`、
+`dry_run` は、どの method でも同じように quarantine を限定する。
+
+`path_prefixes` の対象になるのは、request path の読み方
+（A.5.14）のいずれかが prefix の下にあるときである。読み方によって違う
+path-aware override（`path_policies`）に合うときは、設定ごとに厳しい方の
+値を使う。
+
 ### A.5.10　Semantic Security
 
 `paths.semantic_file` の既定は `conf/semantic.json`。
 
 - enforcement stage: `off` / `log_only` / `challenge` / `block`
+- request が scoring を省かれるのは、request path の読み方
+  （A.5.14）がすべて `exempt_path_prefixes` のいずれかの下にあるときだけ
 - temporal signal を含む request scoring
 - `semantic_anomaly` log には `reason_list` と `score_breakdown`
 
@@ -790,6 +881,47 @@ semantic、`client_ip` hash policy、ログ、country 解決が使う client の
   上書きする
 - route の `access.*` の CIDR は引き続き接続元を使う
 - listener の設定なので **restart が必要**
+
+### A.5.14　Request Path の照合
+
+1.7.3 から、path を指定する policy file は、request の path を 2 通りに読み、
+escape が二重に書かれているときは 3 通り目でも読む。
+
+- **受信したまま**: `%XX` を 1 回だけ decode し、ほかは変えない。`/a%2Fb` は
+  `/a/b`、`//a` は `//a` のまま、`/a/../b` も `/a/../b` のまま
+- **正規化**: 上に加えて、`\` と `%5C` を `/` として読み、各 segment の
+  `;parameters` を取り除き、連続する `/` を 1 つにまとめ、`.` と `..` の
+  segment を解決する（RFC 3986 section 5.2.4）。`/a/..%2Fb;x=1//c` は
+  `/b/c`。末尾の `/` は残す
+- **二重 escape の解決**: escape が二重に書かれている（`%252e`）ときだけ。その escape も
+  decode した path の正規化。path を 2 回 decode する application が読む
+  path にあたる。`/a/%252e%252e/b` は `/b`
+
+前の 2 つの読み方では escape を 1 回だけ decode する。`%252e` は `.` ではなく
+文字列 `%2e`。
+
+どの読み方が合う必要があるかは、rule の働きで決まる。
+
+| rule | request に適用する条件 |
+| --- | --- |
+| rate limit の rule（`exact`、`prefix`、`regex`） | いずれかの読み方が合う。読み方によって合う rule が違うときは、そのすべてで数える |
+| bot defense の対象（`path_prefixes`） | いずれかの読み方が prefix の下にある |
+| bot defense の `path_policies` | 読み方ごとに policy を選ぶ。違う policy になったときは、設定ごとに厳しい方の値を使う |
+| WAF bypass entry（完全 bypass、`extra_rule`、`request_body`） | すべての読み方が合う |
+| semantic の `exempt_path_prefixes` | すべての読み方が prefix の下にある |
+
+request を制限する rule は、同じ path の別の書き方にも適用される。除外は、
+すべての読み方で除外の範囲の中にある path にだけ効く。`/static/a%2Fb` と
+`/static//a` は、どの読み方でも `/static/` の entry の下にあるので除外の
+ままで、`/static/..%2Fadmin` は除外されない。
+
+照合の種類の意味は変わらない。`/` で終わる entry は prefix、それ以外の entry は
+1 つの path を指す（bypass entry は、request 側の連続した `/` と、
+末尾の `/` 1 つも許す）。
+大文字と小文字は区別する。bypass entry は、読み込むときに 1 回だけエスケープ
+された path として読むので、`/a%2Fb/` と `/a/b/` は同じ entry になる。route の
+照合、route の `access`、cache rule は、
+受信したままの path を読む。
 
 ## A.6　Logs と Cache
 
@@ -849,8 +981,34 @@ no-DB fallback 実行時だけ意味を持ちます。
 - match した response は internal file-backed cache に保存可能
 - optional の bounded **L1 memory cache** を有効化可能
 - `POST /tukuyomi-api/cache-store/clear` で即時全削除
-- authenticated traffic や upstream response に `Set-Cookie` があるものは
-  保存しない
+- cache store 設定の検証では `store_dir` を作らない。有効な設定を適用するときに
+  Gateway が作成し、作成できなければ設定を拒否する
+- cache を使えるのは、body の無い `GET` と `HEAD` だけ
+- Gateway の管理画面用の cookie を取り除いた後、`Cookie` または
+  `Authorization` header が 1 つでも残っていれば cache を使わない。
+  `Set-Cookie` を含む response は保存しない
+- upstream が `Cache-Control: no-cache` や `max-age=0` を返しても、一致した
+  rule の `ttl` が有効期間になる。`no-store` または `private` があれば保存しない
+- response の body が cache の `max_bytes` を超えても、client は最後まで
+  受け取れる。Gateway は上限を超えた時点でコピーをやめ、一時ファイルを削除する
+- 1.7.3 から、Gateway が `store_dir` から削除するのは、自分が書いたファイル
+  だけ。16 進数 64 桁で `.json` または `.body` で終わる名前のファイルと、
+  一時ファイルが該当する。以前は、設定の適用時に、cache の entry として読めない
+  ほかの `.json` ファイルも削除していた。
+- 1.7.3 から、`max_bytes` には、保存した response ごとに、キーと header の
+  大きさと、1 件あたり 4 KiB（2 つのファイルとメモリー上の記録の分）も数える。
+  `204`、`302`、`404`、`HEAD` の response のように body の無いものも数える。
+  この大きさより小さい `max_bytes` では何も保存されない。status の
+  `cache_size_bytes` も同じ合計になる。アップグレード後の最初の起動で、
+  既存の cache が `max_bytes` を超えていれば、最近使われていないものから削除する
+- 1.7.3 から、保存した response は、upstream の `Vary` header の条件に合う
+  request にだけ返す。値ごとに保存するには、rule の `vary` にその header を書く。
+  省略した場合は cache のキーごとに 1 つだけ保存する
+- Gateway が `Vary` にある request header の値を変えて upstream に送った場合、
+  その response は保存しない。`X-Forwarded-Proto` と `X-Forwarded-Host` は、
+  scheme と host が cache のキーに含まれているので、保存の妨げにならない
+- 1.7.3 から、`Range` 付きの request は upstream へ送る。HTTP と HTTPS の
+  response は別々に保存する
 
 確認用 header:
 

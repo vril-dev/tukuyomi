@@ -162,6 +162,17 @@ func oasCases() []oasCase {
 		// Coraza 3.8.1 cuts a path parameter at a decoded "?", 3.8.2 does
 		// not; the path rule leaves such a path out on both.
 		{name: "encoded question mark in a path parameter", target: "/api/v1/users/1%3F2", status: 404, check: "global | unknown_endpoint"},
+		// An encoded slash or backslash makes the template match (decoded path)
+		// and the extraction of the parameters (raw path) disagree.
+		{name: "encoded slash in the fixed part", target: "/api%2fv1/users/abc", status: 404, check: "global | encoded_separator"},
+		{name: "encoded slash in the fixed part, upper case", target: "/api/v1%2Fusers/abc", status: 404, check: "global | encoded_separator"},
+		{name: "encoded slash before the value", target: "/api/v1/users%2f7", status: 404, check: "global | encoded_separator"},
+		{name: "encoded slash after the value", target: "/api/v1/users/7%2f", status: 404, check: "global | encoded_separator"},
+		{name: "encoded backslash after the value", target: "/api/v1/users/7%5c", status: 404, check: "global | encoded_separator"},
+		{name: "encoded slash in the scope of a valid path", target: "/api%2Fv1/users/me", status: 404, check: "global | encoded_separator"},
+		// The query is not the path: the value is judged by its own check.
+		{name: "encoded slash in the query only", target: "/api/v1/users/7?limit=10&fields=a%2Fb", status: 400, check: "op GET /users/{id} | query:fields | pattern"},
+		{name: "encoded slash outside the scope", target: "/static/a%2fb"},
 		{name: "HTTP/2 body without Content-Length passes", method: http.MethodPost, target: "/api/v1/users", contentType: "application/json", body: user, noLength: true},
 		// Coraza 3.8.1 answers 400 from the parse_error check: it does not
 		// count the bytes of a JSON body that it cannot parse.
@@ -339,6 +350,81 @@ func TestGeneratedOpenAPIBodyRulesFollowTheBodyMode(t *testing.T) {
 	}
 }
 
+func TestGeneratedOpenAPIRulesUndeclaredBody(t *testing.T) {
+	spec, err := os.ReadFile("../openapirules/testdata/device-api.yaml")
+	if err != nil {
+		t.Fatal(err)
+	}
+	const target = "/api/v1/users/7"
+	const check = "op GET /users/{id} | undeclared_body"
+	for _, tc := range []struct {
+		name, overrides string
+		reject, log     bool
+	}{
+		{"default", "", false, true},
+		{"enforce", "policy: {mode: enforce}", true, true},
+		{"log", "policy: {mode: enforce, undeclared_body: log}", false, true},
+		{"pass", "policy: {mode: enforce, undeclared_body: pass}", false, false},
+		{"operation", "operations:\n  GET /users/{id}: {enforce: enforce}", true, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			out, err := openapirules.Generate(openapirules.Input{
+				Files:     []openapirules.File{{Path: "device-api.yaml", Data: spec}},
+				Overrides: []byte(tc.overrides),
+				Options:   openapirules.Options{AssetDir: oasTestAssetDir},
+			})
+			if err != nil {
+				t.Fatal(err)
+			}
+			engine := openAPITestEngine(t, out)
+			want := lockIDs(t, out)[check]
+			for _, c := range []struct {
+				bodyMode string
+				major    int
+				oasCase
+			}{
+				{"enforce", 1, oasCase{name: "zero length", target: target}},
+				{"enforce", 1, oasCase{name: "Content-Length", target: target, body: "x"}},
+				{"off", 1, oasCase{name: "chunked", target: target, body: "x", chunked: true}},
+				{"enforce", 1, oasCase{name: "HEAD follows GET", method: "HEAD", target: target, body: "x"}},
+				{"detect", 2, oasCase{name: "HTTP/2", target: target, body: "{}", contentType: "application/json"}},
+				{"off", 3, oasCase{name: "HTTP/3", target: target, body: "x", contentType: "application/octet-stream"}},
+			} {
+				t.Run(c.name, func(t *testing.T) {
+					setRequestBodyPolicy(t, c.bodyMode, config.DefaultWAFRequestBodyInspectLimit, config.WAFRequestBodyOversizeInspectPrefix)
+					req := c.request()
+					if c.major >= 2 {
+						req.Proto, req.ProtoMajor, req.ProtoMinor = fmt.Sprintf("HTTP/%d.0", c.major), c.major, 0
+						req.ContentLength = -1
+					}
+					if c.body == "" {
+						req.Header.Set("Content-Length", "0")
+					}
+					d, err := engine.InspectRequest(req)
+					if err != nil {
+						t.Fatal(err)
+					}
+					if tc.reject && c.body != "" {
+						if d.Interruption == nil || d.Interruption.RuleID != want || d.Interruption.Status != 400 {
+							t.Fatalf("got %+v, want 400 by %s (%d)", d.Interruption, check, want)
+						}
+					} else if d.Interruption != nil {
+						t.Fatalf("unexpected rejection: %+v", d.Interruption)
+					}
+					got := openAPIRuleIDs(d)
+					if tc.log && c.body != "" {
+						if len(got) != 1 || got[0] != want {
+							t.Fatalf("logged %v, want %s (%d)", got, check, want)
+						}
+					} else if len(got) != 0 {
+						t.Fatalf("logged %v", got)
+					}
+				})
+			}
+		})
+	}
+}
+
 // oasEdgeCase is a request to testdata/edge-api.yaml.
 type oasEdgeCase struct {
 	name        string
@@ -450,6 +536,152 @@ func TestGeneratedOpenAPIRulesEdgeCases(t *testing.T) {
 			}
 			if got := openAPIRuleIDs(d); len(got) == 0 || got[0] != want {
 				t.Fatalf("detect mode logged %v, want %s (%d) first", got, c.check, want)
+			}
+		})
+	}
+}
+
+func TestGeneratedOpenAPIRulesRequireContentLength(t *testing.T) {
+	spec, err := os.ReadFile("../openapirules/testdata/edge-api.yaml")
+	if err != nil {
+		t.Fatal(err)
+	}
+	const overrides = `
+operations:
+  POST /uploads:
+    body: {max_bytes: 3, require_content_length: true}
+  POST /notes:
+    body: {require_content_length: true}
+`
+	for _, mode := range []string{openapirules.ModeEnforce, openapirules.ModeDetect} {
+		out, err := openapirules.Generate(openapirules.Input{
+			Files:     []openapirules.File{{Path: "edge-api.yaml", Data: spec}},
+			Overrides: []byte("policy:\n  mode: " + mode + "\n" + overrides),
+			Options:   openapirules.Options{AssetDir: oasTestAssetDir},
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		engine := openAPITestEngine(t, out)
+		ids := lockIDs(t, out)
+		for _, c := range []struct {
+			bodyMode string
+			oasEdgeCase
+		}{
+			{"enforce", oasEdgeCase{name: "at limit", method: "POST", target: "/api/uploads", contentType: "application/octet-stream", body: "abc", length: "3"}},
+			{"off", oasEdgeCase{name: "over limit", method: "POST", target: "/api/uploads", contentType: "application/octet-stream", body: "abcd", length: "4", status: 413, check: "op POST /uploads | body | size"}},
+			{"off", oasEdgeCase{name: "no length", method: "POST", target: "/api/uploads", contentType: "application/octet-stream", body: "abc", status: 411, check: "op POST /uploads | body | require_content_length"}},
+			{"detect", oasEdgeCase{name: "JSON without length", method: "POST", target: "/api/notes", contentType: "application/json", body: "{}", status: 411, check: "op POST /notes | body | require_content_length"}},
+			{"enforce", oasEdgeCase{name: "no length or type", method: "POST", target: "/api/notes", body: "{}", status: 411, check: "op POST /notes | body | require_content_length"}},
+			{"enforce", oasEdgeCase{name: "optional body absent", method: "POST", target: "/api/notes"}},
+			{"enforce", oasEdgeCase{name: "required body absent", method: "POST", target: "/api/uploads", status: 400, check: "op POST /uploads | body | required"}},
+			{"enforce", oasEdgeCase{name: "other operation", method: "POST", target: "/api/items/1", contentType: "application/json", body: "{}"}},
+		} {
+			for _, major := range []int{1, 2, 3} {
+				t.Run(fmt.Sprintf("%s/HTTP/%d/%s", mode, major, c.name), func(t *testing.T) {
+					setRequestBodyPolicy(t, c.bodyMode, config.DefaultWAFRequestBodyInspectLimit, config.WAFRequestBodyOversizeInspectPrefix)
+					req := c.request()
+					if major >= 2 {
+						req.Proto, req.ProtoMajor, req.ProtoMinor = fmt.Sprintf("HTTP/%d.0", major), major, 0
+						if major == 3 && c.length == "" {
+							req.ContentLength = -1
+						}
+					} else if req.ContentLength < 0 {
+						req.TransferEncoding = []string{"chunked"}
+					}
+					d, err := engine.InspectRequest(req)
+					if err != nil {
+						t.Fatal(err)
+					}
+					want := ids[c.check]
+					if mode == openapirules.ModeEnforce && c.status != 0 {
+						if want == 0 || d.Interruption == nil || d.Interruption.RuleID != want || d.Interruption.Status != c.status {
+							t.Fatalf("got %+v, want %d by %s (%d)", d.Interruption, c.status, c.check, want)
+						}
+					} else if d.Interruption != nil {
+						t.Fatalf("unexpected rejection: %+v", d.Interruption)
+					}
+					got := openAPIRuleIDs(d)
+					if c.status == 0 && len(got) != 0 || c.status != 0 && (len(got) == 0 || got[0] != want) {
+						t.Fatalf("logged %v, want %s (%d) first", got, c.check, want)
+					}
+				})
+			}
+		}
+	}
+}
+
+func TestGeneratedOpenAPIOptionalBodyWithoutTypeOrLength(t *testing.T) {
+	out := generateOpenAPITestRulesFrom(t, "edge-api.yaml", openapirules.ModeEnforce)
+	engine := openAPITestEngine(t, out)
+	want := lockIDs(t, out)["op POST /notes | body | content_type_missing"]
+	for _, major := range []int{2, 3} {
+		for _, mode := range []string{"enforce", "detect", "off"} {
+			t.Run(fmt.Sprintf("HTTP/%d/%s", major, mode), func(t *testing.T) {
+				setRequestBodyPolicy(t, mode, config.DefaultWAFRequestBodyInspectLimit, config.WAFRequestBodyOversizeInspectPrefix)
+				req := oasEdgeCase{method: "POST", target: "/api/notes", body: "{}"}.request()
+				req.Proto, req.ProtoMajor, req.ProtoMinor = fmt.Sprintf("HTTP/%d.0", major), major, 0
+				d, err := engine.InspectRequest(req)
+				if err != nil {
+					t.Fatal(err)
+				}
+				if want == 0 || d.Interruption == nil || d.Interruption.RuleID != want || d.Interruption.Status != 415 {
+					t.Fatalf("got %+v, want 415 by rule %d", d.Interruption, want)
+				}
+				if got := readForwardedBody(t, req); got != "{}" {
+					t.Fatalf("forwarded body = %q", got)
+				}
+			})
+		}
+	}
+}
+
+func TestGeneratedOpenAPIRulesEmptyStreamWithContentType(t *testing.T) {
+	spec, err := os.ReadFile("../openapirules/testdata/edge-api.yaml")
+	if err != nil {
+		t.Fatal(err)
+	}
+	const overrides = `
+policy: {mode: enforce}
+operations:
+  POST /uploads:
+    body: {required: false, require_content_length: true}
+`
+	out, err := openapirules.Generate(openapirules.Input{
+		Files:     []openapirules.File{{Path: "edge-api.yaml", Data: spec}},
+		Overrides: []byte(overrides),
+		Options:   openapirules.Options{AssetDir: oasTestAssetDir},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	engine := openAPITestEngine(t, out)
+	for _, c := range []oasEdgeCase{
+		{name: "no headers", method: "POST", target: "/api/uploads"},
+		{name: "zero length", method: "POST", target: "/api/uploads", contentType: "application/octet-stream", length: "0"},
+		{name: "optional", method: "POST", target: "/api/uploads", contentType: "application/octet-stream", status: 411},
+		{name: "undeclared", method: "POST", target: "/api/files/doc:cancel", contentType: "text/plain", status: 400},
+		{name: "empty GET", method: "GET", target: "/api/files/doc", contentType: "text/plain"},
+		{name: "empty GET, inspection off", method: "GET", target: "/api/files/doc", contentType: "application/json"},
+		{name: "GET with a body", method: "GET", target: "/api/files/doc", contentType: "application/json", body: "{}", status: 400},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			setRequestBodyPolicy(t, config.WAFRequestBodyModeOff, config.DefaultWAFRequestBodyInspectLimit, config.WAFRequestBodyOversizeInspectPrefix)
+			req := c.request()
+			req.Proto, req.ProtoMajor, req.ProtoMinor = "HTTP/3.0", 3, 0
+			if c.length == "" {
+				req.ContentLength = -1
+			}
+			d, err := engine.InspectRequest(req)
+			if err != nil {
+				t.Fatal(err)
+			}
+			status := 0
+			if d.Interruption != nil {
+				status = d.Interruption.Status
+			}
+			if status != c.status {
+				t.Fatalf("interruption=%+v, want status %d", d.Interruption, c.status)
 			}
 		})
 	}

@@ -1104,3 +1104,55 @@ func TestProxyHandlerBoundsClientControlledFieldsInStoredEvents(t *testing.T) {
 		t.Fatalf("rows=%d want at least proxy_route and proxy_access", n)
 	}
 }
+
+func TestProxyHandlerRetriesAndCachesBodylessHTTP3WithoutWAF(t *testing.T) {
+	prevBypass := bypassconf.GetFile()
+	t.Cleanup(func() { bypassconf.SetFile(prevBypass) })
+	bypassconf.SetFile(bypassconf.File{Default: bypassconf.Scope{Entries: []bypassconf.Entry{{Path: "/static/"}}}})
+	attempts := 0
+	transport := testRoundTripperFunc(func(req *http.Request) (*http.Response, error) {
+		attempts++
+		body, err := io.ReadAll(req.Body)
+		if err != nil {
+			return nil, err
+		}
+		status := http.StatusOK
+		if req.URL.Path == "/static/page" {
+			if req.Body != http.NoBody || req.ContentLength != 0 {
+				t.Errorf("attempt %d: body=%T length=%d, want no body", attempts, req.Body, req.ContentLength)
+			}
+			if attempts == 1 {
+				status = http.StatusServiceUnavailable
+			}
+		}
+		return &http.Response{Request: req, StatusCode: status, Header: make(http.Header), Body: io.NopCloser(bytes.NewReader(body))}, nil
+	})
+	initProxyResponseCacheTransportForTest(t, &dynamicProxyTransport{transports: map[string]http.RoundTripper{"test": transport}})
+	proxyRt.effectiveCfg = mustValidateProxyRulesRaw(t, `{
+  "retry_attempts": 1,
+  "retry_status_codes": [503],
+  "upstreams": [
+    {"name":"primary","url":"http://primary.local","weight":1,"enabled":true},
+    {"name":"fallback","url":"http://fallback.local","weight":1,"enabled":true}
+  ],
+  "backend_pools": [{"name":"origin","members":["primary","fallback"]}],
+  "default_route": {"action":{"backend_pool":"origin"}}
+}`)
+	for _, tc := range []struct {
+		path, body, cache string
+		attempts          int
+	}{
+		{"/static/page", "", "MISS", 2},
+		{"/static/page", "", "HIT", 2},
+		{"/static/data", "hello", "", 3},
+	} {
+		req := httptest.NewRequest(http.MethodGet, tc.path, io.NopCloser(strings.NewReader(tc.body)))
+		req.Proto, req.ProtoMajor, req.ProtoMinor = "HTTP/3.0", 3, 0
+		req.ContentLength = -1
+		rec := httptest.NewRecorder()
+		ServeProxyHTTP(rec, req)
+		if rec.Code != http.StatusOK || rec.Body.String() != tc.body || rec.Header().Get(proxyResponseCacheHeader) != tc.cache || attempts != tc.attempts {
+			t.Fatalf("%s: status=%d body=%q cache=%q attempts=%d, want 200 %q %q %d", tc.path, rec.Code, rec.Body.String(), rec.Header().Get(proxyResponseCacheHeader), attempts, tc.body, tc.cache, tc.attempts)
+		}
+	}
+}

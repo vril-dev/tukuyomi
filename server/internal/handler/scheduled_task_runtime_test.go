@@ -1,9 +1,13 @@
 package handler
 
 import (
+	"context"
+	"io"
 	"os"
 	"path/filepath"
+	"strconv"
 	"strings"
+	"syscall"
 	"testing"
 	"time"
 
@@ -217,13 +221,13 @@ func TestRunDueScheduledTasksExecutesCommandOncePerMinute(t *testing.T) {
 	}
 
 	now := time.Date(2026, 4, 15, 9, 30, 0, 0, time.UTC)
-	if err := RunDueScheduledTasks(now); err != nil {
+	if err := RunDueScheduledTasks(context.Background(), now); err != nil {
 		t.Fatalf("RunDueScheduledTasks(first): %v", err)
 	}
-	if err := RunDueScheduledTasks(now.Add(30 * time.Second)); err != nil {
+	if err := RunDueScheduledTasks(context.Background(), now.Add(30*time.Second)); err != nil {
 		t.Fatalf("RunDueScheduledTasks(same minute): %v", err)
 	}
-	if err := RunDueScheduledTasks(now.Add(1 * time.Minute)); err != nil {
+	if err := RunDueScheduledTasks(context.Background(), now.Add(1*time.Minute)); err != nil {
 		t.Fatalf("RunDueScheduledTasks(next minute): %v", err)
 	}
 
@@ -251,6 +255,175 @@ func TestRunDueScheduledTasksExecutesCommandOncePerMinute(t *testing.T) {
 	}
 	if statuses[0].ResolvedCommand != command {
 		t.Fatalf("resolved_command=%q want=%q", statuses[0].ResolvedCommand, command)
+	}
+}
+
+func TestRunDueScheduledTasksTimeoutStopsChildrenOfShell(t *testing.T) {
+	restore := resetPHPFoundationRuntimesForTest(t)
+	defer restore()
+
+	tmp := t.TempDir()
+	configPath := filepath.Join(tmp, "data", "php", "scheduled-tasks.json")
+	fifoPath := filepath.Join(tmp, "child-holds-this.fifo")
+	pidPath := filepath.Join(tmp, "child.pid")
+	if err := syscall.Mkfifo(fifoPath, 0o600); err != nil {
+		t.Fatalf("mkfifo: %v", err)
+	}
+	// The sleep keeps the write end of the FIFO open for as long as it lives,
+	// so reading the FIFO to the end returns only after the child is gone.
+	command := "sleep 60 > " + shellQuoteCommandPart(fifoPath) + " & echo $! > " + shellQuoteCommandPart(pidPath) + "; wait"
+	raw := mustJSON(ScheduledTaskConfigFile{
+		Tasks: []ScheduledTaskRecord{
+			{Name: "app-cron", Enabled: true, Schedule: "* * * * *", Command: command, TimeoutSec: 1},
+		},
+	})
+	if err := os.MkdirAll(filepath.Dir(configPath), 0o755); err != nil {
+		t.Fatalf("mkdir config dir: %v", err)
+	}
+	if err := os.WriteFile(configPath, []byte(raw), 0o600); err != nil {
+		t.Fatalf("write scheduled task config: %v", err)
+	}
+	if err := InitScheduledTaskRuntime(configPath, 2); err != nil {
+		t.Fatalf("InitScheduledTaskRuntime: %v", err)
+	}
+	t.Cleanup(func() {
+		if raw, err := os.ReadFile(pidPath); err == nil {
+			if pid, err := strconv.Atoi(strings.TrimSpace(string(raw))); err == nil {
+				_ = syscall.Kill(pid, syscall.SIGKILL)
+			}
+		}
+	})
+
+	runDone := make(chan error, 1)
+	go func() {
+		runDone <- RunDueScheduledTasks(context.Background(), time.Date(2026, 4, 15, 9, 30, 0, 0, time.UTC))
+	}()
+	childGone := make(chan struct{})
+	go func() {
+		defer close(childGone)
+		fifo, err := os.Open(fifoPath)
+		if err != nil {
+			return
+		}
+		defer fifo.Close()
+		_, _ = io.Copy(io.Discard, fifo)
+	}()
+
+	select {
+	case err := <-runDone:
+		if err == nil {
+			t.Fatal("RunDueScheduledTasks should report the timed out task")
+		}
+	case <-time.After(10 * time.Second):
+		t.Fatal("the task did not finish after its timeout")
+	}
+	select {
+	case <-childGone:
+	case <-time.After(10 * time.Second):
+		t.Fatal("the child of the task shell is still running after the task timed out")
+	}
+	statuses, err := ScheduledTaskStatusSnapshot(configPath, currentScheduledTaskConfig())
+	if err != nil {
+		t.Fatalf("ScheduledTaskStatusSnapshot: %v", err)
+	}
+	if len(statuses) != 1 || statuses[0].LastResult != "timeout" || statuses[0].Running {
+		t.Fatalf("statuses=%+v want one finished task with last_result=timeout", statuses)
+	}
+}
+
+// run-scheduled-tasks gets SIGINT or SIGTERM: the running task (its own process
+// group) must end with it, its result must be recorded, and nothing else starts.
+func TestRunDueScheduledTasksInterruptStopsRunningTaskAndStartsNoOther(t *testing.T) {
+	restore := resetPHPFoundationRuntimesForTest(t)
+	defer restore()
+
+	tmp := t.TempDir()
+	configPath := filepath.Join(tmp, "data", "php", "scheduled-tasks.json")
+	fifoPath := filepath.Join(tmp, "child-holds-this.fifo")
+	pidPath := filepath.Join(tmp, "child.pid")
+	secondMarker := filepath.Join(tmp, "second-ran")
+	if err := syscall.Mkfifo(fifoPath, 0o600); err != nil {
+		t.Fatalf("mkfifo: %v", err)
+	}
+	raw := mustJSON(ScheduledTaskConfigFile{
+		Tasks: []ScheduledTaskRecord{
+			{
+				Name: "a-first", Enabled: true, Schedule: "* * * * *", TimeoutSec: 600,
+				Command: "sleep 60 > " + shellQuoteCommandPart(fifoPath) + " & echo $! > " + shellQuoteCommandPart(pidPath) + "; wait",
+			},
+			{Name: "b-second", Enabled: true, Schedule: "* * * * *", TimeoutSec: 600, Command: "touch " + shellQuoteCommandPart(secondMarker)},
+		},
+	})
+	if err := os.MkdirAll(filepath.Dir(configPath), 0o755); err != nil {
+		t.Fatalf("mkdir config dir: %v", err)
+	}
+	if err := os.WriteFile(configPath, []byte(raw), 0o600); err != nil {
+		t.Fatalf("write scheduled task config: %v", err)
+	}
+	if err := InitScheduledTaskRuntime(configPath, 2); err != nil {
+		t.Fatalf("InitScheduledTaskRuntime: %v", err)
+	}
+	t.Cleanup(func() {
+		if raw, err := os.ReadFile(pidPath); err == nil {
+			if pid, err := strconv.Atoi(strings.TrimSpace(string(raw))); err == nil {
+				_ = syscall.Kill(pid, syscall.SIGKILL)
+			}
+		}
+	})
+
+	ctx, interrupt := context.WithCancel(context.Background())
+	defer interrupt()
+	runDone := make(chan error, 1)
+	go func() {
+		runDone <- RunDueScheduledTasks(ctx, time.Date(2026, 4, 15, 9, 30, 0, 0, time.UTC))
+	}()
+	childRunning, childGone := make(chan struct{}), make(chan struct{})
+	go func() {
+		defer close(childGone)
+		fifo, err := os.Open(fifoPath) // opens once the child holds the other end
+		if err != nil {
+			return
+		}
+		defer fifo.Close()
+		close(childRunning)
+		_, _ = io.Copy(io.Discard, fifo)
+	}()
+
+	select {
+	case <-childRunning:
+	case <-time.After(10 * time.Second):
+		t.Fatal("the task did not start")
+	}
+	interrupt()
+	select {
+	case err := <-runDone:
+		if err == nil || !strings.Contains(err.Error(), "interrupted") {
+			t.Fatalf("RunDueScheduledTasks error=%v, want it to report the interruption", err)
+		}
+	case <-time.After(10 * time.Second):
+		t.Fatal("RunDueScheduledTasks did not return after the interrupt")
+	}
+	select {
+	case <-childGone:
+	case <-time.After(10 * time.Second):
+		t.Fatal("the child of the task shell is still running after the interrupt")
+	}
+	if _, err := os.Stat(secondMarker); !os.IsNotExist(err) {
+		t.Fatalf("a second task was started after the interrupt: %v", err)
+	}
+	statuses, err := ScheduledTaskStatusSnapshot(configPath, currentScheduledTaskConfig())
+	if err != nil {
+		t.Fatalf("ScheduledTaskStatusSnapshot: %v", err)
+	}
+	byName := map[string]ScheduledTaskStatus{}
+	for _, status := range statuses {
+		byName[status.Name] = status
+	}
+	if first := byName["a-first"]; first.Running || first.LastResult != "failed" || first.LastError != "execution interrupted" || first.LastFinishedAt == "" {
+		t.Fatalf("status of the interrupted task=%+v, want it finished as failed: execution interrupted", first)
+	}
+	if second := byName["b-second"]; second.LastResult != "" || second.Running {
+		t.Fatalf("status of the task that never started=%+v", second)
 	}
 }
 
@@ -289,7 +462,7 @@ func TestRunDueScheduledTasksPersistsStatusInDBWhenStoreEnabled(t *testing.T) {
 	}
 
 	now := time.Date(2026, 4, 23, 11, 0, 0, 0, time.UTC)
-	if err := RunDueScheduledTasks(now); err != nil {
+	if err := RunDueScheduledTasks(context.Background(), now); err != nil {
 		t.Fatalf("RunDueScheduledTasks: %v", err)
 	}
 
@@ -431,7 +604,7 @@ func TestDefaultWAFLogArchiveTaskRunsTheBinaryNamedByPROXYBIN(t *testing.T) {
 	if err := InitScheduledTaskRuntime(configPath, 2); err != nil {
 		t.Fatalf("InitScheduledTaskRuntime: %v", err)
 	}
-	if err := RunDueScheduledTasks(time.Date(2026, 4, 15, 3, 17, 0, 0, time.UTC)); err != nil {
+	if err := RunDueScheduledTasks(context.Background(), time.Date(2026, 4, 15, 3, 17, 0, 0, time.UTC)); err != nil {
 		t.Fatalf("RunDueScheduledTasks: %v", err)
 	}
 	out, err := os.ReadFile(outputPath)

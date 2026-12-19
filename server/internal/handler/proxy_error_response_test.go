@@ -5,6 +5,7 @@ import (
 	"crypto/tls"
 	"errors"
 	"io"
+	"log"
 	"net"
 	"net/http"
 	"net/http/httptest"
@@ -511,7 +512,7 @@ func TestProxyClientUploadCutIsNotChargedToUpstream(t *testing.T) {
   ` + health + `
 }`,
 	}
-	send := func(t *testing.T, addr, header, body string) int {
+	send := func(t *testing.T, addr, header, body string, cut bool) int {
 		t.Helper()
 		conn, err := net.Dial("tcp", addr)
 		if err != nil {
@@ -519,7 +520,9 @@ func TestProxyClientUploadCutIsNotChargedToUpstream(t *testing.T) {
 		}
 		defer conn.Close()
 		_, _ = io.WriteString(conn, "POST /upload HTTP/1.1\r\nHost: example.com\r\n"+header+"\r\n"+body)
-		_ = conn.(*net.TCPConn).CloseWrite()
+		if cut {
+			_ = conn.(*net.TCPConn).CloseWrite()
+		}
 		_ = conn.SetReadDeadline(time.Now().Add(3 * time.Second))
 		resp, err := http.ReadResponse(bufio.NewReader(conn), nil)
 		if err != nil {
@@ -544,17 +547,17 @@ func TestProxyClientUploadCutIsNotChargedToUpstream(t *testing.T) {
 				srv, addr := nativeHTTP1StartConfiguredTestServer(t, &nativeHTTP1Server{Handler: r})
 				defer srv.Close()
 
-				if got := send(t, addr, tc.header, tc.body); got != http.StatusBadRequest {
+				if got := send(t, addr, tc.header, tc.body, true); got != http.StatusBadRequest {
 					t.Fatalf("cut upload: status=%d want 400", got)
 				}
 				if failures, open := proxyBackendHealthForTest(t); failures != 0 || open {
 					t.Fatalf("after a cut upload: passive failures=%d open circuit=%v, want 0 and none", failures, open)
 				}
-				if got := send(t, addr, "Content-Length: 2\r\n", "ok"); got != http.StatusOK {
+				if got := send(t, addr, "Content-Length: 2\r\n", "ok", false); got != http.StatusOK {
 					t.Fatalf("complete upload: status=%d want 200", got)
 				}
 				failUpstream.Store(true)
-				if got := send(t, addr, "Content-Length: 2\r\n", "ok"); got != http.StatusBadGateway {
+				if got := send(t, addr, "Content-Length: 2\r\n", "ok", false); got != http.StatusBadGateway {
 					t.Fatalf("failing upstream: status=%d want 502", got)
 				}
 				if failures, _ := proxyBackendHealthForTest(t); failures != 1 {
@@ -724,7 +727,6 @@ func TestProxyUnsendableRequestIsNotChargedToUpstream(t *testing.T) {
 		{"space in query", []string{http1}, overHTTP2(func(r *http.Request) { r.URL.RawQuery = "a b" }), http.StatusBadRequest, false},
 		{"space in trailer name", []string{http1, http2Only}, overHTTP2(func(r *http.Request) { r.Header["Trailer"] = []string{"a b"} }), http.StatusBadRequest, false},
 		// Usable requests that this upstream's protocol or limits refuse.
-		{"Proxy-Connection", []string{http2Only}, overHTTP1("GET / HTTP/1.1\r\nHost: example.com\r\nProxy-Connection: keep-alive\r\n\r\n"), http.StatusBadGateway, true},
 		{"CONNECT", []string{http2Only}, overHTTP1("CONNECT example.com:443 HTTP/1.1\r\nHost: example.com:443\r\n\r\n"), http.StatusBadGateway, false}, // not a method to retry
 		{"Upgrade", []string{http2Only}, overHTTP1("GET / HTTP/1.1\r\nHost: example.com\r\nConnection: Upgrade\r\nUpgrade: websocket\r\n\r\n"), http.StatusBadGateway, true},
 		{"headers over the upstream limit", []string{http2Only}, overHTTP1("GET / HTTP/1.1\r\nHost: example.com\r\nX-Big: " + strings.Repeat("a", 16<<10) + "\r\n\r\n"), http.StatusBadGateway, true},
@@ -885,6 +887,178 @@ func TestProxyHTTP2UpstreamAnswersBeforeReadingRequests(t *testing.T) {
 				}()
 			}
 			wg.Wait()
+		})
+	}
+}
+
+func TestProxyBufferedHeadResponseKeepsContentLength(t *testing.T) {
+	prev := proxyRt
+	defer func() { proxyRt = prev }()
+	proxyRt = &proxyRuntime{effectiveCfg: normalizeProxyRulesConfig(ProxyRulesConfig{MaxResponseBufferBytes: 8})}
+	for _, length := range []string{"", "5", "100"} {
+		req := httptest.NewRequest(http.MethodHead, "/doc", nil)
+		res := &http.Response{Request: req, StatusCode: http.StatusOK, Header: make(http.Header), Body: http.NoBody}
+		if length != "" {
+			res.Header.Set("Content-Length", length)
+			res.ContentLength, _ = strconv.ParseInt(length, 10, 64)
+		}
+		if err := onProxyResponse(res); err != nil {
+			t.Fatalf("Content-Length %q: %v", length, err)
+		}
+		if got := res.Header.Get("Content-Length"); got != length {
+			t.Errorf("Content-Length=%q want %q", got, length)
+		}
+	}
+}
+
+func TestProxyConfigRejectsErrorHTMLFileThatIsNotAHTMLFile(t *testing.T) {
+	dir := t.TempDir()
+	secret := filepath.Join(dir, "secret.conf")
+	if err := os.WriteFile(secret, []byte("password=hunter2"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	raw := `{
+  "upstreams": [
+    { "name": "primary", "url": "http://127.0.0.1:8080", "weight": 1, "enabled": true }
+  ],
+  "error_html_file": "` + secret + `"
+}`
+	const rule = "error_html_file must name a regular .html or .htm file of at most 1 MiB"
+	if _, err := ValidateProxyRulesRaw(raw); err == nil || !strings.Contains(err.Error(), rule) {
+		t.Fatalf("validate: err=%v", err)
+	}
+	if _, _, _, err := NormalizeProxyRulesRawStandalone(raw); err == nil || !strings.Contains(err.Error(), rule) {
+		t.Fatalf("standalone normalize (Center): err=%v", err)
+	}
+	// A stored configuration that breaks the rule stops the Gateway at startup,
+	// like any other invalid proxy setting.
+	path := filepath.Join(dir, "proxy.json")
+	if err := os.WriteFile(path, []byte(raw), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	err := InitProxyRuntime(path, 1)
+	if err == nil || !strings.Contains(err.Error(), "invalid proxy config") || !strings.Contains(err.Error(), rule) {
+		t.Fatalf("startup: err=%v", err)
+	}
+	if strings.Contains(err.Error(), "hunter2") {
+		t.Fatalf("startup error carries the file content: %v", err)
+	}
+}
+
+// A malformed header line of an upstream response may be a cookie or another
+// credential. The error that reaches the log must not carry it.
+func TestProxyUpstreamMalformedHeaderLineIsNotLogged(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer ln.Close()
+	const secret = "sid-4f9c2d71-secret"
+	go func() {
+		for {
+			conn, err := ln.Accept()
+			if err != nil {
+				return
+			}
+			go func() {
+				defer conn.Close()
+				_ = conn.SetDeadline(time.Now().Add(5 * time.Second))
+				_, _ = bufio.NewReader(conn).ReadString('\n')
+				_, _ = io.WriteString(conn, "HTTP/1.1 200 OK\r\nSet-Cookie sid="+secret+"\r\nContent-Length: 0\r\n\r\n")
+			}()
+		}
+	}()
+	initProxyRuntimeForShortBodyTest(t, shortBodyProxyConfig("http://"+ln.Addr().String(), `"max_response_buffer_bytes": 0`))
+
+	logged := &lockedLogBuffer{}
+	prev := log.Writer()
+	log.SetOutput(logged)
+	defer log.SetOutput(prev)
+
+	r := gin.New()
+	r.NoRoute(ProxyHandler)
+	srv := httptest.NewServer(r)
+	defer srv.Close()
+	res, err := http.Get(srv.URL + "/page")
+	if err != nil {
+		t.Fatal(err)
+	}
+	body, _ := io.ReadAll(res.Body)
+	res.Body.Close()
+	if res.StatusCode != http.StatusBadGateway {
+		t.Fatalf("status=%d body=%q, want 502", res.StatusCode, body)
+	}
+	// The failure is logged after the response is written, and the event is
+	// written asynchronously.
+	for deadline := time.Now().Add(3 * time.Second); time.Now().Before(deadline); time.Sleep(10 * time.Millisecond) {
+		if text := logged.String(); strings.Contains(text, "upstream unavailable") && strings.Contains(text, `"event":"proxy_error"`) {
+			break
+		}
+	}
+	if !strings.Contains(logged.String(), "upstream unavailable") || !strings.Contains(logged.String(), `"event":"proxy_error"`) {
+		t.Fatalf("the failure was not logged: %q", logged.String())
+	}
+	if strings.Contains(logged.String(), secret) || strings.Contains(string(body), secret) {
+		t.Fatalf("a header line of the upstream response reached the log or the response:\n%s", logged.String())
+	}
+}
+
+// lockedLogBuffer collects log output that asynchronous writers also append to.
+type lockedLogBuffer struct {
+	mu  sync.Mutex
+	buf strings.Builder
+}
+
+func (b *lockedLogBuffer) Write(p []byte) (int, error) {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return b.buf.Write(p)
+}
+
+func (b *lockedLogBuffer) String() string {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return b.buf.String()
+}
+
+// Proxy-Connection is a hop-by-hop header, as Connection and Keep-Alive are.
+// An HTTP/2 upstream rejects it, so it would turn a usable request into a 502.
+func TestProxyDropsProxyConnection(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+	for _, mode := range []string{proxyHTTP2ModeDefault, proxyHTTP2ModeH2C} {
+		t.Run(mode, func(t *testing.T) {
+			seen := make(chan []string, 1)
+			upstream := httptest.NewServer(h2c.NewHandler(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				seen <- r.Header.Values("Proxy-Connection")
+				if r.ProtoMajor == 1 {
+					w.Header().Set("Proxy-Connection", "close")
+				}
+				_, _ = io.WriteString(w, "ok")
+			}), &http2.Server{}))
+			defer upstream.Close()
+			initProxyRuntimeForShortBodyTest(t, `{
+  "upstreams": [{ "name": "primary", "url": `+strconv.Quote(upstream.URL)+`, "weight": 1, "enabled": true, "http2_mode": `+strconv.Quote(mode)+` }],
+  "default_route": {"name":"fallback","action":{"upstream":"primary"}}
+}`)
+			r := gin.New()
+			r.NoRoute(ProxyHandler)
+			srv := httptest.NewServer(r)
+			defer srv.Close()
+
+			req, _ := http.NewRequest(http.MethodGet, srv.URL+"/", nil)
+			req.Header.Set("Proxy-Connection", "keep-alive")
+			res, err := http.DefaultClient.Do(req)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer res.Body.Close()
+			if res.StatusCode != http.StatusOK || len(res.Header.Values("Proxy-Connection")) != 0 {
+				t.Fatalf("status=%d Proxy-Connection=%q, want 200 and none", res.StatusCode, res.Header.Values("Proxy-Connection"))
+			}
+			if got := <-seen; len(got) != 0 {
+				t.Fatalf("the upstream got Proxy-Connection %q", got)
+			}
 		})
 	}
 }

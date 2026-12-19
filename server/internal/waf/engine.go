@@ -82,6 +82,11 @@ func (e corazaEngine) InspectRequest(req *http.Request) (Decision, error) {
 	}
 	var errs []error
 	sample, err := readInspectionBody(req, policy)
+	if !sample.Eligible {
+		err = CheckRequestBodyPresence(req)
+	} else if req.ProtoMajor >= 2 && req.ContentLength == -1 && len(sample.Data) == 0 && err == nil {
+		req.ContentLength = 0
+	}
 	if err != nil {
 		errs = append(errs, fmt.Errorf("body read: %w", err))
 	}
@@ -204,8 +209,12 @@ func addCorazaRequestHeaders(tx corazaTypes.Transaction, req *http.Request) {
 	if req.Header.Get("Content-Length") == "" && shouldAddSyntheticContentLength(req) {
 		tx.AddRequestHeader("Content-Length", strconv.FormatInt(req.ContentLength, 10))
 	}
-	if req.Header.Get("Transfer-Encoding") == "" && len(req.TransferEncoding) > 0 {
-		tx.AddRequestHeader("Transfer-Encoding", strings.Join(req.TransferEncoding, ", "))
+	if req.Header.Get("Transfer-Encoding") == "" {
+		if len(req.TransferEncoding) > 0 {
+			tx.AddRequestHeader("Transfer-Encoding", strings.Join(req.TransferEncoding, ", "))
+		} else if req.ProtoMajor >= 2 && req.ContentLength == -1 {
+			tx.AddRequestHeader("Transfer-Encoding", "chunked")
+		}
 	}
 }
 

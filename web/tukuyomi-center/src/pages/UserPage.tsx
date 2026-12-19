@@ -81,7 +81,7 @@ function localDateTimeToRFC3339(value: string) {
 
 export default function UserPage({ onPasswordChanged }: { onPasswordChanged: () => void }) {
   const { tx } = useI18n();
-  const { refresh, session } = useAuth();
+  const { refresh, session, logout, actionLoading } = useAuth();
   const [loading, setLoading] = useState(true);
   const [accountSaving, setAccountSaving] = useState(false);
   const [passwordSaving, setPasswordSaving] = useState(false);
@@ -146,8 +146,10 @@ export default function UserPage({ onPasswordChanged }: { onPasswordChanged: () 
   }, [tx]);
 
   useEffect(() => {
-    void loadAccount();
-  }, [loadAccount]);
+    if (!session.must_change_password) {
+      void loadAccount();
+    }
+  }, [loadAccount, session.must_change_password]);
 
   useEffect(() => {
     if (!mfaSetup?.otpauth_uri) {
@@ -466,6 +468,78 @@ export default function UserPage({ onPasswordChanged }: { onPasswordChanged: () 
     }
   }
 
+  const passwordUsername = account?.username || session.user?.username || "";
+
+  const passwordFields = (autoFocus: boolean) => (
+    <>
+      <UserField label={tx("Current password")}>
+        <input
+          type="password"
+          value={passwordForm.currentPassword}
+          onChange={(event) => setPasswordForm((current) => ({ ...current, currentPassword: event.target.value }))}
+          autoComplete="current-password"
+          autoFocus={autoFocus}
+          disabled={passwordSaving}
+        />
+      </UserField>
+      <UserField label={tx("New password")} hint={tx("12 characters minimum.")}>
+        <input
+          type="password"
+          value={passwordForm.newPassword}
+          onChange={(event) => setPasswordForm((current) => ({ ...current, newPassword: event.target.value }))}
+          autoComplete="new-password"
+          disabled={passwordSaving}
+        />
+      </UserField>
+    </>
+  );
+
+  const passwordSection = (
+    <div className="device-detail-section">
+      <h3>{tx("Change Password")}</h3>
+      <form onSubmit={onChangePassword}>
+        <input className="visually-hidden" value={passwordUsername} readOnly autoComplete="username" tabIndex={-1} />
+        <div className="user-form-grid">{passwordFields(false)}</div>
+        <div className="form-footer">
+          <button type="submit" disabled={passwordSaving}>
+            {passwordSaving ? tx("Saving...") : tx("Change Password")}
+          </button>
+          <FormMessage feedback={passwordFeedback} />
+        </div>
+      </form>
+    </div>
+  );
+
+  if (session.must_change_password) {
+    return (
+      <div className="login-screen">
+        <section className="login-card">
+          <div className="login-card-header">
+            <p className="eyebrow">TUKUYOMI</p>
+            <h1>{tx("Password change required")}</h1>
+            {passwordUsername ? <p>{tx("Signed in as {username}.", { username: passwordUsername })}</p> : null}
+            <p>{tx("This account is still using its initial or reset password. Choose a new password to open the rest of the console.")}</p>
+            <p>{tx("After the change, you will be signed out and need to sign in again with the new password.")}</p>
+          </div>
+
+          <form onSubmit={onChangePassword}>
+            <input className="visually-hidden" value={passwordUsername} readOnly autoComplete="username" tabIndex={-1} />
+            <div className="login-form">
+              {passwordFields(true)}
+              <FormMessage feedback={passwordFeedback} />
+              <button type="submit" className="login-submit" disabled={passwordSaving}>
+                {passwordSaving ? tx("Saving...") : tx("Change Password")}
+              </button>
+              <button type="button" className="secondary-btn" disabled={actionLoading} onClick={() => void logout()}>
+                {actionLoading ? "..." : tx("Logout")}
+              </button>
+            </div>
+          </form>
+        </section>
+      </div>
+    );
+  }
+
   if (loading) {
     return (
       <div className="content-panel">
@@ -495,11 +569,11 @@ export default function UserPage({ onPasswordChanged }: { onPasswordChanged: () 
           </div>
           <div>
             <span>{tx("Password")}</span>
-            <strong>{account?.must_change_password || session.must_change_password ? tx("Password change required") : tx("current")}</strong>
+            <strong>{account?.must_change_password ? tx("Password change required") : tx("current")}</strong>
           </div>
         </div>
 
-        {account?.must_change_password || session.must_change_password ? (
+        {account?.must_change_password ? (
           <p className="form-message warning">{tx("Change the initial password before continuing.")}</p>
         ) : null}
 
@@ -545,38 +619,7 @@ export default function UserPage({ onPasswordChanged }: { onPasswordChanged: () 
           </form>
         </div>
 
-        <div className="device-detail-section">
-          <h3>{tx("Change Password")}</h3>
-          <form onSubmit={onChangePassword}>
-            <input className="visually-hidden" value={account?.username || ""} readOnly autoComplete="username" tabIndex={-1} />
-            <div className="user-form-grid">
-              <UserField label={tx("Current password")}>
-                <input
-                  type="password"
-                  value={passwordForm.currentPassword}
-                  onChange={(event) => setPasswordForm((current) => ({ ...current, currentPassword: event.target.value }))}
-                  autoComplete="current-password"
-                  disabled={passwordSaving}
-                />
-              </UserField>
-              <UserField label={tx("New password")} hint={tx("12 characters minimum.")}>
-                <input
-                  type="password"
-                  value={passwordForm.newPassword}
-                  onChange={(event) => setPasswordForm((current) => ({ ...current, newPassword: event.target.value }))}
-                  autoComplete="new-password"
-                  disabled={passwordSaving}
-                />
-              </UserField>
-            </div>
-            <div className="form-footer">
-              <button type="submit" disabled={passwordSaving}>
-                {passwordSaving ? tx("Saving...") : tx("Change Password")}
-              </button>
-              <FormMessage feedback={passwordFeedback} />
-            </div>
-          </form>
-        </div>
+        {passwordSection}
 
         <div className="device-detail-section">
           <h3>{tx("Two-step verification")}</h3>

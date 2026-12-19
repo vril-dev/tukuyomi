@@ -2,6 +2,7 @@ package handler
 
 import (
 	"bufio"
+	"bytes"
 	"context"
 	"errors"
 	"fmt"
@@ -142,11 +143,31 @@ func prepareTukuyomiProxyRequest(r *http.Request) (*http.Request, string, error)
 		return nil, "", fmt.Errorf("client tried to switch to invalid protocol %q", reqUpType)
 	}
 
+	if state, ok := proxyRequestContextStateFromContext(r.Context()); ok {
+		state.ClientRequest = r
+	}
 	outReq := cloneTukuyomiProxyOutboundRequest(r)
 	outReq.RequestURI = ""
 	outReq.Close = false
-	if outReq.Body == nil {
+	if outReq.Body == nil || proxyRequestKnownBodyless(outReq) {
+		// An empty reader would be sent as a body: an empty chunk on
+		// HTTP/1, an empty DATA frame on HTTP/2. After an Upgrade request
+		// the upstream reads that chunk as data of the new protocol.
 		outReq.Body = http.NoBody
+		outReq.GetBody = nil
+		outReq.ContentLength = 0
+		if state, ok := proxyRequestContextStateFromContext(r.Context()); ok && state.RequestTrailer != nil {
+			outReq.Trailer = cloneProxyHeaderMap(*state.RequestTrailer)
+		}
+		// Both transports send trailers at the end of a body. HTTP/1
+		// needs chunked framing even when there are no data bytes.
+		if len(outReq.Trailer) > 0 {
+			outReq.Body = io.NopCloser(bytes.NewReader(nil))
+			outReq.GetBody = func() (io.ReadCloser, error) {
+				return io.NopCloser(bytes.NewReader(nil)), nil
+			}
+			outReq.ContentLength = -1
+		}
 	}
 	removeProxyHopByHopHeaders(outReq.Header)
 	outReq = rewriteTukuyomiProxyRequest(r, outReq)
@@ -447,6 +468,7 @@ var proxyHopByHopHeaders = []string{
 	"Keep-Alive",
 	"Proxy-Authenticate",
 	"Proxy-Authorization",
+	"Proxy-Connection",
 	"Te",
 	"Trailer",
 	"Transfer-Encoding",

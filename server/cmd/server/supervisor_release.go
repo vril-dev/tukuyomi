@@ -19,6 +19,8 @@ import (
 	"sort"
 	"strings"
 	"time"
+
+	"tukuyomi/internal/runtimefiles"
 )
 
 const (
@@ -150,6 +152,9 @@ func (m *supervisorReleaseManager) StageArtifact(ctx context.Context, req superv
 
 	generation := releaseGenerationName(metadata.Version, binarySHA)
 	finalDir := filepath.Join(generationsDir, generation)
+	if err := runtimefiles.ValidateChildDir(generationsDir, generation, finalDir); err != nil {
+		return supervisorReleaseStageResult{}, err
+	}
 	finalExecutable := filepath.Join(finalDir, "tukuyomi")
 	stagedAt := m.now().Format(time.RFC3339Nano)
 	result := supervisorReleaseStageResult{
@@ -232,7 +237,12 @@ func (m *supervisorReleaseManager) ResolveGeneration(generation string) (supervi
 	if err := validateReleaseGenerationToken(generation); err != nil {
 		return supervisorStagedGeneration{}, err
 	}
-	metaPath := filepath.Join(m.root, supervisorWorkerGenerationsDirName, generation, supervisorStagedMetadataFileName)
+	generationsDir := filepath.Join(m.root, supervisorWorkerGenerationsDirName)
+	dir := filepath.Join(generationsDir, generation)
+	if err := runtimefiles.ValidateChildDir(generationsDir, generation, dir); err != nil {
+		return supervisorStagedGeneration{}, err
+	}
+	metaPath := filepath.Join(dir, supervisorStagedMetadataFileName)
 	raw, err := os.ReadFile(metaPath)
 	if err != nil {
 		if errors.Is(err, os.ErrNotExist) {
@@ -313,6 +323,9 @@ func (m *supervisorReleaseManager) PruneInactive(state supervisorWorkerRuntimeSt
 	for i, item := range candidates {
 		if i < keepInactive {
 			continue
+		}
+		if err := runtimefiles.ValidateChildDir(generationsDir, item.name, item.path); err != nil {
+			return removed, err
 		}
 		if err := os.RemoveAll(item.path); err != nil {
 			return removed, fmt.Errorf("remove inactive generation %q: %w", item.name, err)
@@ -629,6 +642,9 @@ func validateReleaseGenerationToken(value string) error {
 	}
 	if len(value) > 128 {
 		return fmt.Errorf("generation is too long")
+	}
+	if !runtimefiles.ValidDirectoryName(value) {
+		return fmt.Errorf("generation must be a single directory name")
 	}
 	for _, r := range value {
 		switch {

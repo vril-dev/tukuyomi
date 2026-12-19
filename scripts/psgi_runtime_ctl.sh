@@ -51,6 +51,10 @@ if [[ "${login_status}" != "200" ]]; then
   cat "${RESP_FILE}" >&2
   exit 1
 fi
+if jq -e '.must_change_password == true' "${RESP_FILE}" >/dev/null; then
+  echo "[psgi-ctl][ERROR] change the initial password of ${ADMIN_USER} in the admin UI, then set WAF_ADMIN_PASSWORD to the new password" >&2
+  exit 1
+fi
 
 csrf_token="$(
   awk 'NF >= 7 && $6 == "tukuyomi_admin_csrf" { token = $7 } END { if (token != "") print token }' "${COOKIE_FILE}"

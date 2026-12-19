@@ -2,12 +2,17 @@ package handler
 
 import (
 	"fmt"
+	"math"
 	"net/http"
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"strconv"
 	"testing"
 	"time"
+
+	"tukuyomi/internal/requestpath"
+	"tukuyomi/internal/requeststate"
 )
 
 func TestValidateRateLimitRaw(t *testing.T) {
@@ -92,10 +97,7 @@ func TestEvaluateRateLimit_BlocksAfterLimit(t *testing.T) {
 		rateLimitMu.Unlock()
 	}()
 
-	rateCounterMu.Lock()
-	rateCounters = map[string]rateCounter{}
-	rateCounterSweep = 0
-	rateCounterMu.Unlock()
+	resetRateCounters()
 
 	now := time.Unix(1_700_000_000, 0).UTC()
 	r1 := httptest.NewRequest("GET", "/items", nil)
@@ -113,6 +115,104 @@ func TestEvaluateRateLimit_BlocksAfterLimit(t *testing.T) {
 	}
 	if d3.Status != 429 {
 		t.Fatalf("blocked status=%d want=429", d3.Status)
+	}
+}
+
+func TestPickRateLimitPolicies_RuleAppliesWhenAnyReadingMatches(t *testing.T) {
+	policy := func(limit int) string {
+		return fmt.Sprintf(`{"enabled": true, "limit": %d, "window_seconds": 60, "burst": 0, "key_by": "ip", "action": {"status": 429, "retry_after_seconds": 30}}`, limit)
+	}
+	raw := `{
+  "enabled": true,
+  "default_policy": ` + policy(1000) + `,
+  "rules": [
+    {"name": "files", "match_type": "prefix", "match_value": "/files/", "policy": ` + policy(2) + `},
+    {"name": "login", "match_type": "exact", "match_value": "/login", "policy": ` + policy(1) + `},
+    {"name": "admin", "match_type": "regex", "match_value": "^/admin/[a-z]+$", "policy": ` + policy(3) + `}
+  ]
+}`
+	rt, err := ValidateRateLimitRaw(raw)
+	if err != nil {
+		t.Fatalf("ValidateRateLimitRaw() unexpected error: %v", err)
+	}
+
+	tests := []struct {
+		target string
+		limit  int
+	}{
+		{"/login", 1},
+		{"//login", 1},
+		{"/./login", 1},
+		{"/x/../login", 1},
+		{"/x/%2e%2e/login", 1},
+		{"/x/..%2flogin", 1},
+		{"/%6cogin", 1},
+		{"/login;x=1", 1},
+		{"/x%5c..%5clogin", 1},
+		{"/files/a", 2},
+		{"/files//a", 2},
+		{"/files/a%2Fb", 2},
+		{"/admin/users", 3},
+		{"/admin//users", 3},
+		{"/admin%2fusers", 3},
+		// The literal reading matches the files prefix and the canonical one the
+		// login rule: the request counts in both.
+		{"/files/../login", 1},
+		{"/files/x/%2e%2e/%2e%2e/login", 1},
+		{"/files/..%252flogin", 1},
+		{"/login/x", 1000},
+		{"/other", 1000},
+		{"/Login", 1000},
+	}
+	for _, tc := range tests {
+		req := httptest.NewRequest("GET", tc.target, nil)
+		scope := selectRateLimitScope(rt, req)
+		limit := math.MaxInt
+		for _, picked := range pickRateLimitPolicies(scope, req.Method, requestpath.FromURL(req.URL)) {
+			limit = min(limit, picked.Policy.Limit)
+		}
+		if limit != tc.limit {
+			t.Errorf("%q: limit=%d want=%d", tc.target, limit, tc.limit)
+		}
+	}
+}
+
+func TestEvaluateRateLimit_RuleOfTheLoginPathLimitsItsSpellings(t *testing.T) {
+	raw := `{
+  "enabled": true,
+  "default_policy": {"enabled": true, "limit": 1000, "window_seconds": 60, "burst": 0, "key_by": "ip", "action": {"status": 429, "retry_after_seconds": 30}},
+  "rules": [
+    {"name": "login", "match_type": "exact", "match_value": "/wp-login.php", "methods": ["POST"],
+     "policy": {"enabled": true, "limit": 2, "window_seconds": 60, "burst": 0, "key_by": "ip", "action": {"status": 429, "retry_after_seconds": 30}}}
+  ]
+}`
+	rt, err := ValidateRateLimitRaw(raw)
+	if err != nil {
+		t.Fatalf("ValidateRateLimitRaw() unexpected error: %v", err)
+	}
+	rateLimitMu.Lock()
+	prevRuntime := rateLimitRuntime
+	rateLimitRuntime = rt
+	rateLimitMu.Unlock()
+	defer func() {
+		rateLimitMu.Lock()
+		rateLimitRuntime = prevRuntime
+		rateLimitMu.Unlock()
+	}()
+
+	now := time.Unix(1_700_000_000, 0).UTC()
+	for _, target := range []string{"/wp-login.php", "//wp-login.php", "/x/..%2fwp-login.php", "/wp-login.php;a=b"} {
+		resetRateCounters()
+		allowed := 0
+		for i := 0; i < 5; i++ {
+			req := httptest.NewRequest("POST", target, nil)
+			if EvaluateRateLimit(req, "10.0.0.1", "JP", 0, now.Add(time.Duration(i)*time.Second)).Allowed {
+				allowed++
+			}
+		}
+		if allowed != 2 {
+			t.Errorf("%q: %d of 5 requests allowed, want 2", target, allowed)
+		}
 	}
 }
 
@@ -144,10 +244,7 @@ func TestEvaluateRateLimit_UsesSessionAndAdaptiveScore(t *testing.T) {
 	rateLimitMu.Lock()
 	rateLimitRuntime = rt
 	rateLimitMu.Unlock()
-	rateCounterMu.Lock()
-	rateCounters = map[string]rateCounter{}
-	rateCounterSweep = 0
-	rateCounterMu.Unlock()
+	resetRateCounters()
 
 	now := time.Unix(1_700_100_000, 0).UTC()
 	req1 := httptest.NewRequest("GET", "/items", nil)
@@ -199,10 +296,7 @@ func TestEvaluateRateLimit_UsesJWTSubjectKey(t *testing.T) {
 	rateLimitMu.Lock()
 	rateLimitRuntime = rt
 	rateLimitMu.Unlock()
-	rateCounterMu.Lock()
-	rateCounters = map[string]rateCounter{}
-	rateCounterSweep = 0
-	rateCounterMu.Unlock()
+	resetRateCounters()
 
 	now := time.Unix(1_700_200_000, 0).UTC()
 	req1 := httptest.NewRequest("GET", "/items", nil)
@@ -271,10 +365,7 @@ func TestEvaluateRateLimit_HostScopePrecedence(t *testing.T) {
 	rateLimitMu.Lock()
 	rateLimitRuntime = rt
 	rateLimitMu.Unlock()
-	rateCounterMu.Lock()
-	rateCounters = map[string]rateCounter{}
-	rateCounterSweep = 0
-	rateCounterMu.Unlock()
+	resetRateCounters()
 
 	now := time.Unix(1_700_300_000, 0).UTC()
 	req8080a := httptest.NewRequest("GET", "http://example.com:8080/items", nil)
@@ -355,10 +446,7 @@ func TestEvaluateRateLimit_IsolatesCountersAcrossHostScopes(t *testing.T) {
 	rateLimitMu.Lock()
 	rateLimitRuntime = rt
 	rateLimitMu.Unlock()
-	rateCounterMu.Lock()
-	rateCounters = map[string]rateCounter{}
-	rateCounterSweep = 0
-	rateCounterMu.Unlock()
+	resetRateCounters()
 
 	now := time.Unix(1_700_301_000, 0).UTC()
 	reqOneA := httptest.NewRequest("GET", "http://one.example.com/items", nil)
@@ -475,18 +563,15 @@ func saveRateLimitStateForTest() func() {
 	rateLimitMu.RUnlock()
 
 	rateCounterMu.Lock()
-	oldCounters := make(map[string]rateCounter, len(rateCounters))
-	for k, v := range rateCounters {
-		oldCounters[k] = v
-	}
-	oldSweep := rateCounterSweep
+	oldAddressCounters, oldSessionCounters := rateAddressCounters, rateSessionCounters
 	rateCounterMu.Unlock()
+	resetRateCounters()
 	rateLimitFeedbackStateMu.Lock()
 	oldFeedbackState := make(map[string]rateLimitFeedbackState, len(rateLimitFeedbackStateByKey))
 	for k, v := range rateLimitFeedbackStateByKey {
 		oldFeedbackState[k] = v
 	}
-	oldFeedbackSweep := rateLimitFeedbackStateSweep
+	oldFeedbackIndex := rateLimitFeedbackStateIndex.Clone()
 	rateLimitFeedbackStateMu.Unlock()
 	oldRequests := rateLimitRequestsTotal.Load()
 	oldAllowed := rateLimitAllowedTotal.Load()
@@ -500,12 +585,11 @@ func saveRateLimitStateForTest() func() {
 		rateLimitMu.Unlock()
 
 		rateCounterMu.Lock()
-		rateCounters = oldCounters
-		rateCounterSweep = oldSweep
+		rateAddressCounters, rateSessionCounters = oldAddressCounters, oldSessionCounters
 		rateCounterMu.Unlock()
 		rateLimitFeedbackStateMu.Lock()
 		rateLimitFeedbackStateByKey = oldFeedbackState
-		rateLimitFeedbackStateSweep = oldFeedbackSweep
+		rateLimitFeedbackStateIndex = oldFeedbackIndex
 		rateLimitFeedbackStateMu.Unlock()
 		rateLimitRequestsTotal.Store(oldRequests)
 		rateLimitAllowedTotal.Store(oldAllowed)
@@ -533,4 +617,75 @@ func rateLimitRawForTest(limit int) string {
 
 func mustCookie(name, value string) *http.Cookie {
 	return &http.Cookie{Name: name, Value: value}
+}
+
+func TestEvaluateRateLimitBoundsCounters(t *testing.T) {
+	restore := saveRateLimitStateForTest()
+	defer restore()
+	if err := applyRateLimitPolicyRaw([]byte(rateLimitRawForTest(1))); err != nil {
+		t.Fatal(err)
+	}
+	const limit = requeststate.MaxCounters
+	now := time.Unix(1200, 0).UTC()
+	for i := range limit + 1 {
+		EvaluateRateLimit(nil, fmt.Sprintf("2001:db8::%x", i), "", 0, now)
+	}
+	if got := len(rateAddressCounters.counters); got != limit {
+		t.Fatalf("rate counters=%d want=%d", got, limit)
+	}
+	if EvaluateRateLimit(nil, "2001:db8::1", "", 0, now).Allowed {
+		t.Fatal("expected retained counter to block")
+	}
+	if !EvaluateRateLimit(nil, "2001:db8::0", "", 0, now).Allowed {
+		t.Fatal("oldest counter retained")
+	}
+}
+
+func TestEvaluateRateLimitExpiresCountersByWindow(t *testing.T) {
+	restore := saveRateLimitStateForTest()
+	defer restore()
+	if err := applyRateLimitPolicyRaw([]byte(rateLimitRawForTest(1))); err != nil {
+		t.Fatal(err)
+	}
+	now := time.Unix(1200, 0).UTC()
+	for i := range 999 {
+		EvaluateRateLimit(nil, fmt.Sprintf("2001:db8::%x", i), "", 0, now)
+	}
+	EvaluateRateLimit(nil, "192.0.2.1", "", 0, now.Add(time.Minute))
+	if got := len(rateAddressCounters.counters); got != 999 {
+		t.Fatalf("rate counters=%d want one expired counter removed", got)
+	}
+}
+
+// One client can send any number of session cookies.
+func TestEvaluateRateLimitKeepsAddressCounterApartFromSessions(t *testing.T) {
+	restore := saveRateLimitStateForTest()
+	defer restore()
+	if err := applyRateLimitPolicyRaw([]byte(`{
+  "enabled": true,
+  "default_policy": {"enabled": true, "limit": 10, "window_seconds": 60, "key_by": "session", "action": {"status": 429}},
+  "rules": [{
+    "name": "login", "match_type": "prefix", "match_value": "/login", "methods": ["POST"],
+    "policy": {"enabled": true, "limit": 1, "window_seconds": 60, "key_by": "ip", "action": {"status": 429}}
+  }]
+}`)); err != nil {
+		t.Fatal(err)
+	}
+	const client = "192.0.2.1"
+	now := time.Unix(1200, 0).UTC()
+	login := httptest.NewRequest(http.MethodPost, "/login", nil)
+	if !EvaluateRateLimit(login, client, "", 0, now).Allowed {
+		t.Fatal("first sign-in blocked")
+	}
+	for i := range requeststate.MaxCounters + 1 {
+		page := httptest.NewRequest(http.MethodGet, "/", nil)
+		page.AddCookie(mustCookie("session", strconv.Itoa(i)))
+		EvaluateRateLimit(page, client, "", 0, now)
+	}
+	if got := len(rateSessionCounters.counters); got != requeststate.MaxCounters {
+		t.Fatalf("session counters=%d", got)
+	}
+	if EvaluateRateLimit(login, client, "", 0, now).Allowed {
+		t.Fatal("sessions removed the counter of the address")
+	}
 }

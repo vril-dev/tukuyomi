@@ -89,6 +89,8 @@ make psgi-down   RUNTIME_APP=mt-site
 The same operations are available from **PSGI Processes** in
 `/options`.
 
+These `make` targets sign in to the admin API as `WAF_ADMIN_USERNAME` with `WAF_ADMIN_PASSWORD`. While that administrator still has the initial password they stop and tell you to change it in the admin UI first, then set `WAF_ADMIN_PASSWORD` to the new password.
+
 PHP-FPM controls are at the **runtime (language version) level** with
 `make php-fpm-up RUNTIME=php83`, while PSGI controls are at the
 **Runtime App level**. With one Starman process per Movable Type

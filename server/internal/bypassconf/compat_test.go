@@ -23,7 +23,7 @@ func TestReloadPrefersLegacyUntilPrimaryExists(t *testing.T) {
 	if got := GetActivePath(); got != legacy {
 		t.Fatalf("activePath=%q want=%q", got, legacy)
 	}
-	if got := Match("example.com", "/legacy/test", false); got.Action != ACTION_BYPASS {
+	if got := Match("example.com", onePath("/legacy/test"), false); got.Action != ACTION_BYPASS {
 		t.Fatalf("legacy match action=%v want=%v", got.Action, ACTION_BYPASS)
 	}
 	if _, err := os.Stat(primary); !os.IsNotExist(err) {
@@ -43,10 +43,10 @@ func TestReloadPrefersLegacyUntilPrimaryExists(t *testing.T) {
 	if got := GetActivePath(); got != primary {
 		t.Fatalf("activePath=%q want=%q", got, primary)
 	}
-	if got := Match("example.com", "/primary/test", false); got.Action != ACTION_BYPASS {
+	if got := Match("example.com", onePath("/primary/test"), false); got.Action != ACTION_BYPASS {
 		t.Fatalf("primary match action=%v want=%v", got.Action, ACTION_BYPASS)
 	}
-	if got := Match("example.com", "/legacy/test", false); got.Action != ACTION_NONE {
+	if got := Match("example.com", onePath("/legacy/test"), false); got.Action != ACTION_NONE {
 		t.Fatalf("legacy match after primary switch=%v want=%v", got.Action, ACTION_NONE)
 	}
 }

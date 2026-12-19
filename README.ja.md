@@ -260,6 +260,8 @@ Runtime Apps の管理アプリケーションでは、ランタイムの待ち�
 make ci-local
 ```
 
+`make ci-local` は、ローカルの Compose 環境にサインインします。先に初期パスワードを変更してください（[回帰テストマトリクス](docs/operations/regression-matrix.ja.md#コマンドの役割)）。
+
 配備ガイドの再生成まで含む拡張ローカル回帰テスト:
 
 ```bash
@@ -273,6 +275,8 @@ make ci-local-extended
 - `ci / ui-test`
 - `ci / compose-validate`
 - `ci / waf-test (sqlite)`
+
+`go-test` は、変更のたびにデータ競合の検出（`go test -race`）を実行します。`scheduled-go-race` は、週に 1 回、対象を SQLite ライブラリ（`modernc.org/...`）まで広げて実行します。
 
 ## ライセンス
 

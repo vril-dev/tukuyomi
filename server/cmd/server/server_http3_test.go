@@ -177,17 +177,14 @@ func TestHTTP3ServerStartsAndAdvertisesAltSvc(t *testing.T) {
 	}
 }
 
-func TestHTTP3RequestBodyIsInspectedAndForwardedWhole(t *testing.T) {
-	restore := setServerTLSGlobalsForTest(t)
-	defer restore()
-	serverruntime.ResetHTTP3Status()
-
+func newHTTP3RequestBodyTestEngine(t *testing.T, rules string) waf.Engine {
+	t.Helper()
 	prevRulesFile, prevCRSEnable := config.RulesFile, config.CRSEnable
 	prevMode, prevLimit, prevOversize := config.WAFRequestBodyMode, config.WAFRequestBodyInspectLimitBytes, config.WAFRequestBodyOversizeAction
-	defer func() {
+	t.Cleanup(func() {
 		config.RulesFile, config.CRSEnable = prevRulesFile, prevCRSEnable
 		config.WAFRequestBodyMode, config.WAFRequestBodyInspectLimitBytes, config.WAFRequestBodyOversizeAction = prevMode, prevLimit, prevOversize
-	}()
+	})
 	config.RulesFile = config.DefaultBaseRuleAssetPath
 	config.CRSEnable = false
 	config.WAFRequestBodyMode = config.WAFRequestBodyModeEnforce
@@ -199,14 +196,14 @@ func TestHTTP3RequestBodyIsInspectedAndForwardedWhole(t *testing.T) {
 	if err := os.MkdirAll(stageRoot, 0o755); err != nil {
 		t.Fatalf("mkdir stage: %v", err)
 	}
-	if err := os.WriteFile(filepath.Join(stageRoot, config.DefaultBaseRuleAssetPath), []byte("SecRuleEngine On\nSecRule ARGS \"@rx (?i)<script>\" \"id:100001,phase:2,deny,status:403,log\"\nSecRule REQUEST_URI \"@beginsWith /admin\" \"id:100002,phase:1,deny,status:403,log\"\n"), 0o644); err != nil {
+	if err := os.WriteFile(filepath.Join(stageRoot, config.DefaultBaseRuleAssetPath), []byte(rules), 0o644); err != nil {
 		t.Fatalf("write base rule: %v", err)
 	}
 	t.Setenv("WAF_RULE_ASSET_FS_ROOT", stageRoot)
 	if err := handler.InitLogsStatsStoreWithBackend("db", "sqlite", filepath.Join(tmp, "tukuyomi.db"), "", 30); err != nil {
 		t.Fatalf("init sqlite store: %v", err)
 	}
-	defer func() { _ = handler.InitLogsStatsStore(false, "", 0) }()
+	t.Cleanup(func() { _ = handler.InitLogsStatsStore(false, "", 0) })
 	if err := handler.ImportWAFRuleAssetsStorage(); err != nil {
 		t.Fatalf("import waf rule assets: %v", err)
 	}
@@ -217,6 +214,15 @@ func TestHTTP3RequestBodyIsInspectedAndForwardedWhole(t *testing.T) {
 	if engine == nil {
 		t.Fatal("expected base WAF engine")
 	}
+	return engine
+}
+
+func TestHTTP3RequestBodyIsInspectedAndForwardedWhole(t *testing.T) {
+	restore := setServerTLSGlobalsForTest(t)
+	defer restore()
+	serverruntime.ResetHTTP3Status()
+
+	engine := newHTTP3RequestBodyTestEngine(t, "SecRuleEngine On\nSecRule ARGS \"@rx (?i)<script>\" \"id:100001,phase:2,deny,status:403,log\"\nSecRule REQUEST_URI \"@beginsWith /admin\" \"id:100002,phase:1,deny,status:403,log\"\n")
 
 	certFile, keyFile := writeServerTLSFiles(t, []string{"127.0.0.1", "localhost"})
 	tlsConfig, err := config.BuildServerTLSConfig(certFile, keyFile, "tls1.2")
@@ -328,6 +334,146 @@ func TestHTTP3RequestBodyIsInspectedAndForwardedWhole(t *testing.T) {
 	if resp.StatusCode != http.StatusForbidden {
 		t.Fatalf("http3 REQUEST_URI prefix rule status=%d want=403", resp.StatusCode)
 	}
+}
+
+func TestHTTP2AndHTTP3UnknownLengthBody(t *testing.T) {
+	engine := newHTTP3RequestBodyTestEngine(t, `
+SecRuleEngine On
+SecRule REQUEST_URI "@beginsWith /optional" "id:100001,phase:1,deny,status:415,log,chain"
+SecRule REQUEST_HEADERS:Transfer-Encoding "@streq chunked"
+`)
+	started := make(chan struct{}, 1)
+	appHandler := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/optional/late" {
+			started <- struct{}{}
+		}
+		d, err := engine.InspectRequest(r)
+		if err != nil {
+			t.Errorf("InspectRequest: %v", err)
+		}
+		if r.Header.Get("Transfer-Encoding") != "" || len(r.TransferEncoding) != 0 {
+			t.Error("Transfer-Encoding added to the forwarded request")
+		}
+		if it := d.Interruption; it != nil {
+			w.WriteHeader(it.Status)
+			return
+		}
+		body, err := io.ReadAll(r.Body)
+		if err != nil {
+			t.Errorf("read forwarded body: %v", err)
+		}
+		w.Header().Set("X-Forwarded-Length", strconv.FormatInt(r.ContentLength, 10))
+		w.Header().Set("X-Forwarded-Trailer", r.Trailer.Get("X-End"))
+		_, _ = w.Write(body)
+	})
+	check := func(t *testing.T, major int, client *http.Client, url string) {
+		t.Helper()
+		client.Timeout = 5 * time.Second
+		for _, tc := range []struct {
+			name, method, path, body, trailer string
+			status                            int
+		}{
+			{"GET", "GET", "/optional", "", "", 200},
+			{"HEAD", "HEAD", "/optional", "", "", 200},
+			{"empty DATA", "GET", "/optional", "", "", 200},
+			{"one byte", "POST", "/optional", "x", "", 415},
+			{"late body", "POST", "/optional/late", "abc", "", 415},
+			{"trailers", "POST", "/echo", "abc", "done", 200},
+			{"trailers only", "POST", "/optional", "", "done", 200},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				var reader io.Reader
+				if tc.path == "/optional/late" {
+					pr, pw := io.Pipe()
+					defer pr.Close()
+					reader = pr
+					go func() {
+						defer pw.Close()
+						select {
+						case <-started:
+							_, _ = io.WriteString(pw, tc.body)
+						case <-t.Context().Done():
+						}
+					}()
+				} else if tc.name == "empty DATA" || tc.method == "POST" {
+					reader = io.MultiReader(strings.NewReader(tc.body))
+				}
+				req, err := http.NewRequest(tc.method, url+tc.path, reader)
+				if err != nil {
+					t.Fatal(err)
+				}
+				if reader != nil {
+					req.ContentLength = -1
+				}
+				if tc.trailer != "" {
+					req.Trailer = http.Header{"X-End": {tc.trailer}}
+				}
+				resp, err := client.Do(req)
+				if err != nil {
+					t.Fatal(err)
+				}
+				defer resp.Body.Close()
+				body, err := io.ReadAll(resp.Body)
+				if err != nil || resp.ProtoMajor != major || resp.StatusCode != tc.status {
+					t.Fatalf("response=%s %d err=%v, want HTTP/%d %d", resp.Proto, resp.StatusCode, err, major, tc.status)
+				}
+				if tc.status == 200 {
+					length := "-1"
+					if tc.body == "" {
+						length = "0"
+					}
+					// quic-go sets the trailer on its own request, not on the
+					// copy that the handler gets.
+					trailer := tc.trailer
+					if major == 3 {
+						trailer = ""
+					}
+					if string(body) != tc.body || resp.Header.Get("X-Forwarded-Length") != length || resp.Header.Get("X-Forwarded-Trailer") != trailer {
+						t.Fatalf("forwarded body=%q headers=%v", body, resp.Header)
+					}
+				}
+			})
+		}
+	}
+	t.Run("HTTP/3", func(t *testing.T) {
+		restore := setServerTLSGlobalsForTest(t)
+		defer restore()
+		serverruntime.ResetHTTP3Status()
+		defer serverruntime.ResetHTTP3Status()
+		config.ServerTLSEnabled = true
+		config.ServerHTTP3Enabled = true
+		certFile, keyFile := writeServerTLSFiles(t, []string{"127.0.0.1", "localhost"})
+		tlsConfig, err := config.BuildServerTLSConfig(certFile, keyFile, "tls1.2")
+		if err != nil {
+			t.Fatal(err)
+		}
+		pc, err := net.ListenPacket("udp", "127.0.0.1:0")
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer pc.Close()
+		addr := pc.LocalAddr().String()
+		srv, _, err := buildManagedServerHTTP3ServerForAddr(addr, tlsConfig, appHandler)
+		if err != nil {
+			t.Fatal(err)
+		}
+		go func() {
+			if err := srv.Serve(pc); err != nil && !errors.Is(err, http.ErrServerClosed) {
+				t.Errorf("Serve: %v", err)
+			}
+		}()
+		defer srv.Close()
+		transport := &http3.Transport{TLSClientConfig: &tls.Config{InsecureSkipVerify: true}}
+		defer transport.Close()
+		check(t, 3, &http.Client{Transport: transport}, "https://"+addr)
+	})
+	t.Run("HTTP/2", func(t *testing.T) {
+		srv := httptest.NewUnstartedServer(appHandler)
+		srv.EnableHTTP2 = true
+		srv.StartTLS()
+		defer srv.Close()
+		check(t, 2, srv.Client(), srv.URL)
+	})
 }
 
 func reserveLocalUDPPort(t *testing.T) string {
@@ -726,5 +872,45 @@ func TestHTTP3RequestWithHostFieldReachesHTTP2Upstream(t *testing.T) {
 				t.Fatalf("backend health=%+v want one backend without failures", health.Backends)
 			}
 		})
+	}
+}
+
+type http3ReadDeadlineWriter struct {
+	*httptest.ResponseRecorder
+	deadline time.Time
+}
+
+func (w *http3ReadDeadlineWriter) SetReadDeadline(deadline time.Time) error {
+	w.deadline = deadline
+	return nil
+}
+
+func TestHTTP3RequestReadDeadline(t *testing.T) {
+	restore := setServerTLSGlobalsForTest(t)
+	defer restore()
+	defer serverruntime.ResetHTTP3Status()
+	config.ServerTLSEnabled, config.ServerHTTP3Enabled = true, true
+	prev := config.ServerReadTimeout
+	defer func() { config.ServerReadTimeout = prev }()
+	for _, timeout := range []time.Duration{time.Second, 0} {
+		config.ServerReadTimeout = timeout
+		srv, _, err := buildManagedServerHTTP3ServerForAddr(":443", &tls.Config{}, http.NotFoundHandler())
+		if err != nil {
+			t.Fatal(err)
+		}
+		for range 2 {
+			req := httptest.NewRequest(http.MethodGet, "https://example.com/", nil)
+			req.Proto, req.ProtoMajor, req.ProtoMinor = "HTTP/3.0", 3, 0
+			w := &http3ReadDeadlineWriter{ResponseRecorder: httptest.NewRecorder()}
+			start := time.Now()
+			srv.Handler.ServeHTTP(w, req)
+			if timeout == 0 {
+				if !w.deadline.IsZero() {
+					t.Fatalf("unexpected read deadline %v", w.deadline)
+				}
+			} else if w.deadline.Before(start.Add(timeout)) || w.deadline.After(time.Now().Add(timeout)) {
+				t.Fatalf("read deadline %v, want %s from the start of the request", w.deadline, timeout)
+			}
+		}
 	}
 }

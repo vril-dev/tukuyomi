@@ -99,6 +99,62 @@ func TestEvaluateSemantic_BlockAction(t *testing.T) {
 	}
 }
 
+func TestEvaluateSemantic_ExemptPrefixNeedsBothReadingsOfThePath(t *testing.T) {
+	raw := `{
+  "enabled": true,
+  "mode": "block",
+  "exempt_path_prefixes": ["/static/", "/health"],
+  "log_threshold": 1,
+  "challenge_threshold": 2,
+  "block_threshold": 3,
+  "max_inspect_body": 16384
+}`
+	rt, err := ValidateSemanticRaw(raw)
+	if err != nil {
+		t.Fatalf("ValidateSemanticRaw() unexpected error: %v", err)
+	}
+	restore := saveSemanticStateForTest()
+	defer restore()
+	semanticMu.Lock()
+	semanticRuntime = rt
+	semanticMu.Unlock()
+
+	tests := []struct {
+		target string
+		exempt bool
+	}{
+		// Spellings inside an exempt prefix stay exempt.
+		{"/static/app.css", true},
+		{"/static//app.css", true},
+		{"/static/a%2Fb.css", true},
+		{"/static/a;v=1/b.css", true},
+		{"/health", true},
+		{"/healthz", true},
+		// A path that one reading takes out of the prefix is inspected.
+		{"/static/../admin", false},
+		{"/static/%2e%2e/admin", false},
+		{"/static/..%2fadmin", false},
+		{"/static/..%5cadmin", false},
+		{"/static/..;/admin", false},
+		{"/static/%252e%252e/admin", false},
+		{"/health/../admin", false},
+		{"/x/../static/app.css", false},
+		{"//static/app.css", false},
+		{"/admin", false},
+	}
+	for _, tc := range tests {
+		req := httptest.NewRequest(http.MethodGet, "http://example.test"+tc.target+"?q=union+select+password+from+users", nil)
+		req.Header.Set("User-Agent", "Mozilla/5.0")
+		eval := EvaluateSemantic(req)
+		if tc.exempt && (eval.Action != semanticActionNone || eval.Score != 0) {
+			t.Errorf("%q must be exempt, got=%+v", tc.target, eval)
+		}
+		if !tc.exempt && eval.Action != semanticActionBlock {
+			t.Errorf("%q must be inspected and blocked, got=%+v", tc.target, eval)
+		}
+	}
+}
+
 func TestEvaluateSemantic_ChallengeCookiePass(t *testing.T) {
 	raw := `{
   "enabled": true,

@@ -1,4 +1,4 @@
-import { BrowserRouter, Navigate, Route, Routes, useLocation, useParams } from "react-router-dom";
+import { BrowserRouter, Navigate, Outlet, Route, Routes, useLocation, useParams } from "react-router-dom";
 import { useState } from "react";
 
 import Layout from "@/components/Layout";
@@ -30,6 +30,9 @@ function ProtectedLayout() {
   }
   if (!session.authenticated) {
     return <Navigate to="/login" replace state={{ from: `${location.pathname}${location.search}${location.hash}` }} />;
+  }
+  if (session.must_change_password) {
+    return location.pathname === "/user" ? <Outlet /> : <Navigate to="/user" replace />;
   }
   return <Layout />;
 }

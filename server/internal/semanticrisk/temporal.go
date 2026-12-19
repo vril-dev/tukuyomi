@@ -4,6 +4,8 @@ import (
 	"strings"
 	"sync"
 	"time"
+
+	"tukuyomi/internal/requeststate"
 )
 
 const (
@@ -38,6 +40,7 @@ type TemporalThresholds struct {
 
 type TemporalStore struct {
 	mu              sync.Mutex
+	index           requeststate.Index
 	window          time.Duration
 	maxEntriesPerIP int
 	byIP            map[string][]temporalObservation
@@ -86,23 +89,27 @@ func (s *TemporalStore) Observe(ipStr, path, userAgent string, now time.Time) Te
 	s.mu.Lock()
 	defer s.mu.Unlock()
 
+	latest := now
 	cutoff := now.Add(-s.window)
 	existing := s.byIP[ipStr]
 	kept := existing[:0]
 	for _, obs := range existing {
+		if obs.at.After(latest) {
+			latest = obs.at
+		}
 		if !obs.at.Before(cutoff) {
 			kept = append(kept, obs)
 		}
 	}
 	kept = append(kept, temporalObservation{
 		at:   now,
-		path: normalizeTemporalPath(path),
-		ua:   normalizeTemporalUserAgent(userAgent),
+		path: strings.Clone(normalizeTemporalPath(path)),
+		ua:   strings.Clone(normalizeTemporalUserAgent(userAgent)),
 	})
 	if s.maxEntriesPerIP > 0 && len(kept) > s.maxEntriesPerIP {
 		kept = kept[len(kept)-s.maxEntriesPerIP:]
 	}
-	s.byIP[ipStr] = kept
+	requeststate.Store(&s.index, s.byIP, ipStr, kept, now, latest.Add(s.window+time.Nanosecond))
 
 	paths := make(map[string]struct{}, len(kept))
 	uas := make(map[string]struct{}, len(kept))

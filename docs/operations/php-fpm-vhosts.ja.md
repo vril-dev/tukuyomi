@@ -126,6 +126,14 @@ PHP-FPM Runtime App の必須項目は次のとおりです。
 存在しない静的 path は `404` を返します。front controller 型のアプリでは
 `/index.php?$query_string` を明示的に設定してください。
 
+`REQUEST_URI` は、受け取ったままのリクエスト先で、エスケープも残ります（エンコード
+された `?` は `%3F` のままです）。nginx や Apache が渡す値と同じです。
+`SCRIPT_NAME`、`PATH_INFO`、`DOCUMENT_URI` はデコードしたパスから、
+`QUERY_STRING` は解決後のリクエストのクエリから作ります。`try_files` は
+`REQUEST_URI` を変えません。パスやクエリを変えた rewrite ルールがあると、書き換えた
+後のリクエスト先に置き換わります。1.7.3 より前は、`REQUEST_URI` にデコードしたパスが
+入っていました。
+
 基本手順:
 
 1. `/runtime-apps` を開く
@@ -278,6 +286,7 @@ PHP ランタイムの詳細は `/runtime-apps` で管理し、公開トラフ�
 - 最後に参照している `php-fpm` Runtime App を削除すると、そのランタイムは停止する
 - ランタイムの状態は `/options` で確認できる
 - slow request logging が有効な場合、生成された slowlog path も runtime state から確認できる
+- `php-fpm` master が自分で終了した場合、tukuyomi は 2 秒待ってから起動し直す。1 分間に 5 回起動し直しても終了するときは、ランタイムの状態が `restart_limited` になり、その 1 分が過ぎてから次の起動を試みる。原因を直した後は、`make php-fpm-up` ですぐに起動できる。次の起動を待っているランタイムには `make php-fpm-reload` も同じように働くが、`make php-fpm-down` で止めたランタイムは起動しない。master 自身の出力は、ランタイムのディレクトリにある `php-fpm-supervisor.log` に残る
 
 必要なら明示的に制御できます。
 
@@ -287,13 +296,17 @@ make php-fpm-reload RUNTIME=php83
 make php-fpm-down RUNTIME=php83
 ```
 
+これらの `make` ターゲットは、`WAF_ADMIN_USERNAME` と `WAF_ADMIN_PASSWORD` で管理 API にサインインします。その管理者がまだ初期パスワードのときは、そこで停止し、先に管理画面でパスワードを変更するよう表示します。変更後は `WAF_ADMIN_PASSWORD` を新しいパスワードに設定してください。
+
 参照されていないランタイムバンドルを削除する場合:
 
 ```bash
 make php-fpm-remove RUNTIME=php83
 ```
 
-ランタイムは、設定に応じて専用の非 root ユーザー / グループで起動します。
+ランタイムは、設定に応じて専用の非 root ユーザー / グループで起動します。Gateway が root で動いていてそのユーザーに切り替えるときは、設定したグループだけを持たせ、Gateway プロセスの補助グループは引き継ぎません。PSGI と daemon の Runtime App でも同じです。
+
+このとき Gateway は、ランタイムの起動時に、生成したランタイムのディレクトリ（`data/.../runtime/<id>`）もそのユーザーに渡し、ディレクトリの外へ出られないパスだけで中を読み書きします。ランタイムのユーザーが置いたシンボリックリンクは、生成ファイルを書き直すときに置き換えられます。`php-fpm-supervisor.log` や `starman-supervisor.log` がディレクトリ外のファイルへのリンクになっているランタイムは起動しません。ディレクトリの外は何も変更されません。
 
 daemon Runtime App は `name` 単位で監視されます。`/runtime-apps` から `Start`、`Restart`、`Stop` を実行できます。App Deploy の restart behavior から、package 切り替え後に daemon を reload / restart することもできます。
 

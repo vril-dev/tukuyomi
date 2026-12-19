@@ -3,6 +3,7 @@ package handler
 import (
 	"bufio"
 	"encoding/json"
+	"io"
 	"net"
 	"net/http"
 	"net/http/httptest"
@@ -250,5 +251,60 @@ func (s *testSMTPServer) serve(t *testing.T) {
 			writeLine("500 unexpected command")
 			return
 		}
+	}
+}
+
+func TestNotificationWebhookRedirectsStayOnOrigin(t *testing.T) {
+	for _, tc := range []struct {
+		location     string
+		wantRequests int
+	}{
+		{"/done", 2},
+		{"https://EXAMPLE.test:443/done", 2},
+		{"http://example.test/done", 1},
+		{"https://other.test/done", 1},
+		{"https://example.test:8443/done", 1},
+		{"/loop", 10},
+	} {
+		t.Run(tc.location, func(t *testing.T) {
+			mgr := newNotificationManager("test")
+			requests := 0
+			mgr.httpClient(5).Transport = testRoundTripperFunc(func(req *http.Request) (*http.Response, error) {
+				requests++
+				res := &http.Response{StatusCode: http.StatusOK, Header: make(http.Header), Body: io.NopCloser(strings.NewReader(""))}
+				if req.URL.Path != "/done" {
+					res.StatusCode = http.StatusTemporaryRedirect
+					res.Header.Set("Location", tc.location)
+				}
+				return res, nil
+			})
+			err := mgr.sendWebhook(notificationSinkConfig{WebhookURL: "https://example.test/start", TimeoutSec: 5}, notificationDispatch{})
+			if requests != tc.wantRequests || (err == nil) != (tc.wantRequests == 2) {
+				t.Fatalf("requests=%d want=%d err=%v", requests, tc.wantRequests, err)
+			}
+		})
+	}
+}
+
+func TestNotificationSubjectPrefixMustBeSingleLine(t *testing.T) {
+	sink := notificationSinkConfig{
+		Type:        notificationSinkTypeEmail,
+		SMTPAddress: "smtp.example.test:25",
+		From:        "alerts@example.test",
+		To:          []string{"ops@example.test"},
+	}
+	for _, prefix := range []string{"a\rb", "a\nb", "a\r\nb", "\nalerts", "alerts\r"} {
+		sink.SubjectPrefix = prefix
+		if _, err := ValidateNotificationRaw(mustJSON(notificationConfig{Sinks: []notificationSinkConfig{sink}})); err == nil || !strings.Contains(err.Error(), "sinks[0].subject_prefix") {
+			t.Errorf("subject_prefix=%q err=%v", prefix, err)
+		}
+		if err := sendNotificationEmail(notificationSinkConfig{SubjectPrefix: prefix}, notificationDispatch{}); err == nil || !strings.Contains(err.Error(), "subject_prefix") {
+			t.Errorf("mail subject_prefix=%q err=%v", prefix, err)
+		}
+	}
+	sink.SubjectPrefix = " [ops] "
+	rt, err := ValidateNotificationRaw(mustJSON(notificationConfig{Sinks: []notificationSinkConfig{sink}}))
+	if err != nil || rt.Raw.Sinks[0].SubjectPrefix != "[ops]" {
+		t.Fatalf("single-line prefix: config=%+v err=%v", rt, err)
 	}
 }

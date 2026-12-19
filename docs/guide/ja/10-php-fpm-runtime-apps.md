@@ -164,6 +164,14 @@ index だけを返します。存在しない path は `404` になり、暗黙�
 `index.php` へフォールバックしません。Laravel のような front controller
 型のアプリでは、必要に応じて `/index.php?$query_string` を明示的に追加します。
 
+PHP-FPM の `REQUEST_URI` は、受け取ったままの request target で、escape も
+残る（encode された `?` は `%3F` のまま）。nginx や Apache が渡す値と同じ。
+`SCRIPT_NAME`、`PATH_INFO`、`DOCUMENT_URI` は decode した path から、
+`QUERY_STRING` は解決後の request の query から作る。`try_files` は
+`REQUEST_URI` を変えない。path や query を変えた rewrite rule があると、書き換えた
+後の request target に置き換わる。1.7.3 より前は、`REQUEST_URI` に decode した
+path が入っていた。
+
 ### 10.4.2　基本フロー
 
 1. `/runtime-apps` を開く
@@ -288,6 +296,13 @@ PHP runtime の詳細は `/runtime-apps` に置き、公開 traffic の選択は
 - runtime の状態は `/options` で確認できます。
 - slow request logging が有効な場合、生成された slowlog path も runtime
   state から確認できます。
+- `php-fpm` master が自分で終了した場合、tukuyomi は 2 秒待ってから起動し直します。
+  1 分間に 5 回起動し直しても終了するときは、runtime state が `restart_limited`
+  になり、その 1 分が過ぎてから次の起動を試みます。原因を直した後は、
+  `make php-fpm-up` ですぐに起動できます。次の起動を待っている runtime には
+  `make php-fpm-reload` も同じように働きますが、`make php-fpm-down` で止めた runtime は
+  起動しません。master 自身の出力は、runtime ディレクトリの
+  `php-fpm-supervisor.log` に残ります。
 
 必要なら明示的に制御できます。
 
@@ -297,6 +312,11 @@ make php-fpm-reload RUNTIME=php83
 make php-fpm-down   RUNTIME=php83
 ```
 
+これらの `make` target は、`WAF_ADMIN_USERNAME` と `WAF_ADMIN_PASSWORD` で admin API に
+sign in します。その管理者がまだ初期パスワードのときは、そこで止まり、先に管理画面で
+パスワードを変更するよう表示します。変更後は `WAF_ADMIN_PASSWORD` を新しいパスワードに
+設定してください。
+
 参照が無い runtime bundle を削除するときは次を使います。
 
 ```bash
@@ -304,6 +324,17 @@ make php-fpm-remove RUNTIME=php83
 ```
 
 runtime は設定に応じて、専用の **非 root user / group** で起動します。
+Gateway が root で動いていて、その user に切り替えるときは、設定した group だけを
+持たせ、Gateway プロセスの補助グループ（supplementary group）は引き継ぎません。
+PSGI と daemon の Runtime App でも同じです。
+
+このとき Gateway は、runtime の起動時に、生成した runtime ディレクトリ
+（`data/.../runtime/<id>`）もその user に渡します。Gateway はこのディレクトリの
+中を、外へ出られないパスだけで読み書きします。runtime の user がここに
+置いたシンボリックリンクは、Gateway が生成ファイルを書き直すときに置き換えられ、
+`php-fpm-supervisor.log` や `starman-supervisor.log` がディレクトリ外のファイルへの
+リンクになっている場合、その runtime は起動しません。ディレクトリの外は何も
+変更されません。
 
 ## 10.8　Daemon Runtime Apps
 

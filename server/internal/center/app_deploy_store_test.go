@@ -11,6 +11,7 @@ import (
 	"errors"
 	"strings"
 	"testing"
+	"time"
 
 	"tukuyomi/internal/appdeploybundle"
 )
@@ -470,6 +471,93 @@ func TestMigrateCenterPayloadBlobsRemovesOrphanPayloadFiles(t *testing.T) {
 	}
 	if _, err := readCenterPayloadFile(centerPayloadAppDeploy, appRevision, centerPayloadAppDeployExt, int64(len(appBody)), hex.EncodeToString(appHash[:])); !errors.Is(err, errCenterPayloadFileNotFound) {
 		t.Fatalf("app orphan read err=%v want not found", err)
+	}
+}
+
+// storeStoredPayloadsForTest stores one runtime artifact and one app deploy
+// package, then deletes their payload files.
+func storeStoredPayloadsForTest(t *testing.T) (RuntimeArtifactRecord, AppDeployPackageRecord) {
+	t.Helper()
+	ctx := context.Background()
+	build, err := runtimeArtifactBundleForStoreTest(time.Unix(1000, 0).UTC())
+	if err != nil {
+		t.Fatalf("build runtime artifact: %v", err)
+	}
+	artifact, err := StoreRuntimeArtifactBundle(ctx, build.Compressed, "test")
+	if err != nil {
+		t.Fatalf("StoreRuntimeArtifactBundle: %v", err)
+	}
+	deviceID := "tky-app-deploy-missing-payload"
+	insertRemoteSSHApprovedDeviceForTest(t, deviceID)
+	roots := []AppDeployRootRecord{{
+		RootID:         "document_root",
+		RuntimeField:   "document_root",
+		SourcePath:     "data/runtime-sites/app-1/public",
+		PackagePrefix:  "public",
+		TargetSubpath:  "public",
+		RuntimeSubpath: "public",
+		Required:       true,
+	}}
+	if err := UpsertAppDeployCandidates(ctx, deviceID, []AppDeployCandidateRecord{{
+		AppID:         "app-1",
+		RuntimeFamily: "php-fpm",
+		RuntimeID:     "php85",
+		Roots:         roots,
+	}}, 1000); err != nil {
+		t.Fatalf("UpsertAppDeployCandidates: %v", err)
+	}
+	pkg, _, err := StoreAppDeployPackage(ctx, AppDeployPackageImport{
+		DeviceID:       deviceID,
+		AppID:          "app-1",
+		RuntimeFamily:  "php-fpm",
+		RuntimeID:      "php85",
+		Roots:          roots,
+		SourceType:     AppDeploySourceUpload,
+		Archive:        testAppDeployZip(t, map[string]string{"public/index.php": "<?php echo 'missing';"}),
+		UploadedBy:     "operator",
+		UploadedAtUnix: 1001,
+		UpsertProfile:  true,
+	})
+	if err != nil {
+		t.Fatalf("StoreAppDeployPackage: %v", err)
+	}
+	removeCenterPayloadFile(centerPayloadRuntimeArtifacts, artifact.ArtifactRevision, centerPayloadRuntimeArtifactExt)
+	removeCenterPayloadFile(centerPayloadAppDeploy, pkg.PackageRevision, centerPayloadAppDeployExt)
+	return artifact, pkg
+}
+
+func TestMigrateCenterPayloadBlobsToleratesMissingPayloadFiles(t *testing.T) {
+	setupRemoteSSHStoreTest(t)
+	storeStoredPayloadsForTest(t)
+	if _, err := MigrateCenterPayloadBlobs(context.Background()); err != nil {
+		t.Fatalf("MigrateCenterPayloadBlobs with missing payload files: %v", err)
+	}
+}
+
+func TestMigrateCenterPayloadBlobsKeepsLegacyColumnWhenPayloadFileIsMissing(t *testing.T) {
+	setupRemoteSSHStoreTest(t)
+	ctx := context.Background()
+	storeStoredPayloadsForTest(t)
+	if err := withCenterDB(ctx, func(db *sql.DB, driver string) error {
+		columnType := "BLOB"
+		if driver == "pgsql" {
+			columnType = "BYTEA"
+		}
+		_, err := db.ExecContext(ctx, `ALTER TABLE center_app_deploy_packages ADD COLUMN package_blob `+columnType)
+		return err
+	}); err != nil {
+		t.Fatalf("add legacy package blob column: %v", err)
+	}
+	if _, err := MigrateCenterPayloadBlobs(ctx); err == nil || !strings.Contains(err.Error(), "verify file-backed payloads") {
+		t.Fatalf("MigrateCenterPayloadBlobs err=%v want refusal to drop the legacy column", err)
+	}
+	var exists bool
+	if err := withCenterDB(ctx, func(db *sql.DB, driver string) error {
+		var err error
+		exists, err = centerDBColumnExists(db, driver, "center_app_deploy_packages", "package_blob")
+		return err
+	}); err != nil || !exists {
+		t.Fatalf("legacy package_blob column exists=%v err=%v want kept", exists, err)
 	}
 }
 

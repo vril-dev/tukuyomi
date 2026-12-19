@@ -2,7 +2,7 @@
   "upstreams": [
     {
       "name": "static-site",
-      "url": "http://127.0.0.1:8080",
+      "url": "static://static-vhost-cache",
       "weight": 1,
       "enabled": true
     }

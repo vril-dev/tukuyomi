@@ -1,6 +1,7 @@
 package center
 
 import (
+	"encoding/json"
 	"io"
 	"net/http"
 	"net/http/httptest"
@@ -10,6 +11,8 @@ import (
 	"time"
 
 	"github.com/gin-gonic/gin"
+
+	"tukuyomi/internal/appdeploybundle"
 )
 
 func TestDeviceUploadRoutesLimitConcurrentBodyReads(t *testing.T) {
@@ -165,5 +168,40 @@ func waitForDeviceUploadStatusForTest(t *testing.T, url string, done func(int) b
 			t.Fatalf("POST %s status=%d did not reach the expected state", url, res.StatusCode)
 		}
 		time.Sleep(10 * time.Millisecond)
+	}
+}
+
+// TestDeviceStatusResponseFitsGatewayLimit builds the largest status response
+// that Center sends for valid data and checks that a Gateway reads all of it.
+func TestDeviceStatusResponseFitsGatewayLimit(t *testing.T) {
+	// "<" is escaped to six bytes in JSON, the worst case for a script.
+	script := strings.Repeat("<", appdeploybundle.MaxScriptBytes)
+	roots := make([]AppDeployRootRecord, 8)
+	for i := range roots {
+		path := strings.Repeat("p", 512)
+		roots[i] = AppDeployRootRecord{RootID: "root", RuntimeField: "document_root", SourcePath: path, PackagePrefix: path, TargetSubpath: path, RuntimeSubpath: path}
+	}
+	runtimes := make([]RuntimeDeviceAssignment, 16)
+	for i := range runtimes {
+		runtimes[i] = RuntimeDeviceAssignment{RuntimeFamily: "php-fpm", RuntimeID: "php85", ArtifactRevision: strings.Repeat("a", 64), ArtifactHash: strings.Repeat("b", 64), DetectedVersion: strings.Repeat("v", 128), DesiredState: "installed"}
+	}
+	body, err := json.Marshal(gin.H{
+		"status": "approved", "device_id": strings.Repeat("d", 128), "key_id": strings.Repeat("k", 128), "product_id": strings.Repeat("p", 191), "checked_at_unix": int64(1700000000),
+		"runtime_assignments":           runtimes,
+		"proxy_rule_assignment":         ProxyRuleDeviceAssignment{BundleRevision: strings.Repeat("a", 64), PayloadHash: strings.Repeat("b", 64), PayloadETag: strings.Repeat("e", 128), SourceProxyETag: strings.Repeat("e", 128)},
+		"waf_rule_assignment":           WAFRuleDeviceAssignment{BundleRevision: strings.Repeat("a", 64), BaseBundleRevision: strings.Repeat("b", 64)},
+		"remote_ssh_session":            RemoteSSHDeviceSession{OperatorPublicKey: strings.Repeat("o", MaxRemoteSSHPublicKeyBytes), CenterSigningPublicKey: strings.Repeat("c", 256), Signature: strings.Repeat("s", 256)},
+		"app_deploy_assignment":         AppDeployDeviceAssignment{AppID: strings.Repeat("a", 64), Roots: roots, PreSwitchScript: script, PostSwitchScript: script},
+		"rule_artifact_upload_required": true, "config_snapshot_upload_required": true,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(body) <= 8*1024 {
+		t.Fatalf("the worst case response is only %d bytes", len(body))
+	}
+	t.Logf("largest valid status response: %d bytes, limit %d bytes", len(body), appdeploybundle.MaxStatusResponseBytes)
+	if int64(len(body)) > appdeploybundle.MaxStatusResponseBytes {
+		t.Fatalf("a valid status response of %d bytes does not fit the %d bytes that a Gateway reads", len(body), appdeploybundle.MaxStatusResponseBytes)
 	}
 }

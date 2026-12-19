@@ -120,6 +120,20 @@ details reported by the Gateway, and the config snapshot history. The
 snapshot table is the place to view or download the bounded, redacted
 Gateway JSON payload.
 
+The Gateway replaces secrets with `[redacted]` before it sends a snapshot:
+notification credentials and header values, the bot defense challenge secret,
+`env` values and arguments of scheduled tasks and virtual hosts, commands of
+scheduled tasks, PHP settings of virtual hosts, credentials in upstream, feed
+and endpoint URLs, credential-like proxy headers and query parameters, and the
+secrets of the application settings. When the Gateway cannot read a
+configuration, the snapshot says so in general terms and does not quote the
+error. Snapshots that an older Gateway sent can still hold secrets in clear
+text, and Center does not delete snapshots, so rotate those secrets after the
+upgrade. When you import the current proxy rules on the `Proxy Rules` page, the
+removed values appear as `[redacted]`. Replace each marker with the actual value
+before you validate and assign the rules; Center and the Gateway both refuse
+rules that still contain the marker.
+
 This Center snapshot is not the same file as the Gateway Status
 `Download config` export. The Status export is a seed/restore
 `config-bundle.json` artifact; the Center snapshot is a signed
@@ -145,12 +159,22 @@ Center UI disables unsafe requests from the latest inventory, and the
 Gateway checks Runtime App references and running processes again
 before deleting local runtime files.
 
+When a runtime is running, the Gateway stops it for the installation and
+starts it again afterwards. If the installation fails after the stop,
+the Gateway starts the runtime again and reports the failure in the
+apply status.
+
 `Runtime App Deploy` is an **experimental** Center device page for
 small application package delivery to `php-fpm`, `psgi`, and `daemon`
 Runtime Apps. Operators define deployment roots, upload a ZIP package
 to Center, review the package-to-package diff, and then create a
 one-shot deploy or rollback request. Optional pre-switch and post-switch
-shell scripts run on the Gateway during that request.
+shell scripts run on the Gateway during that request. Each script runs in its
+own process group with a timeout (60 seconds by default, 900 at most). When the
+timeout ends, the Gateway stops the whole group, children included. After a
+script ends, the Gateway reads its output for 5 more seconds at most, so a
+child that a script leaves running does not hold up the status refresh; do not
+use a script to start a long-running service.
 
 This page is intentionally Center-owned: package history, deployment
 profiles, diff previews, and manual rollback choices live in Center,
@@ -222,6 +246,22 @@ by 1.7.0 match no declared path on Gateways from 1.7.1, so enforce mode
 answers `404` under the scope prefix there. Upgrade Center first, generate
 and deploy the rules again, then upgrade the Gateways ("Upgrading from 1.7.0"
 in the same document).
+
+Rules generated from 1.7.3 onward check for bodies sent to operations
+without a `requestBody`. The default `policy.undeclared_body: deny` returns
+`400` in enforce mode. When regenerating a rule set, review detections
+for missing `requestBody` declarations before enforcing it.
+
+For uploads such as `application/octet-stream`, you can require
+`Content-Length` per operation with `body.require_content_length: true`
+to enforce the size limit. For HTTP/2 and HTTP/3, both body checks need
+Gateway 1.7.3 or later to detect bodies without `Content-Length`.
+
+Send `Content-Length: 0` to mark an empty body explicitly. When an HTTP/2
+or HTTP/3 `POST`, `PUT` or `PATCH` of unknown length has a `Content-Type`
+and the WAF does not inspect the body, both checks count the body as
+present even if the stream ends empty. This includes unsupported types, inspection set
+to `off` and paths whose bypass entry sets `request_body` to `skip`.
 
 ### 16.3.4 Signed uploads and the upgrade order
 
@@ -302,6 +342,15 @@ The Center URL accepted by the Gateway has constraints:
 - The path must be empty, `/`, or `/v1/enroll`.
 - The Gateway **normalizes the enrollment-request destination to
   `/v1/enroll`** on the Center.
+- The Gateway follows a redirect only to the **same scheme, host and
+  port** as the Center URL. Any other redirect fails the enrollment, so
+  if an `http://` address redirects to `https://`, enter the `https://`
+  URL.
+- After the enrollment, the Gateway follows a redirect of its status,
+  upload and download requests only to the same scheme, host and port, or
+  from `http://` to `https://` on the same host name. A redirect to
+  another host fails the request, and so does a `301`, `302` or `303`
+  redirect of a POST request, which would arrive without its body.
 
 Outside local previews and trusted test networks, **use HTTPS**.
 

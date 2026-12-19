@@ -84,6 +84,11 @@ make psgi-down   RUNTIME_APP=mt-site
 
 同じ操作は `/options` の **PSGI Processes** セクションからも実行できます。
 
+これらの `make` target は、`WAF_ADMIN_USERNAME` と `WAF_ADMIN_PASSWORD` で admin API に
+sign in します。その管理者がまだ初期パスワードのときは、そこで止まり、先に管理画面で
+パスワードを変更するよう表示します。変更後は `WAF_ADMIN_PASSWORD` を新しいパスワードに
+設定してください。
+
 PHP-FPM では `make php-fpm-up RUNTIME=php83` のように **runtime（言語版）
 単位** で制御するのに対し、PSGI では **Runtime App 単位** で制御するのが
 違いです。Movable Type 1 サイトに対して 1 Starman process が紐づくので、

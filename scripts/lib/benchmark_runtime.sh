@@ -39,6 +39,7 @@ benchmark_runtime_init() {
   BENCH_DB_DATA_REF="${BENCH_RUNTIME_DATA_DIR}/${run_id}.db"
   BENCH_DB_CONTAINER_REF="data/${BENCH_DB_DATA_REF}"
   BENCH_DB_HOST_FILE="${ROOT_DIR}/data/${BENCH_DB_DATA_REF}"
+  BENCH_SEED_BUNDLE_FILE="${BENCH_RUNTIME_HOST_DIR}/${run_id}.config-bundle.json"
 
   mkdir -p "${BENCH_RUNTIME_HOST_DIR}"
   rm -f "${BENCH_CONFIG_HOST_FILE}" "${BENCH_DB_HOST_FILE}" "${BENCH_DB_HOST_FILE}-shm" "${BENCH_DB_HOST_FILE}-wal"
@@ -61,11 +62,14 @@ benchmark_runtime_seed_db() {
   if [[ "${BENCH_ISOLATED_RUNTIME:-1}" != "1" ]]; then
     return 0
   fi
-  echo "${label} preparing isolated benchmark config and DB"
+  echo "${label} preparing isolated benchmark config and DB without development admins"
+  jq '.domains.admin_users = {users: []}' \
+    "${ROOT_DIR}/seeds/conf/config-bundle.json" > "${BENCH_SEED_BUNDLE_FILE}"
   (
     cd "${ROOT_DIR}"
     WAF_CONFIG_FILE="${BENCH_CONFIG_HOST_REF}" \
     WAF_STORAGE_DB_PATH="${BENCH_DB_DATA_REF}" \
+    WAF_DB_IMPORT_SEED_BUNDLE_FILE="${BENCH_SEED_BUNDLE_FILE}" \
     make crs-install db-import
   )
 }
@@ -103,6 +107,9 @@ benchmark_runtime_cleanup() {
   fi
   if [[ -n "${BENCH_DB_HOST_FILE:-}" ]]; then
     rm -f "${BENCH_DB_HOST_FILE}" "${BENCH_DB_HOST_FILE}-shm" "${BENCH_DB_HOST_FILE}-wal" >/dev/null 2>&1 || true
+  fi
+  if [[ -n "${BENCH_SEED_BUNDLE_FILE:-}" ]]; then
+    rm -f "${BENCH_SEED_BUNDLE_FILE}" >/dev/null 2>&1 || true
   fi
   rmdir "${BENCH_RUNTIME_HOST_DIR:-}" >/dev/null 2>&1 || true
 }

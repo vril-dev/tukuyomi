@@ -32,6 +32,7 @@ import (
 	"tukuyomi/internal/proxyserve"
 	"tukuyomi/internal/proxystickysession"
 	"tukuyomi/internal/requestmeta"
+	"tukuyomi/internal/requestpath"
 	"tukuyomi/internal/waf"
 	"tukuyomi/internal/wafmatch"
 )
@@ -62,6 +63,7 @@ type proxyRequestContextState struct {
 	WAFHit                 bool
 	WAFRuleIDs             string
 	BodyCounter            *proxyRequestBodyCounter
+	RequestTrailer         *http.Header
 	RouteClassification    proxyRouteClassification
 	HasRouteClassification bool
 	RouteSelection         proxyRouteTransportSelection
@@ -70,6 +72,13 @@ type proxyRequestContextState struct {
 	ResponseStatus         int
 	ResponseWritten        bool
 	ResponseBytes          int64
+	// ClientRequest is the request as the client sent it. The request sent to
+	// the upstream may carry other headers, as a route can set or remove them.
+	ClientRequest *http.Request
+	// CacheUpstreamRequest is the request sent to the upstream, and
+	// CacheUpstreamVary the header names its response varies on.
+	CacheUpstreamRequest *http.Request
+	CacheUpstreamVary    []string
 	// ResponseAborted is set when the response body could not be completed
 	// after the status was written. The server then aborts the response
 	// instead of finishing it, and the response cache does not store it.
@@ -351,6 +360,10 @@ func proxyContextResponseAborted(ctx context.Context) bool {
 func WithProxyResponseAbort(next http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		ctx, state := withNewProxyRequestContextState(r.Context())
+		// quic-go replaces the original request's Trailer at EOF.
+		if r.ProtoMajor == 3 {
+			state.RequestTrailer = &r.Trailer
+		}
 		next.ServeHTTP(w, r.WithContext(ctx))
 		if state.ResponseAborted {
 			panic(http.ErrAbortHandler)
@@ -665,7 +678,11 @@ func maybeInjectBotDefenseTelemetry(res *http.Response) error {
 		return nil
 	}
 	if err := bottelemetry.BufferResponseBodyWithLimit(res, rt.DeviceSignals.InvisibleMaxBodyBytes); err != nil {
-		return nil
+		if errors.Is(err, io.ErrShortBuffer) {
+			// Too large for the script: the response goes out as it is.
+			return nil
+		}
+		return err
 	}
 	body, err := io.ReadAll(res.Body)
 	if err != nil {
@@ -780,9 +797,15 @@ func applyCacheHeaders(res *http.Response) {
 		h := res.Header
 		h.Set("X-Tukuyomi-Cacheable", "1")
 		h.Set("X-Accel-Expires", strconv.Itoa(ttl))
-		if vary := proxyEffectiveResponseCacheVary(rule.Vary); len(vary) > 0 {
-			h.Set("Vary", strings.Join(vary, ", "))
+		for _, name := range proxyEffectiveResponseCacheVary(rule.Vary) {
+			proxycompression.AppendVaryHeader(h, name)
 		}
+	}
+	// The cache compares the headers sent upstream with the client's before
+	// it stores the response.
+	if state, ok := proxyRequestContextStateFromContext(res.Request.Context()); ok {
+		state.CacheUpstreamRequest = res.Request
+		state.CacheUpstreamVary = proxycompression.ParseVaryHeader(res.Header.Values("Vary"))
 	}
 }
 
@@ -823,7 +846,11 @@ func maybeCompressProxyResponse(res *http.Response) error {
 		proxyResponseCompressionRuntimeMetrics.RecordSkipped(proxycompression.SkipTransform)
 		return nil
 	}
-	algorithm, ok := proxycompression.SelectAlgorithm(res.Request, compressionCfg)
+	clientReq := res.Request
+	if state, ok := proxyRequestContextStateFromContext(res.Request.Context()); ok && state.ClientRequest != nil {
+		clientReq = state.ClientRequest
+	}
+	algorithm, ok := proxycompression.SelectAlgorithm(clientReq, compressionCfg)
 	if !ok {
 		proxyResponseCompressionRuntimeMetrics.RecordSkipped(proxycompression.SkipClient)
 		return nil
@@ -888,14 +915,14 @@ func ensureProxyRequestID(c *proxyServeContext) string {
 	return reqID
 }
 
-func selectWAFEngine(reqHost, reqPath string, tls bool) waf.Engine {
+func selectWAFEngine(reqHost string, reqPaths requestpath.Paths, tls bool) waf.Engine {
 	wafEngine := waf.GetBaseEngine()
-	mr := bypassconf.Match(reqHost, reqPath, tls)
+	mr := bypassconf.Match(reqHost, reqPaths, tls)
 	switch mr.Action {
 	case bypassconf.ACTION_BYPASS:
 		return nil
 	case bypassconf.ACTION_RULE:
-		log.Printf("[BYPASS][RULE] host=%s path=%s extra=%s", reqHost, reqPath, mr.ExtraRule)
+		log.Printf("[BYPASS][RULE] host=%s path=%s extra=%s", reqHost, reqPaths.Literal, mr.ExtraRule)
 		ruleWAF, err := waf.GetEngineForExtraRule(mr.ExtraRule)
 		if err != nil {
 			log.Printf("[BYPASS][RULE][WARN] %v (fallback=default-rules)", err)
@@ -1403,9 +1430,12 @@ func serveProxyRequest(c *proxyServeContext) {
 		return
 	}
 
-	reqPath := c.Request.URL.Path
-	wafEngine := selectWAFEngine(c.Request.Host, reqPath, c.Request.TLS != nil)
+	wafEngine := selectWAFEngine(c.Request.Host, requestpath.FromURL(c.Request.URL), c.Request.TLS != nil)
 	if wafEngine == nil {
+		if err := waf.CheckRequestBodyPresence(c.Request); err != nil {
+			writeProxyRequestBodyReadError(c.Writer, c.Request, err)
+			return
+		}
 		if err := maybeBufferProxyRequestBody(c.Request); err != nil {
 			c.JSON(bufferedProxyRequestBodyErrorStatus(err), map[string]any{"error": err.Error()})
 			return

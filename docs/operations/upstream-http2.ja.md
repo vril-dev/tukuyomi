@@ -157,6 +157,10 @@ Status API の主な項目:
 - ヘッダー指定 / body 条件付き health check も、同じ transport mode に追従する
 - `upstream_keepalive_sec` で HTTP/1.1 / HTTPS / h2c upstream への TCP keepalive 間隔を制御できます。reload 後の実効値は `/status` で確認してください
 - アイドル状態の HTTP/1 の upstream 接続を再利用する前に、upstream がその接続を閉じていないかを確かめます。アイドルの後のリクエストは、失敗せずに新しい接続を開きます。確かめてからリクエストを送るまでの間に upstream が閉じた接続や、NAT やファイアウォールが黙って切った接続は、なお失敗することがあります。`idle_conn_timeout`（既定 90 秒）は upstream の keep-alive のタイムアウトより短くし、TCP keepalive は有効のままにしてください
+- クライアントはアップロードの途中でも、HTTP/1 の upstream が返す `413` などの応答を受け取れます。アップロードが終わる前に応答が終わると、tukuyomi はその upstream への接続を閉じます
+- HTTP/1 のクライアントは、tukuyomi がリクエストを読み終えた後なら、接続を切って upstream へのリクエストや接続待ちを取り消せます。送信側だけを閉じた場合も切断として扱います。tukuyomi は再試行せず、パッシブヘルスチェックとサーキットブレーカーで upstream の障害に数えません
 - HTTP/2 の upstream への接続は、複数のリクエストが共有します。応答の時間切れ、アップロードの停滞、クライアントの切断、クライアントが読み取らない応答は、そのリクエストだけを終わらせ、同じ接続のほかのリクエストには影響しません。`response_header_timeout` は、リクエストを本文まで送り終えてから、応答のヘッダーを待つ時間です。時間切れの後は PING で接続を確かめ、応答がなければ接続を閉じます
 - upstream が GOAWAY または `REFUSED_STREAM` で「処理していない」と知らせたリクエストは、新しい接続などで送り直します（最大 3 回）。`retry_attempts` の設定は要りません。本文をもう一度読めないリクエストは送り直さず、失敗として扱います
-- retry（`retry_attempts`、`retry_methods`）でリクエストを送り直すのは、本文をもう一度読める場合だけです。`buffer_request_body` を有効にしたルートか、本文の無いリクエストが当たります。それ以外は 1 回だけ送り、最初の応答を返します。長さを付けない HTTP/3 のリクエスト（ブラウザーの `GET` など）は長さの分からない本文として扱うので、retry するには `buffer_request_body` を有効にしてください
+- retry（`retry_attempts`、`retry_methods`）でリクエストを送り直すのは、本文をもう一度読める場合だけです。`buffer_request_body` を有効にしたルートか、本文の無いリクエストが当たります。それ以外は 1 回だけ送り、最初の応答を返します。1.7.3 からは、`Content-Length` も `Content-Type` も付けない HTTP/3 のリクエスト（ブラウザーの `GET` など）に本文が無ければ、そのパスを WAF が検査するかどうかにかかわらず、本文の無いリクエストとして扱います。送り直すことも、応答キャッシュを使うこともできます
+- 本文の無いリクエストは、本文のフレーミングを付けずに upstream へ送ります。HTTP/1 の upstream には空のチャンク形式の本文を送らず、HTTP/2 の upstream には空の DATA フレームを送りません。本文の無い `POST`、`PUT`、`PATCH` には `Content-Length: 0` を付けます
+- HTTP/2 または HTTP/3 のクライアントから届いた、トレーラーだけで本文のデータが無いリクエストは、HTTP/2 と HTTP/1 のどちらの upstream にも、トレーラーを付けたまま転送します

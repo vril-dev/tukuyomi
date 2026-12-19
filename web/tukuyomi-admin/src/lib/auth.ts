@@ -1,10 +1,18 @@
 import { createContext, useContext } from "react";
 
+export type AdminSessionUser = {
+  user_id?: number;
+  username?: string;
+  role?: string;
+  must_change_password?: boolean;
+};
+
 export type AdminSessionState = {
   authenticated: boolean;
   mode: string;
   expires_at?: string;
   must_change_password?: boolean;
+  user?: AdminSessionUser;
 };
 
 export type AdminLoginResult = AdminSessionState & {

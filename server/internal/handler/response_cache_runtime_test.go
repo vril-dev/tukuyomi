@@ -3,10 +3,13 @@ package handler
 import (
 	"bufio"
 	"crypto/sha256"
+	"errors"
 	"io"
 	"net"
 	"net/http"
 	"net/http/httptest"
+	"net/http/httptrace"
+	"net/textproto"
 	"net/url"
 	"os"
 	"path/filepath"
@@ -18,6 +21,8 @@ import (
 	"time"
 
 	"github.com/gin-gonic/gin"
+	"golang.org/x/net/http2"
+	"golang.org/x/net/http2/h2c"
 
 	"tukuyomi/internal/adminauth"
 	"tukuyomi/internal/cacheconf"
@@ -937,4 +942,913 @@ func TestServeProxyWithCacheDoesNotStoreResponseAfterClientDisconnect(t *testing
 		t.Fatalf("second request: cache=%q body=%d bytes, want MISS", got, len(body))
 	}
 	requireNoCacheTempBodies(t, cacheStoreDir)
+}
+
+// getThroughCacheForTest sends GET as example.com, so that several servers
+// share the cache key of a path, and returns the status, body and cache header.
+func getThroughCacheForTest(t *testing.T, srv *httptest.Server, path string, header http.Header) (int, string, string, http.Header) {
+	t.Helper()
+	req, err := http.NewRequest(http.MethodGet, srv.URL+path, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	req.Host = "example.com"
+	for name, values := range header {
+		req.Header[name] = values
+	}
+	res, err := srv.Client().Do(req)
+	if err != nil {
+		t.Fatalf("GET %s: %v", path, err)
+	}
+	defer res.Body.Close()
+	body, err := io.ReadAll(res.Body)
+	if err != nil {
+		t.Fatalf("read %s: %v", path, err)
+	}
+	return res.StatusCode, string(body), res.Header.Get(proxyResponseCacheHeader), res.Header
+}
+
+func TestServeProxyWithCacheSendsRangeRequestsUpstream(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+	const full = "0123456789"
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		http.ServeContent(w, r, "digits.txt", time.Time{}, strings.NewReader(full))
+	}))
+	defer upstream.Close()
+	initProxyRuntimeForShortBodyTest(t, shortBodyProxyConfig(upstream.URL, `"max_response_buffer_bytes": 0`))
+	initShortBodyResponseCacheForTest(t)
+	r := gin.New()
+	r.NoRoute(ProxyHandler)
+	srv := httptest.NewServer(r)
+	defer srv.Close()
+
+	part := http.Header{"Range": {"bytes=0-4"}}
+	for i, want := range []struct {
+		header http.Header
+		status int
+		body   string
+		cache  string
+	}{
+		{part, http.StatusPartialContent, "01234", ""},
+		{nil, http.StatusOK, full, "MISS"},
+		{part, http.StatusPartialContent, "01234", ""},
+		{nil, http.StatusOK, full, "HIT"},
+	} {
+		status, body, cache, _ := getThroughCacheForTest(t, srv, "/static/digits.txt", want.header)
+		if status != want.status || body != want.body || cache != want.cache {
+			t.Fatalf("request %d: %d %q cache=%q, want %d %q cache=%q", i+1, status, body, cache, want.status, want.body, want.cache)
+		}
+	}
+}
+
+func TestServeProxyWithCacheFollowsUpstreamVary(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/static/any" {
+			w.Header().Set("Vary", "*")
+		} else {
+			w.Header().Set("Vary", "Accept-Language")
+		}
+		_, _ = io.WriteString(w, "lang="+r.Header.Get("Accept-Language"))
+	}))
+	defer upstream.Close()
+	initProxyRuntimeForShortBodyTest(t, shortBodyProxyConfig(upstream.URL, `"max_response_buffer_bytes": 0`))
+	storeDir := initShortBodyResponseCacheForTest(t)
+	rs, err := cacheconf.LoadFromString(`ALLOW prefix=/static methods=GET,HEAD ttl=60 vary=X-Plan`)
+	if err != nil {
+		t.Fatalf("load cache rules: %v", err)
+	}
+	cacheconf.Set(rs)
+	r := gin.New()
+	r.NoRoute(ProxyHandler)
+	srv := httptest.NewServer(r)
+	defer srv.Close()
+
+	check := func(path, lang, cache string) {
+		t.Helper()
+		_, body, got, header := getThroughCacheForTest(t, srv, path, http.Header{"Accept-Language": {lang}})
+		if body != "lang="+lang || got != cache {
+			t.Fatalf("%s: body=%q cache=%q, want lang=%s cache=%q", lang, body, got, lang, cache)
+		}
+		if vary := header.Get("Vary"); path == "/static/a" && vary != "Accept-Language, X-Plan" {
+			t.Fatalf("Vary=%q", vary)
+		}
+	}
+	check("/static/a", "ja", "MISS")
+	check("/static/a", "ja", "HIT")
+	check("/static/a", "en", "MISS")
+	check("/static/a", "en", "HIT")
+
+	// The condition is kept when the store is read back from disk.
+	cfgPath := filepath.Join(t.TempDir(), "cache-store.json")
+	if err := os.WriteFile(cfgPath, []byte(`{"enabled":true,"store_dir":`+strconv.Quote(storeDir)+`,"max_bytes":16777216}`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := InitResponseCacheRuntime(cfgPath); err != nil {
+		t.Fatalf("init response cache runtime: %v", err)
+	}
+	check("/static/a", "en", "HIT")
+	check("/static/a", "ja", "MISS")
+
+	check("/static/any", "ja", "MISS")
+	check("/static/any", "ja", "MISS")
+}
+
+func TestServeProxyWithCacheKeepsHTTPAndHTTPSApart(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_, _ = io.WriteString(w, r.Header.Get("X-Forwarded-Proto"))
+	}))
+	defer upstream.Close()
+	initProxyRuntimeForShortBodyTest(t, shortBodyProxyConfig(upstream.URL, `"max_response_buffer_bytes": 0`))
+	initShortBodyResponseCacheForTest(t)
+	r := gin.New()
+	r.NoRoute(ProxyHandler)
+	plain := httptest.NewServer(r)
+	defer plain.Close()
+	secure := httptest.NewTLSServer(r)
+	defer secure.Close()
+
+	for _, cache := range []string{"MISS", "HIT"} {
+		for want, srv := range map[string]*httptest.Server{"http": plain, "https": secure} {
+			if _, body, got, _ := getThroughCacheForTest(t, srv, "/static/a", nil); body != want || got != cache {
+				t.Fatalf("%s: body=%q cache=%q, want cache=%q", want, body, got, cache)
+			}
+		}
+	}
+}
+
+func storeProxyResponseForTest(t *testing.T, store *proxyResponseCacheStore, req *http.Request, body string) {
+	t.Helper()
+	f, path, err := store.NewTempBodyFile()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := f.WriteString(body); err != nil {
+		_ = f.Close()
+		t.Fatal(err)
+	}
+	if err := f.Close(); err != nil {
+		t.Fatal(err)
+	}
+	header := http.Header{"Vary": {"Accept-Language"}, "Content-Language": {req.Header.Get("Accept-Language")}}
+	if err := store.Store(proxyResponseCacheKey(req, nil), proxyResponseCacheVaryKey(req, header), 60, http.StatusOK, header, path, int64(len(body))); err != nil {
+		t.Fatalf("store response: %v", err)
+	}
+}
+
+func TestWriteProxyCachedResponseKeepsEmptyBody(t *testing.T) {
+	for _, memory := range []bool{false, true} {
+		store, err := newProxyResponseCacheStore(responseCacheConfig{Enabled: true, StoreDir: t.TempDir(), MemoryEnabled: memory})
+		if err != nil {
+			t.Fatal(err)
+		}
+		req := httptest.NewRequest(http.MethodGet, "/static/page", nil)
+		req.Header.Set("Accept-Language", "ja")
+		storeProxyResponseForTest(t, store, req, "")
+		cached, ok := store.Load(proxyResponseCacheKey(req, nil), req)
+		if !ok || cached.MemoryHit != memory {
+			t.Fatalf("hit=%t memory hit=%t, want true and %t", ok, cached.MemoryHit, memory)
+		}
+		other := req.Clone(req.Context())
+		other.Header.Set("Accept-Language", "en")
+		storeProxyResponseForTest(t, store, other, "English")
+		rec := httptest.NewRecorder()
+		if err := writeProxyCachedResponse(rec, req, cached.Entry, cached.Body); err != nil {
+			t.Fatal(err)
+		}
+		if rec.Header().Get("Content-Language") != "ja" || rec.Body.Len() != 0 {
+			t.Fatalf("headers=%v body=%q, want ja and an empty body", rec.Header(), rec.Body.String())
+		}
+	}
+}
+
+func initProxyResponseCacheTransportForTest(t *testing.T, transport http.RoundTripper) string {
+	t.Helper()
+	prevProxy, prevCache, prevRules := proxyRt, responseCacheRt, cacheconf.Get()
+	t.Cleanup(func() {
+		proxyRt, responseCacheRt = prevProxy, prevCache
+		cacheconf.Set(prevRules)
+	})
+	proxyRt = &proxyRuntime{
+		effectiveCfg: normalizeProxyRulesConfig(ProxyRulesConfig{}),
+		target:       mustURL("http://backend.local"),
+		proxyEngine:  &tukuyomiProxyEngine{transport: transport},
+	}
+	return initShortBodyResponseCacheForTest(t)
+}
+
+func TestServeProxyWithCacheChecksUpstreamRequestHeaders(t *testing.T) {
+	for _, tc := range []struct {
+		name, vary, second string
+		response           ProxyRouteHeaderOperations
+		sentVary           string
+	}{
+		{name: "same value", vary: "Accept-Language", second: "HIT", sentVary: "Accept-Language"},
+		{name: "added by the Gateway", vary: "X-Forwarded-For", second: "MISS", sentVary: "X-Forwarded-For"},
+		{name: "scheme in the cache key", vary: "X-Forwarded-Proto", second: "HIT", sentVary: "X-Forwarded-Proto"},
+		{name: "host in the cache key", vary: "X-Forwarded-Host", second: "HIT", sentVary: "X-Forwarded-Host"},
+		{name: "set by the route", vary: "X-Route", second: "MISS", sentVary: "X-Route"},
+		{name: "rewritten host", vary: "Host", second: "MISS", sentVary: "Host"},
+		{
+			name: "route extends Vary", vary: "Accept-Language", second: "HIT", sentVary: "Origin",
+			response: ProxyRouteHeaderOperations{Add: map[string]string{"Vary": "Origin"}},
+		},
+		{
+			name: "route extends Vary with a changed header", vary: "Accept-Language", second: "MISS", sentVary: "X-Route",
+			response: ProxyRouteHeaderOperations{Add: map[string]string{"Vary": "X-Route"}},
+		},
+		{
+			name: "route removes Vary", vary: "Accept-Language", second: "MISS",
+			response: ProxyRouteHeaderOperations{Remove: []string{"Vary"}},
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			initProxyResponseCacheTransportForTest(t, testRoundTripperFunc(func(r *http.Request) (*http.Response, error) {
+				return &http.Response{
+					Request: r, StatusCode: http.StatusOK, Body: http.NoBody,
+					Header: http.Header{"Vary": {tc.vary}},
+				}, nil
+			}))
+			for _, want := range []string{"MISS", tc.second} {
+				req := httptest.NewRequest(http.MethodGet, "/static/page", nil)
+				req.Header.Set("Accept-Language", "ja")
+				ctx := withProxyRouteClassification(req.Context(), proxyRouteClassification{
+					RewrittenPath:     "/page",
+					RequestHeaderOps:  ProxyRouteHeaderOperations{Set: map[string]string{"X-Route": "docs"}},
+					ResponseHeaderOps: tc.response,
+				})
+				ctx = withProxyRouteTransportSelection(ctx, proxyRouteTransportSelection{RewrittenHost: "backend.local"})
+				rec := httptest.NewRecorder()
+				ServeProxyWithCacheHTTP(rec, req.WithContext(ctx))
+				sent := strings.Join(rec.Header().Values("Vary"), ", ")
+				if got := rec.Header().Get(proxyResponseCacheHeader); got != want || !strings.HasSuffix(sent, tc.sentVary) || (tc.sentVary == "") != (sent == "") {
+					t.Fatalf("headers=%v, want cache=%q Vary=%q", rec.Header(), want, tc.sentVary)
+				}
+			}
+		})
+	}
+}
+
+// Compression adds Accept-Encoding to Vary after the route has rewritten the
+// path, where the cache rule no longer matches.
+func TestServeProxyWithCacheStoresCompressedRewrittenPath(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "text/plain")
+		w.Header().Set("Vary", "Accept-Language")
+		_, _ = io.WriteString(w, r.URL.Path+strings.Repeat(" text", 100))
+	}))
+	defer upstream.Close()
+	initProxyRuntimeForShortBodyTest(t, `{
+  "upstreams": [{"name": "primary", "url": `+strconv.Quote(upstream.URL)+`, "weight": 1, "enabled": true}],
+  "routes": [{"name": "static", "priority": 10, "match": {"path": {"type": "prefix", "value": "/static/"}},
+    "action": {"upstream": "primary", "path_rewrite": {"prefix": "/"}}}],
+  "default_route": {"name": "fallback", "action": {"upstream": "primary"}},
+  "max_response_buffer_bytes": 1048576,
+  "response_compression": {"enabled": true, "algorithms": ["gzip"], "min_bytes": 1, "mime_types": ["text/*"]}
+}`)
+	initShortBodyResponseCacheForTest(t)
+	r := gin.New()
+	r.NoRoute(ProxyHandler)
+	srv := httptest.NewServer(r)
+	defer srv.Close()
+
+	for _, encoding := range []string{"gzip", "identity"} {
+		for _, want := range []string{"MISS", "HIT"} {
+			_, body, cache, header := getThroughCacheForTest(t, srv, "/static/a.txt", http.Header{"Accept-Encoding": {encoding}})
+			if cache != want || (header.Get("Content-Encoding") == "gzip") != (encoding == "gzip") {
+				t.Fatalf("%s: cache=%q want %q headers=%v", encoding, cache, want, header)
+			}
+			if encoding == "identity" && !strings.HasPrefix(body, "/a.txt text") {
+				t.Fatalf("body=%.20q", body)
+			}
+		}
+	}
+}
+
+func TestProxyResponseCacheVaryValues(t *testing.T) {
+	header := http.Header{"Vary": {"X-Plan"}}
+	keys, variants := map[string]bool{}, map[string]bool{}
+	for _, values := range [][]string{nil, {""}, {"one", "two"}, {"one,two"}, {"two", "one"}} {
+		req := httptest.NewRequest(http.MethodGet, "/static/page", nil)
+		for _, v := range values {
+			req.Header.Add("X-Plan", v)
+		}
+		key := proxyResponseCacheKey(req, []string{"X-Plan"})
+		variant := proxyResponseCacheVaryKey(req, header)
+		if keys[key] || variants[variant] {
+			t.Fatalf("duplicate key for %q", values)
+		}
+		keys[key], variants[variant] = true, true
+	}
+}
+
+func TestServeProxyWithCacheStoresVaryDigests(t *testing.T) {
+	dir := initProxyResponseCacheTransportForTest(t, testRoundTripperFunc(func(r *http.Request) (*http.Response, error) {
+		return &http.Response{Request: r, StatusCode: http.StatusOK, Header: http.Header{"Vary": {"X-Region"}}, Body: http.NoBody}, nil
+	}))
+	rs, err := cacheconf.LoadFromString("ALLOW prefix=/static methods=GET ttl=60 vary=X-Plan")
+	if err != nil {
+		t.Fatal(err)
+	}
+	cacheconf.Set(rs)
+	req := httptest.NewRequest(http.MethodGet, "/static/page", nil)
+	req.Header.Set("X-Plan", "day-pass")
+	req.Header.Set("X-Region", "test-region")
+	ServeProxyWithCacheHTTP(httptest.NewRecorder(), req)
+	files, err := filepath.Glob(filepath.Join(dir, "*.json"))
+	if err != nil || len(files) != 1 {
+		t.Fatalf("metadata files=%d err=%v, want one", len(files), err)
+	}
+	meta, err := readProxyResponseCacheMeta(files[0])
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !isProxyResponseCacheHashName(meta.VaryKey) || strings.Contains(meta.Key, "day-pass") || strings.Contains(meta.VaryKey, "test-region") {
+		t.Fatal("expected digests of both rule and response Vary values")
+	}
+}
+
+func TestProxyResponseCacheChecksAllCookieAndAuthorizationFields(t *testing.T) {
+	for _, name := range []string{"Cookie", "Authorization"} {
+		req := httptest.NewRequest(http.MethodGet, "/static/page", nil)
+		req.Header.Add(name, "")
+		req.Header.Add(name, "a=b")
+		if !shouldBypassProxyResponseCache(req) {
+			t.Errorf("%s: expected cache bypass", name)
+		}
+	}
+}
+
+func TestProxyResponseCacheRequiresBodylessRequest(t *testing.T) {
+	for _, method := range []string{http.MethodGet, http.MethodHead} {
+		for _, tc := range []struct {
+			major           int
+			length          int64
+			chunked, bypass bool
+		}{
+			{1, -1, false, false},
+			{1, -1, true, true},
+			{1, 1, false, true},
+			{2, -1, false, true},
+			{3, -1, false, true},
+			{3, 0, false, false},
+		} {
+			req := httptest.NewRequest(method, "/static/page", io.NopCloser(strings.NewReader("")))
+			req.ProtoMajor, req.ContentLength = tc.major, tc.length
+			if tc.chunked {
+				req.TransferEncoding = []string{"chunked"}
+			}
+			if got := shouldBypassProxyResponseCache(req); got != tc.bypass {
+				t.Errorf("%s HTTP/%d length=%d chunked=%t: bypass=%t want %t", method, tc.major, tc.length, tc.chunked, got, tc.bypass)
+			}
+		}
+	}
+}
+
+func TestProxyResponseCacheConcurrentReplacement(t *testing.T) {
+	store, err := newProxyResponseCacheStore(responseCacheConfig{Enabled: true, StoreDir: t.TempDir()})
+	if err != nil {
+		t.Fatal(err)
+	}
+	requests := make([]*http.Request, 2)
+	for i, lang := range []string{"ja", "en"} {
+		requests[i] = httptest.NewRequest(http.MethodGet, "/static/page", nil)
+		requests[i].Header.Set("Accept-Language", lang)
+	}
+	key := proxyResponseCacheKey(requests[0], nil)
+	storeProxyResponseForTest(t, store, requests[0], "ja")
+	stop := make(chan struct{})
+	done := make(chan struct{}, len(requests))
+	defer func() {
+		close(stop)
+		for range requests {
+			<-done
+		}
+	}()
+	for _, req := range requests {
+		go func() {
+			defer func() { done <- struct{}{} }()
+			for {
+				select {
+				case <-stop:
+					return
+				default:
+				}
+				if cached, ok := store.Load(key, req); ok && string(cached.Body) != req.Header.Get("Accept-Language") {
+					t.Errorf("unexpected body %q", cached.Body)
+					return
+				}
+			}
+		}()
+	}
+	for i := range 500 {
+		req := requests[i%2]
+		storeProxyResponseForTest(t, store, req, req.Header.Get("Accept-Language"))
+		if got := store.Snapshot().EntryCount; got != 1 {
+			t.Fatalf("after replacement %d: entries=%d want 1", i+1, got)
+		}
+	}
+}
+
+func TestProxyResponseCacheCaptureLimit(t *testing.T) {
+	for _, method := range []string{"Write", "WriteString", "ReadFrom"} {
+		t.Run(method, func(t *testing.T) {
+			dir := t.TempDir()
+			f, err := os.CreateTemp(dir, ".tukuyomi-cache-body-*")
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer f.Close()
+			rec := httptest.NewRecorder()
+			w := &proxyHTTPCacheCaptureWriter{
+				ResponseWriter: &proxyResponseSanitizeWriter{ResponseWriter: rec, req: httptest.NewRequest(http.MethodGet, "/", nil)},
+				tmpFile:        f, tmpPath: f.Name(), maxBytes: 3,
+			}
+			for _, part := range []string{"abc", "d", "ef"} {
+				switch method {
+				case "Write":
+					_, err = w.Write([]byte(part))
+				case "WriteString":
+					_, err = w.WriteString(part)
+				case "ReadFrom":
+					_, err = w.ReadFrom(strings.NewReader(part))
+				}
+				if err != nil {
+					t.Fatal(err)
+				}
+				if part == "abc" {
+					if info, err := f.Stat(); err != nil || info.Size() != 3 {
+						t.Fatalf("at limit: stat=%v err=%v", info, err)
+					}
+				} else {
+					requireNoCacheTempBodies(t, dir)
+				}
+			}
+			if rec.Body.String() != "abcdef" || w.bodySize != 6 {
+				t.Fatalf("body=%q size=%d, want abcdef and 6", rec.Body.String(), w.bodySize)
+			}
+		})
+	}
+}
+
+func TestServeProxyWithCacheStopsOversizedCopy(t *testing.T) {
+	var dir string
+	dir = initProxyResponseCacheTransportForTest(t, testRoundTripperFunc(func(r *http.Request) (*http.Response, error) {
+		body := io.MultiReader(strings.NewReader("abcd"), readerFunc(func([]byte) (int, error) {
+			requireNoCacheTempBodies(t, dir)
+			return 0, io.EOF
+		}), strings.NewReader("ef"))
+		return &http.Response{Request: r, StatusCode: http.StatusOK, Header: make(http.Header), ContentLength: -1, Body: io.NopCloser(body)}, nil
+	}))
+	rt := currentResponseCacheRuntime()
+	rt.cfg.MaxBytes = 3
+	if err := rt.store.Reconfigure(rt.cfg); err != nil {
+		t.Fatal(err)
+	}
+	rec := httptest.NewRecorder()
+	ServeProxyWithCacheHTTP(rec, httptest.NewRequest(http.MethodGet, "/static/page", nil))
+	if rec.Body.String() != "abcdef" || rec.Header().Get(proxyResponseCacheHeader) != "MISS" || rt.store.Snapshot().EntryCount != 0 {
+		t.Fatalf("body=%q headers=%v entries=%d, want abcdef, MISS and no entry", rec.Body.String(), rec.Header(), rt.store.Snapshot().EntryCount)
+	}
+}
+
+func TestServeProxyWithCacheUsesRuleTTL(t *testing.T) {
+	for _, tc := range []struct{ control, second string }{
+		{"no-store", "MISS"}, {"private", "MISS"}, {"no-cache", "HIT"}, {"max-age=0", "HIT"}, {"s-maxage=0", "HIT"},
+	} {
+		t.Run(tc.control, func(t *testing.T) {
+			initProxyResponseCacheTransportForTest(t, testRoundTripperFunc(func(r *http.Request) (*http.Response, error) {
+				return &http.Response{Request: r, StatusCode: http.StatusOK, Header: http.Header{"Cache-Control": {tc.control}}, Body: http.NoBody}, nil
+			}))
+			for _, want := range []string{"MISS", tc.second} {
+				rec := httptest.NewRecorder()
+				ServeProxyWithCacheHTTP(rec, httptest.NewRequest(http.MethodGet, "/static/page", nil))
+				if got := rec.Header().Get(proxyResponseCacheHeader); got != want {
+					t.Fatalf("cache=%q want %q", got, want)
+				}
+			}
+		})
+	}
+}
+
+func TestResponseCacheDirectoryIsCreatedOnlyWhenAConfigurationIsApplied(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+	store := initConfigDBStoreForTest(t)
+	base := t.TempDir()
+	if _, _, err := store.writeResponseCacheConfigVersion("", responseCacheConfig{StoreDir: filepath.Join(base, "seed")}, configVersionSourceImport, "", "test seed", 0); err != nil {
+		t.Fatal(err)
+	}
+	if err := InitResponseCacheRuntime(filepath.Join(base, "cache-store.json")); err != nil {
+		t.Fatal(err)
+	}
+	dir := filepath.Join(base, "validate", "response")
+	raw := `{"enabled":true,"store_dir":` + strconv.Quote(dir) + `,"max_bytes":1048576}`
+
+	if _, err := ValidateResponseCacheRaw(raw); err != nil {
+		t.Fatal(err)
+	}
+	rec := httptest.NewRecorder()
+	c, _ := gin.CreateTestContext(rec)
+	c.Request = httptest.NewRequest(http.MethodPost, "/cache-store/validate", strings.NewReader(mustJSON(map[string]string{"raw": raw})))
+	c.Request.Header.Set("Content-Type", "application/json")
+	ValidateResponseCacheStore(c)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("validate: %d %s", rec.Code, rec.Body)
+	}
+	if _, err := os.Lstat(filepath.Join(base, "validate")); !os.IsNotExist(err) {
+		t.Fatalf("validation created the cache directory: %v", err)
+	}
+
+	_, etag, _, _ := ResponseCacheSnapshot()
+	if _, _, err := ApplyResponseCacheRaw(etag, raw); err != nil {
+		t.Fatal(err)
+	}
+	if info, err := os.Stat(dir); err != nil || !info.IsDir() {
+		t.Fatalf("applying did not create the cache directory: %v", err)
+	}
+
+	// A directory that cannot be created is reported when the configuration is
+	// applied, and nothing is saved.
+	blocker := filepath.Join(base, "file")
+	if err := os.WriteFile(blocker, nil, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	bad := `{"enabled":true,"store_dir":` + strconv.Quote(filepath.Join(blocker, "response")) + `,"max_bytes":1048576}`
+	if _, err := ValidateResponseCacheRaw(bad); err != nil {
+		t.Fatalf("validation reports the path: %v", err)
+	}
+	_, etag, _, _ = ResponseCacheSnapshot()
+	if _, _, err := ApplyResponseCacheRaw(etag, bad); err == nil || !strings.Contains(err.Error(), "prepare cache.store_dir") {
+		t.Fatalf("apply: %v", err)
+	}
+	if _, after, cfg, _ := ResponseCacheSnapshot(); after != etag || cfg.StoreDir != dir {
+		t.Fatalf("a rejected configuration was saved: etag=%q dir=%q", after, cfg.StoreDir)
+	}
+}
+
+// Early Hints and other informational answers come before the final status.
+// The final status, not the first one, is what the client and the cache see.
+func TestServeProxyWithCacheKeepsFinalStatusAfterInformationalResponse(t *testing.T) {
+	initProxyResponseCacheTransportForTest(t, testRoundTripperFunc(func(r *http.Request) (*http.Response, error) {
+		if trace := httptrace.ContextClientTrace(r.Context()); trace != nil && trace.Got1xxResponse != nil {
+			if err := trace.Got1xxResponse(http.StatusEarlyHints, textproto.MIMEHeader{"Link": {"</app.css>; rel=preload"}}); err != nil {
+				return nil, err
+			}
+		}
+		return &http.Response{
+			Request: r, StatusCode: http.StatusNotFound, ContentLength: 2,
+			Header: http.Header{"Content-Type": {"text/plain"}}, Body: io.NopCloser(strings.NewReader("nf")),
+		}, nil
+	}))
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		ServeProxyWithCacheHTTP(w, r)
+	}))
+	defer srv.Close()
+
+	for i, wantCache := range []string{"MISS", "HIT"} {
+		var hints []string
+		req, err := http.NewRequest(http.MethodGet, srv.URL+"/static/page", nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		req = req.WithContext(httptrace.WithClientTrace(req.Context(), &httptrace.ClientTrace{
+			Got1xxResponse: func(code int, header textproto.MIMEHeader) error {
+				hints = append(hints, strconv.Itoa(code)+" "+header.Get("Link"))
+				return nil
+			},
+		}))
+		res, err := srv.Client().Do(req)
+		if err != nil {
+			t.Fatal(err)
+		}
+		body, _ := io.ReadAll(res.Body)
+		_ = res.Body.Close()
+		if res.StatusCode != http.StatusNotFound || string(body) != "nf" || res.Header.Get(proxyResponseCacheHeader) != wantCache {
+			t.Fatalf("request %d: %d %q cache=%q, want 404 \"nf\" cache=%q", i+1, res.StatusCode, body, res.Header.Get(proxyResponseCacheHeader), wantCache)
+		}
+		// A cached answer is replayed without the informational one.
+		if wantCache == "MISS" && !reflect.DeepEqual(hints, []string{"103 </app.css>; rel=preload"}) {
+			t.Fatalf("request %d: informational answers %q, want the 103", i+1, hints)
+		}
+	}
+}
+
+// The informational answer of an HTTP/2 upstream arrives from the transport's
+// own goroutine, while the handler waits for the final answer.
+func TestServeProxyWithCacheKeepsFinalStatusAfterHTTP2EarlyHints(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+	upstream := httptest.NewServer(h2c.NewHandler(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Link", "</app.css>; rel=preload")
+		w.WriteHeader(http.StatusEarlyHints)
+		w.Header().Del("Link")
+		w.WriteHeader(http.StatusNotFound)
+		_, _ = io.WriteString(w, "nf")
+	}), &http2.Server{}))
+	defer upstream.Close()
+	initProxyRuntimeForShortBodyTest(t, `{
+  "upstreams": [{ "name": "primary", "url": `+strconv.Quote(upstream.URL)+`, "weight": 1, "enabled": true, "http2_mode": "h2c" }],
+  "default_route": {"name":"fallback","action":{"upstream":"primary"}}
+}`)
+	initShortBodyResponseCacheForTest(t)
+	r := gin.New()
+	r.NoRoute(ProxyHandler)
+	srv := httptest.NewServer(r)
+	defer srv.Close()
+
+	for i, want := range []string{"MISS", "HIT"} {
+		status, body, cache, _ := getThroughCacheForTest(t, srv, "/static/page", nil)
+		if status != http.StatusNotFound || body != "nf" || cache != want {
+			t.Fatalf("request %d: %d %q cache=%q, want 404 \"nf\" cache=%q", i+1, status, body, cache, want)
+		}
+	}
+}
+
+type failingResponseWriter struct {
+	header   http.Header
+	statuses []int
+}
+
+func (w *failingResponseWriter) Header() http.Header {
+	if w.header == nil {
+		w.header = make(http.Header)
+	}
+	return w.header
+}
+
+func (w *failingResponseWriter) WriteHeader(status int) { w.statuses = append(w.statuses, status) }
+
+func (w *failingResponseWriter) Write([]byte) (int, error) {
+	return 0, errors.New("write: broken pipe")
+}
+
+// A client that cannot take a stored response has had its status already. It
+// must not get a second response from the upstream, and the stored response
+// stays for the next client.
+func TestServeProxyWithCacheAbortsWhenWritingStoredResponseFails(t *testing.T) {
+	var upstreamRequests atomic.Int32
+	initProxyResponseCacheTransportForTest(t, testRoundTripperFunc(func(r *http.Request) (*http.Response, error) {
+		upstreamRequests.Add(1)
+		return &http.Response{Request: r, StatusCode: http.StatusOK, Header: make(http.Header), ContentLength: 6, Body: io.NopCloser(strings.NewReader("cached"))}, nil
+	}))
+	rec := httptest.NewRecorder()
+	ServeProxyWithCacheHTTP(rec, httptest.NewRequest(http.MethodGet, "/static/page", nil))
+	if rec.Header().Get(proxyResponseCacheHeader) != "MISS" || rec.Body.String() != "cached" {
+		t.Fatalf("first request: headers=%v body=%q, want MISS", rec.Header(), rec.Body.String())
+	}
+
+	req := httptest.NewRequest(http.MethodGet, "/static/page", nil)
+	ctx, state := withNewProxyRequestContextState(req.Context())
+	failing := &failingResponseWriter{}
+	ServeProxyWithCacheHTTP(failing, req.WithContext(ctx))
+	if !reflect.DeepEqual(failing.statuses, []int{http.StatusOK}) || upstreamRequests.Load() != 1 || !state.ResponseAborted {
+		t.Fatalf("statuses=%v upstream requests=%d aborted=%t, want one status, one upstream request and an abort", failing.statuses, upstreamRequests.Load(), state.ResponseAborted)
+	}
+
+	rec = httptest.NewRecorder()
+	ServeProxyWithCacheHTTP(rec, httptest.NewRequest(http.MethodGet, "/static/page", nil))
+	if rec.Header().Get(proxyResponseCacheHeader) != "HIT" || upstreamRequests.Load() != 1 {
+		t.Fatalf("third request: cache=%q upstream requests=%d, want HIT without an upstream request", rec.Header().Get(proxyResponseCacheHeader), upstreamRequests.Load())
+	}
+}
+
+func openFilesIn(t *testing.T, dir string) []string {
+	t.Helper()
+	fds, err := os.ReadDir("/proc/self/fd")
+	if err != nil {
+		t.Skip("no /proc/self/fd")
+	}
+	var open []string
+	for _, fd := range fds {
+		if target, err := os.Readlink(filepath.Join("/proc/self/fd", fd.Name())); err == nil && strings.HasPrefix(target, dir) {
+			open = append(open, target)
+		}
+	}
+	return open
+}
+
+// A handler that panics, http.ErrAbortHandler included, must not leave the
+// temporary body or its descriptor behind.
+func TestServeProxyWithCacheRemovesTemporaryBodyOnPanic(t *testing.T) {
+	for _, tc := range []struct {
+		name  string
+		abort any
+		body  bool
+	}{
+		{name: "abort before the response", abort: http.ErrAbortHandler},
+		{name: "abort in the body", abort: http.ErrAbortHandler, body: true},
+		{name: "panic before the response", abort: "boom"},
+		{name: "panic in the body", abort: "boom", body: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			dir := initProxyResponseCacheTransportForTest(t, testRoundTripperFunc(func(r *http.Request) (*http.Response, error) {
+				if !tc.body {
+					panic(tc.abort)
+				}
+				body := io.MultiReader(strings.NewReader("abcd"), readerFunc(func([]byte) (int, error) { panic(tc.abort) }))
+				return &http.Response{Request: r, StatusCode: http.StatusOK, Header: make(http.Header), ContentLength: -1, Body: io.NopCloser(body)}, nil
+			}))
+			func() {
+				defer func() {
+					if got := recover(); got != tc.abort {
+						t.Fatalf("recovered %v, want %v", got, tc.abort)
+					}
+				}()
+				ServeProxyWithCacheHTTP(httptest.NewRecorder(), httptest.NewRequest(http.MethodGet, "/static/page", nil))
+			}()
+			requireNoCacheTempBodies(t, dir)
+			if open := openFilesIn(t, dir); len(open) != 0 {
+				t.Fatalf("files left open: %v", open)
+			}
+		})
+	}
+}
+
+// store_dir may be a directory that holds other files. Loading it, which
+// every apply does, removes only what the cache wrote and cannot use.
+func TestProxyResponseCacheLoadKeepsForeignFiles(t *testing.T) {
+	dir := t.TempDir()
+	store, err := newProxyResponseCacheStore(responseCacheConfig{Enabled: true, StoreDir: dir})
+	if err != nil {
+		t.Fatal(err)
+	}
+	req := httptest.NewRequest(http.MethodGet, "/static/page", nil)
+	storeProxyResponseForTest(t, store, req, "page")
+	// Two files of the cache's own form that nothing can use.
+	brokenName := proxyResponseCacheHash("broken")
+	expiredName := proxyResponseCacheHash("expired")
+	foreign := map[string]string{
+		"package.json":                     `{"name":"app"}`,
+		"package.body":                     "kept with it",
+		"notes.json":                       "not json",
+		"data.json":                        `{"key":"k","expires_at":"2000-01-01T00:00:00Z"}`,
+		"data.body":                        "body of data",
+		"UPPER" + brokenName[:8] + ".json": "{",
+	}
+	for name, content := range foreign {
+		if err := os.WriteFile(filepath.Join(dir, name), []byte(content), 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := os.WriteFile(filepath.Join(dir, brokenName+".json"), []byte("{"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	expired := `{"key":"expired","status":200,"header":{},"expires_at":"2000-01-01T00:00:00Z"}`
+	if err := os.WriteFile(filepath.Join(dir, expiredName+".json"), []byte(expired), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(dir, expiredName+".body"), []byte("old"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	reloaded, err := newProxyResponseCacheStore(responseCacheConfig{Enabled: true, StoreDir: dir})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, ok := reloaded.Load(proxyResponseCacheKey(req, nil), req); !ok || reloaded.Snapshot().EntryCount != 1 {
+		t.Fatalf("entries=%d, want the stored page", reloaded.Snapshot().EntryCount)
+	}
+	for name, content := range foreign {
+		if got, err := os.ReadFile(filepath.Join(dir, name)); err != nil || string(got) != content {
+			t.Fatalf("%s: content=%q err=%v, want it left alone", name, got, err)
+		}
+	}
+	for _, name := range []string{brokenName + ".json", expiredName + ".json", expiredName + ".body"} {
+		if _, err := os.Stat(filepath.Join(dir, name)); !os.IsNotExist(err) {
+			t.Fatalf("%s: err=%v, want the unusable file of the cache removed", name, err)
+		}
+	}
+}
+
+func cacheFilesForTest(t *testing.T, dir string) int {
+	t.Helper()
+	files, err := os.ReadDir(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return len(files)
+}
+
+// A response without a body still takes two files and memory. A client that
+// varies the query string must not be able to create more than max_bytes allows.
+func TestServeProxyWithCacheCountsEntriesWithoutBody(t *testing.T) {
+	for _, tc := range []struct {
+		name   string
+		method string
+		status int
+	}{
+		{"HEAD", http.MethodHead, http.StatusOK},
+		{"204", http.MethodGet, http.StatusNoContent},
+		{"404", http.MethodGet, http.StatusNotFound},
+		{"302", http.MethodGet, http.StatusFound},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			dir := initProxyResponseCacheTransportForTest(t, testRoundTripperFunc(func(r *http.Request) (*http.Response, error) {
+				return &http.Response{Request: r, StatusCode: tc.status, Header: make(http.Header), Body: http.NoBody}, nil
+			}))
+			rt := currentResponseCacheRuntime()
+			const limit = 10 * proxyResponseCacheEntryOverhead
+			rt.cfg.MaxBytes = limit
+			if err := rt.store.Reconfigure(rt.cfg); err != nil {
+				t.Fatal(err)
+			}
+			for i := range 200 {
+				ServeProxyWithCacheHTTP(httptest.NewRecorder(), httptest.NewRequest(tc.method, "/static/page?n="+strconv.Itoa(i), nil))
+			}
+			stats := rt.store.Snapshot()
+			if stats.EntryCount == 0 || stats.EntryCount >= 10 || stats.SizeBytes > limit || stats.Evictions == 0 {
+				t.Fatalf("entries=%d size=%d evictions=%d, want some entries within %d bytes", stats.EntryCount, stats.SizeBytes, stats.Evictions, limit)
+			}
+			if files := cacheFilesForTest(t, dir); files != 2*stats.EntryCount {
+				t.Fatalf("files=%d for %d entries, want two each", files, stats.EntryCount)
+			}
+		})
+	}
+}
+
+func TestProxyResponseCacheRejectsEntryOverLimitWithoutEvicting(t *testing.T) {
+	const limit = 3 * proxyResponseCacheEntryOverhead
+	store, err := newProxyResponseCacheStore(responseCacheConfig{Enabled: true, StoreDir: t.TempDir(), MaxBytes: limit})
+	if err != nil {
+		t.Fatal(err)
+	}
+	small := httptest.NewRequest(http.MethodGet, "/static/small", nil)
+	storeProxyResponseForTest(t, store, small, "small")
+	// The body fits max_bytes, but with the overhead the entry does not.
+	big := httptest.NewRequest(http.MethodGet, "/static/big", nil)
+	storeProxyResponseForTest(t, store, big, strings.Repeat("b", limit-100))
+	if stats := store.Snapshot(); stats.EntryCount != 1 || stats.SizeBytes > limit {
+		t.Fatalf("entries=%d size=%d, want the small entry only", stats.EntryCount, stats.SizeBytes)
+	}
+	if _, ok := store.Load(proxyResponseCacheKey(small, nil), small); !ok {
+		t.Fatal("the small entry was evicted by an entry that does not fit")
+	}
+	requireNoCacheTempBodies(t, store.dir)
+}
+
+// An existing cache directory is counted by the same rule, so that the limit
+// holds from the first start.
+func TestProxyResponseCacheCountsLoadedEntries(t *testing.T) {
+	dir := t.TempDir()
+	store, err := newProxyResponseCacheStore(responseCacheConfig{Enabled: true, StoreDir: dir})
+	if err != nil {
+		t.Fatal(err)
+	}
+	for i := range 6 {
+		storeProxyResponseForTest(t, store, httptest.NewRequest(http.MethodGet, "/static/page?n="+strconv.Itoa(i), nil), "")
+	}
+	before := store.Snapshot()
+	if before.EntryCount != 6 || before.SizeBytes < 6*proxyResponseCacheEntryOverhead {
+		t.Fatalf("entries=%d size=%d, want 6 entries of at least %d", before.EntryCount, before.SizeBytes, proxyResponseCacheEntryOverhead)
+	}
+	reloaded, err := newProxyResponseCacheStore(responseCacheConfig{Enabled: true, StoreDir: dir})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if after := reloaded.Snapshot(); after.EntryCount != 6 || after.SizeBytes != before.SizeBytes {
+		t.Fatalf("after a restart: entries=%d size=%d, want 6 and %d", after.EntryCount, after.SizeBytes, before.SizeBytes)
+	}
+	smaller, err := newProxyResponseCacheStore(responseCacheConfig{Enabled: true, StoreDir: dir, MaxBytes: 3 * proxyResponseCacheEntryOverhead})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if stats := smaller.Snapshot(); stats.EntryCount == 0 || stats.EntryCount >= 3 || stats.SizeBytes > 3*proxyResponseCacheEntryOverhead {
+		t.Fatalf("entries=%d size=%d, want fewer than 3 entries within the limit", stats.EntryCount, stats.SizeBytes)
+	}
+	if files := cacheFilesForTest(t, dir); files != 2*smaller.Snapshot().EntryCount {
+		t.Fatalf("files=%d, want two for each remaining entry", files)
+	}
+}
+
+// Every store removes expired entries from a few places only. The work does
+// not depend on the number of entries, and a busy cache still loses them all.
+func TestProxyResponseCacheExpiresEntriesGradually(t *testing.T) {
+	const total = 500
+	store, err := newProxyResponseCacheStore(responseCacheConfig{Enabled: true, StoreDir: t.TempDir()})
+	if err != nil {
+		t.Fatal(err)
+	}
+	for i := range total {
+		storeProxyResponseForTest(t, store, httptest.NewRequest(http.MethodGet, "/static/page?n="+strconv.Itoa(i), nil), "")
+	}
+	store.mu.Lock()
+	for _, entry := range store.entries {
+		entry.ExpiresAt = time.Now().Add(-time.Minute)
+	}
+	store.mu.Unlock()
+
+	storeProxyResponseForTest(t, store, httptest.NewRequest(http.MethodGet, "/static/live", nil), "live")
+	if removed := total - (store.Snapshot().EntryCount - 1); removed > proxyResponseCacheExpireSample {
+		t.Fatalf("one store removed %d expired entries, want at most %d", removed, proxyResponseCacheExpireSample)
+	}
+	for i := 0; store.Snapshot().EntryCount > 1 && i < 20*total; i++ {
+		storeProxyResponseForTest(t, store, httptest.NewRequest(http.MethodGet, "/static/live", nil), "live")
+	}
+	if got := store.Snapshot().EntryCount; got != 1 {
+		t.Fatalf("entries=%d, want only the live one", got)
+	}
+	if files := cacheFilesForTest(t, store.dir); files != 2 {
+		t.Fatalf("files=%d, want the live entry's two", files)
+	}
 }

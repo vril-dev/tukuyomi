@@ -105,6 +105,12 @@ host scope の優先順は次のとおりです。
 対しては `default.entries` は適用されません。両方適用したい場合は、host
 scope の側にも entry を再掲する必要があります。
 
+entry が request に適用されるのは、request path の読み方がすべて
+entry に合うときだけです。受信したままの path（`%XX` を 1 回だけ decode）と、
+正規化した path（`..`、`//`、`;parameters`、`\` を解決）です。`/static/a%2Fb` と
+`/static//a` は `/static/` の entry の中にあり、`/static/..%2Fadmin` は
+中にありません。規則は Appendix A.5.14 にあります。
+
 `extra_rule` は **Coraza-backed のチューニング用 hook** です。`Rules` 画面で
 管理する `orders-preview.conf` のような snippet を、対象 path だけに当てます。
 
@@ -144,6 +150,12 @@ HTTP/1.1 の request（`GET http://example.com/api/legacy/ HTTP/1.1`）や
 HTTP/3 の request でも同じ形になるため、`@beginsWith /...` の条件はどの
 protocol でも同じ request に一致します。host 名で絞りたいときは
 `REQUEST_HEADERS:Host` を使います。
+
+1.7.3 からは、`REQUEST_HEADERS:Transfer-Encoding` を見る rule で、HTTP/2 や
+HTTP/3 の `Content-Length` の無い body も検出できます。Gateway が WAF にだけ
+`chunked` を渡します。更新後は、この header を見る custom rule と、`GET` や
+`HEAD` に `Transfer-Encoding` があると拒否する CRS の rule 920171 を確認して
+ください。body のある `GET` や `HEAD` に一致するようになります。
 
 ### 7.4.3　最終手段としての広い bypass
 

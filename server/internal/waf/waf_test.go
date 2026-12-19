@@ -1,13 +1,17 @@
 package waf
 
 import (
+	"errors"
+	"io"
 	"net/http"
 	"net/http/httptest"
 	"os"
 	"path/filepath"
 	"reflect"
+	"strconv"
 	"strings"
 	"testing"
+	"testing/iotest"
 
 	"tukuyomi/internal/config"
 )
@@ -215,6 +219,99 @@ SecRule &REQUEST_HEADERS:Content-Length "@eq 0" "id:100002,phase:1,deny,status:4
 	}
 	if decision.Interruption != nil {
 		t.Fatalf("unexpected interruption: status=%d rule=%d", decision.Interruption.Status, decision.Interruption.RuleID)
+	}
+}
+
+func TestCorazaEngineUnknownLengthBody(t *testing.T) {
+	dir := t.TempDir()
+	rulePath := filepath.Join(dir, "test.conf")
+	mustWrite(t, rulePath, `
+SecRuleEngine On
+SecRule REQUEST_HEADERS:Transfer-Encoding "@streq chunked" "id:100001,phase:1,deny,status:403,log"
+SecRule REQUEST_HEADERS:Content-Length "@eq 0" "id:100002,phase:1,deny,status:400,log"
+`)
+	w, err := buildWAF([]string{rulePath})
+	if err != nil {
+		t.Fatalf("buildWAF() error = %v", err)
+	}
+	for _, tc := range []struct {
+		name, method, contentType, body, mode string
+		skip                                  bool
+		read, ruleID                          int
+	}{
+		{"empty GET", "GET", "", "", "enforce", false, 0, 0},
+		{"empty HEAD", "HEAD", "", "", "enforce", false, 0, 0},
+		{"empty POST", "POST", "", "", "enforce", false, 0, 100002},
+		{"empty JSON", "POST", "application/json", "", "detect", false, 0, 100002},
+		{"one byte", "POST", "", "a", "enforce", false, 1, 100001},
+		{"no type", "GET", "", "abc", "enforce", false, 1, 100001},
+		{"JSON", "POST", "application/json", "[1]", "enforce", false, 3, 100001},
+		{"body detect", "POST", "application/json", "[1]", "detect", false, 3, 100001},
+		{"body off", "POST", "application/json", "[1]", "off", false, 0, 100001},
+		{"route skip", "POST", "application/json", "[1]", "enforce", true, 0, 100001},
+		{"stream", "POST", "application/grpc", "abc", "enforce", false, 0, 100001},
+		{"skipped stream", "POST", "application/grpc+json", "abc", "enforce", true, 0, 100001},
+		{"empty stream", "POST", "application/grpc", "", "enforce", false, 0, 100001},
+	} {
+		for _, major := range []int{2, 3} {
+			t.Run("HTTP/"+strconv.Itoa(major)+"/"+tc.name, func(t *testing.T) {
+				setRequestBodyPolicy(t, tc.mode, config.DefaultWAFRequestBodyInspectLimit, config.WAFRequestBodyOversizeInspectPrefix)
+				engine := WithRequestBodyOverride(corazaEngine{w: w}, RequestBodyOverride{Skip: tc.skip})
+				req := httptest.NewRequest(tc.method, "/", nil)
+				req.Proto, req.ProtoMajor, req.ProtoMinor = "HTTP/"+strconv.Itoa(major)+".0", major, 0
+				req.ContentLength = -1
+				if tc.contentType != "" {
+					req.Header.Set("Content-Type", tc.contentType)
+				}
+				body := &countingReplayBody{r: strings.NewReader(tc.body)}
+				req.Body = body
+				d, err := engine.InspectRequest(req)
+				if err != nil {
+					t.Fatalf("InspectRequest() error = %v", err)
+				}
+				got := 0
+				if d.Interruption != nil {
+					got = d.Interruption.RuleID
+				}
+				if got != tc.ruleID || body.read != tc.read {
+					t.Fatalf("rule=%d read=%d want rule=%d read=%d", got, body.read, tc.ruleID, tc.read)
+				}
+				wantLength := int64(0)
+				if tc.ruleID == 100001 {
+					wantLength = -1
+				}
+				if req.ContentLength != wantLength || req.Header.Get("Transfer-Encoding") != "" || len(req.TransferEncoding) != 0 {
+					t.Fatalf("forwarded request: length=%d header=%v transfer encoding=%v", req.ContentLength, req.Header, req.TransferEncoding)
+				}
+				if got := readForwardedBody(t, req); got != tc.body || body.read != len(tc.body) {
+					t.Fatalf("forwarded=%q counted=%d, want %q counted %d", got, body.read, tc.body, len(tc.body))
+				}
+			})
+		}
+	}
+}
+
+func TestCorazaEngineUnknownLengthReadError(t *testing.T) {
+	dir := t.TempDir()
+	rulePath := filepath.Join(dir, "test.conf")
+	mustWrite(t, rulePath, `
+SecRuleEngine On
+SecRule REQUEST_HEADERS:Transfer-Encoding "@streq chunked" "id:100001,phase:1,deny,status:403,log"
+`)
+	w, err := buildWAF([]string{rulePath})
+	if err != nil {
+		t.Fatalf("buildWAF() error = %v", err)
+	}
+	for _, contentType := range []string{"", "application/json"} {
+		req := httptest.NewRequest(http.MethodPost, "/", iotest.ErrReader(io.ErrUnexpectedEOF))
+		req.Proto, req.ProtoMajor, req.ProtoMinor = "HTTP/2.0", 2, 0
+		if contentType != "" {
+			req.Header.Set("Content-Type", contentType)
+		}
+		d, err := corazaEngine{w: w}.InspectRequest(req)
+		if !errors.Is(err, io.ErrUnexpectedEOF) || req.ContentLength != -1 || d.Interruption == nil || d.Interruption.RuleID != 100001 {
+			t.Fatalf("type=%q error=%v length=%d interruption=%+v", contentType, err, req.ContentLength, d.Interruption)
+		}
 	}
 }
 

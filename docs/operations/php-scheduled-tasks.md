@@ -94,6 +94,7 @@ Notes:
 - use absolute paths for predictable execution
 - status is updated when the external scheduler runs the one-shot runner
 - the task log path shown in the UI comes from `data/scheduled-tasks/logs/`
+- when a task reaches `timeout_sec`, tukuyomi stops the shell and every process it started (one process group) and records `timeout`; a command that detaches itself into a new session (for example with `setsid`) keeps running
 
 ## Runner Command
 
@@ -112,6 +113,7 @@ That command:
 - runs each task through `/bin/sh -lc`
 - records task status in `scheduled_task_runtime_state`
 - records lock/log artifacts under `data/scheduled-tasks/`
+- on `SIGINT` or `SIGTERM` (Ctrl-C, `systemctl stop`), stops the running task together with everything it started, records it as `failed` with the error `execution interrupted`, starts no further task, and exits with an error; a second signal ends the command at once
 
 It does not start a cron daemon. Run it from your platform scheduler.
 

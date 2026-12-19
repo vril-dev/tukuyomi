@@ -31,7 +31,9 @@ jobs:
       - name: Run go vet
         run: go vet ./...
       - name: Run race tests
-        run: go test -race -timeout 20m ./...
+        # Instrumenting SQLite slows down every test database setup.
+        # go-race.yml runs the full race check weekly and on demand.
+        run: go test -race -gcflags='modernc.org/...=-race=false' -timeout 20m ./...
 
   go-vulncheck:
     runs-on: ubuntu-latest
@@ -271,6 +273,11 @@ jobs:
             exit 1
           fi
 
+          source ./scripts/lib/proxy_api.sh
+          WAF_ADMIN_PASSWORD="$(python3 -c 'import secrets; print(secrets.token_hex(24))')"
+          proxy_api_change_initial_password "http://127.0.0.1:19090/tukuyomi-api" \
+            "${TUKUYOMI_ADMIN_BOOTSTRAP_USERNAME}" "${TUKUYOMI_ADMIN_BOOTSTRAP_PASSWORD}" "${WAF_ADMIN_PASSWORD}"
+          export WAF_ADMIN_PASSWORD
           HOST_CORAZA_PORT=19090 \
           PROXY_ECHO_PORT=18080 \
           PROXY_ECHO_URL="http://host.docker.internal:18080" \

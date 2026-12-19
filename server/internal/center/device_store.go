@@ -602,7 +602,7 @@ func TouchApprovedDeviceHeartbeat(ctx context.Context, deviceID string, seenAtUn
 		}
 		defer tx.Rollback()
 
-		_, err = tx.ExecContext(ctx, `
+		result, err := tx.ExecContext(ctx, `
 UPDATE center_devices
    SET last_seen_at_unix = `+placeholder(driver, 1)+`,
        runtime_role = `+placeholder(driver, 2)+`,
@@ -616,7 +616,8 @@ UPDATE center_devices
        distro_version = `+placeholder(driver, 10)+`,
        runtime_deployment_supported = `+placeholder(driver, 11)+`,
        updated_at_unix = `+placeholder(driver, 12)+`
- WHERE device_id = `+placeholder(driver, 13),
+ WHERE device_id = `+placeholder(driver, 13)+`
+   AND status = `+placeholder(driver, 14),
 			seenAtUnix,
 			inventory.RuntimeRole,
 			inventory.BuildVersion,
@@ -630,9 +631,13 @@ UPDATE center_devices
 			boolInt(inventory.RuntimeDeploymentSupported),
 			seenAtUnix,
 			deviceID,
+			DeviceStatusApproved,
 		)
 		if err != nil {
 			return err
+		}
+		if affected, err := result.RowsAffected(); err == nil && affected == 0 {
+			return ErrDeviceStatusNotFound
 		}
 		if _, err := tx.ExecContext(ctx, `DELETE FROM center_device_runtime_summaries WHERE device_id = `+placeholder(driver, 1), deviceID); err != nil {
 			return err

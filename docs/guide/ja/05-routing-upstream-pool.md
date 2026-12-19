@@ -183,6 +183,23 @@ upstream の failure 時に何を返すかは、route の `error_html_file` と
 - `error_redirect_url` 設定時: `GET` / `HEAD` を redirect、その他は
   plain text の `503`
 
+`error_html_file` には、名前が `.html` または `.htm` で終わり（大文字小文字は
+問いません）、大きさが 1 MiB 以下の通常のファイルを指定します。シンボリック
+リンクを指定した場合は、リンク先のファイルも同じ条件を満たす必要があります。
+Gateway はファイルを設定の適用時に読み込むため、ファイルを書き換えたら設定を
+適用し直してください。この条件に合わない設定は、検証・保存・ロールバック・
+起動時の読み込みで拒否されます。保存済みの設定がこの条件に合わない場合は、
+ほかの不正なプロキシ設定と同じく、修正するまで Gateway は起動しません。
+
+HTTP/1・HTTP/2・HTTP/3 の client は、HTTP/1 の upstream が body をすべて
+読む前にアップロードを拒否した場合も、`413` などの応答を
+そのまま受け取れます。
+
+HTTP/1 の client は、Gateway が request の body を読み終えた後なら、
+接続を切って upstream への request や接続待ちを取り消せます。body が
+なければ、header を読み終えた時点から取り消せます。送信側だけを
+閉じた場合も同じです。
+
 宣言した `Content-Length` より body が短い、または chunked body が終わり
 まで届かない upstream の response も、response を buffer する構成
 （`max_response_buffer_bytes` が `0` より大きい）では failure として扱い、

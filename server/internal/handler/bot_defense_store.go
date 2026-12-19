@@ -18,6 +18,7 @@ import (
 	"tukuyomi/internal/botdefensestate"
 	"tukuyomi/internal/challengecookie"
 	"tukuyomi/internal/policyhost"
+	"tukuyomi/internal/requestpath"
 )
 
 const (
@@ -357,18 +358,21 @@ func EvaluateBotDefense(r *http.Request, clientIP string, now time.Time) botDefe
 	if scopeRT == nil || !scopeRT.Raw.Enabled {
 		return botDefenseDecision{Allowed: true}
 	}
-	if r.Method != http.MethodGet {
-		return botDefenseDecision{Allowed: true}
-	}
 
 	reqPath := strings.TrimSpace(r.URL.Path)
 	if reqPath == "" {
 		reqPath = "/"
 	}
-	if !pathMatchesAnyPrefix(scopeRT.PathPrefixes, reqPath) {
+	// The scope restricts, so a request is in scope when any reading of its
+	// path is under a scope prefix.
+	paths := requestpath.FromURL(r.URL)
+	inScope := paths.Any(func(p string) bool {
+		return pathMatchesAnyPrefix(scopeRT.PathPrefixes, strings.TrimSpace(p))
+	})
+	if !inScope {
 		return botDefenseDecision{Allowed: true}
 	}
-	policy := matchedBotDefensePathPolicy(scopeRT.PathPolicies, reqPath)
+	policy := botDefensePathPolicyForRequest(scopeRT, paths)
 	effectiveMode := scopeRT.Mode
 	if policy != nil && policy.Mode != "" {
 		effectiveMode = policy.Mode
@@ -393,6 +397,12 @@ func EvaluateBotDefense(r *http.Request, clientIP string, now time.Time) botDefe
 			FlowPolicy: matchedBotDefensePolicyName(policy),
 			Signals:    []string{"quarantine_active_until:" + until.Format(time.RFC3339)},
 		}
+	}
+	// A challenge page answers a browser's page request, and the behavior of
+	// a client is observed on those requests. A quarantine holds for every
+	// method.
+	if r.Method != http.MethodGet {
+		return botDefenseDecision{Allowed: true}
 	}
 
 	userAgent := r.UserAgent()
@@ -1545,6 +1555,49 @@ func matchedBotDefensePathPolicy(policies []runtimeBotDefensePathPolicy, reqPath
 		}
 	}
 	return match
+}
+
+// botDefensePathPolicyForRequest returns the policy of the request path. A
+// policy can tighten the scope or relax it: when the readings of the path lead
+// to different policies, the stricter value of every setting applies.
+func botDefensePathPolicyForRequest(scope *runtimeBotDefenseConfig, paths requestpath.Paths) *runtimeBotDefensePathPolicy {
+	policy := matchedBotDefensePathPolicy(scope.PathPolicies, strings.TrimSpace(paths.Literal))
+	for path := range paths.Each {
+		if other := matchedBotDefensePathPolicy(scope.PathPolicies, strings.TrimSpace(path)); other != policy {
+			policy = stricterBotDefensePathPolicy(scope, policy, other)
+		}
+	}
+	return policy
+}
+
+func stricterBotDefensePathPolicy(scope *runtimeBotDefenseConfig, a, b *runtimeBotDefensePathPolicy) *runtimeBotDefensePathPolicy {
+	settings := func(p *runtimeBotDefensePathPolicy) runtimeBotDefensePathPolicy {
+		out := runtimeBotDefensePathPolicy{RiskScoreMultiplierPercent: 100}
+		if p != nil {
+			out = *p
+		}
+		if out.Mode == "" {
+			out.Mode = scope.Mode
+		}
+		if out.DryRun == nil {
+			out.DryRun = &scope.DryRun
+		}
+		return out
+	}
+	out, other := settings(a), settings(b)
+	if out.Name == "" {
+		out.Name = other.Name
+	}
+	if other.Mode == botDefenseModeAlways {
+		out.Mode = other.Mode
+	}
+	dryRun := *out.DryRun && *other.DryRun
+	out.DryRun = &dryRun
+	out.RiskScoreMultiplierPercent = max(out.RiskScoreMultiplierPercent, other.RiskScoreMultiplierPercent)
+	out.RiskScoreOffset = max(out.RiskScoreOffset, other.RiskScoreOffset)
+	out.TelemetryCookieRequired = out.TelemetryCookieRequired || other.TelemetryCookieRequired
+	out.DisableQuarantine = out.DisableQuarantine && other.DisableQuarantine
+	return &out
 }
 
 func matchedBotDefensePolicyName(policy *runtimeBotDefensePathPolicy) string {

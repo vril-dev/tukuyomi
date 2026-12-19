@@ -357,6 +357,10 @@ Local verification:
 make ci-local
 ```
 
+`make ci-local` signs in to the local Compose stack. Change the initial password
+first, as described in the
+[regression matrix](docs/operations/regression-matrix.md#command-intent).
+
 Extended local regression, including deployment-guide replay:
 
 ```bash
@@ -370,6 +374,10 @@ Typical required checks in CI are:
 - `ci / ui-test`
 - `ci / compose-validate`
 - `ci / waf-test (sqlite)`
+
+The `go-test` job runs the race detector (`go test -race`) on every change.
+Once a week, `scheduled-go-race` extends the check to the SQLite library
+(`modernc.org/...`).
 
 ## License
 

@@ -676,6 +676,61 @@ func TestServeProxyStaticVhostBlocksSymlinkEscape(t *testing.T) {
 	}
 }
 
+// The application owns the document root and can change it between the check of
+// a path and the open.
+func TestStaticVhostResponseChecksOpenedFile(t *testing.T) {
+	for _, tc := range []struct {
+		name    string
+		replace func(dir, file, outside string) error
+		ok      bool
+	}{
+		{"unchanged", func(string, string, string) error { return nil }, true},
+		{"removed", func(_, file, _ string) error { return os.Rename(file, file+".old") }, false},
+		{"file becomes a link", func(_, file, outside string) error {
+			return errors.Join(os.Remove(file), os.Symlink(filepath.Join(outside, "page.txt"), file))
+		}, false},
+		{"directory becomes a link", func(dir, _, outside string) error {
+			return errors.Join(os.Rename(dir, dir+".old"), os.Symlink(outside, dir))
+		}, false},
+		{"file becomes a FIFO", func(_, file, _ string) error {
+			return errors.Join(os.Remove(file), syscall.Mkfifo(file, 0o600))
+		}, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			tmp, err := filepath.EvalSymlinks(t.TempDir())
+			if err != nil {
+				t.Fatal(err)
+			}
+			docroot, outside := filepath.Join(tmp, "docroot"), filepath.Join(tmp, "outside")
+			dir := filepath.Join(docroot, "docs")
+			file := filepath.Join(dir, "page.txt")
+			if err := errors.Join(
+				os.MkdirAll(dir, 0o755), os.MkdirAll(outside, 0o755),
+				os.WriteFile(file, []byte("page"), 0o600), os.WriteFile(filepath.Join(outside, "page.txt"), []byte("private"), 0o600),
+			); err != nil {
+				t.Fatal(err)
+			}
+			resolvedPath, _, err := resolveVhostFilesystemPath(docroot, "/docs/page.txt")
+			if err != nil {
+				t.Fatal(err)
+			}
+			if err := tc.replace(dir, file, outside); err != nil {
+				t.Fatal(err)
+			}
+			resp, err := buildStaticVhostResponse(httptest.NewRequest(http.MethodGet, "/docs/page.txt", nil), vhostResolvedRequest{FilePath: resolvedPath})
+			if (err == nil) != tc.ok {
+				t.Fatalf("err=%v, want ok=%t", err, tc.ok)
+			}
+			if err == nil {
+				defer resp.Body.Close()
+				if body, err := io.ReadAll(resp.Body); err != nil || string(body) != "page" {
+					t.Fatalf("body=%q err=%v", body, err)
+				}
+			}
+		})
+	}
+}
+
 func TestServeProxyStaticVhostBlocksHiddenPathsByDefault(t *testing.T) {
 	restore := resetPHPProxyFoundationForTest(t)
 	defer restore()
@@ -1054,7 +1109,9 @@ func TestServeProxyRunsFastCGITryFilesAndStaticAssets(t *testing.T) {
       "generated_target": "app-php",
       "linked_upstream_name": "app",
       "runtime_id": "php82",
-      "try_files": ["$uri", "$uri/", "/index.php?$query_string"]
+      "try_files": ["$uri", "$uri/", "/index.php?$query_string"],
+      "rewrite_rules": [{"pattern": "^/old/(.*)$", "replacement": "/new/$1", "flag": "last"}],
+      "access_rules": [{"path_pattern": "/admin", "action": "deny"}]
     }
   ]
 }`
@@ -1118,6 +1175,54 @@ func TestServeProxyRunsFastCGITryFilesAndStaticAssets(t *testing.T) {
 	body := phpRec.Body.String()
 	if !strings.Contains(body, "script=/index.php") || !strings.Contains(body, "uri=/users?id=7") || !strings.Contains(body, "query=id=7") {
 		t.Fatalf("unexpected php body=%q", body)
+	}
+
+	// REQUEST_URI is the request target as received (escaped); QUERY_STRING and
+	// the script come from the resolved request. A rewrite rule that fired
+	// replaces it by the rewritten target.
+	for _, tc := range []struct {
+		target string
+		uri    string
+	}{
+		{"/admin%3fx?id=7", "/admin%3fx?id=7"},
+		{"/admin%23x?id=7", "/admin%23x?id=7"},
+		{"/a%2Fb?id=7", "/a%2Fb?id=7"},
+		{"/a%252Fb?id=7", "/a%252Fb?id=7"},
+		{"/users//7?id=7", "/users//7?id=7"},
+		{"/users;x=1?id=7", "/users;x=1?id=7"},
+		{"/users?a=%3F&b=%23", "/users?a=%3F&b=%23"},
+		{"/users", "/users"},
+		{"/old/x?id=7", "/new/x"},
+		{"/old/a%2Fb?id=7", "/new/a/b"},
+	} {
+		req := httptest.NewRequest(http.MethodGet, "http://app.example.com"+tc.target, nil)
+		decision, err := resolveProxyRouteDecision(req, currentProxyConfig(), proxyRuntimeHealth())
+		if err != nil {
+			t.Fatalf("resolveProxyRouteDecision(%s): %v", tc.target, err)
+		}
+		req = req.WithContext(withProxyRouteDecision(req.Context(), decision))
+		rec := httptest.NewRecorder()
+		ServeProxy(rec, req)
+		if rec.Code != http.StatusOK {
+			t.Fatalf("%s: status=%d body=%s", tc.target, rec.Code, rec.Body.String())
+		}
+		if want := "\nuri=" + tc.uri + "\n"; !strings.Contains("\n"+rec.Body.String(), want) {
+			t.Errorf("%s: want %q in body=%q", tc.target, want, rec.Body.String())
+		}
+	}
+
+	// The access rule for /admin and the application read an encoded "?" the
+	// same way: /admin%3fx is not /admin for either.
+	denied := httptest.NewRequest(http.MethodGet, "http://app.example.com/admin", nil)
+	deniedDecision, err := resolveProxyRouteDecision(denied, currentProxyConfig(), proxyRuntimeHealth())
+	if err != nil {
+		t.Fatalf("resolveProxyRouteDecision(admin): %v", err)
+	}
+	denied = denied.WithContext(withProxyRouteDecision(denied.Context(), deniedDecision))
+	deniedRec := httptest.NewRecorder()
+	ServeProxy(deniedRec, denied)
+	if deniedRec.Code != http.StatusForbidden {
+		t.Errorf("/admin: status=%d want %d", deniedRec.Code, http.StatusForbidden)
 	}
 }
 

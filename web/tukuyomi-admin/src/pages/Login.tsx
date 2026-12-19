@@ -1,9 +1,15 @@
-import { useState, type FormEvent } from "react";
+import { useEffect, useState, type FormEvent } from "react";
 
 import { useAuth } from "@/lib/auth";
 import { useI18n } from "@/lib/i18n";
 
-export default function Login() {
+export default function Login({
+  noticeKey,
+  clearNotice,
+}: {
+  noticeKey: string;
+  clearNotice: () => void;
+}) {
   const { login, verifyMFA, loading } = useAuth();
   const { tx } = useI18n();
   const [identifier, setIdentifier] = useState("");
@@ -12,8 +18,16 @@ export default function Login() {
   const [mfaChallenge, setMFAChallenge] = useState("");
   const [error, setError] = useState<string | null>(null);
 
+  useEffect(() => {
+    if (!noticeKey) {
+      return;
+    }
+    setError(null);
+  }, [noticeKey]);
+
   async function onSubmit(event: FormEvent<HTMLFormElement>) {
     event.preventDefault();
+    clearNotice();
     setError(null);
 
     try {
@@ -106,6 +120,11 @@ export default function Login() {
             </label>
           )}
 
+          {noticeKey ? (
+            <div className="rounded-xl border border-green-300 bg-green-50 px-3 py-2 text-xs text-green-800" role="status">
+              {tx(noticeKey)}
+            </div>
+          ) : null}
           {error ? (
             <div className="rounded-xl border border-red-300 bg-red-50 px-3 py-2 text-xs text-red-800">
               {error}

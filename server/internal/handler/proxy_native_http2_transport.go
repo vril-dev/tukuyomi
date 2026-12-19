@@ -163,7 +163,7 @@ func (t *nativeHTTP2Transport) RoundTrip(req *http.Request) (*http.Response, err
 			return nil, err
 		}
 		resp, err := st.session.roundTrip(req, st)
-		if err == nil || attempt >= nativeHTTP2MaxUnprocessedRetries || !nativeHTTP2RequestUnprocessed(err) {
+		if err == nil || req.Context().Err() != nil || attempt >= nativeHTTP2MaxUnprocessedRetries || !nativeHTTP2RequestUnprocessed(err) {
 			return resp, err
 		}
 		again := nativeHTTP2RequestAgain(req)
@@ -267,9 +267,11 @@ func (t *nativeHTTP2Transport) acquireStream(ctx context.Context, key nativeHTTP
 		}
 		select {
 		case <-ctx.Done():
-			t.removeSessionWaiter(key, waiter)
-			return nil, ctx.Err()
 		case <-waiter:
+		}
+		if err := ctx.Err(); err != nil {
+			t.removeSessionWaiter(key, waiter)
+			return nil, err
 		}
 	}
 }
@@ -311,6 +313,14 @@ func (t *nativeHTTP2Transport) releaseSessionSlot(key nativeHTTP2ConnKey) {
 func (t *nativeHTTP2Transport) removeSessionWaiter(key nativeHTTP2ConnKey, waiter chan struct{}) {
 	t.mu.Lock()
 	defer t.mu.Unlock()
+	// If the slot was offered to this request as it was cancelled,
+	// pass the notification to the next waiter.
+	select {
+	case <-waiter:
+		t.signalWaiterLocked(key)
+		return
+	default:
+	}
 	waiters := t.waiters[key]
 	for i, candidate := range waiters {
 		if candidate == waiter {

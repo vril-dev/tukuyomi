@@ -4,6 +4,8 @@ import (
 	"strings"
 	"sync"
 	"time"
+
+	"tukuyomi/internal/requeststate"
 )
 
 type botDefenseChallengeFailureFeedbackConfig struct {
@@ -46,10 +48,10 @@ type rateLimitFeedbackState struct {
 var (
 	botDefenseChallengeStateMu    sync.Mutex
 	botDefenseChallengeStateByKey = map[string]botDefenseChallengePendingState{}
-	botDefenseChallengeStateSweep int
+	botDefenseChallengeStateIndex = requeststate.Index{Limit: requeststate.MaxCounters}
 	rateLimitFeedbackStateMu      sync.Mutex
 	rateLimitFeedbackStateByKey   = map[string]rateLimitFeedbackState{}
-	rateLimitFeedbackStateSweep   int
+	rateLimitFeedbackStateIndex   = requeststate.Index{Limit: requeststate.MaxCounters}
 )
 
 func emitRequestSecurityFeedbackLog(evt requestSecurityEvent) {
@@ -134,7 +136,7 @@ func botDefenseChallengeStateKey(scopeKey, ip, userAgent string) string {
 	if base == "" {
 		return ""
 	}
-	return base + "|" + userAgent
+	return base + "|" + hashRateLimitKey(userAgent)
 }
 
 func rememberBotDefenseChallengeState(scopeKey, ip, userAgent, flowPolicy string, telemetryRequired bool, now, until time.Time) {
@@ -144,19 +146,12 @@ func rememberBotDefenseChallengeState(scopeKey, ip, userAgent, flowPolicy string
 	}
 	botDefenseChallengeStateMu.Lock()
 	defer botDefenseChallengeStateMu.Unlock()
-	botDefenseChallengeStateSweep++
-	botDefenseChallengeStateByKey[key] = botDefenseChallengePendingState{
+	state := botDefenseChallengePendingState{
 		FlowPolicy:        strings.TrimSpace(flowPolicy),
 		TelemetryRequired: telemetryRequired,
 		ExpiresAt:         until.UTC(),
 	}
-	if botDefenseChallengeStateSweep%256 == 0 {
-		for candidateKey, candidate := range botDefenseChallengeStateByKey {
-			if !candidate.ExpiresAt.After(now.UTC()) {
-				delete(botDefenseChallengeStateByKey, candidateKey)
-			}
-		}
-	}
+	requeststate.Store(&botDefenseChallengeStateIndex, botDefenseChallengeStateByKey, key, state, now, state.ExpiresAt)
 }
 
 func currentBotDefenseChallengeState(scopeKey, ip, userAgent string, now time.Time) (botDefenseChallengePendingState, bool) {
@@ -171,7 +166,7 @@ func currentBotDefenseChallengeState(scopeKey, ip, userAgent string, now time.Ti
 		return botDefenseChallengePendingState{}, false
 	}
 	if !state.ExpiresAt.After(now.UTC()) {
-		delete(botDefenseChallengeStateByKey, key)
+		requeststate.Delete(&botDefenseChallengeStateIndex, botDefenseChallengeStateByKey, key)
 		return botDefenseChallengePendingState{}, false
 	}
 	return state, true
@@ -184,21 +179,21 @@ func clearBotDefenseChallengeState(scopeKey, ip, userAgent string) {
 	}
 	botDefenseChallengeStateMu.Lock()
 	defer botDefenseChallengeStateMu.Unlock()
-	delete(botDefenseChallengeStateByKey, key)
+	requeststate.Delete(&botDefenseChallengeStateIndex, botDefenseChallengeStateByKey, key)
 }
 
 func resetBotDefenseChallengeState() {
 	botDefenseChallengeStateMu.Lock()
 	defer botDefenseChallengeStateMu.Unlock()
 	botDefenseChallengeStateByKey = map[string]botDefenseChallengePendingState{}
-	botDefenseChallengeStateSweep = 0
+	botDefenseChallengeStateIndex = requeststate.Index{Limit: requeststate.MaxCounters}
 }
 
 func resetRateLimitFeedbackState() {
 	rateLimitFeedbackStateMu.Lock()
 	defer rateLimitFeedbackStateMu.Unlock()
 	rateLimitFeedbackStateByKey = map[string]rateLimitFeedbackState{}
-	rateLimitFeedbackStateSweep = 0
+	rateLimitFeedbackStateIndex = requeststate.Index{Limit: requeststate.MaxCounters}
 }
 
 func rateLimitFeedbackStateKey(ip, hostScope string) string {
@@ -248,7 +243,6 @@ func applyRateLimitFeedbackEvent(now time.Time, ip, hostScope string, adaptive b
 	}
 
 	rateLimitFeedbackStateMu.Lock()
-	rateLimitFeedbackStateSweep++
 	state := rateLimitFeedbackStateByKey[key]
 	if state.WindowEnd.IsZero() || now.After(state.WindowEnd) {
 		state = rateLimitFeedbackState{
@@ -259,16 +253,9 @@ func applyRateLimitFeedbackEvent(now time.Time, ip, hostScope string, adaptive b
 	strikes := state.Strikes
 	promoted := strikes >= scope.Feedback.StrikesRequired
 	if promoted {
-		delete(rateLimitFeedbackStateByKey, key)
+		requeststate.Delete(&rateLimitFeedbackStateIndex, rateLimitFeedbackStateByKey, key)
 	} else {
-		rateLimitFeedbackStateByKey[key] = state
-	}
-	if rateLimitFeedbackStateSweep%512 == 0 {
-		for candidateKey, candidate := range rateLimitFeedbackStateByKey {
-			if now.After(candidate.WindowEnd) {
-				delete(rateLimitFeedbackStateByKey, candidateKey)
-			}
-		}
+		requeststate.Store(&rateLimitFeedbackStateIndex, rateLimitFeedbackStateByKey, key, state, now, state.WindowEnd.Add(time.Nanosecond))
 	}
 	rateLimitFeedbackStateMu.Unlock()
 
@@ -328,8 +315,8 @@ func handleRequestSecurityFeedbackEvent(ctx *requestSecurityPluginContext, evt r
 		derived := ctx.deriveSecurityEvent(evt, requestSecurityEventSourceFeedbackLoop, "ip_reputation", requestSecurityEventTypeIPReputationFeedback, requestSecurityEventActionBlock)
 		derived.Enforced = true
 		derived.DryRun = false
-		if status := IPReputationStatusForHost(ctx.RequestHost, ctx.RequestTLS); status.BlockStatusCode > 0 {
-			derived.Status = status.BlockStatusCode
+		if scope := selectIPReputationScope(currentIPReputationRuntime(), ctx.RequestHost, ctx.RequestTLS); scope.Store != nil {
+			derived.Status = scope.Store.BlockStatusCode()
 		}
 		derived.Attributes = cloneRequestSecurityEventAttributes(derived.Attributes)
 		if derived.Attributes == nil {

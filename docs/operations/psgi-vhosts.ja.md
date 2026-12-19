@@ -39,6 +39,8 @@ make psgi-down RUNTIME_APP=mt-site
 
 同じ操作は、`/options` の PSGI Processes からも実行できます。
 
+これらの `make` ターゲットは、`WAF_ADMIN_USERNAME` と `WAF_ADMIN_PASSWORD` で管理 API にサインインします。その管理者がまだ初期パスワードのときは、そこで停止し、先に管理画面でパスワードを変更するよう表示します。変更後は `WAF_ADMIN_PASSWORD` を新しいパスワードに設定してください。
+
 ## ビルド
 
 ```sh

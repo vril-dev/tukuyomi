@@ -769,10 +769,7 @@ func applyRateLimitPolicyRaw(raw []byte) error {
 	rateLimitMu.Lock()
 	rateLimitRuntime = rt
 	rateLimitMu.Unlock()
-	rateCounterMu.Lock()
-	rateCounters = map[string]rateCounter{}
-	rateCounterSweep = 0
-	rateCounterMu.Unlock()
+	resetRateCounters()
 	resetRateLimitFeedbackState()
 	return nil
 }
@@ -854,6 +851,7 @@ func applyIPReputationPolicyRaw(raw []byte) error {
 	if err != nil {
 		return err
 	}
+	startRuntimeIPReputation(&rt)
 	ipReputationMu.Lock()
 	closeRuntimeIPReputation(ipReputationRuntime)
 	ipReputationRuntime = &rt

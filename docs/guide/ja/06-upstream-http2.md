@@ -228,8 +228,17 @@ Status API では、現在の HTTP/2 / h2c 関連設定を次の field で確認
 - retry（`retry_attempts`、`retry_methods`）で request を送り直すのは、body
   をもう一度読める場合だけ。`buffer_request_body` を有効にした route か、body
   の無い request が当たる。それ以外は 1 回だけ送り、最初の response を返す。
-  長さを付けない HTTP/3 の request（browser の `GET` など）は長さの分からない
-  body として扱うので、retry するには `buffer_request_body` を有効にすること
+  1.7.3 からは、`Content-Length` も `Content-Type` も付けない HTTP/3 の
+  request（browser の `GET` など）に body が無ければ、その path を WAF が
+  検査するかどうかにかかわらず、body の無い request として扱う。送り直す
+  ことも、response cache を使うこともできる
+- body の無い request は、body の framing を付けずに upstream へ送る。
+  HTTP/1 の upstream には空の chunked body を送らず、HTTP/2 の upstream には
+  空の DATA frame を送らない。body の無い `POST`、`PUT`、`PATCH` には
+  `Content-Length: 0` を付ける
+- HTTP/2 または HTTP/3 の client から届いた、trailer だけで body のデータが
+  無い request は、HTTP/2 と HTTP/1 のどちらの upstream にも、trailer を
+  付けたまま転送する
 
 ## 6.5　次章への橋渡し
 

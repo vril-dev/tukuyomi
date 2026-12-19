@@ -3,11 +3,11 @@ package waf
 import (
 	"bytes"
 	"io"
-	"mime"
 	"net/http"
 	"strings"
 
 	"tukuyomi/internal/config"
+	"tukuyomi/internal/wafengine"
 )
 
 // Rule IDs 1090200-1090299 are reserved for rules that tukuyomi appends after
@@ -139,7 +139,7 @@ func readInspectionBody(req *http.Request, policy requestBodyPolicy) (requestBod
 	if policy.Mode == config.WAFRequestBodyModeOff || policy.SkipBody || req == nil || req.Body == nil || req.Body == http.NoBody {
 		return sample, nil
 	}
-	if req.ContentLength == 0 || !requestBodyContentTypeSupported(req.Header.Values("Content-Type")) {
+	if req.ContentLength == 0 || !wafengine.RequestBodyContentTypeSupported(req.Header.Values("Content-Type")) {
 		return sample, nil
 	}
 	sample.Eligible = true
@@ -161,6 +161,42 @@ func readInspectionBody(req *http.Request, policy requestBodyPolicy) (requestBod
 	}
 	sample.Data = read
 	return sample, err
+}
+
+// CheckRequestBodyPresence marks an empty HTTP/2 or HTTP/3 stream when
+// the body was not inspected. A POST, PUT or PATCH stream with a Content-Type
+// may wait for a response before it sends its first byte, as gRPC clients do,
+// so it counts as a body without reading. Browsers also put a Content-Type
+// on a GET that has no body.
+func CheckRequestBodyPresence(req *http.Request) error {
+	if req == nil || req.ProtoMajor < 2 {
+		return nil
+	}
+	// A declared zero length leaves only the announced trailers to read.
+	// The server sets their values at EOF.
+	if req.ContentLength == 0 && len(req.Trailer) > 0 && req.Body != nil {
+		_, err := io.Copy(io.Discard, req.Body)
+		return err
+	}
+	if req.ContentLength != -1 {
+		return nil
+	}
+	switch req.Method {
+	case http.MethodPost, http.MethodPut, http.MethodPatch:
+		if len(req.Header.Values("Content-Type")) > 0 {
+			return nil
+		}
+	}
+	if req.Body == nil {
+		req.ContentLength = 0
+		return nil
+	}
+	prefix, err := readRequestBodyPrefix(req, 1)
+	replayRequestBodyPrefix(req, prefix)
+	if len(prefix) == 0 && err == nil {
+		req.ContentLength = 0
+	}
+	return err
 }
 
 // readRequestBodyPrefix reads at most limit bytes. A declared Content-Length
@@ -199,28 +235,6 @@ func (b *prefixReplayBody) Read(p []byte) (int, error) {
 
 func (b *prefixReplayBody) Close() error {
 	return b.rest.Close()
-}
-
-// requestBodyContentTypeSupported reports whether Coraza has a body processor
-// for the first Content-Type header, which is the one Coraza uses.
-func requestBodyContentTypeSupported(values []string) bool {
-	if len(values) == 0 {
-		return false
-	}
-	mediaType := strings.TrimSpace(values[0])
-	if parsed, _, err := mime.ParseMediaType(mediaType); err == nil {
-		mediaType = parsed
-	} else if idx := strings.IndexByte(mediaType, ';'); idx >= 0 {
-		mediaType = strings.TrimSpace(mediaType[:idx])
-	}
-	mediaType = strings.ToLower(mediaType)
-	switch mediaType {
-	case "application/x-www-form-urlencoded", "multipart/form-data", "application/json", "application/xml", "text/xml",
-		// JSON of the AWS JSON protocols, which CRS 901360 also parses as JSON.
-		"application/x-amz-json-1.0", "application/x-amz-json-1.1":
-		return true
-	}
-	return strings.HasSuffix(mediaType, "+json") || strings.HasSuffix(mediaType, "+xml")
 }
 
 // splitRequestBodySignals removes the reserved built-in rules from the matches

@@ -5,6 +5,7 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"sort"
 	"strings"
@@ -64,14 +65,15 @@ func (b *Builder) AddRawDomain(name, etag string, raw []byte) {
 	if name == "" {
 		return
 	}
-	compacted, err := compactJSONRaw(raw)
+	redacted, paths, err := RedactDomainRaw(name, raw)
 	if err != nil {
 		b.AddDomainError(name, err)
 		return
 	}
+	b.AddRedactedPaths(paths...)
 	b.payload.Domains[name] = Domain{
 		ETag: strings.TrimSpace(etag),
-		Raw:  compacted,
+		Raw:  redacted,
 	}
 }
 
@@ -95,7 +97,21 @@ func (b *Builder) AddDomainError(name string, err error) {
 	if name == "" {
 		return
 	}
-	b.payload.Domains[name] = Domain{Error: clampText(err.Error(), 512)}
+	b.payload.Domains[name] = Domain{Error: domainErrorText(err)}
+}
+
+// domainErrorText names why a domain is missing without quoting the
+// configuration: the errors of reading and validating it can contain its values,
+// a database password for one.
+func domainErrorText(err error) string {
+	switch {
+	case errors.Is(err, ErrNoRedactionPolicy):
+		return "the secrets of this configuration domain are not listed, so it is not sent"
+	case errors.Is(err, errInvalidDomainJSON):
+		return "the configuration is not valid JSON"
+	default:
+		return "the configuration could not be read"
+	}
 }
 
 func (b *Builder) AddRedactedPaths(paths ...string) {
@@ -157,28 +173,9 @@ func Revision(payload Payload) (string, error) {
 	return hex.EncodeToString(sum[:]), nil
 }
 
+// RedactAppConfigRaw redacts the secrets of the app_config domain.
 func RedactAppConfigRaw(raw string) ([]byte, []string, error) {
-	var obj any
-	if err := json.Unmarshal([]byte(raw), &obj); err != nil {
-		return nil, nil, err
-	}
-	paths := []string{}
-	for _, path := range []string{
-		"admin.session_secret",
-		"security_audit.encryption_key",
-		"security_audit.hmac_key",
-		"fp_tuner.api_key",
-		"storage.db_dsn",
-	} {
-		if redactJSONPath(obj, path) {
-			paths = append(paths, "app_config."+path)
-		}
-	}
-	compacted, err := compactJSONRaw(mustMarshalJSON(obj))
-	if err != nil {
-		return nil, nil, err
-	}
-	return compacted, paths, nil
+	return RedactDomainRaw("app_config", []byte(raw))
 }
 
 func compactJSONRaw(raw []byte) (json.RawMessage, error) {
@@ -191,45 +188,6 @@ func compactJSONRaw(raw []byte) (json.RawMessage, error) {
 		return nil, err
 	}
 	return append(json.RawMessage(nil), buf.Bytes()...), nil
-}
-
-func redactJSONPath(root any, dotted string) bool {
-	parts := strings.Split(strings.TrimSpace(dotted), ".")
-	if len(parts) == 0 {
-		return false
-	}
-	current := root
-	for i, part := range parts {
-		obj, ok := current.(map[string]any)
-		if !ok {
-			return false
-		}
-		if i == len(parts)-1 {
-			value, found := obj[part]
-			if !found {
-				return false
-			}
-			if s, ok := value.(string); ok && s == "" {
-				return false
-			}
-			obj[part] = "[redacted]"
-			return true
-		}
-		next, found := obj[part]
-		if !found {
-			return false
-		}
-		current = next
-	}
-	return false
-}
-
-func mustMarshalJSON(v any) []byte {
-	raw, err := json.Marshal(v)
-	if err != nil {
-		return []byte("{}")
-	}
-	return raw
 }
 
 func sortedUniqueStrings(values []string) []string {

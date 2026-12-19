@@ -1,6 +1,7 @@
 package semanticrisk
 
 import (
+	"fmt"
 	"testing"
 	"time"
 )
@@ -66,5 +67,28 @@ func TestEvaluateTemporal(t *testing.T) {
 	}
 	if signals[0].Reason != "temporal:ip_burst" || signals[0].Score != 2 {
 		t.Fatalf("unexpected first signal: %#v", signals[0])
+	}
+}
+
+func TestTemporalStoreExpiresOtherIPs(t *testing.T) {
+	store := NewTemporalStore(TemporalConfig{WindowSeconds: 1})
+	now := time.Unix(1000, 0).UTC()
+	store.Observe("192.0.2.1", "/a", "Agent-A", now)
+	store.Observe("192.0.2.2", "/b", "Agent-B", now.Add(time.Hour))
+	if _, ok := store.byIP["192.0.2.1"]; ok {
+		t.Fatal("expired IP history retained")
+	}
+}
+
+func TestTemporalStoreBoundsIPs(t *testing.T) {
+	const limit = 4096
+	store := NewTemporalStore(TemporalConfig{WindowSeconds: 30})
+	now := time.Unix(1000, 0).UTC()
+	for i := range limit {
+		store.Observe(fmt.Sprintf("2001:db8::%x", i), "/", "", now)
+	}
+	store.Observe("192.0.2.1", "/a", "", now)
+	if len(store.byIP) != limit || len(store.byIP["2001:db8::0"]) != 0 || len(store.byIP["192.0.2.1"]) != 1 {
+		t.Fatalf("unexpected IP histories after update, keys=%d", len(store.byIP))
 	}
 }

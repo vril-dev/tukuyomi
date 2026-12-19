@@ -9,6 +9,7 @@ import (
 	"os"
 	"path/filepath"
 	"regexp"
+	"slices"
 	"sort"
 	"strings"
 	"sync"
@@ -21,6 +22,8 @@ import (
 	"tukuyomi/internal/policyhost"
 	"tukuyomi/internal/ratelimitidentity"
 	"tukuyomi/internal/requestmeta"
+	"tukuyomi/internal/requestpath"
+	"tukuyomi/internal/requeststate"
 	"tukuyomi/internal/runtimefiles"
 )
 
@@ -160,7 +163,6 @@ type rateLimitScopeSelection struct {
 type rateCounter struct {
 	WindowID int64
 	Count    int
-	Updated  time.Time
 }
 
 type rateLimitDecision struct {
@@ -190,9 +192,12 @@ var (
 	rateLimitPath    string
 	rateLimitRuntime *runtimeRateLimitConfig
 
-	rateCounterMu    sync.Mutex
-	rateCounters     = map[string]rateCounter{}
-	rateCounterSweep int
+	// Session cookies and token subjects are the client's choice. Their
+	// counters have a table of their own: one client could otherwise fill
+	// the table and lose the counter of its address.
+	rateCounterMu       sync.Mutex
+	rateAddressCounters = newRateCounterTable()
+	rateSessionCounters = newRateCounterTable()
 
 	rateLimitRequestsTotal atomic.Uint64
 	rateLimitAllowedTotal  atomic.Uint64
@@ -354,13 +359,38 @@ func ReloadRateLimit() error {
 	rateLimitMu.Unlock()
 
 	// Start counters from clean state whenever settings are reloaded.
-	rateCounterMu.Lock()
-	rateCounters = map[string]rateCounter{}
-	rateCounterSweep = 0
-	rateCounterMu.Unlock()
+	resetRateCounters()
 	resetRateLimitFeedbackState()
 
 	return nil
+}
+
+func resetRateCounters() {
+	rateCounterMu.Lock()
+	defer rateCounterMu.Unlock()
+	rateAddressCounters = newRateCounterTable()
+	rateSessionCounters = newRateCounterTable()
+}
+
+type rateCounterTable struct {
+	counters map[string]rateCounter
+	index    requeststate.Index
+}
+
+func newRateCounterTable() *rateCounterTable {
+	return &rateCounterTable{
+		counters: map[string]rateCounter{},
+		index:    requeststate.Index{Limit: requeststate.MaxCounters},
+	}
+}
+
+func rateCounterTableFor(keyBy string) *rateCounterTable {
+	switch keyBy {
+	case rateLimitKeyBySession, rateLimitKeyByIPSession, rateLimitKeyByJWTSub, rateLimitKeyByIPJWTSub:
+		return rateSessionCounters
+	default:
+		return rateAddressCounters
+	}
 }
 
 func ValidateRateLimitRaw(raw string) (*runtimeRateLimitConfig, error) {
@@ -394,44 +424,57 @@ func EvaluateRateLimit(r *http.Request, clientIP, country string, riskScore int,
 		return rateLimitDecision{Allowed: true}
 	}
 
-	method, path := http.MethodGet, ""
+	method, paths := http.MethodGet, requestpath.Paths{}
 	if r != nil {
 		method = r.Method
-		if r.URL != nil {
-			path = r.URL.Path
+		paths = requestpath.FromURL(r.URL)
+	}
+	identity := extractRateLimitIdentity(r, scope.Raw.rateLimitIdentityConfig)
+	decision := rateLimitDecision{Allowed: true}
+	adaptive := false
+	for _, picked := range pickRateLimitPolicies(scope, method, paths) {
+		decision = countRateLimit(scope, picked, ip, cc, identity, riskScore, now)
+		adaptive = adaptive || decision.Adaptive
+		if !decision.Allowed {
+			break
 		}
 	}
-	policy, policyID := pickRateLimitPolicy(scope, method, path)
-	if !policy.Enabled {
-		rateLimitAllowedTotal.Add(1)
-		return rateLimitDecision{Allowed: true}
-	}
-
-	scopedPolicyID := rateLimitScopedPolicyID(scope.ScopeKey, policyID)
-	identity := extractRateLimitIdentity(r, scope.Raw.rateLimitIdentityConfig)
-	effectivePolicy, adaptive := applyAdaptiveRateLimit(scope.Raw.rateLimitIdentityConfig, policy, riskScore)
 	if adaptive {
 		rateLimitAdaptiveTotal.Add(1)
 	}
-	key := buildRateLimitKey(effectivePolicy.KeyBy, ip, cc, identity)
-	if key == "" {
-		rateLimitAllowedTotal.Add(1)
+	if !decision.Allowed {
+		rateLimitBlockedTotal.Add(1)
+		return decision
+	}
+	rateLimitAllowedTotal.Add(1)
+	return rateLimitDecision{Allowed: true}
+}
+
+// countRateLimit counts one request in the counter of one policy.
+func countRateLimit(scope rateLimitScopeSelection, picked pickedRateLimitPolicy, ip, country string, identity rateLimitIdentity, riskScore int, now time.Time) rateLimitDecision {
+	policy := picked.Policy
+	if !policy.Enabled {
 		return rateLimitDecision{Allowed: true}
+	}
+	scopedPolicyID := rateLimitScopedPolicyID(scope.ScopeKey, picked.PolicyID)
+	effectivePolicy, adaptive := applyAdaptiveRateLimit(scope.Raw.rateLimitIdentityConfig, policy, riskScore)
+	key := buildRateLimitKey(effectivePolicy.KeyBy, ip, country, identity)
+	if key == "" {
+		return rateLimitDecision{Allowed: true, Adaptive: adaptive}
 	}
 
 	baseHits := policy.Limit + policy.Burst
 	maxHits := effectivePolicy.Limit + effectivePolicy.Burst
 	if maxHits <= 0 || effectivePolicy.WindowSeconds <= 0 {
-		rateLimitAllowedTotal.Add(1)
-		return rateLimitDecision{Allowed: true}
+		return rateLimitDecision{Allowed: true, Adaptive: adaptive}
 	}
 
 	windowID := now.Unix() / int64(effectivePolicy.WindowSeconds)
 	counterKey := scopedPolicyID + "|" + key
 
 	rateCounterMu.Lock()
-	rateCounterSweep++
-	c := rateCounters[counterKey]
+	table := rateCounterTableFor(effectivePolicy.KeyBy)
+	c := table.counters[counterKey]
 	if c.WindowID != windowID {
 		c.WindowID = windowID
 		c.Count = 0
@@ -441,29 +484,17 @@ func EvaluateRateLimit(r *http.Request, clientIP, country string, riskScore int,
 	if allowed {
 		c.Count++
 	}
-	c.Updated = now
-	rateCounters[counterKey] = c
-
-	if rateCounterSweep%1000 == 0 {
-		cleanupBefore := now.Add(-10 * time.Minute)
-		for k, v := range rateCounters {
-			if v.Updated.Before(cleanupBefore) {
-				delete(rateCounters, k)
-			}
-		}
-	}
+	windowEnd := time.Unix((windowID+1)*int64(effectivePolicy.WindowSeconds), 0)
+	requeststate.Store(&table.index, table.counters, counterKey, c, now, windowEnd)
 	rateCounterMu.Unlock()
 
 	if allowed {
-		rateLimitAllowedTotal.Add(1)
-		return rateLimitDecision{Allowed: true}
+		return rateLimitDecision{Allowed: true, Adaptive: adaptive}
 	}
-	rateLimitBlockedTotal.Add(1)
 
 	retryAfter := effectivePolicy.Action.RetryAfterSeconds
 	if retryAfter <= 0 {
-		nextWindowUnix := (windowID + 1) * int64(effectivePolicy.WindowSeconds)
-		retryAfter = int(nextWindowUnix - now.Unix())
+		retryAfter = int(windowEnd.Unix() - now.Unix())
 		if retryAfter < 1 {
 			retryAfter = 1
 		}
@@ -526,22 +557,33 @@ func selectRateLimitScope(rt *runtimeRateLimitConfig, req *http.Request) rateLim
 	}
 }
 
-func pickRateLimitPolicy(scope rateLimitScopeSelection, method, path string) (rateLimitPolicy, string) {
-	for _, rule := range scope.Rules {
-		if !rule.Policy.Enabled {
-			continue
-		}
-		if !matchesMethod(rule.Methods, method) {
-			continue
-		}
-		if !matchesPathRule(rule, path) {
-			continue
-		}
+type pickedRateLimitPolicy struct {
+	Policy   rateLimitPolicy
+	PolicyID string
+}
 
-		return rule.Policy, rule.PolicyID
+// pickRateLimitPolicies returns the first rule that matches each reading of the
+// path, or the default policy. Readings that lead to different rules count in
+// all of them: otherwise a path that one reading puts under a generous rule would
+// avoid the strict rule that another reading matches.
+func pickRateLimitPolicies(scope rateLimitScopeSelection, method string, paths requestpath.Paths) []pickedRateLimitPolicy {
+	picked := make([]pickedRateLimitPolicy, 0, 1)
+	for path := range paths.Each {
+		next := pickRateLimitPolicy(scope, method, path)
+		if !slices.ContainsFunc(picked, func(p pickedRateLimitPolicy) bool { return p.PolicyID == next.PolicyID }) {
+			picked = append(picked, next)
+		}
 	}
+	return picked
+}
 
-	return scope.DefaultPolicy, rateLimitDefaultScope
+func pickRateLimitPolicy(scope rateLimitScopeSelection, method, path string) pickedRateLimitPolicy {
+	for _, rule := range scope.Rules {
+		if rule.Policy.Enabled && matchesMethod(rule.Methods, method) && matchesPathRule(rule, path) {
+			return pickedRateLimitPolicy{rule.Policy, rule.PolicyID}
+		}
+	}
+	return pickedRateLimitPolicy{scope.DefaultPolicy, rateLimitDefaultScope}
 }
 
 func matchesPathRule(rule compiledRateLimitRule, path string) bool {

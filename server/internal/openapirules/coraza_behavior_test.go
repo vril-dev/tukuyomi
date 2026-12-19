@@ -93,6 +93,35 @@ SecRule ARGS_PATH:id "@rx ." "id:12,phase:2,pass,log"
 	}
 }
 
+// TestCorazaRestpathReadsTheRawPathWhenItHoldsAnEscape pins why a path with an
+// encoded slash or backslash is refused before the path rules. REQUEST_FILENAME
+// is the decoded path, so @rx sees "/a/v1/users/5"; Coraza 3.8.2 takes the
+// segments for @restpath from the raw path when it holds a "%", so the template
+// does not match and ARGS_PATH stays empty.
+func TestCorazaRestpathReadsTheRawPathWhenItHoldsAnEscape(t *testing.T) {
+	rules := `
+SecRule REQUEST_FILENAME "@rx \A/a/v1/users/[^?/]+\z" "id:20,phase:2,pass,log"
+SecRule REQUEST_FILENAME "@restpath /a/v1/users/{id}" "id:21,phase:2,pass,log"
+SecRule REQUEST_URI "@rx (?i)\A[^?]*%(?:2f|5c)" "id:22,phase:2,pass,log"
+`
+	got := probe(t, rules, nil, probeRequest{uri: "/a%2fv1/users/5"})
+	if _, ok := got[20]; !ok {
+		t.Fatalf("@rx on the decoded path no longer matches: %v", got)
+	}
+	if _, ok := got[21]; ok {
+		t.Fatal("@restpath now matches a path with an encoded slash; the generated rules may not need to refuse it")
+	}
+	if _, ok := got[22]; !ok {
+		t.Fatalf("the raw path no longer holds the escape: %v", got)
+	}
+	if _, ok := probe(t, rules, nil, probeRequest{uri: "/a/v1/users/5"})[21]; !ok {
+		t.Fatal("@restpath must still match a path without an escape")
+	}
+	if _, ok := probe(t, rules, nil, probeRequest{uri: "/a/v1/users/5?x=%2f"})[22]; ok {
+		t.Fatal("an escape in the query counts as an escape in the path")
+	}
+}
+
 func TestCorazaRestpathRejectsDashedGroupNames(t *testing.T) {
 	_, err := coraza.NewWAF(coraza.NewWAFConfig().WithDirectives(`SecRule REQUEST_FILENAME "@restpath \A/{device-id}\z" "id:1,phase:2,pass"`))
 	if err == nil {

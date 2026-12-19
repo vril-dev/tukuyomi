@@ -1,6 +1,7 @@
 package handler
 
 import (
+	"bytes"
 	"context"
 	"crypto/ed25519"
 	"crypto/sha256"
@@ -17,9 +18,12 @@ import (
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"slices"
 	"strconv"
 	"strings"
+	"sync"
 	"sync/atomic"
+	"syscall"
 	"testing"
 	"time"
 
@@ -29,6 +33,7 @@ import (
 	"tukuyomi/internal/bypassconf"
 	"tukuyomi/internal/config"
 	"tukuyomi/internal/edgeartifactbundle"
+	"tukuyomi/internal/edgeconfigsnapshot"
 	"tukuyomi/internal/openapirules"
 	"tukuyomi/internal/runtimeartifactbundle"
 	"tukuyomi/internal/waf"
@@ -1192,6 +1197,223 @@ func TestApplyEdgeRuntimeInstallKeepsRunningPHPRuntimeWhenDownloadFails(t *testi
 		t.Fatalf("runtime after failed download=%+v, want the same process still running (pid %d)", after, before[0].PID)
 	}
 	waitForTCPState(t, listenAddr, true)
+}
+
+type recordingRuntimeInstallController struct {
+	localRuntimeAppProcessController
+	mu           sync.Mutex
+	calls        []string
+	stopErr      error
+	reconcileErr error
+}
+
+func (c *recordingRuntimeInstallController) record(call string) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	c.calls = append(c.calls, call)
+}
+
+func (c *recordingRuntimeInstallController) PHPRuntimeProcessSnapshot() []PHPRuntimeProcessStatus {
+	return []PHPRuntimeProcessStatus{{RuntimeID: "php83", Running: true}}
+}
+
+func (c *recordingRuntimeInstallController) StopPHPRuntimeProcess(runtimeID string) error {
+	c.record("stop " + runtimeID)
+	return c.stopErr
+}
+
+func (c *recordingRuntimeInstallController) ReconcilePHPRuntimeSupervisor() error {
+	return c.reconcileErr
+}
+
+func (c *recordingRuntimeInstallController) StartPHPRuntimeProcess(runtimeID string) error {
+	c.record("start " + runtimeID)
+	return nil
+}
+
+func (c *recordingRuntimeInstallController) PSGIRuntimeProcessSnapshot() []PSGIRuntimeProcessStatus {
+	return []PSGIRuntimeProcessStatus{{ProcessID: "app", RuntimeID: "perl538", Running: true}}
+}
+
+func (c *recordingRuntimeInstallController) StopPSGIProcess(processID string) error {
+	c.record("stop " + processID)
+	return c.stopErr
+}
+
+func (c *recordingRuntimeInstallController) ReconcilePSGIRuntimeSupervisor() error {
+	return c.reconcileErr
+}
+
+func (c *recordingRuntimeInstallController) StartPSGIProcess(processID string) error {
+	c.record("start " + processID)
+	return nil
+}
+
+func TestApplyEdgeRuntimeInstallStartsStoppedRuntimeAgainOnlyWhenInstallFails(t *testing.T) {
+	cases := []struct {
+		name       string
+		family     string
+		runtimeID  string
+		processID  string
+		binaryMode int64
+		stopErr    error
+		reconErr   error
+		wantState  string
+		wantError  string
+	}{
+		{"php-fpm installed", "php-fpm", "php83", "php83", 0o755, nil, nil, "installed", ""},
+		{"php-fpm install fails", "php-fpm", "php83", "php83", 0o644, nil, nil, "failed", "not executable"},
+		{"php-fpm reconcile fails after the install", "php-fpm", "php83", "php83", 0o755, nil, errors.New("reconcile boom"), "failed", "reconcile boom"},
+		{"php-fpm stop fails", "php-fpm", "php83", "php83", 0o755, errors.New("stop boom"), nil, "failed", "stop boom"},
+		{"psgi installed", "psgi", "perl538", "app", 0o755, nil, nil, "installed", ""},
+		{"psgi install fails", "psgi", "perl538", "app", 0o644, nil, nil, "failed", "not executable"},
+		{"psgi reconcile fails after the install", "psgi", "perl538", "app", 0o755, nil, errors.New("reconcile boom"), "failed", "reconcile boom"},
+		{"psgi stop fails", "psgi", "perl538", "app", 0o755, errors.New("stop boom"), nil, "failed", "stop boom"},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			restoreRuntime := resetPHPFoundationRuntimesForTest(t)
+			defer restoreRuntime()
+			restoreAssignments := resetEdgeRuntimeAssignmentStateForTest(t)
+			defer restoreAssignments()
+			controller := &recordingRuntimeInstallController{stopErr: tc.stopErr, reconcileErr: tc.reconErr}
+			SetRuntimeAppProcessController(controller)
+			defer ResetRuntimeAppProcessController()
+
+			t.Chdir(t.TempDir())
+			inventoryPath := filepath.Join("data", tc.family, "inventory.json")
+			if err := os.MkdirAll(filepath.Dir(inventoryPath), 0o755); err != nil {
+				t.Fatalf("mkdir inventory: %v", err)
+			}
+			var artifact runtimeartifactbundle.Build
+			if tc.family == "psgi" {
+				if err := os.WriteFile(inventoryPath, []byte(defaultPSGIRuntimeInventoryRaw), 0o600); err != nil {
+					t.Fatalf("write inventory: %v", err)
+				}
+				if err := InitPSGIRuntimeInventoryRuntime(inventoryPath, 2); err != nil {
+					t.Fatalf("InitPSGIRuntimeInventoryRuntime: %v", err)
+				}
+				artifact = buildGatewayPSGIRuntimeArtifactWithBinaryModeForTest(t, tc.runtimeID, tc.binaryMode)
+			} else {
+				if err := os.WriteFile(inventoryPath, []byte(defaultPHPRuntimeInventoryRaw), 0o600); err != nil {
+					t.Fatalf("write inventory: %v", err)
+				}
+				if err := InitPHPRuntimeInventoryRuntime(inventoryPath, 2); err != nil {
+					t.Fatalf("InitPHPRuntimeInventoryRuntime: %v", err)
+				}
+				artifact = buildGatewayRuntimeArtifactWithBinaryModeForTest(t, tc.runtimeID, tc.binaryMode)
+			}
+			center := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				_, _ = w.Write(artifact.Compressed)
+			}))
+			defer center.Close()
+			identity := newEdgeDeviceIdentityForTest(t)
+			identity.CenterURL = center.URL
+
+			if tc.family == "psgi" {
+				applyEdgePSGIRuntimeInstall(context.Background(), identity, assignmentForRuntimeArtifactForTest(artifact), tc.runtimeID)
+			} else {
+				applyEdgePHPRuntimeInstall(context.Background(), identity, assignmentForRuntimeArtifactForTest(artifact), tc.runtimeID)
+			}
+
+			status := edgeRuntimeApplyStatusSnapshot()[edgeRuntimeAssignmentKey(tc.family, tc.runtimeID)]
+			if status.ApplyState != tc.wantState {
+				t.Fatalf("apply status=%+v want state %q", status, tc.wantState)
+			}
+			if !strings.Contains(status.ApplyError, tc.wantError) {
+				t.Fatalf("apply error=%q want it to keep %q", status.ApplyError, tc.wantError)
+			}
+			controller.mu.Lock()
+			calls := append([]string(nil), controller.calls...)
+			controller.mu.Unlock()
+			if want := []string{"stop " + tc.processID, "start " + tc.processID}; !slices.Equal(calls, want) {
+				t.Fatalf("calls=%v want %v", calls, want)
+			}
+		})
+	}
+}
+
+// threePSGIProcessController runs three processes of one runtime; starting one
+// of them fails.
+type threePSGIProcessController struct {
+	localRuntimeAppProcessController
+	mu      sync.Mutex
+	calls   []string
+	startAt string
+}
+
+func (c *threePSGIProcessController) PSGIRuntimeProcessSnapshot() []PSGIRuntimeProcessStatus {
+	return []PSGIRuntimeProcessStatus{
+		{ProcessID: "a", RuntimeID: "perl538", Running: true},
+		{ProcessID: "b", RuntimeID: "perl538", Running: true},
+		{ProcessID: "c", RuntimeID: "perl538", Running: true},
+	}
+}
+
+func (c *threePSGIProcessController) StopPSGIProcess(processID string) error {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	c.calls = append(c.calls, "stop "+processID)
+	return nil
+}
+
+func (c *threePSGIProcessController) ReconcilePSGIRuntimeSupervisor() error { return nil }
+
+func (c *threePSGIProcessController) StartPSGIProcess(processID string) error {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	c.calls = append(c.calls, "start "+processID)
+	if processID == c.startAt {
+		return errors.New("start boom " + processID)
+	}
+	return nil
+}
+
+func TestApplyEdgePSGIRuntimeInstallStartsEveryProcessWhenOneDoesNotStart(t *testing.T) {
+	for _, failing := range []string{"a", "b", "c"} {
+		t.Run("start of "+failing+" fails", func(t *testing.T) {
+			restoreRuntime := resetPHPFoundationRuntimesForTest(t)
+			defer restoreRuntime()
+			restoreAssignments := resetEdgeRuntimeAssignmentStateForTest(t)
+			defer restoreAssignments()
+			controller := &threePSGIProcessController{startAt: failing}
+			SetRuntimeAppProcessController(controller)
+			defer ResetRuntimeAppProcessController()
+
+			t.Chdir(t.TempDir())
+			inventoryPath := filepath.Join("data", "psgi", "inventory.json")
+			if err := os.MkdirAll(filepath.Dir(inventoryPath), 0o755); err != nil {
+				t.Fatalf("mkdir inventory: %v", err)
+			}
+			if err := os.WriteFile(inventoryPath, []byte(defaultPSGIRuntimeInventoryRaw), 0o600); err != nil {
+				t.Fatalf("write inventory: %v", err)
+			}
+			if err := InitPSGIRuntimeInventoryRuntime(inventoryPath, 2); err != nil {
+				t.Fatalf("InitPSGIRuntimeInventoryRuntime: %v", err)
+			}
+			artifact := buildGatewayPSGIRuntimeArtifactWithBinaryModeForTest(t, "perl538", 0o755)
+			center := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				_, _ = w.Write(artifact.Compressed)
+			}))
+			defer center.Close()
+			identity := newEdgeDeviceIdentityForTest(t)
+			identity.CenterURL = center.URL
+
+			applyEdgePSGIRuntimeInstall(context.Background(), identity, assignmentForRuntimeArtifactForTest(artifact), "perl538")
+
+			status := edgeRuntimeApplyStatusSnapshot()[edgeRuntimeAssignmentKey("psgi", "perl538")]
+			if status.ApplyState != "failed" || !strings.Contains(status.ApplyError, "start boom "+failing) {
+				t.Fatalf("apply status=%+v, want failed with the error of %s", status, failing)
+			}
+			controller.mu.Lock()
+			calls := append([]string(nil), controller.calls...)
+			controller.mu.Unlock()
+			want := []string{"stop a", "stop b", "stop c", "start a", "start b", "start c"}
+			if !slices.Equal(calls, want) {
+				t.Fatalf("calls=%v want %v", calls, want)
+			}
+		})
+	}
 }
 
 func TestInstallEdgePHPRuntimeArtifactRejectsTargetMismatch(t *testing.T) {
@@ -2876,6 +3098,11 @@ func publicKeyFromEdgeIdentityForTest(t *testing.T, identity edgeDeviceIdentityR
 
 func buildGatewayRuntimeArtifactForTest(t *testing.T, runtimeID string) runtimeartifactbundle.Build {
 	t.Helper()
+	return buildGatewayRuntimeArtifactWithBinaryModeForTest(t, runtimeID, 0o755)
+}
+
+func buildGatewayRuntimeArtifactWithBinaryModeForTest(t *testing.T, runtimeID string, binaryMode int64) runtimeartifactbundle.Build {
+	t.Helper()
 	platform := currentEdgeGatewayPlatformMetadata()
 	if platform.OS != "linux" || platform.Arch == "" || platform.DistroID == "" || platform.DistroVersion == "" {
 		t.Skipf("runtime artifact install test requires linux platform metadata, got %+v", platform)
@@ -2904,7 +3131,7 @@ func buildGatewayRuntimeArtifactForTest(t *testing.T, runtimeID string) runtimea
 				Body:        []byte(`{"runtime_id":"` + runtimeID + `","display_name":"` + defaultDisplayNameForRuntimeID(runtimeID) + `","detected_version":"8.3.30","binary_path":"data/php-fpm/binaries/` + runtimeID + `/php-fpm","cli_binary_path":"data/php-fpm/binaries/` + runtimeID + `/php","source":"center"}`),
 			},
 			{ArchivePath: "modules.json", FileKind: "metadata", Mode: 0o644, Body: []byte(`["core","date"]`)},
-			{ArchivePath: "php-fpm", FileKind: "binary", Mode: 0o755, Body: []byte("#!/bin/sh\n")},
+			{ArchivePath: "php-fpm", FileKind: "binary", Mode: binaryMode, Body: []byte("#!/bin/sh\n")},
 			{ArchivePath: "php", FileKind: "binary", Mode: 0o755, Body: []byte("#!/bin/sh\n")},
 			{ArchivePath: "rootfs/usr/local/sbin/php-fpm", FileKind: "rootfs", Mode: 0o755, Body: []byte("php-fpm-binary")},
 			{ArchivePath: "rootfs/usr/bin/php", FileKind: "rootfs", Mode: 0o755, Body: []byte("php-binary")},
@@ -2918,6 +3145,11 @@ func buildGatewayRuntimeArtifactForTest(t *testing.T, runtimeID string) runtimea
 }
 
 func buildGatewayPSGIRuntimeArtifactForTest(t *testing.T, runtimeID string) runtimeartifactbundle.Build {
+	t.Helper()
+	return buildGatewayPSGIRuntimeArtifactWithBinaryModeForTest(t, runtimeID, 0o755)
+}
+
+func buildGatewayPSGIRuntimeArtifactWithBinaryModeForTest(t *testing.T, runtimeID string, binaryMode int64) runtimeartifactbundle.Build {
 	t.Helper()
 	platform := currentEdgeGatewayPlatformMetadata()
 	if platform.OS != "linux" || platform.Arch == "" || platform.DistroID == "" || platform.DistroVersion == "" {
@@ -2948,7 +3180,7 @@ func buildGatewayPSGIRuntimeArtifactForTest(t *testing.T, runtimeID string) runt
 			},
 			{ArchivePath: "modules.json", FileKind: "metadata", Mode: 0o644, Body: []byte(`["plack","starman"]`)},
 			{ArchivePath: "perl", FileKind: "binary", Mode: 0o755, Body: []byte("#!/bin/sh\n")},
-			{ArchivePath: "starman", FileKind: "binary", Mode: 0o755, Body: []byte("#!/bin/sh\n")},
+			{ArchivePath: "starman", FileKind: "binary", Mode: binaryMode, Body: []byte("#!/bin/sh\n")},
 			{ArchivePath: "rootfs/usr/bin/perl", FileKind: "rootfs", Mode: 0o755, Body: []byte("perl-binary")},
 			{ArchivePath: "rootfs/usr/bin/starman", FileKind: "rootfs", Mode: 0o755, Body: []byte("starman-binary")},
 			{ArchivePath: "rootfs/usr/lib/x86_64-linux-gnu/ld-linux-x86-64.so.2", FileKind: "rootfs", Mode: 0o755, Body: []byte("loader")},
@@ -3537,4 +3769,604 @@ func buildTestRuntimeArtifactWithHardlink(t *testing.T) runtimeartifactbundle.Bu
 func quoteJSON(value string) string {
 	raw, _ := json.Marshal(value)
 	return string(raw)
+}
+
+func TestEdgeConfigSnapshotRedactsStoredPolicySecrets(t *testing.T) {
+	store := initConfigDBStoreForTest(t)
+	for domain, raw := range map[string]string{
+		notificationConfigBlobKey: `{"enabled":true,"sinks":[
+			{"name":"hook","type":"webhook","enabled":true,"webhook_url":"https://hooks.example/LEAK-WEBHOOK","headers":{"X-Token":"LEAK-HEADER"}},
+			{"name":"mail","type":"email","enabled":true,"smtp_address":"smtp.example:587","smtp_username":"SMTP-USER","smtp_password":"SMTP-PASS","from":"a@example.com","to":["b@example.com"]}]}`,
+		botDefenseConfigBlobKey:   `{"default":{"enabled":true,"mode":"suspicious","challenge_secret":"LEAK-CHALLENGE"}}`,
+		ipReputationConfigBlobKey: `{"default":{"enabled":true,"feed_urls":["https://feed.example/list.txt?token=FEED-TOKEN"]}}`,
+	} {
+		spec := mustPolicyJSONSpec(domain)
+		var normalized []byte
+		var err error
+		switch domain {
+		case notificationConfigBlobKey:
+			normalized, err = normalizeNotificationPolicyRaw(raw)
+		case botDefenseConfigBlobKey:
+			normalized, err = normalizeBotDefensePolicyRaw(raw)
+		default:
+			normalized, err = normalizeIPReputationPolicyRaw(raw)
+		}
+		if err != nil {
+			t.Fatalf("normalize %s: %v", domain, err)
+		}
+		if _, err := store.writePolicyJSONConfigVersion("", spec, normalized, configVersionSourceImport, "", "test import", 0); err != nil {
+			t.Fatalf("write %s: %v", domain, err)
+		}
+	}
+
+	build, err := buildEdgeConfigSnapshot(newEdgeDeviceIdentityForTest(t))
+	if err != nil {
+		t.Fatalf("buildEdgeConfigSnapshot: %v", err)
+	}
+	payload := string(build.PayloadRaw)
+	for _, secret := range []string{"LEAK-WEBHOOK", "LEAK-HEADER", "SMTP-USER", "SMTP-PASS", "LEAK-CHALLENGE", "FEED-TOKEN"} {
+		if strings.Contains(payload, secret) {
+			t.Errorf("config snapshot leaked %s: %s", secret, payload)
+		}
+	}
+	for _, keep := range []string{"smtp.example:587", "a@example.com", "feed.example/list.txt"} {
+		if !strings.Contains(payload, keep) {
+			t.Errorf("config snapshot lost %s: %s", keep, payload)
+		}
+	}
+	var decoded struct {
+		Domains       map[string]struct{ Error string } `json:"domains"`
+		RedactedPaths []string                          `json:"redacted_paths"`
+	}
+	if err := json.Unmarshal(build.PayloadRaw, &decoded); err != nil {
+		t.Fatalf("decode snapshot: %v", err)
+	}
+	for name, domain := range decoded.Domains {
+		// app_config and upstream_runtime need files that this test does not set up.
+		if strings.Contains(domain.Error, "not listed") {
+			t.Errorf("domain %s failed: %s", name, domain.Error)
+		}
+		if domain.Error != "" && !strings.HasPrefix(domain.Error, "the configuration ") {
+			t.Errorf("domain %s: the error text is not the generic one: %s", name, domain.Error)
+		}
+	}
+	for _, path := range []string{
+		"notification_rules.sinks.*.smtp_password",
+		"bot_defense_rules.default.challenge_secret",
+		"ip_reputation_rules.default.feed_urls.*",
+	} {
+		if !slices.Contains(decoded.RedactedPaths, path) {
+			t.Errorf("redacted path %s is missing in %v", path, decoded.RedactedPaths)
+		}
+	}
+}
+
+func TestEdgeConfigSnapshotRedactsSecretsOfRuntimeDomains(t *testing.T) {
+	tasks, err := json.Marshal(ScheduledTaskConfigFile{Tasks: []ScheduledTaskRecord{{
+		Name: "nightly", Enabled: true, Schedule: "0 3 * * *", Command: "run.sh --token LEAK-TASK-COMMAND", Args: []string{"LEAK-TASK-ARG"}, Env: map[string]string{"DB_PASSWORD": "LEAK-TASK-ENV"},
+	}}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	vhosts, err := json.Marshal(VhostConfigFile{Vhosts: []VhostConfig{{
+		Name: "app", Env: map[string]string{"APP_SECRET": "LEAK-VHOST-ENV"},
+		Args:           []string{"--token", "LEAK-VHOST-ARG"},
+		PHPValues:      map[string]string{"mysqli.default_pw": "LEAK-PHP-VALUE"},
+		PHPAdminValues: map[string]string{"auto_prepend_file": "LEAK-PHP-ADMIN-VALUE"},
+		BasicAuth:      &VhostBasicAuth{Users: []VhostBasicAuthUser{{Username: "u", PasswordHash: "LEAK-BASIC-HASH"}}},
+		AccessRules:    []VhostAccessRule{{PathPattern: "/admin", BasicAuth: &VhostBasicAuth{Users: []VhostBasicAuthUser{{Username: "w", PasswordHash: "LEAK-RULE-HASH"}}}}},
+	}}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	proxy, err := json.Marshal(ProxyRulesConfig{
+		Upstreams:          []ProxyUpstream{{Name: "a", URL: "https://u:LEAK-URL-PASS@up.example/?key=LEAK-URL-KEY", Enabled: true}},
+		HealthCheckHeaders: map[string]string{"Authorization": "LEAK-HEALTH-AUTH"},
+		Routes: []ProxyRoute{{Name: "r", Action: ProxyRouteAction{
+			HashKey:        "X-User",
+			RequestHeaders: &ProxyRouteHeaderOperations{Set: map[string]string{"X-Api-Key": "LEAK-ROUTE-HEADER", "X-Env": "prod"}},
+			QueryRewrite:   &ProxyRouteQueryOperations{Set: map[string]string{"access_token": "LEAK-ROUTE-QUERY"}},
+		}}},
+		DefaultRoute: &ProxyDefaultRoute{Action: ProxyRouteAction{RequestHeaders: &ProxyRouteHeaderOperations{Add: map[string]string{"Cookie": "LEAK-DEFAULT-COOKIE"}}}},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	var appCfg config.AppConfigFile
+	appCfg.FPTuner.Endpoint = "https://user:LEAK-FP-ENDPOINT@fp.example/v1"
+	appCfg.Observability.Tracing.OTLPEndpoint = "https://u:LEAK-OTLP@otel.example:4318"
+	appCfg.Persistent.S3.Endpoint = "https://AKIA:LEAK-S3-ENDPOINT@s3.example"
+	appCfg.Persistent.AzureBlob.Endpoint = "https://acct.blob.example/?sig=LEAK-AZURE-SAS"
+	appCfg.Admin.SessionSecret = "LEAK-SESSION"
+	appRaw, err := json.Marshal(appCfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	builder := edgeconfigsnapshot.New("edge-1", "default", "test", "go-test")
+	builder.AddRawDomain(appConfigDomain, "etag", appRaw)
+	builder.AddRawDomain(scheduledTaskConfigDomain, "etag", tasks)
+	builder.AddRawDomain(vhostConfigDomain, "etag", vhosts)
+	builder.AddRawDomain(proxyConfigDomain, "etag", proxy)
+	build, err := builder.Build()
+	if err != nil {
+		t.Fatalf("Build: %v", err)
+	}
+	payload := string(build.PayloadRaw)
+	if strings.Contains(payload, "LEAK-") {
+		t.Errorf("config snapshot leaked a secret: %s", payload)
+	}
+	if !strings.Contains(payload, "fp.example/v1") || !strings.Contains(payload, "s3.example") || !strings.Contains(payload, "otel.example:4318") {
+		t.Errorf("config snapshot lost the host of an endpoint: %s", payload)
+	}
+	if !strings.Contains(payload, `"X-Env":"prod"`) || !strings.Contains(payload, `"name":"nightly"`) || !strings.Contains(payload, `"X-User"`) {
+		t.Errorf("config snapshot lost a value that is not a secret: %s", payload)
+	}
+}
+
+func TestEdgeConfigSnapshotDomainsHaveRedactionPolicy(t *testing.T) {
+	for _, domain := range []string{
+		appConfigDomain, proxyConfigDomain, siteConfigDomain, tlsBindingConfigDomain, vhostConfigDomain,
+		phpRuntimeInventoryConfigDomain, psgiRuntimeInventoryConfigDomain, scheduledTaskConfigDomain,
+		responseCacheConfigBlobKey, upstreamRuntimeConfigDomain,
+		cacheConfigBlobKey, bypassConfigBlobKey, countryBlockConfigBlobKey, rateLimitConfigBlobKey,
+		botDefenseConfigBlobKey, semanticConfigBlobKey, notificationConfigBlobKey, ipReputationConfigBlobKey,
+		crsDisabledConfigDomain, overrideRulesConfigDomain, wafRuleAssetsConfigDomain,
+		requestCountryGeoIPConfigDomain, requestCountryMMDBConfigDomain,
+	} {
+		if !edgeconfigsnapshot.HasRedactionPolicy(domain) {
+			t.Errorf("config snapshot domain %q has no redaction policy", domain)
+		}
+	}
+}
+
+func TestNormalizeProxyRulesRawStandaloneRefusesRedactedValues(t *testing.T) {
+	for _, raw := range []string{
+		`{"upstreams":[{"name":"a","url":"http://127.0.0.1:8080"}],"health_check_path":"/healthz","health_check_headers":{"Authorization":"[redacted]"}}`,
+		`{"upstreams":[{"name":"a","url":"http://127.0.0.1:8080"}],"default_route":{"action":{"upstream":"a","request_headers":{"set":{"X-Api-Key":"[redacted]"}}}}}`,
+		`{"upstreams":[{"name":"a","url":"http://[redacted]@127.0.0.1:8080/"}]}`,
+	} {
+		_, _, _, err := NormalizeProxyRulesRawStandalone(raw)
+		if !errors.Is(err, ErrProxyRulesRedacted) {
+			t.Errorf("NormalizeProxyRulesRawStandalone(%s) err=%v want ErrProxyRulesRedacted", raw, err)
+		}
+	}
+	raw := `{"upstreams":[{"name":"a","url":"http://127.0.0.1:8080"}],"health_check_path":"/healthz","health_check_headers":{"Authorization":"Bearer real"}}`
+	if _, _, _, err := NormalizeProxyRulesRawStandalone(raw); err != nil {
+		t.Fatalf("NormalizeProxyRulesRawStandalone(real value): %v", err)
+	}
+	// The text is a legal value in fields that the snapshot does not redact.
+	for _, raw := range []string{
+		`{"upstreams":[{"name":"a","url":"http://127.0.0.1:8080"}],"routes":[{"name":"keep [redacted] logs","match":{"path":{"type":"prefix","value":"/x"}},"action":{"upstream":"a"}}]}`,
+		`{"upstreams":[{"name":"a","url":"http://127.0.0.1:8080"}],"default_route":{"action":{"upstream":"a","response_headers":{"set":{"X-Audit":"[redacted]"}}}}}`,
+		`{"upstreams":[{"name":"a","url":"http://127.0.0.1:8080"}],"health_check_path":"/healthz","health_check_expected_body":"[redacted]"}`,
+	} {
+		if _, _, _, err := NormalizeProxyRulesRawStandalone(raw); err != nil {
+			t.Errorf("NormalizeProxyRulesRawStandalone(%s): %v, want it to be accepted", raw, err)
+		}
+	}
+}
+
+func TestEdgeProxyRuleAssignmentRefusesRedactedBundle(t *testing.T) {
+	proxyPath := filepath.Join(t.TempDir(), "proxy.json")
+	currentRaw := `{"upstreams":[{"name":"a","url":"http://127.0.0.1:8080","weight":1,"enabled":true}],"health_check_path":"/healthz","health_check_headers":{"Authorization":"Bearer real"}}`
+	if err := os.WriteFile(proxyPath, []byte(currentRaw), 0o600); err != nil {
+		t.Fatalf("write proxy: %v", err)
+	}
+	initConfigDBStoreForTest(t)
+	importProxyRuntimeDBForTest(t, currentRaw)
+	if err := InitProxyRuntime(proxyPath, 2); err != nil {
+		t.Fatalf("InitProxyRuntime: %v", err)
+	}
+	_, currentETag, _, _, _ := ProxyRulesSnapshot()
+
+	body := []byte(`{"upstreams":[{"name":"a","url":"http://127.0.0.1:8080","weight":1,"enabled":true}],"health_check_path":"/healthz","health_check_headers":{"Authorization":"[redacted]"}}`)
+	sum := sha256.Sum256(body)
+	center := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path != "/v1/proxy-rules-bundle-download" {
+			t.Errorf("path=%q", r.URL.Path)
+		}
+		_, _ = w.Write(body)
+	}))
+	defer center.Close()
+	identity := newEdgeDeviceIdentityForTest(t)
+	identity.CenterURL = center.URL
+
+	applyEdgeProxyRuleAssignment(context.Background(), identity, &edgeProxyRuleDeviceAssignment{
+		BundleRevision:  strings.Repeat("a", 64),
+		PayloadHash:     hex.EncodeToString(sum[:]),
+		PayloadETag:     bypassconf.ComputeETag(body),
+		SourceProxyETag: currentETag,
+		SizeBytes:       int64(len(body)),
+	})
+
+	status := edgeProxyRuleApplyStatusSnapshot()
+	if status == nil || status.ApplyState != "failed" || !strings.Contains(status.ApplyError, "redacted") {
+		t.Fatalf("apply status = %+v, want failed because of redacted values", status)
+	}
+	raw, etag, _, _, _ := ProxyRulesSnapshot()
+	if etag != currentETag || !strings.Contains(raw, "Bearer real") {
+		t.Fatalf("the proxy rules of the Gateway were replaced: etag=%q raw=%s", etag, raw)
+	}
+}
+
+// enrollEdgeDeviceForStatusTest enrolls a device with a Center stub that answers
+// the status request with statusBody and returns the Center.
+func enrollEdgeDeviceForStatusTest(t *testing.T, statusBody []byte) *httptest.Server {
+	t.Helper()
+	gin.SetMode(gin.TestMode)
+	restoreEdgeRuntime := setEdgeRuntimeForTest(true, true)
+	t.Cleanup(restoreEdgeRuntime)
+	dbPath := filepath.Join(t.TempDir(), "edge-device-status.db")
+	if err := InitLogsStatsStoreWithBackend("db", "sqlite", dbPath, "", 30); err != nil {
+		t.Fatalf("InitLogsStatsStoreWithBackend: %v", err)
+	}
+	t.Cleanup(func() { InitLogsStatsStore(false, "", 0) })
+
+	center := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/v1/enroll":
+			w.WriteHeader(http.StatusAccepted)
+			_, _ = w.Write([]byte(`{"status":"pending"}`))
+		case "/v1/device-status":
+			_, _ = w.Write(statusBody)
+		case "/center-api/v1/device-status":
+			// The fallback address of a Center URL without a path.
+			t.Errorf("the status request was repeated on %q", r.URL.Path)
+			w.WriteHeader(http.StatusNotFound)
+		default:
+			// Uploads that follow an approval are not what the status tests look at.
+			w.WriteHeader(http.StatusServiceUnavailable)
+		}
+	}))
+	t.Cleanup(center.Close)
+	router := gin.New()
+	router.POST("/edge/device-auth/enroll", PostEdgeDeviceEnrollment)
+	body := `{"center_url":` + quoteJSON(center.URL) + `,"enrollment_token":"tky_enroll_test","device_id":"edge-device-status","key_id":"default"}`
+	if rec := performEdgeDeviceRequest(router, http.MethodPost, "/edge/device-auth/enroll", body); rec.Code != http.StatusAccepted {
+		t.Fatalf("enroll code=%d body=%s", rec.Code, rec.Body.String())
+	}
+	return center
+}
+
+func TestEdgeDeviceStatusRefreshReadsLargeStatusResponse(t *testing.T) {
+	// A Center sends the pre and post switch scripts of an app deployment in the
+	// status response: 64 KiB each, and every "<" takes six bytes in JSON.
+	script := strings.Repeat("<", appdeploybundle.MaxScriptBytes)
+	statusBody, err := json.Marshal(map[string]any{
+		"status": "approved", "device_id": "edge-device-status", "key_id": "default", "product_id": "product-a", "checked_at_unix": 1700000000,
+		"proxy_rule_assignment": map[string]any{"bundle_revision": strings.Repeat("ab", 32), "payload_hash": strings.Repeat("cd", 32), "payload_etag": "etag", "size_bytes": 10},
+		"app_deploy_assignment": map[string]any{"request_id": 1, "pre_switch_script": script, "post_switch_script": script},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(statusBody) < 8*1024*10 {
+		t.Fatalf("test status response is only %d bytes", len(statusBody))
+	}
+	enrollEdgeDeviceForStatusTest(t, statusBody)
+	t.Cleanup(func() {
+		edgeProxyRuleApplyStatusMu.Lock()
+		edgeProxyRuleApplyStatusCurrent = nil
+		edgeProxyRuleApplyStatusMu.Unlock()
+	})
+
+	status, err := refreshEdgeDeviceCenterStatus(context.Background())
+	if err != nil {
+		t.Fatalf("refreshEdgeDeviceCenterStatus: %v", err)
+	}
+	if status.EnrollmentStatus != edgeEnrollmentStatusApproved {
+		t.Fatalf("status=%+v, want approved", status)
+	}
+	// The announced proxy rules were looked at: without a base etag they are blocked.
+	applied := edgeProxyRuleApplyStatusSnapshot()
+	if applied == nil || applied.DesiredBundleRevision != strings.Repeat("ab", 32) {
+		t.Fatalf("the assignment of the status response was not handled: %+v", applied)
+	}
+}
+
+func TestEdgeDeviceStatusRefreshRejectsOversizedStatusResponse(t *testing.T) {
+	padding := strings.Repeat("x", int(appdeploybundle.MaxStatusResponseBytes))
+	statusBody := []byte(`{"status":"approved","device_id":"edge-device-status","key_id":"default","padding":"` + padding + `"}`)
+	enrollEdgeDeviceForStatusTest(t, statusBody)
+
+	_, err := refreshEdgeDeviceCenterStatus(context.Background())
+	if err == nil || !strings.Contains(err.Error(), "exceeds") {
+		t.Fatalf("err=%v, want a response size error", err)
+	}
+	identity, found, loadErr := loadEdgeDeviceIdentity(getLogsStatsStore())
+	if loadErr != nil || !found || !strings.Contains(identity.CenterStatusError, "exceeds") {
+		t.Fatalf("the size error is not recorded: found=%v err=%v status error=%q", found, loadErr, identity.CenterStatusError)
+	}
+	if identity.EnrollmentStatus == edgeEnrollmentStatusApproved {
+		t.Fatalf("a response that was not read must not approve the device")
+	}
+}
+
+func edgeProcessGoneForTest(pid int) bool {
+	stat, err := os.ReadFile("/proc/" + strconv.Itoa(pid) + "/stat")
+	if err != nil {
+		return true
+	}
+	// "pid (name) S ...": a zombie only waits to be reaped.
+	end := bytes.LastIndexByte(stat, ')')
+	return end >= 0 && end+2 < len(stat) && stat[end+2] == 'Z'
+}
+
+func TestRunEdgeAppDeployScriptStopsChildrenAtTimeout(t *testing.T) {
+	if _, err := os.Stat("/proc/self/stat"); err != nil {
+		t.Skip("needs /proc")
+	}
+	dir := t.TempDir()
+	pidFile := filepath.Join(dir, "child.pid")
+	// The shell waits for a child that holds the output open, and the timeout is
+	// shorter than the child lives.
+	script := "sleep 8 & echo $! > " + pidFile + "; wait"
+	start := time.Now()
+	_, err := runEdgeAppDeployScript(context.Background(), script, dir, 1, edgeAppDeployBinding{}, "rev", appdeploybundle.Parsed{})
+	elapsed := time.Since(start)
+	if err == nil || !strings.Contains(err.Error(), "timed out") {
+		t.Fatalf("err=%v, want a timeout", err)
+	}
+	if elapsed > 5*time.Second {
+		t.Fatalf("returned after %s although the timeout is 1s", elapsed)
+	}
+	raw, readErr := os.ReadFile(pidFile)
+	if readErr != nil {
+		t.Fatalf("read child pid: %v", readErr)
+	}
+	pid, convErr := strconv.Atoi(strings.TrimSpace(string(raw)))
+	if convErr != nil {
+		t.Fatalf("child pid %q: %v", raw, convErr)
+	}
+	defer func() { _ = syscall.Kill(pid, syscall.SIGKILL) }()
+	deadline := time.Now().Add(2 * time.Second)
+	for !edgeProcessGoneForTest(pid) {
+		if time.Now().After(deadline) {
+			t.Fatalf("the child of the script (pid %d) is still running after the timeout", pid)
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+}
+
+func TestRunEdgeAppDeployScriptDoesNotWaitForChildOutput(t *testing.T) {
+	oldDelay := edgeAppDeployScriptWaitDelay
+	edgeAppDeployScriptWaitDelay = 200 * time.Millisecond
+	defer func() { edgeAppDeployScriptWaitDelay = oldDelay }()
+
+	// The script is done at once, but a child keeps the output open.
+	start := time.Now()
+	output, err := runEdgeAppDeployScript(context.Background(), "sleep 6 & echo started", t.TempDir(), 30, edgeAppDeployBinding{}, "rev", appdeploybundle.Parsed{})
+	elapsed := time.Since(start)
+	if err != nil {
+		t.Fatalf("runEdgeAppDeployScript: %v", err)
+	}
+	if !strings.Contains(output, "started") {
+		t.Fatalf("output=%q", output)
+	}
+	if elapsed > 3*time.Second {
+		t.Fatalf("waited %s for the output of a child", elapsed)
+	}
+}
+
+func TestRunEdgeAppDeployScriptReportsFailure(t *testing.T) {
+	output, err := runEdgeAppDeployScript(context.Background(), "echo before; exit 3", t.TempDir(), 30, edgeAppDeployBinding{}, "rev", appdeploybundle.Parsed{})
+	if err == nil || !strings.Contains(err.Error(), "failed") || !strings.Contains(output, "before") {
+		t.Fatalf("output=%q err=%v, want a failure with the output", output, err)
+	}
+}
+
+type edgeRedirectSeen struct {
+	method  string
+	path    string
+	bodyLen int
+	signed  bool
+}
+
+// edgeRedirectCenterForTest is a Center on https plus an http address that
+// redirects to it (mode "upgrade") or to another host (mode "otherhost"). Mode
+// "downgrade" lets the https Center redirect to http.
+type edgeRedirectCenterForTest struct {
+	secure *httptest.Server
+	plain  *httptest.Server
+	other  *httptest.Server
+	mu     sync.Mutex
+	seen   []edgeRedirectSeen
+	others int
+	code   int
+	mode   string
+}
+
+func newEdgeRedirectCenterForTest(t *testing.T) *edgeRedirectCenterForTest {
+	t.Helper()
+	rc := &edgeRedirectCenterForTest{}
+	answer := func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/v1/remote-ssh/signing-key" {
+			_, _ = w.Write([]byte(`{"public_key":"ed25519:` + base64.StdEncoding.EncodeToString(make([]byte, ed25519.PublicKeySize)) + `","algorithm":"ed25519"}`))
+			return
+		}
+		_, _ = w.Write([]byte(`{"status":"approved"}`))
+	}
+	rc.secure = httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if rc.mode == "downgrade" {
+			http.Redirect(w, r, rc.other.URL+r.URL.Path, rc.code)
+			return
+		}
+		body, _ := io.ReadAll(r.Body)
+		rc.mu.Lock()
+		rc.seen = append(rc.seen, edgeRedirectSeen{r.Method, r.URL.Path, len(body), r.Header.Get("X-Tukuyomi-Device-ID") != ""})
+		rc.mu.Unlock()
+		answer(w, r)
+	}))
+	rc.other = httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		rc.mu.Lock()
+		rc.others++
+		rc.mu.Unlock()
+		answer(w, r)
+	}))
+	rc.plain = httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		target := rc.secure.URL
+		if rc.mode == "otherhost" {
+			// Same server, another host name.
+			target = strings.Replace(rc.other.URL, "127.0.0.1", "localhost", 1)
+		}
+		http.Redirect(w, r, target+r.URL.Path, rc.code)
+	}))
+	t.Cleanup(rc.secure.Close)
+	t.Cleanup(rc.other.Close)
+	t.Cleanup(rc.plain.Close)
+	caFile := filepath.Join(t.TempDir(), "ca.pem")
+	if err := os.WriteFile(caFile, pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: rc.secure.Certificate().Raw}), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	old := config.RemoteSSHGatewayCenterTLSCABundleFile
+	config.RemoteSSHGatewayCenterTLSCABundleFile = caFile
+	t.Cleanup(func() { config.RemoteSSHGatewayCenterTLSCABundleFile = old })
+	return rc
+}
+
+func TestEdgeCenterRequestsFollowOnlyRedirectsToTheSameHost(t *testing.T) {
+	rc := newEdgeRedirectCenterForTest(t)
+	identity := newEdgeDeviceIdentityForTest(t)
+	identity.EnrollmentStatus = edgeEnrollmentStatusApproved
+	var appCfg config.AppConfigFile
+	appCfg.RemoteSSH.Gateway.CenterTLSCABundleFile = config.RemoteSSHGatewayCenterTLSCABundleFile
+
+	// send makes the three kinds of request that a Gateway sends to Center: a POST
+	// with a body, a POST with a body and signed headers, and a GET.
+	send := func(base, call string) error {
+		identity.CenterURL = base
+		switch call {
+		case "status":
+			_, _, err := sendEdgeDeviceStatus(context.Background(), base+"/v1/device-status", edgeDeviceStatusWireRequest{DeviceID: "d"})
+			return err
+		case "snapshot":
+			_, _, err := sendEdgeDeviceConfigSnapshot(context.Background(), identity, base+"/v1/device-config-snapshot", edgeDeviceConfigSnapshotWireRequest{DeviceID: identity.DeviceID})
+			return err
+		default:
+			_, err := fetchEdgeRemoteSSHCenterSigningPublicKeyForIdentity(context.Background(), identity, appCfg)
+			return err
+		}
+	}
+	reset := func(mode string, code int) {
+		rc.mu.Lock()
+		rc.seen, rc.others, rc.mode, rc.code = nil, 0, mode, code
+		rc.mu.Unlock()
+	}
+
+	for _, code := range []int{http.StatusMovedPermanently, http.StatusFound, http.StatusSeeOther, http.StatusTemporaryRedirect, http.StatusPermanentRedirect} {
+		for _, call := range []string{"status", "snapshot", "signing-key"} {
+			name := fmt.Sprintf("%d %s", code, call)
+			keepsMethod := code == http.StatusTemporaryRedirect || code == http.StatusPermanentRedirect || call == "signing-key"
+
+			// An http Center URL whose server redirects to https on the same host.
+			reset("upgrade", code)
+			err := send(rc.plain.URL, call)
+			rc.mu.Lock()
+			seen := append([]edgeRedirectSeen(nil), rc.seen...)
+			rc.mu.Unlock()
+			if keepsMethod {
+				if err != nil || len(seen) != 1 {
+					t.Errorf("%s upgrade: err=%v seen=%+v, want the request to arrive once", name, err, seen)
+				} else if call != "signing-key" && (seen[0].method != http.MethodPost || seen[0].bodyLen == 0) {
+					t.Errorf("%s upgrade: the request changed on the way: %+v", name, seen[0])
+				} else if call == "snapshot" && !seen[0].signed {
+					t.Errorf("%s upgrade: the signed headers were dropped", name)
+				}
+			} else if err == nil || !strings.Contains(err.Error(), "redirected a POST request") || len(seen) != 0 {
+				// A POST would arrive as a GET without its body.
+				t.Errorf("%s upgrade: err=%v seen=%+v, want a refusal", name, err, seen)
+			}
+
+			// Another host name never gets the request.
+			reset("otherhost", code)
+			err = send(rc.plain.URL, call)
+			rc.mu.Lock()
+			others := rc.others
+			rc.mu.Unlock()
+			if err == nil || !strings.Contains(err.Error(), "another host") || others != 0 {
+				t.Errorf("%s other host: err=%v requests that reached the other host=%d, want a refusal", name, err, others)
+			}
+
+			// A Center on https never sends a request on to http.
+			reset("downgrade", code)
+			err = send(rc.secure.URL, call)
+			rc.mu.Lock()
+			others = rc.others
+			rc.mu.Unlock()
+			if err == nil || others != 0 {
+				t.Errorf("%s downgrade: err=%v requests that reached http=%d, want a refusal", name, err, others)
+			}
+		}
+	}
+}
+
+func TestCheckEdgeCenterRedirect(t *testing.T) {
+	newReq := func(method, rawURL string) *http.Request {
+		req, err := http.NewRequest(method, rawURL, nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return req
+	}
+	for _, tc := range []struct {
+		name string
+		from string
+		to   string
+		ok   bool
+	}{
+		{"same origin", "https://center.example/a", "https://center.example/b", true},
+		{"same origin, default port written", "https://center.example/a", "https://center.example:443/b", true},
+		{"http to https, same host", "http://center.example/a", "https://center.example/a", true},
+		{"http to https, same host, other port", "http://center.example:8080/a", "https://center.example:8443/a", true},
+		{"host name case", "http://Center.Example/a", "https://center.example/a", true},
+		{"http to https, other host", "http://center.example/a", "https://other.example/a", false},
+		{"http to https, subdomain", "http://center.example/a", "https://www.center.example/a", false},
+		{"https to http", "https://center.example/a", "http://center.example/a", false},
+		{"http to http, other port", "http://center.example/a", "http://center.example:81/a", false},
+		{"https, other port", "https://center.example/a", "https://center.example:8443/a", false},
+	} {
+		err := checkEdgeCenterRedirect(newReq(http.MethodPost, tc.to), []*http.Request{newReq(http.MethodPost, tc.from)})
+		if (err == nil) != tc.ok {
+			t.Errorf("%s: err=%v, want ok=%v", tc.name, err, tc.ok)
+		}
+	}
+	if err := checkEdgeCenterRedirect(newReq(http.MethodGet, "https://center.example/b"), []*http.Request{newReq(http.MethodPost, "https://center.example/a")}); err == nil {
+		t.Error("a POST that turns into a GET must be refused")
+	}
+	via := make([]*http.Request, 10)
+	for i := range via {
+		via[i] = newReq(http.MethodGet, "https://center.example/a")
+	}
+	if err := checkEdgeCenterRedirect(newReq(http.MethodGet, "https://center.example/b"), via); !errors.Is(err, errTooManyRedirects) {
+		t.Errorf("err=%v, want errTooManyRedirects", err)
+	}
+}
+
+// The deadline can pass while the output of a script that has ended is read,
+// because a child keeps it open. The result of the script decides.
+func TestRunEdgeAppDeployScriptDeadlineDuringOutputWait(t *testing.T) {
+	oldDelay := edgeAppDeployScriptWaitDelay
+	edgeAppDeployScriptWaitDelay = 2500 * time.Millisecond
+	defer func() { edgeAppDeployScriptWaitDelay = oldDelay }()
+
+	for _, tc := range []struct {
+		name    string
+		script  string
+		wantErr string
+	}{
+		{"succeeded", "sleep 8 & echo done", ""},
+		{"failed", "sleep 8 & echo before; exit 3", "failed: exit status 3"},
+	} {
+		start := time.Now()
+		output, err := runEdgeAppDeployScript(context.Background(), tc.script, t.TempDir(), 1, edgeAppDeployBinding{}, "rev", appdeploybundle.Parsed{})
+		if elapsed := time.Since(start); elapsed < 2*time.Second || elapsed > 6*time.Second {
+			t.Errorf("%s: returned after %s, want the output wait of 2.5s to run past the 1s deadline", tc.name, elapsed)
+		}
+		if tc.wantErr == "" && (err != nil || !strings.Contains(output, "done")) {
+			t.Errorf("%s: output=%q err=%v, want success", tc.name, output, err)
+		}
+		if tc.wantErr != "" && (err == nil || !strings.Contains(err.Error(), tc.wantErr)) {
+			t.Errorf("%s: err=%v, want %q", tc.name, err, tc.wantErr)
+		}
+	}
 }

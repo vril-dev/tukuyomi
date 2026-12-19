@@ -629,10 +629,17 @@ func ScheduledTaskStatusSnapshot(configPath string, cfg ScheduledTaskConfigFile)
 	return out, nil
 }
 
-func RunDueScheduledTasks(now time.Time) error {
+// RunDueScheduledTasks runs the tasks that are due at now. When ctx is done it
+// stops the running task, which ends the shell and everything it started, and
+// starts no further task.
+func RunDueScheduledTasks(ctx context.Context, now time.Time) error {
 	cfg := currentScheduledTaskConfig()
 	var failures []string
 	for _, task := range cfg.Tasks {
+		if err := ctx.Err(); err != nil {
+			failures = append(failures, fmt.Sprintf("interrupted before %s: %v", task.Name, err))
+			break
+		}
 		if !task.Enabled {
 			continue
 		}
@@ -644,7 +651,7 @@ func RunDueScheduledTasks(now time.Time) error {
 		if !due {
 			continue
 		}
-		if executed, err := runScheduledTaskIfDue(task, currentScheduledTaskConfigPath(), now, scheduleMinute); err != nil {
+		if executed, err := runScheduledTaskIfDue(ctx, task, currentScheduledTaskConfigPath(), now, scheduleMinute); err != nil {
 			failures = append(failures, fmt.Sprintf("%s: %v", task.Name, err))
 		} else if executed {
 			// no-op; status already persisted
@@ -656,7 +663,7 @@ func RunDueScheduledTasks(now time.Time) error {
 	return nil
 }
 
-func runScheduledTaskIfDue(task ScheduledTaskRecord, configPath string, now time.Time, scheduleMinute string) (bool, error) {
+func runScheduledTaskIfDue(ctx context.Context, task ScheduledTaskRecord, configPath string, now time.Time, scheduleMinute string) (bool, error) {
 	lock, acquired, err := acquireScheduledTaskExecutionLock(configPath, task.Name)
 	if err != nil {
 		return false, err
@@ -673,10 +680,10 @@ func runScheduledTaskIfDue(task ScheduledTaskRecord, configPath string, now time
 	if len(statuses) > 0 && statuses[0].LastScheduleMinute == scheduleMinute {
 		return false, nil
 	}
-	return true, executeScheduledTask(task, configPath, now, scheduleMinute)
+	return true, executeScheduledTask(ctx, task, configPath, now, scheduleMinute)
 }
 
-func executeScheduledTask(task ScheduledTaskRecord, configPath string, now time.Time, scheduleMinute string) error {
+func executeScheduledTask(parent context.Context, task ScheduledTaskRecord, configPath string, now time.Time, scheduleMinute string) error {
 	logPath := scheduledTaskLogPath(configPath, task.Name)
 	if err := os.MkdirAll(filepath.Dir(logPath), 0o755); err != nil {
 		return err
@@ -688,10 +695,19 @@ func executeScheduledTask(task ScheduledTaskRecord, configPath string, now time.
 	defer logFile.Close()
 
 	timeout := time.Duration(task.TimeoutSec) * time.Second
-	ctx, cancel := context.WithTimeout(context.Background(), timeout)
+	ctx, cancel := context.WithTimeout(parent, timeout)
 	defer cancel()
 
 	cmd := exec.CommandContext(ctx, "/bin/sh", "-lc", task.Command)
+	// Run the shell in its own process group so a timeout or an interrupt stops its children too.
+	cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
+	cmd.Cancel = func() error {
+		err := syscall.Kill(-cmd.Process.Pid, syscall.SIGKILL)
+		if errors.Is(err, syscall.ESRCH) {
+			return os.ErrProcessDone
+		}
+		return err
+	}
 	cmd.Env = append(os.Environ(), scheduledTaskEnvList(task.Env)...)
 	cmd.Stdout = logFile
 	cmd.Stderr = logFile
@@ -748,6 +764,9 @@ func executeScheduledTask(task ScheduledTaskRecord, configPath string, now time.
 		case errors.Is(ctx.Err(), context.DeadlineExceeded):
 			lastResult = "timeout"
 			lastErr = "execution timed out"
+			exitCode = -1
+		case parent.Err() != nil:
+			lastErr = "execution interrupted"
 			exitCode = -1
 		case errors.As(waitErr, &exitErr):
 			exitCode = exitErr.ExitCode()

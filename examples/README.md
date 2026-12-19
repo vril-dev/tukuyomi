@@ -22,6 +22,8 @@ docker compose up -d --build
 
 `setup.sh` stages OWASP CRS under `data/tmp`, imports WAF rule assets into DB, removes the stage, and creates `.env` from `.env.example` when missing.
 
+Each example creates the administrator `admin` from `TUKUYOMI_ADMIN_BOOTSTRAP_USERNAME` and `TUKUYOMI_ADMIN_BOOTSTRAP_PASSWORD` in its `docker-compose.yml`. The password is named in the README of the example (`Sign in`); the first sign-in does not ask you to change it.
+
 Some examples also include `./smoke.sh`. For host-based confidence checks, run it with a protected host fixture:
 
 ```bash

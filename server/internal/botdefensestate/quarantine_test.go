@@ -1,8 +1,11 @@
 package botdefensestate
 
 import (
+	"fmt"
 	"testing"
 	"time"
+
+	"tukuyomi/internal/requeststate"
 )
 
 func TestQuarantineEscalatesByScope(t *testing.T) {
@@ -65,5 +68,28 @@ func TestForceQuarantineReportsNewBlockOnly(t *testing.T) {
 	RestoreQuarantineStore(snapshot)
 	if blocked, _, _ := QuarantineStatus("", cfg, "10.0.0.4", now.Add(2*time.Second)); !blocked {
 		t.Fatal("restore should restore quarantine")
+	}
+}
+
+func TestQuarantineStoreBoundsClients(t *testing.T) {
+	ResetQuarantine()
+	t.Cleanup(ResetQuarantine)
+	const limit = requeststate.MaxCounters
+	cfg := QuarantineConfig{Enabled: true, StrikesRequired: 2, StrikeWindow: time.Minute, TTL: time.Hour}
+	now := time.Unix(1200, 0).UTC()
+	for i := range limit {
+		MaybeEscalateQuarantine("", cfg, fmt.Sprintf("2001:db8::%x", i), 1, now)
+	}
+	RestoreQuarantineStore(SnapshotQuarantineStore())
+	ForceQuarantine("", cfg, "192.0.2.1", now)
+	MaybeEscalateQuarantine("", cfg, "192.0.2.2", 1, now)
+	if len(quarantineStateByIP) != limit || quarantineStateByIP["default|2001:db8::1"].Strikes != 0 || quarantineStateByIP["default|192.0.2.2"].Strikes != 1 {
+		t.Fatalf("unexpected quarantine state after update, keys=%d", len(quarantineStateByIP))
+	}
+	for i := range limit {
+		MaybeEscalateQuarantine("", cfg, fmt.Sprintf("2001:db8:1::%x", i), 1, now)
+	}
+	if blocked, _, _ := QuarantineStatus("", cfg, "192.0.2.1", now); !blocked {
+		t.Fatal("strikes of other clients ended the quarantine")
 	}
 }

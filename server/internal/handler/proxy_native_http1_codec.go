@@ -174,7 +174,7 @@ func nativeHTTP1ReadHeaderBlockKind(br *bufio.Reader, maxBytes int, maxFields in
 		}
 		idx := bytes.IndexByte(trimmed, ':')
 		if idx <= 0 {
-			return nil, fmt.Errorf("invalid %s header line %q", kind, string(trimmed))
+			return nil, fmt.Errorf("invalid %s header line", kind)
 		}
 		nameRaw := trimmed[:idx]
 		valueRaw := trimmed[idx+1:]

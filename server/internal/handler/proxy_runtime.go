@@ -31,6 +31,7 @@ import (
 
 	"tukuyomi/internal/bypassconf"
 	"tukuyomi/internal/config"
+	"tukuyomi/internal/edgeconfigsnapshot"
 	"tukuyomi/internal/observability"
 	"tukuyomi/internal/proxyaccesslog"
 	"tukuyomi/internal/proxycompression"
@@ -651,6 +652,10 @@ func rewriteTukuyomiProxyRequest(in *http.Request, out *http.Request) *http.Requ
 }
 
 func handleProxyRoundTripError(w http.ResponseWriter, r *http.Request, err error) {
+	if r.Context().Err() == context.Canceled {
+		markProxyResponseAborted(r.Context())
+		return
+	}
 	currentProxyErrorResponse().Write(w, r)
 	evt := map[string]any{
 		"ts":       time.Now().UTC().Format(time.RFC3339Nano),
@@ -902,7 +907,29 @@ func ValidateProxyRulesRaw(raw string) (ProxyRulesConfig, error) {
 	return prepared.cfg, nil
 }
 
+// ErrProxyRulesRedacted reports proxy rules that still hold the marker which
+// the configuration snapshot puts in place of a secret.
+var ErrProxyRulesRedacted = errors.New("proxy rules contain a redacted value")
+
+// checkProxyRulesNotRedacted refuses proxy rules taken from a configuration
+// snapshot without the secrets filled in again. Applying them would replace the
+// real secret of the Gateway with the marker.
+func checkProxyRulesNotRedacted(raw []byte) error {
+	// Rules that are not JSON hold no marker; the validation that follows reports
+	// them.
+	path, found, _ := edgeconfigsnapshot.RedactedMarker(proxyConfigDomain, raw)
+	if found {
+		return fmt.Errorf("%w at %s; enter the actual value", ErrProxyRulesRedacted, path)
+	}
+	return nil
+}
+
 func NormalizeProxyRulesRawStandalone(raw string) (string, string, ProxyRulesConfig, error) {
+	// A marker can make the rules invalid in other ways (a URL with the marker as
+	// user information does not parse), so look for it before validating.
+	if err := checkProxyRulesNotRedacted([]byte(raw)); err != nil {
+		return "", "", ProxyRulesConfig{}, err
+	}
 	prepared, err := prepareProxyRulesRawWithSitesAndVhosts(raw, SiteConfigFile{}, VhostConfigFile{})
 	if err != nil {
 		return "", "", ProxyRulesConfig{}, err
@@ -2510,6 +2537,9 @@ func (d *dynamicProxyTransport) RoundTrip(req *http.Request) (*http.Response, er
 		metrics = tracker.metrics
 	}
 	baseCtx := req.Context()
+	if err := baseCtx.Err(); err != nil {
+		return nil, err
+	}
 	ctx := baseCtx
 	var span oteltrace.Span
 	traceUpstream := observability.TracingEnabled()
@@ -2570,6 +2600,10 @@ func (d *dynamicProxyTransport) RoundTrip(req *http.Request) (*http.Response, er
 	bodyReplayable := req.Body == nil || req.GetBody != nil || proxyRequestKnownBodyless(req)
 	sentAttempts := 0
 	for attempt := 0; attempt < maxAttempts; attempt++ {
+		if err := baseCtx.Err(); err != nil {
+			lastErr = err
+			break
+		}
 		candidate := targets[attempt]
 		if normalizeProxyHTTP2Mode(candidate.HTTP2Mode) == proxyHTTP2ModeDefault && selection.SelectedHTTP2Mode != "" {
 			candidate.HTTP2Mode = selection.SelectedHTTP2Mode
@@ -2604,10 +2638,15 @@ func (d *dynamicProxyTransport) RoundTrip(req *http.Request) (*http.Response, er
 		if metrics != nil {
 			metrics.RecordAttempt(candidate.Name, candidate.Target, candidate.Managed, time.Since(attemptStarted))
 		}
-		if err != nil && (proxyRequestBodyReadError(req) != nil || proxyClientRequestBuildError(req, err) != nil) {
-			// The client did not finish its body, or sent a request that
-			// cannot be forwarded: not the upstream's failure, and not
-			// worth another attempt.
+		// A per-attempt timeout still counts against the upstream.
+		clientCanceled := baseCtx.Err() == context.Canceled
+		if clientCanceled {
+			closeProxyResponseBody(resp)
+			err = context.Canceled
+		}
+		if err != nil && (clientCanceled || proxyRequestBodyReadError(req) != nil || proxyClientRequestBuildError(req, err) != nil) {
+			// The client cancelled, did not finish its body or sent a
+			// request that cannot be forwarded.
 			if tracker != nil && candidate.Key != "" {
 				tracker.ReleaseTarget(candidate.Key)
 			}
@@ -2636,7 +2675,10 @@ func (d *dynamicProxyTransport) RoundTrip(req *http.Request) (*http.Response, er
 			lastErr = err
 			if attempt+1 < maxAttempts && retryPolicy.Enabled() && bodyReplayable {
 				if retryPolicy.Backoff > 0 {
-					time.Sleep(retryPolicy.Backoff)
+					select {
+					case <-baseCtx.Done():
+					case <-time.After(retryPolicy.Backoff):
+					}
 				}
 				continue
 			}
@@ -2668,7 +2710,10 @@ func (d *dynamicProxyTransport) RoundTrip(req *http.Request) (*http.Response, er
 				cancel()
 			}
 			if retryPolicy.Backoff > 0 {
-				time.Sleep(retryPolicy.Backoff)
+				select {
+				case <-baseCtx.Done():
+				case <-time.After(retryPolicy.Backoff):
+				}
 			}
 			lastErr = fmt.Errorf("retryable status code: %d", resp.StatusCode)
 			continue
@@ -2759,9 +2804,13 @@ func roundTripSingleProxyTargetFast(req *http.Request, candidate proxyRouteTarge
 	if metrics != nil {
 		metrics.RecordAttempt(candidate.Name, candidate.Target, candidate.Managed, time.Since(attemptStarted))
 	}
-	if err != nil && (proxyRequestBodyReadError(req) != nil || proxyClientRequestBuildError(req, err) != nil) {
-		// The client did not finish its body, or sent a request that cannot
-		// be forwarded: not the upstream's failure.
+	clientCanceled := req.Context().Err() == context.Canceled
+	if clientCanceled {
+		closeProxyResponseBody(resp)
+		err = context.Canceled
+	}
+	if err != nil && (clientCanceled || proxyRequestBodyReadError(req) != nil || proxyClientRequestBuildError(req, err) != nil) {
+		// Client errors and cancellations do not count against the upstream.
 		if tracker != nil && candidate.Key != "" {
 			tracker.ReleaseTarget(candidate.Key)
 		}
@@ -3109,6 +3158,9 @@ func bufferedProxyRequestBodyErrorStatus(err error) int {
 func maybeBufferProxyResponseBody(res *http.Response) error {
 	cfg := currentProxyConfig()
 	if cfg.MaxResponseBufferBytes <= 0 || res == nil || res.Body == nil {
+		return nil
+	}
+	if res.Request != nil && res.Request.Method == http.MethodHead {
 		return nil
 	}
 	if isDirectStaticResponse(res) {
@@ -4347,7 +4399,14 @@ func checkProxyBackendHealthContext(parent context.Context, cfg ProxyRulesConfig
 	}
 	defer closeIdleProxyRoundTripper(transport)
 
-	client := &http.Client{Transport: transport}
+	client := &http.Client{Transport: transport, CheckRedirect: func(req *http.Request, via []*http.Request) error {
+		err := checkSameOriginRedirect(req, via)
+		if err != nil && !errors.Is(err, errTooManyRedirects) {
+			// The backend answered. Another server is not part of its health.
+			return http.ErrUseLastResponse
+		}
+		return err
+	}}
 	start := time.Now()
 	resp, err := client.Do(req)
 	if err != nil {

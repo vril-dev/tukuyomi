@@ -768,6 +768,11 @@ const JA_STRINGS: Record<string, string> = {
   "Password change required": "パスワード変更が必要",
   "Change the initial password before continuing.":
     "続行する前に初期パスワードを変更してください。",
+  "Signed in as {username}.": "{username} としてログインしています。",
+  "This account is still using its initial or reset password. Choose a new password to open the rest of the console.":
+    "このアカウントは、初期パスワードまたはリセットされたパスワードのままです。新しいパスワードを設定すると、コンソールのほかの画面を利用できるようになります。",
+  "After the change, you will be signed out and need to sign in again with the new password.":
+    "変更後はいったんログアウトされます。新しいパスワードで再度ログインしてください。",
   user: "user",
   role: "role",
   Account: "アカウント",
@@ -796,7 +801,7 @@ const JA_STRINGS: Record<string, string> = {
   "Changing password...": "パスワードを変更しています...",
   "Change Password": "パスワードを変更",
   "Password changed. Sign in again.":
-    "パスワードを変更しました。再度サインインしてください。",
+    "パスワードを変更しました。再度ログインしてください。",
   "Admin password changed. Sign in again.":
     "admin パスワードを変更しました。再度サインインしてください。",
   "Two-step verification": "2段階認証",

@@ -5,6 +5,9 @@ import (
 	"strings"
 	"sync"
 	"time"
+
+	"tukuyomi/internal/ratelimitidentity"
+	"tukuyomi/internal/requeststate"
 )
 
 const defaultScope = "default"
@@ -33,25 +36,26 @@ type BehaviorState struct {
 	MissingCookieCount int
 	Paths              map[string]struct{}
 	UserAgents         map[string]struct{}
-	Updated            time.Time
+	pathOrder          []string
+	userAgentOrder     []string
 }
 
 type BehaviorStoreSnapshot struct {
 	StateByIP map[string]BehaviorState
-	Sweep     int
+	index     requeststate.Index
 }
 
 var (
 	behaviorMu        sync.Mutex
 	behaviorStateByIP = map[string]BehaviorState{}
-	behaviorSweep     int
+	behaviorIndex     requeststate.Index
 )
 
 func ResetBehavior() {
 	behaviorMu.Lock()
 	defer behaviorMu.Unlock()
 	behaviorStateByIP = map[string]BehaviorState{}
-	behaviorSweep = 0
+	behaviorIndex = requeststate.Index{}
 }
 
 func ObserveBehavior(scopeKey string, cfg BehaviorConfig, clientIP, reqPath, userAgent string, hasValidCookie bool, now time.Time) BehaviorSnapshot {
@@ -65,13 +69,16 @@ func ObserveBehavior(scopeKey string, cfg BehaviorConfig, clientIP, reqPath, use
 	if reqPath == "" {
 		reqPath = "/"
 	}
-	ua := strings.ToLower(strings.TrimSpace(userAgent))
+	pathKey := ratelimitidentity.HashKey(reqPath)
+	uaKey := ""
+	if ua := strings.ToLower(strings.TrimSpace(userAgent)); ua != "" {
+		uaKey = ratelimitidentity.HashKey(ua)
+	}
 	windowID := now.Unix() / int64(cfg.WindowSeconds)
 
 	behaviorMu.Lock()
 	defer behaviorMu.Unlock()
 
-	behaviorSweep++
 	state := behaviorStateByIP[key]
 	if state.WindowID != windowID {
 		state = BehaviorState{
@@ -87,24 +94,15 @@ func ObserveBehavior(scopeKey string, cfg BehaviorConfig, clientIP, reqPath, use
 		state.UserAgents = map[string]struct{}{}
 	}
 	state.RequestCount++
-	state.Paths[reqPath] = struct{}{}
-	if ua != "" {
-		state.UserAgents[ua] = struct{}{}
+	state.pathOrder = rememberBehaviorValue(state.Paths, state.pathOrder, pathKey)
+	if uaKey != "" {
+		state.userAgentOrder = rememberBehaviorValue(state.UserAgents, state.userAgentOrder, uaKey)
 	}
 	if !hasValidCookie {
 		state.MissingCookieCount++
 	}
-	state.Updated = now
-	behaviorStateByIP[key] = state
-
-	if behaviorSweep%1024 == 0 {
-		cutoff := now.Add(-2 * time.Duration(cfg.WindowSeconds) * time.Second)
-		for key, candidate := range behaviorStateByIP {
-			if candidate.Updated.Before(cutoff) {
-				delete(behaviorStateByIP, key)
-			}
-		}
-	}
+	windowEnd := time.Unix((windowID+1)*int64(cfg.WindowSeconds), 0)
+	requeststate.Store(&behaviorIndex, behaviorStateByIP, key, state, now, windowEnd)
 
 	return BehaviorSnapshot{
 		RequestCount:       state.RequestCount,
@@ -112,6 +110,18 @@ func ObserveBehavior(scopeKey string, cfg BehaviorConfig, clientIP, reqPath, use
 		UAChurn:            len(state.UserAgents),
 		MissingCookieCount: state.MissingCookieCount,
 	}
+}
+
+func rememberBehaviorValue(values map[string]struct{}, order []string, key string) []string {
+	if _, ok := values[key]; ok {
+		return order
+	}
+	if len(order) >= requeststate.MaxKeys {
+		delete(values, order[0])
+		order = order[1:]
+	}
+	values[key] = struct{}{}
+	return append(order, key)
 }
 
 func EvaluateBehavior(cfg BehaviorConfig, snapshot BehaviorSnapshot) (int, []string) {
@@ -142,7 +152,7 @@ func SnapshotBehaviorStore() BehaviorStoreSnapshot {
 	defer behaviorMu.Unlock()
 	return BehaviorStoreSnapshot{
 		StateByIP: cloneBehaviorStateByIP(behaviorStateByIP),
-		Sweep:     behaviorSweep,
+		index:     behaviorIndex.Clone(),
 	}
 }
 
@@ -150,7 +160,7 @@ func RestoreBehaviorStore(snapshot BehaviorStoreSnapshot) {
 	behaviorMu.Lock()
 	defer behaviorMu.Unlock()
 	behaviorStateByIP = cloneBehaviorStateByIP(snapshot.StateByIP)
-	behaviorSweep = snapshot.Sweep
+	behaviorIndex = snapshot.index.Clone()
 }
 
 func stateKey(scopeKey, ip string) string {
@@ -174,6 +184,7 @@ func cloneBehaviorStateByIP(in map[string]BehaviorState) map[string]BehaviorStat
 				paths[path] = struct{}{}
 			}
 			state.Paths = paths
+			state.pathOrder = append([]string(nil), state.pathOrder...)
 		}
 		if state.UserAgents != nil {
 			userAgents := make(map[string]struct{}, len(state.UserAgents))
@@ -181,6 +192,7 @@ func cloneBehaviorStateByIP(in map[string]BehaviorState) map[string]BehaviorStat
 				userAgents[userAgent] = struct{}{}
 			}
 			state.UserAgents = userAgents
+			state.userAgentOrder = append([]string(nil), state.userAgentOrder...)
 		}
 		out[key] = state
 	}

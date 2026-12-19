@@ -80,6 +80,10 @@ only enables removal from the latest reported usage state, and Gateway checks
 Runtime App references plus running processes again immediately before deleting
 local runtime files.
 
+When a runtime is running, Gateway stops it for the installation and starts it
+again afterwards. If the installation fails after the stop, Gateway starts the
+runtime again and reports the failure in the apply status.
+
 `Runtime App Deploy` is an experimental selected-device page for small
 application package delivery to `php-fpm`, `psgi`, and `daemon` Runtime Apps.
 Center stores deployment profiles, immutable ZIP packages, package file
@@ -189,6 +193,20 @@ Gateway accepts an HTTP or HTTPS Center URL with no userinfo credentials. The
 path must be empty, `/`, or `/v1/enroll`; Gateway normalizes the enrollment
 request to Center `/v1/enroll`.
 
+Gateway follows a redirect only to the same scheme, host and port as the
+Center URL. Any other redirect fails the enrollment, so if an `http://`
+address redirects to `https://`, enter the `https://` URL.
+
+After the enrollment, Gateway sends its status, uploads and downloads to the same
+Center URL. Gateway follows a redirect of those requests only to the same
+scheme, host and port, or from `http://` to `https://` on the same host name.
+Any other redirect fails the request with an error that names the redirect:
+the requests carry a signature and often a body, which must not reach another
+host. A `301`, `302` or `303` redirect of a POST request also fails, because
+the request would arrive as a GET without its body; `307` and `308` keep the
+method and the body. Set the Center URL to the address that Center redirects
+to.
+
 Use HTTPS outside local preview or other trusted test networks.
 
 ## Identity and Fingerprint
@@ -226,6 +244,10 @@ private key.
   status `revoked`; Gateway locks proxy traffic after the next `Check Center
   status`. Pending enrollment requests from that token are rejected at the same
   time, so they cannot be approved later.
+- A revoked or archived device still gets its state in the response to a status
+  request, but Center no longer stores anything that it reports: the last seen
+  time, the platform and runtime inventory and the apply status of proxy rules,
+  WAF rules and app deployments stay as they were at the time of the revocation.
 - Gateway stores the Center URL and local identity state, but not the enrollment
   token.
 - Enrollment tokens are registration-time proof only. Runtime authorization is
@@ -273,6 +295,46 @@ The snapshot payload is capped at 2 MiB. It includes runtime/config domains that
 are useful for fleet inspection and avoids storing enrollment tokens or local
 device private keys.
 
+Gateway replaces secrets with `[redacted]` before the snapshot leaves the
+Gateway. A configuration domain without a redaction rule is not sent. The
+rules cover these fields:
+
+- `app_config`: the admin session secret, the security audit keys, the FP Tuner
+  API key, the database DSN, and the user information and query of the
+  endpoints of FP Tuner, tracing, S3 and Azure Blob storage.
+- `proxy`: the user information and the query of an upstream URL and of the
+  error redirect URL; the values of health check headers, of request headers
+  set or added by a route, and of query parameters set or added by a route,
+  when the name looks like a credential. The name is compared without regard to
+  case and is masked if it contains one of `auth`, `token`, `secret`, `key`,
+  `pass`, `pwd`, `pw`, `credential`, `cookie`, `session`, `sig`, `bearer`, `jwt`,
+  `hmac`, `code`, `otp`, `private`, `sas` or `verify`; a name that only looks
+  like one is masked as well and you type the value again.
+- `notification_rules`: the webhook URL, the header values, and the SMTP user
+  name and password.
+- `bot_defense_rules`: `challenge_secret`.
+- `ip_reputation_rules`: the user information and the query of feed URLs.
+- `scheduled_tasks`: the values of `env`, and the `command` and `args`.
+- `vhosts`: the values of `env`, `php_value` and `php_admin_value`, the `args`
+  of a daemon, and the Basic authentication password hashes.
+
+URLs keep scheme, host and path. Names of settings are matched without regard to
+case. When Gateway cannot read a domain, the snapshot carries a short generic
+text for it, not the error: the error of a configuration can contain its values.
+
+When a Gateway is upgraded to a version that redacts these fields, it sends one
+new snapshot, because the content of the snapshot changed. Center keeps earlier
+snapshots and has no function to delete them. A snapshot that an older Gateway
+sent may still hold secrets in clear text; rotate the SMTP password, webhook
+URLs and tokens, the bot defense challenge secret and the environment secrets
+that were configured on Gateways that were registered with Center.
+
+`Proxy Rules > Import current` shows `[redacted]` where a secret was removed.
+Center does not build or assign proxy rules that still contain `[redacted]`: the
+validation names the field, and you replace the marker with the actual value
+first. A Gateway also refuses such a bundle, so a marker never overwrites the
+secret that the Gateway holds.
+
 This Center snapshot is not the same file as the Gateway Status `Download
 config` export. The Status export is a seed/restore `config-bundle.json`
 artifact, while the Center snapshot is a signed fleet-status payload with
@@ -319,6 +381,12 @@ again.
 - `local device identity already exists with a different device_id/key_id`: use
   the existing local identity values or reset the local Gateway identity state
   intentionally.
+- `center status response exceeds the size limit`: Gateway reads at most 2 MiB
+  of a status response and does not apply an assignment from a response that it
+  could not read in full. A Center sends far less than that: the pre and post
+  switch scripts of an app deployment are limited to 64 KiB each. Check what
+  sits between Gateway and Center, and the size of the roots that the Gateway
+  reports for the Runtime App.
 
 For normal external Center enrollment, the supported operator entrypoint is
 Gateway `Options > Center Enrollment` or the admin API behind that screen.

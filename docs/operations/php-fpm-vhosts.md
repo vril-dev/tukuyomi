@@ -127,6 +127,13 @@ If `try_files` is omitted, Tukuyomi does not fall back to `index.php`.
 Missing static paths return `404`. Configure `/index.php?$query_string`
 explicitly for front-controller applications.
 
+`REQUEST_URI` is the request target as received, with its escapes (an encoded
+`?` stays `%3F`), the way nginx and Apache pass it. `SCRIPT_NAME`,
+`PATH_INFO` and `DOCUMENT_URI` come from the decoded path, and `QUERY_STRING`
+from the query of the resolved request. `try_files` does not change
+`REQUEST_URI`; a rewrite rule that changed the path or the query replaces it
+with the rewritten target. Before 1.7.3, `REQUEST_URI` held the decoded path.
+
 Typical flow:
 
 1. Open `/runtime-apps`.
@@ -297,6 +304,7 @@ For active `php-fpm` Runtime Apps, tukuyomi supervises one `php-fpm` master per 
 - removing the last referencing `php-fpm` Runtime App stops that runtime
 - runtime status is visible from `/options`
 - generated slowlog paths are visible in runtime state when slow request logging is enabled
+- if the `php-fpm` master exits on its own, tukuyomi starts it again after a 2-second pause; after 5 restarts within one minute the runtime state shows `restart_limited`, and the next attempt follows when that minute is over. After you fix the cause, `make php-fpm-up` starts the runtime at once; `make php-fpm-reload` does the same for a runtime that waits for its next start, but does not start one that was stopped with `make php-fpm-down`. The master's own output is in `php-fpm-supervisor.log` in the runtime directory
 
 You can also control a built runtime explicitly:
 
@@ -306,13 +314,17 @@ make php-fpm-reload RUNTIME=php83
 make php-fpm-down RUNTIME=php83
 ```
 
+These `make` targets sign in to the admin API as `WAF_ADMIN_USERNAME` with `WAF_ADMIN_PASSWORD`. While that administrator still has the initial password they stop and tell you to change it in the admin UI first, then set `WAF_ADMIN_PASSWORD` to the new password.
+
 To remove a built runtime bundle when it is no longer referenced:
 
 ```bash
 make php-fpm-remove RUNTIME=php83
 ```
 
-The runtime is launched under a dedicated non-root user/group when configured.
+The runtime is launched under a dedicated non-root user/group when configured. When the Gateway runs as root and switches to that user, the process keeps only the configured group: the supplementary groups of the Gateway process are dropped. The same applies to PSGI and daemon Runtime Apps.
+
+In that case the Gateway also hands the generated runtime directory (`data/.../runtime/<id>`) to that user when it starts the runtime, and reads and writes inside it only through paths that cannot leave it. A symbolic link that the runtime user leaves there is replaced when a generated file is rewritten, and the runtime does not start if its `php-fpm-supervisor.log` or `starman-supervisor.log` links to a file outside the directory. Nothing outside the directory is changed.
 
 Daemon Runtime Apps are supervised per `name`. `Start`, `Restart`, and `Stop`
 controls are available from `/runtime-apps`, and App Deploy restart behavior

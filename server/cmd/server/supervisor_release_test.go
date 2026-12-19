@@ -260,3 +260,25 @@ func testFileSHA256(t *testing.T, path string) string {
 	sum := sha256.Sum256(raw)
 	return hex.EncodeToString(sum[:])
 }
+
+func TestSupervisorReleaseManagerRequiresChildGenerationDirectory(t *testing.T) {
+	manager := newSupervisorReleaseManager(t.TempDir())
+	for _, name := range []string{".", "..", "g/1", `g\1`} {
+		if err := validateReleaseGenerationToken(name); err == nil {
+			t.Errorf("accepted generation %q", name)
+		}
+		if _, err := manager.ResolveGeneration(name); err == nil || strings.Contains(err.Error(), "not found") {
+			t.Errorf("generation %q err=%v", name, err)
+		}
+	}
+	dir := filepath.Join(manager.root, supervisorWorkerGenerationsDirName)
+	if err := os.MkdirAll(dir, 0o750); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(t.TempDir(), filepath.Join(dir, "g1")); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := manager.ResolveGeneration("g1"); err == nil || strings.Contains(err.Error(), "not found") {
+		t.Fatalf("generation directory err=%v", err)
+	}
+}

@@ -97,9 +97,10 @@ make gateway-preview-up
 - Gateway UI: `http://localhost:9090/tukuyomi-ui`
 - Gateway API: `http://localhost:9090/tukuyomi-api`
 
-最初に `tukuyomi-ui` を開くと、設定済みの管理者アカウントでログインを
-求められます。`minimal` preset が用意した初期 credential を入力すると、
-ステータス画面（第1章で示したスクリーンショットの画面）が表示されます。
+`tukuyomi-ui` を開き、ユーザー名 `admin` と、`seeds/conf/config-bundle.json` に
+ある初期パスワードでサインインします。
+初回は画面の案内に従ってパスワードを変更してください。新しいパスワードで
+サインインし直すと、ステータス画面（第1章の画面）を開けます。
 
 ## 2.5　Preview の状態を保持したいとき
 

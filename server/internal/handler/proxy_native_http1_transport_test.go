@@ -6,6 +6,7 @@ import (
 	"context"
 	"crypto/tls"
 	"errors"
+	"fmt"
 	"io"
 	"net"
 	"net/http"
@@ -13,6 +14,7 @@ import (
 	"net/url"
 	"strings"
 	"sync/atomic"
+	"syscall"
 	"testing"
 	"time"
 )
@@ -1014,4 +1016,449 @@ func TestNativeHTTP1IdleConnClosedByPeer(t *testing.T) {
 			t.Fatal("a connection without a socket was reported closed")
 		}
 	})
+}
+
+func nativeHTTP1PipeTransport(t *testing.T, conn net.Conn) *nativeHTTP1Transport {
+	t.Helper()
+	rt, err := buildProxyNativeHTTP1Transport(ProxyRulesConfig{}, proxyTransportProfile{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	key := nativeHTTP1ConnKey{scheme: "http", address: "example.com:80", serverName: "example.com"}
+	rt.active[key]++
+	rt.releaseConn(&nativeHTTP1PooledConn{key: key, conn: conn, br: bufio.NewReader(conn)}, true)
+	t.Cleanup(rt.CloseIdleConnections)
+	return rt
+}
+
+type nativeHTTP1TestUpload struct {
+	io.Reader
+	closed chan struct{}
+}
+
+func (b *nativeHTTP1TestUpload) Close() error {
+	close(b.closed)
+	return nil
+}
+
+func TestNativeHTTP1EarlyResponse(t *testing.T) {
+	data := make([]byte, 8<<20)
+	for _, length := range []int64{int64(len(data)), -1} {
+		for _, action := range []string{"close", "stop reading", "read part", "close response", "no answer"} {
+			t.Run(fmt.Sprintf("%d/%s", length, action), func(t *testing.T) {
+				conn, peer := net.Pipe()
+				defer conn.Close()
+				defer peer.Close()
+				_ = peer.SetDeadline(time.Now().Add(5 * time.Second))
+				rt := nativeHTTP1PipeTransport(t, conn)
+				done := make(chan error, 1)
+				go func() {
+					r, err := http.ReadRequest(bufio.NewReader(peer))
+					if err == nil && action == "read part" {
+						_, err = io.CopyN(io.Discard, r.Body, 64<<10)
+					}
+					if err == nil && action != "no answer" {
+						_, err = io.WriteString(peer, "HTTP/1.1 413 Content Too Large\r\nContent-Length: 4\r\nX-Test: early\r\n\r\nstop")
+					}
+					if action == "close" || action == "no answer" || err != nil {
+						_ = peer.Close()
+					}
+					done <- err
+				}()
+				upload := &nativeHTTP1TestUpload{bytes.NewReader(data), make(chan struct{})}
+				req, _ := http.NewRequest(http.MethodPost, "http://example.com/", upload)
+				req.ContentLength = length
+				resp, err := rt.RoundTrip(req)
+				if action == "no answer" {
+					if !nativeHTTP1RetryableConnError(err) {
+						t.Fatalf("error = %v, want connection error", err)
+					}
+				} else {
+					if err != nil {
+						t.Fatal(err)
+					}
+					if resp.StatusCode != 413 || resp.Header.Get("X-Test") != "early" {
+						t.Fatalf("response = %v", resp)
+					}
+					if action != "close response" {
+						body, err := io.ReadAll(resp.Body)
+						if err != nil || string(body) != "stop" {
+							t.Fatalf("body = %q, err = %v", body, err)
+						}
+					}
+					_ = resp.Body.Close()
+				}
+				if err := <-done; err != nil {
+					t.Fatal(err)
+				}
+				select {
+				case <-upload.closed:
+				case <-time.After(5 * time.Second):
+					t.Fatal("the upload did not stop")
+				}
+				nativeHTTP1AssertPoolEmpty(t, rt)
+			})
+		}
+	}
+}
+
+// The next byte is not available until the client has read the echo of the
+// previous one. Neither side may buffer the whole body, or even a full block.
+func TestNativeHTTP1DuplexUpload(t *testing.T) {
+	for _, length := range []int64{2, -1} {
+		t.Run(fmt.Sprint(length), func(t *testing.T) {
+			conn, peer := net.Pipe()
+			defer conn.Close()
+			defer peer.Close()
+			_ = peer.SetDeadline(time.Now().Add(5 * time.Second))
+			rt := nativeHTTP1PipeTransport(t, conn)
+			done := make(chan error, 1)
+			go func() {
+				defer peer.Close()
+				r, err := http.ReadRequest(bufio.NewReader(peer))
+				if err == nil {
+					_, err = io.WriteString(peer, "HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\n")
+				}
+				for i := 0; i < 2 && err == nil; i++ {
+					_, err = io.CopyN(peer, r.Body, 1)
+				}
+				if err == nil {
+					_, err = io.Copy(io.Discard, r.Body)
+				}
+				if err == nil && length < 0 && r.Trailer.Get("X-End") != "sent" {
+					err = fmt.Errorf("trailers = %v", r.Trailer)
+				}
+				done <- err
+			}()
+			src, dst := io.Pipe()
+			defer dst.Close()
+			req, _ := http.NewRequest(http.MethodPost, "http://example.com/", src)
+			req.ContentLength = length
+			if length < 0 {
+				req.Trailer = http.Header{"X-End": {"sent"}}
+			}
+			interrupt := time.AfterFunc(5*time.Second, func() { _ = dst.CloseWithError(context.DeadlineExceeded) })
+			defer interrupt.Stop()
+			resp, err := rt.RoundTrip(req)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer resp.Body.Close()
+			for _, want := range []byte("ab") {
+				if _, err := dst.Write([]byte{want}); err != nil {
+					t.Fatal(err)
+				}
+				var got [1]byte
+				if _, err := io.ReadFull(resp.Body, got[:]); err != nil || got[0] != want {
+					t.Fatalf("echo = %q, err = %v", got, err)
+				}
+			}
+			_ = dst.Close()
+			if err := <-done; err != nil {
+				t.Fatal(err)
+			}
+		})
+	}
+}
+
+type nativeHTTP1WriteFailureConn struct {
+	net.Conn
+	err error
+}
+
+func (c nativeHTTP1WriteFailureConn) Write([]byte) (int, error) {
+	return 0, c.err
+}
+
+func TestNativeHTTP1ResponseAfterWriteFailure(t *testing.T) {
+	for _, answer := range []bool{true, false} {
+		t.Run(fmt.Sprint(answer), func(t *testing.T) {
+			conn, peer := net.Pipe()
+			defer peer.Close()
+			defer conn.Close()
+			rt := nativeHTTP1PipeTransport(t, nativeHTTP1WriteFailureConn{conn, syscall.EPIPE})
+			ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+			defer cancel()
+			req, _ := http.NewRequestWithContext(ctx, http.MethodPost, "http://example.com/", strings.NewReader("x"))
+			upload := &nativeHTTP1TestUpload{req.Body, make(chan struct{})}
+			req.Body = upload
+			if answer {
+				go func() {
+					select {
+					case <-upload.closed:
+						_, _ = io.WriteString(peer, "HTTP/1.1 413 Content Too Large\r\nContent-Length: 0\r\n\r\n")
+					case <-ctx.Done():
+					}
+				}()
+			}
+			resp, err := rt.RoundTrip(req)
+			if !answer {
+				if !errors.Is(err, syscall.EPIPE) || ctx.Err() != nil {
+					t.Fatalf("error = %v, context = %v, want original write error before cancellation", err, ctx.Err())
+				}
+				return
+			}
+			if err != nil || resp.StatusCode != 413 {
+				t.Fatalf("response = %v, err = %v", resp, err)
+			}
+			_ = resp.Body.Close()
+			nativeHTTP1AssertPoolEmpty(t, rt)
+		})
+	}
+}
+
+func TestNativeHTTP1UploadReadFailure(t *testing.T) {
+	for _, length := range []int64{1, -1} {
+		conn, peer := net.Pipe()
+		defer conn.Close()
+		defer peer.Close()
+		rt := nativeHTTP1PipeTransport(t, conn)
+		go func() { _, _ = io.Copy(io.Discard, peer) }()
+		req, _ := http.NewRequest(http.MethodGet, "http://example.com/", strings.NewReader("x"))
+		req.ContentLength = length
+		req.Body = io.NopCloser(readerFunc(func([]byte) (int, error) { return 0, io.ErrClosedPipe }))
+		req.GetBody = func() (io.ReadCloser, error) {
+			t.Fatal("retried a client read error")
+			return nil, nil
+		}
+		req = attachProxyRequestBodyCounter(req)
+		_, err := rt.RoundTrip(req)
+		if err != io.ErrClosedPipe || proxyRequestBodyReadError(req) != err {
+			t.Fatalf("transport = %v, client = %v", err, proxyRequestBodyReadError(req))
+		}
+	}
+}
+
+type nativeHTTP1HeaderDeadlineConn struct {
+	net.Conn
+	deadlines chan time.Time
+}
+
+func (c nativeHTTP1HeaderDeadlineConn) SetReadDeadline(d time.Time) error {
+	c.deadlines <- d
+	return c.Conn.SetReadDeadline(d)
+}
+
+func TestNativeHTTP1UploadHeaderDeadline(t *testing.T) {
+	conn, peer := net.Pipe()
+	defer conn.Close()
+	defer peer.Close()
+	_ = peer.SetDeadline(time.Now().Add(5 * time.Second))
+	deadlines := make(chan time.Time, 4)
+	rt := nativeHTTP1PipeTransport(t, nativeHTTP1HeaderDeadlineConn{conn, deadlines})
+	rt.headerWait = time.Minute
+	src, dst := io.Pipe()
+	defer dst.Close()
+	req, _ := http.NewRequest(http.MethodPost, "http://example.com/", src)
+	req.ContentLength = 1
+	done := make(chan error, 1)
+	go func() {
+		resp, err := rt.RoundTrip(req)
+		if resp != nil {
+			_ = resp.Body.Close()
+		}
+		done <- err
+	}()
+	r, err := http.ReadRequest(bufio.NewReader(peer))
+	if err != nil {
+		t.Fatal(err)
+	}
+	select {
+	case d := <-deadlines:
+		t.Fatalf("read deadline during upload: %v", d)
+	default:
+	}
+	if _, err := dst.Write([]byte("x")); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := io.ReadAll(r.Body); err != nil {
+		t.Fatal(err)
+	}
+	select {
+	case d := <-deadlines:
+		if d.IsZero() {
+			t.Fatal("no header deadline after upload")
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("header deadline was not set")
+	}
+	if _, err := io.WriteString(peer, "HTTP/1.1 200 OK\r\nContent-Length: 1\r\n\r\nx"); err != nil {
+		t.Fatal(err)
+	}
+	if err := <-done; err != nil {
+		t.Fatal(err)
+	}
+	select {
+	case d := <-deadlines:
+		if !d.IsZero() {
+			t.Fatalf("deadline carried over to body: %v", d)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("header deadline was not cleared")
+	}
+}
+
+type nativeHTTP1BlockedUpload struct {
+	started, interrupted, finished chan struct{}
+}
+
+func (b *nativeHTTP1BlockedUpload) Read([]byte) (int, error) {
+	close(b.started)
+	select {
+	case <-b.interrupted:
+	case <-time.After(5 * time.Second):
+		return 0, context.DeadlineExceeded
+	}
+	close(b.finished)
+	return 0, io.ErrClosedPipe
+}
+
+func (b *nativeHTTP1BlockedUpload) Close() error {
+	close(b.interrupted)
+	return nil
+}
+
+func TestNativeHTTP1UploadRetry(t *testing.T) {
+	conn, peer := net.Pipe()
+	defer conn.Close()
+	defer peer.Close()
+	rt := nativeHTTP1PipeTransport(t, conn)
+	body := &nativeHTTP1BlockedUpload{make(chan struct{}), make(chan struct{}), make(chan struct{})}
+	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+	defer cancel()
+	req, _ := http.NewRequestWithContext(ctx, http.MethodGet, "http://example.com/", body)
+	req.ContentLength = 1
+	retried := false
+	req.GetBody = func() (io.ReadCloser, error) {
+		retried = true
+		select {
+		case <-body.finished:
+		default:
+			t.Error("retry started while the first attempt was reading")
+		}
+		return nil, errors.New("stop before dial")
+	}
+	go func() {
+		defer peer.Close()
+		if _, err := http.ReadRequest(bufio.NewReader(peer)); err == nil {
+			select {
+			case <-body.started:
+			case <-ctx.Done():
+			}
+		}
+	}()
+	_, err := rt.RoundTrip(req)
+	if !retried || !nativeHTTP1RetryableConnError(err) {
+		t.Fatalf("retried = %t, err = %v", retried, err)
+	}
+}
+
+// A pooled connection can fail before the body was read, or after an empty one.
+func TestNativeHTTP1UploadRetryReusesUnreadBody(t *testing.T) {
+	for _, tc := range []struct{ name, payload string }{
+		{"before the body", "data"},
+		{"before the body", ""},
+		{"after the body", ""},
+	} {
+		t.Run(tc.name+"/"+tc.payload, func(t *testing.T) {
+			upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				_, _ = io.Copy(w, r.Body)
+			}))
+			defer upstream.Close()
+			stale, peer := net.Pipe()
+			defer stale.Close()
+			rt := nativeHTTP1PipeTransport(t, stale)
+			address := upstream.Listener.Addr().String()
+			key := nativeHTTP1ConnKey{scheme: "http", address: address, serverName: "127.0.0.1"}
+			pc := &nativeHTTP1PooledConn{key: key, conn: stale, br: bufio.NewReader(stale)}
+			if tc.name == "before the body" {
+				pc.conn = nativeHTTP1WriteFailureConn{stale, syscall.EPIPE}
+			}
+			go func() {
+				defer peer.Close()
+				if req, err := http.ReadRequest(bufio.NewReader(peer)); err == nil {
+					_, _ = io.Copy(io.Discard, req.Body)
+				}
+			}()
+			rt.active[key]++
+			rt.releaseConn(pc, true)
+
+			// Like an HTTP/2 stream, a pipe cannot be read after Close.
+			body, client := io.Pipe()
+			go func() {
+				_, _ = io.WriteString(client, tc.payload)
+				_ = client.Close()
+			}()
+			req, _ := http.NewRequest(http.MethodPut, upstream.URL, body)
+			req.ContentLength = -1
+			req.Header.Set("Idempotency-Key", "1")
+			resp, err := rt.RoundTrip(attachProxyRequestBodyCounter(req))
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer resp.Body.Close()
+			if got, err := io.ReadAll(resp.Body); err != nil || string(got) != tc.payload {
+				t.Fatalf("body=%q err=%v", got, err)
+			}
+		})
+	}
+}
+
+// Run both sides of a keep-alive connection without a TCP listener.
+func BenchmarkNativeHTTP1(b *testing.B) {
+	for _, tc := range []struct {
+		name             string
+		upload, download int
+	}{
+		{"small", 0, 2},
+		{"upload", 1 << 20, 2},
+		{"download", 0, 1 << 20},
+	} {
+		b.Run(tc.name, func(b *testing.B) {
+			data := make([]byte, tc.download)
+			length := fmt.Sprint(len(data))
+			srv := &nativeHTTP1Server{Handler: http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				if _, err := io.Copy(io.Discard, r.Body); err != nil {
+					b.Error(err)
+					return
+				}
+				w.Header().Set("Content-Length", length)
+				_, _ = w.Write(data)
+			})}
+			rt, err := buildProxyNativeHTTP1Transport(ProxyRulesConfig{}, proxyTransportProfile{})
+			if err != nil {
+				b.Fatal(err)
+			}
+			defer rt.CloseIdleConnections()
+			key := nativeHTTP1ConnKey{scheme: "http", address: "example.com:80", serverName: "example.com"}
+			conn, peer := net.Pipe()
+			defer conn.Close()
+			srv.wg.Add(1)
+			go srv.serveConn(context.Background(), peer, nil, false)
+			defer srv.wg.Wait()
+			defer srv.Close()
+			rt.active[key]++
+			rt.releaseConn(&nativeHTTP1PooledConn{key: key, conn: conn, br: bufio.NewReader(conn)}, true)
+			req, _ := http.NewRequest(http.MethodGet, "http://example.com/", nil)
+			if tc.upload > 0 {
+				req, _ = http.NewRequest(http.MethodPost, "http://example.com/", bytes.NewReader(make([]byte, tc.upload)))
+			}
+			b.ReportAllocs()
+			b.SetBytes(int64(tc.upload + tc.download))
+			for b.Loop() {
+				if req.GetBody != nil {
+					req.Body, _ = req.GetBody()
+				}
+				resp, err := rt.RoundTrip(req)
+				if err != nil {
+					b.Fatal(err)
+				}
+				n, err := io.Copy(io.Discard, resp.Body)
+				_ = resp.Body.Close()
+				if err != nil || n != int64(tc.download) {
+					b.Fatalf("downloaded %d bytes: %v", n, err)
+				}
+			}
+		})
+	}
 }

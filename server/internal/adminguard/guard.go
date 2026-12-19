@@ -14,6 +14,7 @@ import (
 
 	"tukuyomi/internal/config"
 	"tukuyomi/internal/requestmeta"
+	"tukuyomi/internal/requeststate"
 )
 
 const (
@@ -50,6 +51,7 @@ type rateLimiter struct {
 
 	mu      sync.Mutex
 	buckets map[string]*tokenBucket
+	index   requeststate.Index
 	stats   RateLimitStats
 }
 
@@ -254,6 +256,7 @@ func (r *rateLimiter) Update() {
 	}
 	if !r.enabled {
 		r.buckets = make(map[string]*tokenBucket)
+		r.index = requeststate.Index{}
 	}
 }
 
@@ -273,7 +276,6 @@ func (r *rateLimiter) Evaluate(req *http.Request) RateLimitDecision {
 	bucket := r.buckets[key]
 	if bucket == nil {
 		bucket = &tokenBucket{Tokens: r.burst, Last: now}
-		r.buckets[key] = bucket
 	}
 	elapsed := now.Sub(bucket.Last).Seconds()
 	if elapsed < 0 {
@@ -284,6 +286,7 @@ func (r *rateLimiter) Evaluate(req *http.Request) RateLimitDecision {
 		bucket.Tokens = r.burst
 	}
 	bucket.Last = now
+	requeststate.Store(&r.index, r.buckets, key, bucket, now, now.Add(10*time.Minute+time.Nanosecond))
 	if bucket.Tokens < 1 {
 		r.stats.Blocked++
 		return RateLimitDecision{
@@ -294,9 +297,6 @@ func (r *rateLimiter) Evaluate(req *http.Request) RateLimitDecision {
 	}
 	bucket.Tokens--
 	r.stats.Allowed++
-	if len(r.buckets) > 4096 {
-		r.pruneLocked(now.Add(-10 * time.Minute))
-	}
 	return RateLimitDecision{Allowed: true}
 }
 
@@ -307,14 +307,6 @@ func (r *rateLimiter) Stats() RateLimitStats {
 	r.mu.Lock()
 	defer r.mu.Unlock()
 	return r.stats
-}
-
-func (r *rateLimiter) pruneLocked(cutoff time.Time) {
-	for key, bucket := range r.buckets {
-		if bucket == nil || bucket.Last.Before(cutoff) {
-			delete(r.buckets, key)
-		}
-	}
 }
 
 // rateLimitKey keys the admin bucket by the TCP peer only. Request headers

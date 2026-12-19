@@ -8,6 +8,7 @@ import (
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"reflect"
 	"strings"
 	"testing"
 
@@ -142,6 +143,81 @@ func TestSecurityAuditTrailFinalizeWritesSignedRecordAndEncryptedEvidence(t *tes
 	verify := verifySecurityAuditFile(rt.File)
 	if !verify.OK {
 		t.Fatalf("verify result = %+v", verify)
+	}
+}
+
+func TestVerifySecurityAuditAcceptsRecordWithCountrySource(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+	tmp := t.TempDir()
+	rt := testSecurityAuditRuntime(tmp)
+	rt.CaptureBody = false
+	setSecurityAuditRuntimeForTest(t, rt)
+
+	rec := httptest.NewRecorder()
+	c, _ := gin.CreateTestContext(rec)
+	c.Request = httptest.NewRequest(http.MethodGet, "https://proxy.example.com/", nil)
+	trail := newSecurityAuditTrail(c.Request, "req-country-source", "203.0.113.7", "JP")
+	if trail == nil {
+		t.Fatal("expected audit trail")
+	}
+	trail.CountrySource = "mmdb"
+	trail.recordCountryBlock(http.StatusForbidden, "JP")
+	trail.setTerminal("country_block", "country_block", "blocked", http.StatusForbidden)
+	c.Writer.WriteHeader(http.StatusForbidden)
+	trail.Finalize(c)
+
+	items, err := readSecurityAuditByReqID("req-country-source")
+	if err != nil || len(items) != 1 || items[0].CountrySource != "mmdb" {
+		t.Fatalf("items=%+v err=%v want one record with country_source", items, err)
+	}
+	if verify := verifySecurityAuditFile(rt.File); !verify.OK {
+		t.Fatalf("verify result = %+v", verify)
+	}
+}
+
+// legacyCountrySourceAuditLine was written by Append before verification covered
+// country_source: its hash includes the field.
+const legacyCountrySourceAuditLine = `{"version":1,"ts":"2026-04-02T00:00:00Z","service":"coraza","event":"security_audit","decision_id":"dec-legacy","req_id":"req-legacy","ip":"203.0.113.7","country":"JP","country_source":"mmdb","method":"GET","host":"proxy.example.com","path":"/admin","final_action":"blocked","final_status":403,"terminal_policy":"country_block","terminal_event":"country_block","integrity":{"version":1,"key_id":"sig-test","entry_hash":"e4caec95ccdb7f8bb3aa987a92b29cfcea8c0be7e66e838e11158a14f97386bd","signature":"74f13fb7e027f984d6bf92353b9c5762eea47fb3b7c85c26e88f4acd990549b0","sequence":1}}` + "\n"
+
+const legacyCountrySourceAuditState = `{"version":1,"key_id":"sig-test","state":{"last_hash":"e4caec95ccdb7f8bb3aa987a92b29cfcea8c0be7e66e838e11158a14f97386bd","last_sequence":1},"signature":"52a2dbff8f6eb23e4501619ba8e1c32169c028901b42587d7dd975f05478c9a5"}`
+
+func TestVerifySecurityAuditAcceptsExistingRecordWithCountrySource(t *testing.T) {
+	rt := testSecurityAuditRuntime(t.TempDir())
+	setSecurityAuditRuntimeForTest(t, rt)
+	if err := os.WriteFile(securityAuditStatePath(rt.File), []byte(legacyCountrySourceAuditState), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(rt.File, []byte(legacyCountrySourceAuditLine), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if verify := verifySecurityAuditFile(rt.File); !verify.OK || verify.Entries != 1 {
+		t.Fatalf("verify result = %+v", verify)
+	}
+
+	tampered := strings.Replace(legacyCountrySourceAuditLine, `"country_source":"mmdb"`, `"country_source":"header"`, 1)
+	if err := os.WriteFile(rt.File, []byte(tampered), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if verify := verifySecurityAuditFile(rt.File); verify.OK {
+		t.Fatalf("verify accepted a changed country_source: %+v", verify)
+	}
+}
+
+func TestSecurityAuditSignableCoversEveryRecordField(t *testing.T) {
+	recordType := reflect.TypeFor[securityAuditRecord]()
+	signableType := reflect.TypeFor[signableSecurityAuditRecord]()
+	for i := range recordType.NumField() {
+		field := recordType.Field(i)
+		if field.Name == "Integrity" {
+			continue
+		}
+		got, ok := signableType.FieldByName(field.Name)
+		if !ok || got.Type != field.Type || got.Tag != field.Tag {
+			t.Errorf("signable record does not cover %s with the same type and tag", field.Name)
+		}
+	}
+	if signableType.NumField() != recordType.NumField()-1 {
+		t.Errorf("signable record has %d fields, want %d", signableType.NumField(), recordType.NumField()-1)
 	}
 }
 

@@ -19,6 +19,7 @@ import (
 	"github.com/gin-gonic/gin"
 	"golang.org/x/crypto/bcrypt"
 	"tukuyomi/internal/bypassconf"
+	"tukuyomi/internal/runtimefiles"
 )
 
 const defaultVhostConfigRaw = "{\n  \"vhosts\": []\n}\n"
@@ -985,6 +986,9 @@ func validateVhostConfigFileWithInventories(cfg VhostConfigFile, phpInventory PH
 		if vhost.Name == "" {
 			return fmt.Errorf("%s.name is required", field)
 		}
+		if vhost.Mode == "psgi" && !runtimefiles.ValidDirectoryName(normalizeConfigToken(vhost.Name)) {
+			return fmt.Errorf("%s.name must be a single directory name when mode=psgi", field)
+		}
 		if _, exists := seenNames[vhost.Name]; exists {
 			return fmt.Errorf("%s.name duplicates %q", field, vhost.Name)
 		}
@@ -1059,6 +1063,9 @@ func validateVhostConfigFileWithInventories(cfg VhostConfigFile, phpInventory PH
 		if vhost.Mode == "php-fpm" {
 			if vhost.RuntimeID == "" {
 				return fmt.Errorf("%s.runtime_id is required when mode=php-fpm", field)
+			}
+			if !runtimefiles.ValidDirectoryName(vhost.RuntimeID) {
+				return fmt.Errorf("%s.runtime_id must be a single directory name", field)
 			}
 			runtime, ok := knownPHPRuntimes[vhost.RuntimeID]
 			if !ok {

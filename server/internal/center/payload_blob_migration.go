@@ -120,6 +120,16 @@ func listLegacyAppDeployPackageBlobs(ctx context.Context) ([]AppDeployPackageRec
 }
 
 func cleanupCenterPayloadBlobColumns(ctx context.Context) (bool, bool, bool, error) {
+	// Only dropping a legacy column needs every stored payload to be present.
+	// Without one, a missing payload must not stop the Center from starting:
+	// it fails when it is requested, and a re-import can restore it.
+	legacyColumns, err := centerPayloadBlobColumnsExist(ctx)
+	if err != nil {
+		return false, false, false, err
+	}
+	if !legacyColumns {
+		return false, false, false, nil
+	}
 	if err := verifyCenterPayloadFilesBeforeBlobColumnDrop(ctx); err != nil {
 		return false, false, false, fmt.Errorf("verify file-backed payloads before blob cleanup: %w", err)
 	}
@@ -128,7 +138,7 @@ func cleanupCenterPayloadBlobColumns(ctx context.Context) (bool, bool, bool, err
 		runtimeDropped bool
 		appDropped     bool
 	)
-	err := withCenterDB(ctx, func(db *sql.DB, d string) error {
+	err = withCenterDB(ctx, func(db *sql.DB, d string) error {
 		driver = strings.ToLower(strings.TrimSpace(d))
 		runtimeExists, err := centerDBColumnExists(db, driver, "center_runtime_artifacts", "artifact_blob")
 		if err != nil {
@@ -169,6 +179,23 @@ func cleanupCenterPayloadBlobColumns(ctx context.Context) (bool, bool, bool, err
 		vacuumed = driver == "sqlite" || driver == "pgsql"
 	}
 	return runtimeDropped, appDropped, vacuumed, nil
+}
+
+func centerPayloadBlobColumnsExist(ctx context.Context) (bool, error) {
+	exists := false
+	err := withCenterDB(ctx, func(db *sql.DB, driver string) error {
+		runtimeExists, err := centerDBColumnExists(db, driver, "center_runtime_artifacts", "artifact_blob")
+		if err != nil {
+			return fmt.Errorf("inspect center_runtime_artifacts.artifact_blob: %w", err)
+		}
+		appExists, err := centerDBColumnExists(db, driver, "center_app_deploy_packages", "package_blob")
+		if err != nil {
+			return fmt.Errorf("inspect center_app_deploy_packages.package_blob: %w", err)
+		}
+		exists = runtimeExists || appExists
+		return nil
+	})
+	return exists, err
 }
 
 func cleanupCenterPayloadOrphans(ctx context.Context) (int, int, error) {

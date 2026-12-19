@@ -1,6 +1,7 @@
 package semanticrisk
 
 import (
+	"fmt"
 	"testing"
 	"time"
 )
@@ -74,5 +75,30 @@ func TestEvaluateStatefulSurfaceShift(t *testing.T) {
 	}
 	if !found {
 		t.Fatalf("rapid_surface_shift missing: %#v", signals)
+	}
+}
+
+func TestHistoryStoreExpiresOtherKeys(t *testing.T) {
+	store := NewHistoryStore(TemporalConfig{WindowSeconds: 1})
+	now := time.Unix(1000, 0).UTC()
+	store.Observe("first", HistoryObservation{At: now}, now)
+	later := now.Add(time.Hour)
+	store.Observe("second", HistoryObservation{At: later}, later)
+	if _, ok := store.byKey["first"]; ok {
+		t.Fatal("expired actor history retained")
+	}
+}
+
+func TestHistoryStoreBoundsKeys(t *testing.T) {
+	const limit = 4096
+	store := NewHistoryStore(TemporalConfig{WindowSeconds: 30})
+	now := time.Unix(1000, 0).UTC()
+	for i := range limit {
+		store.Observe(fmt.Sprint(i), HistoryObservation{At: now}, now)
+	}
+	store.Observe("0", HistoryObservation{At: now}, now)
+	store.Observe("next", HistoryObservation{At: now}, now)
+	if len(store.byKey) != limit || len(store.byKey["1"]) != 0 || len(store.byKey["0"]) != 2 || len(store.byKey["next"]) != 1 {
+		t.Fatalf("unexpected actor histories after update, keys=%d", len(store.byKey))
 	}
 }

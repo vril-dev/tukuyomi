@@ -4,8 +4,7 @@ Center can turn an OpenAPI description into allow-list WAF rules: requests
 to a declared path and method must carry declared parameters of the
 declared types, and requests to undeclared endpoints under the API's base
 path are rejected. The rules are generated in Center and travel to Gateways
-inside the existing WAF rule bundles, so a Gateway needs no OpenAPI parser
-and no change.
+inside the existing WAF rule bundles, so a Gateway needs no OpenAPI parser.
 
 The rules run before the OWASP CRS. They never use `allow`, so every request
 that passes them is still inspected by the CRS. Only parameters whose values
@@ -67,6 +66,7 @@ skips the remaining paths and continues to the CRS.
 | path in `paths` | `REQUEST_FILENAME` with `t:normalisePath` and `@rx`, anchored with `\A` and `\z`; each path parameter is one segment without `?`, read into `ARGS_PATH` by two `@restpath` rules | none; paths with more fixed segments are tried first, then paths with more fixed text, so `/files/{name}:cancel` comes before `/files/{name}` |
 | method | `REQUEST_METHOD` with `@streq` (or `@rx` when HEAD is accepted for GET) | `405` when the path matches but no method does |
 | path outside every declared path, under the scope prefix | `REQUEST_FILENAME` with `@rx` | `404` |
+| encoded slash (`%2F`) or backslash (`%5C`) in the path under the scope prefix, not in the query | `REQUEST_FILENAME` with `@rx`, chained with `REQUEST_URI` and `@rx` | `404`, as for an unknown endpoint (`policy.unknown_endpoint`) |
 | `integer`, `number`, `boolean`, `enum`, known `format` | `@rx` on the value | `400` |
 | `pattern` | `@rx` with the pattern | `400` |
 | integer `minimum` / `maximum` | `@lt` / `@gt` | `400` |
@@ -75,7 +75,9 @@ skips the remaining paths and continues to the CRS.
 | undeclared query parameters | `ARGS_GET_NAMES` with `@rx` | `400` |
 | a scalar query parameter given twice | `&ARGS_GET:x` with `@gt 1` | `400` |
 | array query parameters (`form`, exploded) | each value checked; `maxItems` on the count | `400` |
+| operation without `requestBody` | nonzero `Content-Length` or the presence of `Transfer-Encoding` | `400` by default in enforce mode |
 | `requestBody.required` | `Content-Length` is `0`, or an HTTP/1 request has neither `Content-Length` nor `Transfer-Encoding` | `400` |
+| `body.require_content_length: true` | `Transfer-Encoding` is present and `Content-Length` is absent | `411` |
 | request body media types | `REQUEST_HEADERS:Content-Type` with `@rx`, and a body sent without `Content-Type` | `415` |
 | request body size | `REQUEST_HEADERS:Content-Length`, `REQUEST_BODY_LENGTH`, `FILES_COMBINED_SIZE` for multipart, and the length of `TX:json_request_body` | `413` |
 | a JSON request body that cannot be parsed | `REQBODY_ERROR` | `400` |
@@ -96,9 +98,65 @@ The scope prefix comes from the path of the first server URL (or the Swagger
 2.0 `basePath`). Paths outside it, such as static files and health checks,
 are not touched. Paths are compared after `t:normalisePath`, so `//`, `/./`
 and `/../` cannot move a request out of the scope or past a path, and they
-are compared case-sensitively, as OpenAPI defines them. The scope is a path
+are compared case-sensitively, as OpenAPI defines them. A path with an
+encoded slash or backslash under the scope prefix matches no operation and
+is answered like an unknown endpoint, because the path rules read the decoded
+path and the path parameters are read from the raw one. The scope is a path
 only: on a Gateway that serves several virtual hosts, requests to the same
 prefix on every host are checked.
+
+## Bodies without Content-Length
+
+On Gateway 1.7.3 and later, the rules can also detect an optional body
+sent over HTTP/2 or HTTP/3 with neither `Content-Length` nor `Content-Type`.
+If the operation lists the accepted media types, enforce mode returns
+`415`. This works with rules already deployed from 1.7.1 or 1.7.2.
+
+The Gateway presents `Transfer-Encoding: chunked` to the WAF for a body
+of unknown length. It adds no such header to the upstream request.
+Earlier Gateways give the WAF neither `Content-Length` nor
+`Transfer-Encoding` for a body without `Content-Length` on HTTP/2 or
+HTTP/3, so the rules cannot tell that a body is present.
+
+To enforce `max_bytes` even for uploads the WAF does not measure, set
+`body.require_content_length: true` on the operation. In enforce mode
+a body without `Content-Length` gets `411`, including a chunked HTTP/1
+upload. The setting defaults to `false`. Even when it is enabled, clients
+can omit an optional body. The check reads only headers, so it works in
+every `waf.request_body.mode`. On HTTP/2 and HTTP/3 it requires Gateway
+1.7.3 or later.
+
+To mark an empty request explicitly, send `Content-Length: 0`. On HTTP/2
+and HTTP/3, when a `POST`, `PUT` or `PATCH` of unknown length carries
+`Content-Type` and the WAF does not inspect the body, the Gateway counts
+the body as present even if the stream ends empty. This applies to unsupported types, inspection
+set to `off` and paths whose bypass entry sets `request_body` to `skip`.
+In enforce mode such a request gets `411` with
+`body.require_content_length: true`.
+
+The generator reports `BODY_SIZE_NOT_MEASURED` for media types such as
+`application/octet-stream` until you require `Content-Length`. Check
+that clients can send the length before enabling this setting. Clients
+that stream data may only know the size when the upload ends.
+
+## Operations without a request body
+
+Use `policy.undeclared_body` to choose how to handle a body sent to an
+operation that declares no `requestBody`. The default, `deny`, returns
+`400` in enforce mode. In detect mode (the default), the rule only logs.
+Choose `log` to keep logging in enforce mode, or `pass` to omit the check.
+The rule reads only headers, so it works in every `waf.request_body.mode`.
+For HTTP/2 and HTTP/3 bodies without `Content-Length` it needs Gateway
+1.7.3 or later. The same empty streams described above count as bodies
+for `policy.undeclared_body`, so `deny` returns `400` in enforce mode.
+
+To add this check to a deployed rule set, generate and deploy it again
+with Center or the CLI from 1.7.3 or later. Review detections before
+enforcing the new revision. If an operation accepts a body, make sure
+its description includes `requestBody`. **Switch to enforce** generates a
+new revision too. For a rule set from 1.7.2 or earlier, import the
+description again under the same name and deploy that revision in detect
+mode first.
 
 ## Where the files go
 
@@ -130,8 +188,9 @@ Every check also sets the transaction variable `tx.tky_oas<base>_violation`.
   body. Bodies are inspected up to `inspect_limit_bytes`; set `max_bytes` for
   an operation within that limit.
 - Checks that read only headers (`Content-Type`, the size in
-  `Content-Length`, and a required body that is missing) reject in every
-  request body mode.
+  `Content-Length`, a required body that is missing, a body sent to an
+  operation without `requestBody`, and `body.require_content_length`)
+  reject in every request body mode.
 - A JSON body that cannot be parsed is rejected with `400`, and so is a body
   that tukuyomi cut at `inspect_limit_bytes`, because neither can be checked
   against its schema or its size. Keep `max_bytes` within the inspection
@@ -172,6 +231,7 @@ policy:
   unknown_endpoint: deny      # deny (404) | log | pass
   unknown_method: deny        # deny (405) | log | pass
   unknown_query_param: deny   # deny (400) | log | pass
+  undeclared_body: deny       # deny (400) | log | pass
   default_max_length: 1000
   default_max_body_bytes: 8192
   trailing_slash: strict      # strict | ignore
@@ -193,6 +253,7 @@ operations:
   POST /users:
     body:
       max_bytes: 16384
+      require_content_length: true  # return 411 for a body without Content-Length
       required: true
       validate_schema: false  # drop the JSON Schema check
 ```
@@ -234,7 +295,7 @@ several rule sets with separate ranges.
 
 The same description, overrides and lock file always produce the same bytes.
 The rule file, the IR, the lock file and every schema start with the sha256
-of the description, the generator version (`tukuyomi-openapi-rules/2`) and
+of the description, the generator version (`tukuyomi-openapi-rules/3`) and
 the mode. For a single uploaded file the sha256 is that of the file, as
 `sha256sum` prints it. For several files it covers each file in path order:
 its name, its length and its contents.
@@ -265,6 +326,7 @@ Where the two differ, the table says so.
 | 3.8.1 leaves `REQUEST_BODY_LENGTH` at `0` under the JSON body processor | the size check also reads `Content-Length` and the length of `TX:json_request_body`. A chunked JSON body that is too large gets `413` from the `size` check in 3.8.2 and from the `size_json` check in 3.8.1; a JSON body cut at the inspection limit gets `413` in 3.8.2 and `400` from the `parse_error` check in 3.8.1 |
 | `@validateSchema` reads the body from `TX:json_request_body` and returns true for a violation; a body that cannot be parsed leaves it silent | the rule matches on a violation, and a separate rule on `REQBODY_ERROR` rejects a body that cannot be parsed |
 | `REQUEST_FILENAME` keeps `//` and `/./` | path rules apply `t:normalisePath` |
+| 3.8.2 `@restpath` takes the segments from the raw path when it holds a `%`, so with an encoded slash in the fixed part of the path no path parameter is read and its checks do not run | a path with `%2F` or `%5C` in the path (not the query) under the scope prefix is rejected as an unknown endpoint before the path rules |
 | `ctl:ruleRemoveTargetByTag` with `ARGS:id` also removes `ARGS:ID` | the guard that keeps form fields in the CRS ignores case |
 | Coraza lower-cases argument names with Unicode rules, so `ARGS:id` also removes a field named `İd`; `(?i)` does not match it, and in 3.8.2 folds ASCII letters only | the guard also matches every form field name that is not ASCII |
 | `@validateSchema` treats `format` as an annotation | known formats are added to the schema as `pattern` |
@@ -301,14 +363,19 @@ the appendix. Until then the same `404` applies.
 
 - Multipart, XML and other non-JSON bodies are checked for content type and
   size only (`BODY_NOT_VALIDATED`).
-- A body without `Content-Length` (chunked, or on HTTP/2 and HTTP/3) is
-  measured only when it is JSON, a form or multipart. The WAF does not measure
-  other types, so `max_bytes` does not limit them then.
-- On HTTP/2 and HTTP/3, a request that has neither `Content-Length` nor
-  `Content-Type` is not rejected when the body is optional, and a missing
-  required body is noticed only when `Content-Length` is `0`.
-- A body sent to an operation that declares no `requestBody` is not rejected
-  by these rules. The CRS handles it as it does for any other request.
+- Without `Content-Length`, `max_bytes` can only check the bytes the WAF
+  inspects. This covers JSON, XML, URL-encoded forms and multipart bodies
+  up to the inspection limit. For other types, or when body inspection is
+  off or skipped, use `body.require_content_length` to enforce the limit.
+- On HTTP/2 and HTTP/3 without `Content-Length`, the Gateway finds out
+  whether a body is present from its inspection or, when it does not
+  inspect the body, by checking for a first byte. For a `POST`, `PUT` or
+  `PATCH` with a `Content-Type` that it does not inspect, it assumes a
+  body is present, so that the application can respond before the client
+  sends any data.
+- For an empty POST, PUT or PATCH, the Gateway supplies `Content-Length: 0`
+  to the WAF. For other methods on HTTP/2 or HTTP/3, the required body
+  check can only detect an empty body if the client sends `Content-Length: 0`.
 - The CRS keeps its own list of accepted content types and rejects others with
   `403`. If an operation accepts a type outside it, such as
   `application/octet-stream`, add the type to
@@ -346,6 +413,7 @@ the appendix. Until then the same `404` applies.
 | `UNSUPPORTED_PARAM_NAME` | the name has characters the rules do not support |
 | `UNSUPPORTED_PATH` | the path or method cannot become a rule and is left out |
 | `BODY_NOT_VALIDATED` | the body type is checked for type and size only |
+| `BODY_SIZE_NOT_MEASURED` | the WAF cannot check the size of this media type without `Content-Length` |
 | `SECURITY_NOT_CHECKED` | the security requirement is not checked |
 | `MULTIPLE_SERVER_PATHS` | servers use different paths; the first is the scope |
 | `SERVER_VARIABLE` | a server URL used the default values of its variables |

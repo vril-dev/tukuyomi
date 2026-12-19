@@ -5,6 +5,11 @@
 
 ## コマンドの役割
 
+通常の Compose 環境は seed の管理者で始まり、最初にパスワードの変更が必要です。
+`make smoke` や `make ci-local` を初めて実行する前に、`make compose-up` で起動して管理画面でパスワードを変更し、
+変更後のパスワードを環境変数 `WAF_ADMIN_PASSWORD` に設定してください。
+この環境にサインインするほかのスクリプト（FP tuner の試験、PHP-FPM と PSGI の実行環境の操作）にも、同じ変数が必要です。
+
 | コマンド | 主目的 | 使いどころ |
 | --- | --- | --- |
 | `make smoke` | 通常 compose 構成に対する高速な管理画面 / routed-proxy 回帰テスト | 日常的な commit や config 変更前 |

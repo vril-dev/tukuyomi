@@ -11,7 +11,6 @@ import (
 	"net/url"
 	"os"
 	"path/filepath"
-	"slices"
 	"strings"
 	"sync"
 	"time"
@@ -21,6 +20,7 @@ import (
 	"tukuyomi/internal/bypassconf"
 	"tukuyomi/internal/config"
 	"tukuyomi/internal/policyhost"
+	"tukuyomi/internal/requeststate"
 	"tukuyomi/internal/runtimefiles"
 )
 
@@ -94,6 +94,7 @@ type ipReputationStore struct {
 	feedBlock      []netip.Prefix
 	activeBlock    []netip.Prefix
 	dynamicBlock   map[string]time.Time
+	dynamicIndex   requeststate.Index
 	lastRefreshAt  time.Time
 	lastRefreshErr string
 
@@ -142,6 +143,7 @@ func ReloadIPReputation() error {
 	if err != nil {
 		return err
 	}
+	startRuntimeIPReputation(&rt)
 
 	ipReputationMu.Lock()
 	defer ipReputationMu.Unlock()
@@ -649,6 +651,13 @@ func mustMarshalIPReputationObject(value map[string]any) []byte {
 	return raw
 }
 
+func startRuntimeIPReputation(rt *runtimeIPReputationConfig) {
+	rt.Default.Store.start()
+	for _, scope := range rt.Hosts {
+		scope.Store.start()
+	}
+}
+
 func closeRuntimeIPReputation(rt *runtimeIPReputationConfig) {
 	if rt == nil {
 		return
@@ -718,16 +727,25 @@ func newIPReputationStore(cfg ipReputationConfig) (*ipReputationStore, error) {
 		staticBlock:     block,
 		activeBlock:     applyIPAllowlist(block, allow),
 		dynamicBlock:    map[string]time.Time{},
+		dynamicIndex:    requeststate.Index{Limit: requeststate.MaxCounters},
 		ctx:             ctx,
 		cancel:          cancel,
 	}
-	if store.enabled && len(store.feedURLs) > 0 {
-		if err := store.refresh(ctx); err != nil {
-			store.lastRefreshErr = err.Error()
-		}
-		go store.refreshLoop()
-	}
 	return store, nil
+}
+
+// start fetches the feeds once and then keeps refreshing them. Validating or
+// reading a configuration builds stores without starting them, so only a
+// configuration that is applied fetches feeds. The caller starts the store
+// before it becomes visible, and closes it when it is replaced.
+func (s *ipReputationStore) start() {
+	if s == nil || !s.enabled || len(s.feedURLs) == 0 {
+		return
+	}
+	if err := s.refresh(s.ctx); err != nil {
+		s.lastRefreshErr = err.Error()
+	}
+	go s.refreshLoop()
 }
 
 func (s *ipReputationStore) Close() {
@@ -768,7 +786,7 @@ func (s *ipReputationStore) isBlockedAt(ipStr string, now time.Time) bool {
 		if containsIPPrefix(s.configAllow, ip) {
 			return false
 		}
-		s.cleanupDynamicLocked(now)
+		requeststate.Expire(&s.dynamicIndex, s.dynamicBlock, now)
 		if until, ok := s.dynamicBlock[ip.Unmap().String()]; ok && now.Before(until) {
 			return true
 		}
@@ -780,7 +798,7 @@ func (s *ipReputationStore) isBlockedAt(ipStr string, now time.Time) bool {
 	if containsIPPrefix(s.effectiveAllow, ip) {
 		return false
 	}
-	s.cleanupDynamicLocked(now)
+	requeststate.Expire(&s.dynamicIndex, s.dynamicBlock, now)
 	if until, ok := s.dynamicBlock[ip.Unmap().String()]; ok && now.Before(until) {
 		return true
 	}
@@ -833,13 +851,12 @@ func (s *ipReputationStore) ApplyPenalty(ipStr string, ttl time.Duration, now ti
 	} else if containsIPPrefix(s.effectiveAllow, ip) {
 		return false
 	}
-	s.cleanupDynamicLocked(now)
 	key := ip.String()
 	until := now.Add(ttl)
 	if existing, ok := s.dynamicBlock[key]; ok && existing.After(until) {
 		until = existing
 	}
-	s.dynamicBlock[key] = until
+	requeststate.Store(&s.dynamicIndex, s.dynamicBlock, key, until, now, until)
 	return true
 }
 
@@ -993,17 +1010,6 @@ func (s *ipReputationStore) feedDecisionUnavailableLocked() bool {
 	return s != nil && s.enabled && len(s.feedURLs) > 0 && strings.TrimSpace(s.lastRefreshErr) != ""
 }
 
-func (s *ipReputationStore) cleanupDynamicLocked(now time.Time) {
-	if len(s.dynamicBlock) == 0 {
-		return
-	}
-	for key, until := range s.dynamicBlock {
-		if !now.Before(until) {
-			delete(s.dynamicBlock, key)
-		}
-	}
-}
-
 func parseIPPrefix(raw string) (netip.Prefix, error) {
 	value := strings.TrimSpace(raw)
 	if value == "" {
@@ -1044,11 +1050,13 @@ func dedupeIPPrefixes(in []netip.Prefix) []netip.Prefix {
 		return nil
 	}
 	out := make([]netip.Prefix, 0, len(in))
+	seen := make(map[netip.Prefix]struct{}, len(in))
 	for _, prefix := range in {
 		masked := prefix.Masked()
-		if slices.Contains(out, masked) {
+		if _, exists := seen[masked]; exists {
 			continue
 		}
+		seen[masked] = struct{}{}
 		out = append(out, masked)
 	}
 	return out

@@ -24,6 +24,7 @@ import (
 	"tukuyomi/internal/bypassconf"
 	"tukuyomi/internal/challengecookie"
 	"tukuyomi/internal/policyhost"
+	"tukuyomi/internal/requestpath"
 	"tukuyomi/internal/runtimefiles"
 	"tukuyomi/internal/semanticprovider"
 	"tukuyomi/internal/semanticrisk"
@@ -511,9 +512,10 @@ func evaluateSemanticRequest(r *http.Request, clientIP, requestID string, now ti
 		return semanticEvaluation{Action: semanticActionNone}
 	}
 
-	path := sanitizeSemanticText(r.URL.Path)
+	// An exempt prefix holds only when every reading of the path is under it.
+	paths := requestpath.FromURL(r.URL)
 	for _, pfx := range cfg.ExemptPathPrefixes {
-		if pfx == "/" || strings.HasPrefix(path, pfx) {
+		if pfx == "/" || paths.All(func(p string) bool { return strings.HasPrefix(sanitizeSemanticText(p), pfx) }) {
 			eval := semanticEvaluation{Action: semanticActionNone, HostScope: scope.ScopeKey}
 			scope.Runtime.observe(eval)
 			return eval

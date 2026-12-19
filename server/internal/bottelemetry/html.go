@@ -70,11 +70,20 @@ func BufferResponseBodyWithLimit(res *http.Response, limit int64) error {
 	}
 	lr := io.LimitReader(res.Body, limit+1)
 	body, err := io.ReadAll(lr)
-	if err != nil {
+	if err != nil || int64(len(body)) > limit {
+		// The response is sent without the script, so give back what was
+		// read: the rest of the body, or the error that stopped the read.
+		rest := io.Reader(res.Body)
+		if err != nil {
+			rest = readerFunc(func([]byte) (int, error) { return 0, err })
+		} else {
+			err = io.ErrShortBuffer
+		}
+		res.Body = struct {
+			io.Reader
+			io.Closer
+		}{io.MultiReader(bytes.NewReader(body), rest), res.Body}
 		return err
-	}
-	if int64(len(body)) > limit {
-		return io.ErrShortBuffer
 	}
 	_ = res.Body.Close()
 	res.Body = io.NopCloser(bytes.NewReader(body))
@@ -84,3 +93,7 @@ func BufferResponseBodyWithLimit(res *http.Response, limit int64) error {
 	}
 	return nil
 }
+
+type readerFunc func([]byte) (int, error)
+
+func (f readerFunc) Read(p []byte) (int, error) { return f(p) }

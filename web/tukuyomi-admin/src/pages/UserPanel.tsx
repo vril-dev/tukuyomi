@@ -80,10 +80,10 @@ function localDateTimeToRFC3339(value: string) {
   return date.toISOString();
 }
 
-export default function UserPanel() {
+export default function UserPanel({ onPasswordChanged }: { onPasswordChanged: () => void }) {
   const { tx } = useI18n();
   const { readOnly } = useAdminRuntime();
-  const { refresh, session } = useAuth();
+  const { refresh, session, logout, loading: actionLoading } = useAuth();
   const [loading, setLoading] = useState(true);
   const [accountSaving, setAccountSaving] = useState(false);
   const [passwordSaving, setPasswordSaving] = useState(false);
@@ -148,8 +148,10 @@ export default function UserPanel() {
   }, []);
 
   useEffect(() => {
-    void loadUserSecurity();
-  }, [loadUserSecurity]);
+    if (!session.must_change_password) {
+      void loadUserSecurity();
+    }
+  }, [loadUserSecurity, session.must_change_password]);
 
   useEffect(() => {
     let cancelled = false;
@@ -247,6 +249,7 @@ export default function UserPanel() {
       });
       setPasswordForm({ currentPassword: "", newPassword: "" });
       setFormNotice(setPasswordFeedback, tx("Password changed. Sign in again."));
+      onPasswordChanged();
       await refresh();
     } catch (err: unknown) {
       const message = err instanceof Error ? err.message : String(err);
@@ -438,6 +441,109 @@ export default function UserPanel() {
     }
   }
 
+  const passwordUsername = account?.username || session.user?.username || "";
+
+  const passwordFields = (inputClass: string, autoFocus: boolean) => (
+    <>
+      <UserField label={tx("Current password")}>
+        <input
+          type="password"
+          value={passwordForm.currentPassword}
+          onChange={(e) =>
+            setPasswordForm((current) => ({
+              ...current,
+              currentPassword: e.target.value,
+            }))
+          }
+          className={inputClass}
+          autoComplete="current-password"
+          autoFocus={autoFocus}
+          disabled={readOnly || passwordSaving}
+        />
+      </UserField>
+      <UserField label={tx("New password")} hint={tx("12 characters minimum.")}>
+        <input
+          type="password"
+          value={passwordForm.newPassword}
+          onChange={(e) =>
+            setPasswordForm((current) => ({
+              ...current,
+              newPassword: e.target.value,
+            }))
+          }
+          className={inputClass}
+          autoComplete="new-password"
+          disabled={readOnly || passwordSaving}
+        />
+      </UserField>
+    </>
+  );
+
+  const passwordUsernameField = (
+    <input className="sr-only" value={passwordUsername} readOnly autoComplete="username" tabIndex={-1} />
+  );
+
+  const passwordSection = (
+    <section className="rounded-lg border border-neutral-200 bg-white p-4">
+      <form onSubmit={onChangePassword} className="space-y-3">
+        {passwordUsernameField}
+        <div className="text-sm font-medium">{tx("Change Password")}</div>
+        <div className="grid gap-3 md:grid-cols-2">
+          {passwordFields("w-full rounded border border-neutral-200 bg-white", false)}
+        </div>
+        <div className="flex flex-wrap items-center gap-2">
+          <button type="submit" disabled={readOnly || passwordSaving}>
+            {passwordSaving ? tx("Saving...") : tx("Change Password")}
+          </button>
+        </div>
+        <FormMessage feedback={passwordFeedback} />
+      </form>
+    </section>
+  );
+
+  if (session.must_change_password) {
+    return (
+      <div className="min-h-screen bg-neutral-100 text-neutral-950 flex items-center justify-center px-4">
+        <div className="w-full max-w-md rounded-[28px] border border-neutral-200 bg-white shadow-sm p-6 sm:p-8 space-y-6">
+          <div className="space-y-2">
+            <p className="text-xs uppercase tracking-[0.3em] text-neutral-500">TUKUYOMI</p>
+            <h1 className="text-3xl font-semibold">{tx("Password change required")}</h1>
+          </div>
+
+          <div className="space-y-2 text-xs text-neutral-700">
+            {passwordUsername ? <p>{tx("Signed in as {username}.", { username: passwordUsername })}</p> : null}
+            <p>{tx("This account is still using its initial or reset password. Choose a new password to open the rest of the console.")}</p>
+            <p>{tx("After the change, you will be signed out and need to sign in again with the new password.")}</p>
+          </div>
+
+          <form onSubmit={onChangePassword} className="space-y-4">
+            {passwordUsernameField}
+            {passwordFields(
+              "w-full rounded-md border border-neutral-300 bg-white px-3 py-2 text-xs outline-none focus:ring-2 focus:ring-neutral-900/10",
+              true,
+            )}
+            <FormMessage feedback={passwordFeedback} />
+            <button
+              type="submit"
+              className="w-full rounded-md bg-neutral-950 px-4 py-2.5 text-xs font-medium text-white disabled:opacity-50"
+              disabled={readOnly || passwordSaving}
+            >
+              {passwordSaving ? tx("Saving...") : tx("Change Password")}
+            </button>
+            <button
+              type="button"
+              className="w-full rounded-md border border-neutral-300 bg-white px-4 py-2.5 text-xs text-neutral-800"
+              disabled={actionLoading}
+              onClick={() => void logout()}
+            >
+              {actionLoading ? "..." : tx("Logout")}
+            </button>
+          </form>
+        </div>
+      </div>
+    );
+  }
+
   if (loading) {
     return <div className="w-full p-4 text-neutral-500">{tx("Loading user...")}</div>;
   }
@@ -455,7 +561,7 @@ export default function UserPanel() {
           <span className="rounded bg-neutral-100 px-2 py-1">
             {tx("role")}: {account?.role || "-"}
           </span>
-          {(account?.must_change_password || session.must_change_password) ? (
+          {account?.must_change_password ? (
             <span className="rounded bg-amber-100 px-2 py-1 text-amber-900">
               {tx("Password change required")}
             </span>
@@ -463,7 +569,7 @@ export default function UserPanel() {
         </div>
       </header>
 
-      {(account?.must_change_password || session.must_change_password) ? (
+      {account?.must_change_password ? (
         <div className="rounded border border-amber-300 bg-amber-50 px-3 py-2 text-xs text-amber-900">
           {tx("Change the initial password before continuing.")}
         </div>
@@ -532,49 +638,7 @@ export default function UserPanel() {
         </form>
       </section>
 
-      <section className="rounded-lg border border-neutral-200 bg-white p-4">
-        <form onSubmit={onChangePassword} className="space-y-3">
-          <div className="text-sm font-medium">{tx("Change Password")}</div>
-          <div className="grid gap-3 md:grid-cols-2">
-            <UserField label={tx("Current password")}>
-              <input
-                type="password"
-                value={passwordForm.currentPassword}
-                onChange={(e) =>
-                  setPasswordForm((current) => ({
-                    ...current,
-                    currentPassword: e.target.value,
-                  }))
-                }
-                className="w-full rounded border border-neutral-200 bg-white"
-                autoComplete="current-password"
-                disabled={readOnly || passwordSaving}
-              />
-            </UserField>
-            <UserField label={tx("New password")} hint={tx("12 characters minimum.")}>
-              <input
-                type="password"
-                value={passwordForm.newPassword}
-                onChange={(e) =>
-                  setPasswordForm((current) => ({
-                    ...current,
-                    newPassword: e.target.value,
-                  }))
-                }
-                className="w-full rounded border border-neutral-200 bg-white"
-                autoComplete="new-password"
-                disabled={readOnly || passwordSaving}
-              />
-            </UserField>
-          </div>
-          <div className="flex flex-wrap items-center gap-2">
-            <button type="submit" disabled={readOnly || passwordSaving}>
-              {passwordSaving ? tx("Saving...") : tx("Change Password")}
-            </button>
-          </div>
-          <FormMessage feedback={passwordFeedback} />
-        </form>
-      </section>
+      {passwordSection}
 
       <section className="rounded-lg border border-neutral-200 bg-white p-4 space-y-3">
         <div className="text-sm font-medium">{tx("Two-step verification")}</div>

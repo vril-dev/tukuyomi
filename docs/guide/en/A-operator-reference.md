@@ -65,7 +65,8 @@ Env typically required for container startup:
   helpers.
 - `server.read_header_timeout_sec`: request line and headers only.
 - `server.read_timeout_sec`: inbound read budget for request line +
-  headers + body in total.
+  headers + body in total. On HTTP/3, from 1.7.3, the limit applies
+  to each request body separately and starts after the headers arrive.
 - `server.write_timeout_sec`: upper bound for response write.
 - `server.idle_timeout_sec`: upper bound for keep-alive idle between
   requests.
@@ -278,6 +279,20 @@ run it, prepare an existing bucket and set
 - CLI / automation use **per-user personal access tokens**.
 - Gateway and Center admin UIs use username / password login plus a
   DB-backed session cookie.
+- An administrator created from a seed file (`make setup`) changes the password
+  at first sign-in on Gateway or Center, then signs in again. An administrator
+  created from `TUKUYOMI_ADMIN_BOOTSTRAP_*` keeps the password you chose.
+  The exception is one created by 1.7.2 or earlier whose first password was
+  never changed: change it once after the upgrade.
+  While `must_change_password` is set, you can check the session, change the
+  password, complete sign-in MFA and sign out. Other admin API requests return
+  `403`, including those made with that user's personal access tokens. The
+  tokens work again after the change, so revoke any you do not recognize.
+  Gateway and Center allow this initial password change even with `admin.read_only=true`.
+- With `admin.read_only=true`, Center rejects every admin API request that is
+  not a read with `403` and `read_only: true`, such as approving enrollments,
+  revoking devices, assigning rules, runtimes and app deployments, and
+  Remote SSH sessions. Signing in and out and checking proxy rules still work.
 - Sign-in and MFA bodies are read up to 8 KiB. Passwords are checked
   with argon2id (64 MiB and about a tenth of a second of a CPU core per
   check), so at most 2 sign-in checks run at once and up to 8 more wait
@@ -419,6 +434,26 @@ Three patterns for the response on upstream failure:
 - `error_redirect_url` set: redirect `GET` / `HEAD`, plain-text `503`
   for everything else.
 
+`error_html_file` must name a regular file of at most 1 MiB whose name
+ends in `.html` or `.htm` (any letter case); a symbolic link must point to
+such a file. The Gateway reads it when it applies the configuration.
+Validation, saving, rollback and startup reject any other setting, and a
+stored configuration that breaks the rule keeps the Gateway from starting.
+
+Clients receive an HTTP/1 upstream's rejection, such as `413`, even
+during an upload. `response_header_timeout` starts after the whole
+request has been sent.
+
+An HTTP/1 client disconnect after the Gateway has read the request
+cancels the upstream request or the wait for a connection. A client that
+closes only its sending side counts as disconnected. The Gateway does
+not retry the request or count the cancellation against the upstream
+for passive health or the circuit breaker.
+
+From 1.7.3, a `HEAD` response sent to an HTTP/1 client keeps the
+upstream's `Content-Length`. With buffering enabled this also holds
+when the value exceeds `max_response_buffer_bytes`.
+
 A buffered upstream response (`max_response_buffer_bytes` above `0`)
 whose body ends before its declared `Content-Length`, or before the end
 of a chunked body, is an upstream failure. A streamed one is aborted
@@ -455,6 +490,14 @@ Routing model:
   `action.query_rewrite`: outbound rewriting.
 - `action.request_headers` / `action.response_headers`: bounded
   header control.
+- An `Accept-Encoding` that a route sets or removes in
+  `request_headers` changes only the request to the upstream. From
+  1.7.3, the Gateway compresses a response by the `Accept-Encoding` of
+  the client's request. Before, it used the one sent to the upstream,
+  so a route that set it made the Gateway compress for clients that did
+  not accept compression, and a route that removed it stopped the
+  compression. A response that the upstream compresses because of that
+  header still reaches every client as it is.
 - `response_header_sanitize`: the final response-header safety gate.
 - The structured editor surfaces the workflow in this order:
   1. `Upstreams`
@@ -506,7 +549,14 @@ Request body inspection (since 1.6.0, applied after a restart):
 
 - `mode`: `enforce` (default) inspects and blocks, `detect` records
   body-caused blocks as `waf_block_dry_run` without stopping requests,
-  `off` skips body inspection as releases before 1.6.0 did.
+  `off` skips inspection of the body contents.
+- From 1.7.3 the WAF sees `Transfer-Encoding: chunked` for HTTP/2 and
+  HTTP/3 bodies without `Content-Length`. The Gateway finds out whether
+  a body is present from its inspection or, when it does not inspect
+  the body, by checking for the first byte. A `POST`, `PUT` or `PATCH`
+  with a `Content-Type` is the exception: if inspection is off, skipped
+  for the path by a bypass entry (`request_body: skip`) or unavailable
+  for that type, the Gateway assumes a body without waiting for data.
 - Form, multipart, JSON and XML bodies are inspected up to
   `inspect_limit_bytes` (1 KiB to 1 MiB); the rest streams through.
   `oversize_action: reject` answers `413` instead.
@@ -518,6 +568,15 @@ Request body inspection (since 1.6.0, applied after a restart):
 
 ### A.3.3 Runtime backend operations
 
+- PSGI app names, PHP-FPM `runtime_id` values and Supervisor worker
+  generations are used as directory names, so each must be a single name:
+  neither `.` nor `..`, and no `/` or `\`. Its directory must be a direct
+  child of its root and cannot be a symbolic link. The Gateway refuses to
+  start with a stored app name or `runtime_id` that breaks this rule.
+- Device enrollment follows redirects only on the original scheme, host and
+  port; any other redirect fails the enrollment. A health check follows
+  the same redirects. For any other redirect it uses the backend's own
+  3xx answer, which counts as healthy.
 - The normalized `upstream_runtime` DB domain holds **opt-in runtime
   overrides per backend key** materialized from direct upstreams /
   DNS discovery. `data/conf/upstream-runtime.json` is seed / export
@@ -704,6 +763,8 @@ groups:
   inspection limit (1 KiB to 1 MiB, not with `skip`). Entries with
   these options keep the WAF on; only entries with neither
   `extra_rule` nor body options are full bypasses.
+- An entry applies to a request only when every reading of the request
+  path matches it (A.5.14).
 
 ### A.5.2 Country block
 
@@ -724,11 +785,27 @@ groups:
 
 ### A.5.3 Rate limit
 
+The in-memory state of rate limiting, quarantine, temporary IP blocks and
+pending bot challenges holds at most 65,536 entries per table. The request
+histories of semantic security and bot behavior, and the rate limit of the
+admin API, hold at most 4,096. A new key replaces an expired entry first. If
+the table is still full, the entry that would expire first is removed, so a
+count or temporary block can end early. Rate limits keyed by a session or
+JWT subject use a table of their own, so they never displace the counters of
+IP addresses and countries.
+
+Bot behavior checks count up to 4,096 distinct paths and 4,096 distinct
+`User-Agent` values per IP address per window. A `path_fanout_threshold`
+or `ua_churn_threshold` above that limit cannot be reached.
+
 `paths.rate_limit_file` defaults to `conf/rate-limit.json`.
 
 - JSON has `default_policy` and `rules`.
 - `key_by`: `ip` / `country` / `ip_country` / `session` /
   `ip_session` / `jwt_sub` / `ip_jwt_sub`.
+- A rule applies to a request when any reading of the request path
+  matches it (A.5.14). For each reading, the first rule in order that
+  matches is used.
 - Adaptive throttling can use bot / semantic risk.
 - Feedback can promote sustained abuse to **bot-defense quarantine**.
 
@@ -738,6 +815,11 @@ groups:
 
 - Supports local files and HTTP / HTTPS feeds.
 - Inline allowlist takes precedence over feed-based blocks.
+- Validating, reading or exporting the configuration does not fetch
+  feeds. The Gateway fetches them when it applies the configuration
+  (save or startup) and then refreshes them every
+  `refresh_interval_sec`. Applying a new configuration stops the refresh
+  of the previous one.
 - Request-time security order: **`ip_reputation → bot_defense →
   semantic`**.
 
@@ -778,6 +860,10 @@ groups:
 - Notifications are about **aggregate state transitions**, not
   per-request events.
 - `webhook` and `email` are supported.
+- Webhook redirects must keep the original scheme, host and port.
+  Otherwise delivery fails.
+- Set the email subject prefix (`subject_prefix`) on one line. Line breaks
+  cause both configuration validation and mail delivery to fail.
 - Test notifications via `/notifications/test`.
 - Sink / runtime status via `/notifications/status`.
 
@@ -796,11 +882,25 @@ Major features:
 - Path-aware overrides
 - Global / per-flow `dry_run`
 
+The challenge, the signal checks and the behavior counting apply to
+`GET` requests only. A quarantine rejects a client with
+`quarantine.status_code` for every method. Before 1.7.3, a quarantined
+client could still send `POST`, `PUT`, `DELETE` and other requests that
+are not `GET`. `path_prefixes`, `exempt_cidrs` and `dry_run` limit the
+quarantine in the same way for every method.
+
+A request is in the scope of `path_prefixes` when any reading of its
+path is under one of the prefixes (A.5.14). When the readings of a path
+lead to different path-aware overrides (`path_policies`), the stricter
+value of every setting applies.
+
 ### A.5.10 Semantic security
 
 `paths.semantic_file` defaults to `conf/semantic.json`.
 
 - Enforcement stages: `off` / `log_only` / `challenge` / `block`.
+- A request skips scoring only when every reading of its path is under
+  one of the `exempt_path_prefixes` (A.5.14).
 - Request scoring with temporal signals.
 - The `semantic_anomaly` log includes `reason_list` and
   `score_breakdown`.
@@ -853,6 +953,48 @@ hash policy, logs and country lookup see.
   set or overwrite it.
 - Route `access.*` CIDRs keep using the connection source.
 - A listener setting: **restart required**.
+
+### A.5.14 How request paths are matched
+
+From 1.7.3, the policy files that name a path read the path of a request in
+two ways, and in a third way when an escape is written twice:
+
+- **As received.** Every `%XX` escape is decoded once and nothing else
+  changes: `/a%2Fb` is `/a/b`, `//a` stays `//a`, and `/a/../b` stays
+  `/a/../b`.
+- **Normalized.** In addition, `\` and `%5C` are read as `/`,
+  `;parameters` are removed from every segment, repeated slashes are
+  merged, and `.` and `..` segments are resolved (RFC 3986 section 5.2.4).
+  `/a/..%2Fb;x=1//c` is `/b/c`. A trailing slash stays.
+- **Decoded again.** Only when an escape is written twice (`%252e`): the
+  normalized reading of the path with those escapes decoded as well, which
+  is what an application that decodes the path again reads.
+  `/a/%252e%252e/b` is `/b`.
+
+In the first two readings an escape is decoded once: `%252e` is the text
+`%2e`, not a dot.
+
+Which readings must match depends on what the rule does:
+
+| Rule | Applies to a request when |
+| --- | --- |
+| Rate limit rule (`exact`, `prefix`, `regex`) | any reading matches; when the readings lead to different rules, the request counts in each of them |
+| Bot defense scope (`path_prefixes`) | any reading is under a prefix |
+| Bot defense `path_policies` | each reading selects a policy; when they differ, the stricter value of every setting applies |
+| WAF bypass entry (full bypass, `extra_rule`, `request_body`) | every reading matches |
+| Semantic `exempt_path_prefixes` | every reading is under a prefix |
+
+A rule that restricts a request thus also applies to the other spellings of
+its path, and an exemption holds only for a path that every reading puts
+inside it. `/static/a%2Fb` and `/static//a` are inside a `/static/` entry in
+every reading and stay exempt; `/static/..%2Fadmin` is not.
+
+The match types keep their meaning: an entry that ends in `/` is a prefix,
+other entries name one path (a bypass entry also accepts repeated
+slashes and one trailing slash on the request), and paths are compared
+case-sensitively. A bypass entry is read as an escaped path once, when it is
+loaded, so `/a%2Fb/` and `/a/b/` are one entry. Route matching, route
+`access` and cache rules read the path as received.
 
 ## A.6 Logs and cache
 
@@ -914,8 +1056,40 @@ Behavior:
 - The bounded **L1 memory cache** can be enabled.
 - `POST /tukuyomi-api/cache-store/clear` clears everything
   immediately.
-- Authenticated traffic and upstream responses with `Set-Cookie`
-  are not stored.
+- Validating the cache store settings does not create `store_dir`. The
+  Gateway creates it when it applies enabled settings, and rejects the
+  settings if it cannot.
+- Only `GET` and `HEAD` requests without a body can use the cache.
+- The Gateway bypasses the cache if any `Cookie` or `Authorization` field
+  remains after it removes its own admin cookies. Responses with
+  `Set-Cookie` are never stored.
+- The matching rule's `ttl` applies even if the upstream sends
+  `Cache-Control: no-cache` or `max-age=0`. The Gateway respects
+  `no-store` and `private`.
+- Clients receive the full response even if the body exceeds the
+  cache's `max_bytes`. The Gateway then stops copying the body and
+  removes the temporary file.
+- From 1.7.3, the Gateway removes only the files it wrote from
+  `store_dir`: names of 64 hexadecimal digits ending in `.json` or
+  `.body`, and its temporary files. Before, applying the settings also
+  removed other `.json` files that it could not read as cache entries.
+- From 1.7.3, `max_bytes` also counts the key and headers of each
+  stored response and 4 KiB for each entry, which stands for its two
+  files and its record in memory. A response without a body, such as
+  `204`, `302`, `404` or a `HEAD` response, counts too, and a
+  `max_bytes` below that size stores nothing. `cache_size_bytes` in the
+  status includes the same amounts. At the first start after the
+  upgrade, a cache that now exceeds `max_bytes` loses its least recently
+  used entries.
+- From 1.7.3, a stored response is returned only to requests that match
+  the upstream's `Vary` header. List a header in the rule's `vary` to
+  keep one response per value. Otherwise only one is kept per cache key.
+- If the Gateway changes a request header named in `Vary` before
+  forwarding it, it skips storing the response. `X-Forwarded-Proto` and
+  `X-Forwarded-Host` do not prevent storing, because the scheme and host
+  are part of the cache key.
+- From 1.7.3, requests with `Range` go to the upstream, and HTTP and
+  HTTPS responses are stored separately.
 
 Diagnostic headers:
 

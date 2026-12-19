@@ -17,7 +17,7 @@ package openapirules
 
 // GeneratorVersion names the output format. It is written into every
 // generated file and changes only when the generated rules change shape.
-const GeneratorVersion = "tukuyomi-openapi-rules/2"
+const GeneratorVersion = "tukuyomi-openapi-rules/3"
 
 // IRVersion is the version of the intermediate representation format.
 const IRVersion = 1
@@ -96,6 +96,8 @@ type Policy struct {
 	// UnknownQueryParam applies to query parameters that the operation does
 	// not declare: deny (400), log, or pass.
 	UnknownQueryParam string `yaml:"unknown_query_param"`
+	// UndeclaredBody applies to operations without a requestBody.
+	UndeclaredBody string `yaml:"undeclared_body"`
 	// DefaultMaxLength is applied to strings that have no maxLength.
 	DefaultMaxLength int `yaml:"default_max_length"`
 	// DefaultMaxBodyBytes is applied to request bodies. OpenAPI has no
@@ -184,9 +186,10 @@ type Param struct {
 
 // Body is the request body of an operation.
 type Body struct {
-	Required     bool     `yaml:"required"`
-	ContentTypes []string `yaml:"content_types"`
-	MaxBytes     int      `yaml:"max_bytes"`
+	Required             bool     `yaml:"required"`
+	ContentTypes         []string `yaml:"content_types"`
+	MaxBytes             int      `yaml:"max_bytes"`
+	RequireContentLength bool     `yaml:"require_content_length"`
 	// SchemaFile is the JSON Schema for JSON bodies, relative to the
 	// generated asset directory.
 	SchemaFile string `yaml:"schema_file,omitempty"`
@@ -221,6 +224,7 @@ const (
 	WarnUnsupportedName        = "UNSUPPORTED_PARAM_NAME"
 	WarnUnsupportedPath        = "UNSUPPORTED_PATH"
 	WarnBodyNotValidated       = "BODY_NOT_VALIDATED"
+	WarnBodySizeNotMeasured    = "BODY_SIZE_NOT_MEASURED"
 	WarnSecurityNotChecked     = "SECURITY_NOT_CHECKED"
 	WarnMultipleServerPaths    = "MULTIPLE_SERVER_PATHS"
 	WarnServerVariable         = "SERVER_VARIABLE"

@@ -92,11 +92,17 @@ const (
 	edgeProxyLockReasonStoreMissing    = "store_unavailable"
 )
 
+// edgeAppDeployScriptWaitDelay is how long the output of a deploy script is read
+// after the script ended or was stopped. A child that keeps the output open does
+// not hold up the status refresh longer than this.
+var edgeAppDeployScriptWaitDelay = 5 * time.Second
+
 var (
 	edgeDeviceIDPattern = regexp.MustCompile(`^[A-Za-z0-9._:-]{1,128}$`)
 	edgeKeyIDPattern    = regexp.MustCompile(`^[A-Za-z0-9._:-]{1,128}$`)
 
 	errEdgeDeviceIdentityNotFound               = errors.New("edge device identity not found")
+	errEdgeCenterStatusResponseTooLarge         = errors.New("center status response exceeds the size limit")
 	errEdgeRemoteSSHCenterSigningKeyUnavailable = errors.New("center remote ssh signing key unavailable")
 
 	edgeDeviceStatusRefreshTriggerMu sync.RWMutex
@@ -1689,13 +1695,7 @@ func addGatewayConfigSnapshotDomains(builder *edgeconfigsnapshot.Builder, ruleAr
 	}
 
 	if raw, etag, _, err := loadAppConfigStorage(false); err == nil {
-		redacted, paths, redactErr := edgeconfigsnapshot.RedactAppConfigRaw(raw)
-		if redactErr != nil {
-			builder.AddDomainError(appConfigDomain, redactErr)
-		} else {
-			builder.AddRedactedPaths(paths...)
-			builder.AddRawDomain(appConfigDomain, etag, redacted)
-		}
+		builder.AddRawDomain(appConfigDomain, etag, []byte(raw))
 	} else {
 		builder.AddDomainError(appConfigDomain, err)
 	}
@@ -2797,6 +2797,13 @@ func applyEdgeProxyRuleAssignment(ctx context.Context, identity edgeDeviceIdenti
 
 	raw, err := downloadEdgeProxyRuleBundle(ctx, identity, normalized)
 	if err != nil {
+		status.ApplyState = "failed"
+		status.LocalProxyETag = currentETag
+		status.ApplyError = err.Error()
+		setEdgeProxyRuleApplyStatus(status)
+		return
+	}
+	if err := checkProxyRulesNotRedacted(raw); err != nil {
 		status.ApplyState = "failed"
 		status.LocalProxyETag = currentETag
 		status.ApplyError = err.Error()
@@ -4271,6 +4278,16 @@ func runEdgeAppDeployScript(ctx context.Context, script string, cwd string, time
 	runCtx, cancel := context.WithTimeout(ctx, time.Duration(timeoutSec)*time.Second)
 	defer cancel()
 	cmd := exec.CommandContext(runCtx, "/bin/sh", "-eu", "-c", script)
+	// The script gets its own process group so that a timeout stops the children
+	// of the shell too, which otherwise keep the output open.
+	cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
+	cmd.Cancel = func() error {
+		if err := syscall.Kill(-cmd.Process.Pid, syscall.SIGKILL); err != nil && !errors.Is(err, syscall.ESRCH) {
+			return err
+		}
+		return nil
+	}
+	cmd.WaitDelay = edgeAppDeployScriptWaitDelay
 	cmd.Dir = cwd
 	cmd.Env = []string{
 		"PATH=/usr/local/bin:/usr/bin:/bin",
@@ -4284,7 +4301,14 @@ func runEdgeAppDeployScript(ctx context.Context, script string, cwd string, time
 	cmd.Stdout = tail
 	cmd.Stderr = tail
 	err := cmd.Run()
-	if errors.Is(runCtx.Err(), context.DeadlineExceeded) {
+	if errors.Is(err, exec.ErrWaitDelay) {
+		// The script succeeded; only a child that it left behind keeps the output open.
+		err = nil
+	}
+	// The deadline may pass while the output is read after the script ended. It is
+	// a timeout only if it stopped the script.
+	if err != nil && errors.Is(runCtx.Err(), context.DeadlineExceeded) &&
+		(errors.Is(err, context.DeadlineExceeded) || cmd.ProcessState == nil || !cmd.ProcessState.Exited()) {
 		return tail.String(), fmt.Errorf("app deploy script timed out")
 	}
 	if err != nil {
@@ -4413,7 +4437,14 @@ func applyEdgePHPRuntimeInstall(ctx context.Context, identity edgeDeviceIdentity
 		return
 	}
 	wasRunning := edgePHPRuntimeRunningState()[runtimeID]
+	stopped := false
+	defer func() {
+		if stopped && status.ApplyState == "failed" {
+			_ = StartPHPRuntimeProcess(runtimeID)
+		}
+	}()
 	if wasRunning {
+		stopped = true
 		status.ApplyState = "stopping"
 		setEdgeRuntimeApplyStatus(status)
 		if err := StopPHPRuntimeProcess(runtimeID); err != nil {
@@ -4442,6 +4473,7 @@ func applyEdgePHPRuntimeInstall(ctx context.Context, identity edgeDeviceIdentity
 		return
 	}
 	if wasRunning {
+		stopped = false
 		if err := StartPHPRuntimeProcess(runtimeID); err != nil {
 			status.ApplyState = "failed"
 			status.ApplyError = err.Error()
@@ -4602,7 +4634,16 @@ func applyEdgePSGIRuntimeInstall(ctx context.Context, identity edgeDeviceIdentit
 		return
 	}
 	runningProcesses := runningEdgePSGIProcessIDs(runtimeID)
+	stopped := false
+	defer func() {
+		if stopped && status.ApplyState == "failed" {
+			for _, processID := range runningProcesses {
+				_ = StartPSGIProcess(processID)
+			}
+		}
+	}()
 	if len(runningProcesses) > 0 {
+		stopped = true
 		status.ApplyState = "stopping"
 		setEdgeRuntimeApplyStatus(status)
 		for _, processID := range runningProcesses {
@@ -4632,13 +4673,20 @@ func applyEdgePSGIRuntimeInstall(ctx context.Context, identity edgeDeviceIdentit
 		setEdgeRuntimeApplyStatus(status)
 		return
 	}
+	stopped = false
+	// Start every process that ran before, then report the first error: one that
+	// does not start must not leave the others stopped.
+	var startErr error
 	for _, processID := range runningProcesses {
-		if err := StartPSGIProcess(processID); err != nil {
-			status.ApplyState = "failed"
-			status.ApplyError = err.Error()
-			setEdgeRuntimeApplyStatus(status)
-			return
+		if err := StartPSGIProcess(processID); err != nil && startErr == nil {
+			startErr = err
 		}
+	}
+	if startErr != nil {
+		status.ApplyState = "failed"
+		status.ApplyError = startErr.Error()
+		setEdgeRuntimeApplyStatus(status)
+		return
 	}
 	status.ArtifactRevision = artifact.Parsed.Revision
 	status.ArtifactHash = artifact.Parsed.ArtifactHash
@@ -5503,14 +5551,51 @@ func edgeCenterTLSConfig() centertls.Config {
 }
 
 func edgeCenterHTTPClient() (*http.Client, error) {
-	return centertls.HTTPClient(edgeCenterTLSConfig())
+	client, err := centertls.HTTPClient(edgeCenterTLSConfig())
+	if err != nil {
+		return nil, err
+	}
+	client.CheckRedirect = checkEdgeCenterRedirect
+	return client, nil
 }
 
 func edgeCenterHTTPClientForAppConfig(cfg config.AppConfigFile) (*http.Client, error) {
-	return centertls.HTTPClient(centertls.Config{
+	client, err := centertls.HTTPClient(centertls.Config{
 		CABundleFile: cfg.RemoteSSH.Gateway.CenterTLSCABundleFile,
 		ServerName:   cfg.RemoteSSH.Gateway.CenterTLSServerName,
 	})
+	if err != nil {
+		return nil, err
+	}
+	client.CheckRedirect = checkEdgeCenterRedirect
+	return client, nil
+}
+
+// checkEdgeCenterRedirect lets a request to Center follow a redirect to the same
+// origin, or from http to https on the same host: a Center that is configured
+// with an http URL and answers on https. The request carries a signature, and
+// often a body, which must not reach another host. A redirect that turns a POST
+// into a GET (301, 302, 303) would send the request without its body, so it is
+// refused as well.
+func checkEdgeCenterRedirect(req *http.Request, via []*http.Request) error {
+	if len(via) >= 10 {
+		return errTooManyRedirects
+	}
+	origin := via[0].URL
+	upgrade := strings.EqualFold(origin.Scheme, "http") && strings.EqualFold(req.URL.Scheme, "https") && strings.EqualFold(origin.Hostname(), req.URL.Hostname())
+	if !upgrade {
+		if err := checkSameOriginRedirect(req, via); err != nil {
+			return fmt.Errorf("center redirected to another host or scheme; set the Center URL to the address that it redirects to: %w", err)
+		}
+	}
+	if prev := via[len(via)-1]; prev.Method != req.Method {
+		status := 0
+		if req.Response != nil {
+			status = req.Response.StatusCode
+		}
+		return fmt.Errorf("center redirected a %s request with status %d; set the Center URL to the address that it redirects to", prev.Method, status)
+	}
+	return nil
 }
 
 func ensureRemoteSSHGatewayCenterSigningKey(ctx context.Context, cfg *config.AppConfigFile) error {
@@ -5670,6 +5755,7 @@ func sendEdgeDeviceEnrollment(ctx context.Context, enrollURL string, token strin
 	if err != nil {
 		return 0, nil, err
 	}
+	client.CheckRedirect = checkSameOriginRedirect
 	res, err := client.Do(req)
 	if err != nil {
 		return 0, nil, err
@@ -5703,9 +5789,12 @@ func sendEdgeDeviceStatus(ctx context.Context, statusURL string, wireReq edgeDev
 		return 0, nil, err
 	}
 	defer res.Body.Close()
-	resBody, readErr := io.ReadAll(io.LimitReader(res.Body, 8*1024))
+	resBody, readErr := io.ReadAll(io.LimitReader(res.Body, appdeploybundle.MaxStatusResponseBytes+1))
 	if readErr != nil {
 		return res.StatusCode, nil, readErr
+	}
+	if int64(len(resBody)) > appdeploybundle.MaxStatusResponseBytes {
+		return res.StatusCode, nil, fmt.Errorf("%w (%d bytes)", errEdgeCenterStatusResponseTooLarge, appdeploybundle.MaxStatusResponseBytes)
 	}
 	return res.StatusCode, resBody, nil
 }
@@ -6198,7 +6287,8 @@ func validCenterEnrollmentResponse(body []byte) bool {
 
 func shouldTryCenterDeviceAPIBaseFallback(status int, body []byte, err error) bool {
 	if err != nil {
-		return true
+		// The Center that answered is the right one, only its response is too large.
+		return !errors.Is(err, errEdgeCenterStatusResponseTooLarge)
 	}
 	switch status {
 	case http.StatusNotFound, http.StatusMethodNotAllowed, http.StatusTooManyRequests:

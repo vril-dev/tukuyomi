@@ -99,7 +99,8 @@ func EnsureAdminBootstrapOwnerFromEnv() (bool, error) {
 	if err != nil {
 		return false, err
 	}
-	if _, err := store.createAdminUser(username, email, adminauth.AdminRoleOwner, passwordHash, true, time.Now().UTC()); err != nil {
+	// The operator chose this password, unlike the ones in the seed files.
+	if _, err := store.createAdminUser(username, email, adminauth.AdminRoleOwner, passwordHash, false, time.Now().UTC()); err != nil {
 		return false, err
 	}
 	return true, nil
@@ -529,7 +530,7 @@ func (s *wafEventStore) authenticateAdminPersonalAccessToken(token string, peppe
 	row := s.queryRow(
 		`SELECT t.token_id, t.token_hash, t.scopes_json,
 		        COALESCE(t.expires_at_unix, 0), COALESCE(t.revoked_at_unix, 0),
-		        u.user_id, u.username, u.role, u.session_version, COALESCE(u.disabled_at_unix, 0)
+		        u.user_id, u.username, u.role, u.must_change_password, u.session_version, COALESCE(u.disabled_at_unix, 0)
 		   FROM admin_api_tokens t
 		   JOIN admin_users u ON u.user_id = t.user_id
 		  WHERE t.token_prefix = ?`,
@@ -542,14 +543,16 @@ func (s *wafEventStore) authenticateAdminPersonalAccessToken(token string, peppe
 		expiresAtUnix  int64
 		revokedAtUnix  int64
 		user           adminUserRecord
+		mustChange     any
 		disabledAtUnix int64
 	)
-	if err := row.Scan(&tokenID, &tokenHash, &scopesRaw, &expiresAtUnix, &revokedAtUnix, &user.UserID, &user.Username, &user.Role, &user.SessionVersion, &disabledAtUnix); err != nil {
+	if err := row.Scan(&tokenID, &tokenHash, &scopesRaw, &expiresAtUnix, &revokedAtUnix, &user.UserID, &user.Username, &user.Role, &mustChange, &user.SessionVersion, &disabledAtUnix); err != nil {
 		if errors.Is(err, sql.ErrNoRows) {
 			return adminauth.Principal{}, false, nil
 		}
 		return adminauth.Principal{}, false, err
 	}
+	user.MustChangePassword = dbBoolValue(mustChange)
 	now = now.UTC()
 	if now.IsZero() {
 		now = time.Now().UTC()

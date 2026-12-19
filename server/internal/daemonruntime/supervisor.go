@@ -331,9 +331,8 @@ func (s *Supervisor) start(spec Spec, signature string, identity Identity) error
 	if uint32(os.Geteuid()) != identity.UID || uint32(os.Getegid()) != identity.GID {
 		cmd.SysProcAttr = &syscall.SysProcAttr{
 			Credential: &syscall.Credential{
-				Uid:         identity.UID,
-				Gid:         identity.GID,
-				NoSetGroups: true,
+				Uid: identity.UID,
+				Gid: identity.GID,
 			},
 		}
 	}

@@ -45,6 +45,8 @@ Center runtime build は、Center host 側の builder support を前提にしま
 
 runtime request は配信キューです。Gateway が取得する前であれば取り消せます。dispatch 後は、Gateway 側の apply status と runtime inventory を正とします。runtime 削除は Center と Gateway の両側で安全確認を行います。Center は最新の usage state から削除可能な場合だけ操作を有効化し、Gateway も local runtime file を削除する直前に Runtime App 参照と実行中プロセスを再確認します。
 
+runtime が稼働中のとき、Gateway はインストールのために一度停止し、完了後に起動し直します。停止後にインストールが失敗した場合も runtime を起動し直し、失敗は apply status として報告します。
+
 `Runtime App Deploy` は、`php-fpm`、`psgi`、`daemon` の Runtime Apps へ小さなアプリケーションパッケージを配信する試験的なデバイス画面です。Center は deployment profile、変更不可の ZIP package、file manifest、差分 preview、配備履歴を保存します。Gateway はポーリングで pending app deploy request を 1 件ずつ取得し、署名付き package をダウンロードして洗い替え用の release として展開します。その後、アプリ単位の `current` symlink を切り替え、指定に応じて runtime を reload / restart します。
 
 各 profile は複数の論理ルートを持てますが、Gateway が切り替える symlink はアプリ単位で 1 つです。
@@ -118,6 +120,10 @@ Docker ランタイムが `host.docker.internal` を提供しない場合は、�
 Gateway が受け付ける Center URL は HTTP または HTTPS です。userinfo のクレデンシャルは指定できません。パスは空、`/`、または `/v1/enroll` のいずれかのみ受け付けます。
 Gateway は登録申請の送信先を、Center の `/v1/enroll` へ正規化します。
 
+Gateway がたどるリダイレクトは、Center URL とスキーム、ホスト、ポートが同じものだけです。それ以外のリダイレクトでは登録に失敗します。`http://` のアドレスが `https://` へリダイレクトする場合は、最初から `https://` の URL を指定してください。
+
+登録後、Gateway はステータス、アップロード、ダウンロードを同じ Center URL へ送ります。これらのリクエストでは、スキーム、ホスト、ポートが同じリダイレクトと、同じホスト名で `http://` から `https://` へのリダイレクトだけをたどります。それ以外のリダイレクトは、リダイレクトを示すエラーでリクエストが失敗します。リクエストには署名があり、本文を持つものも多いため、別のホストへ送ってはならないからです。POST リクエストへの `301`、`302`、`303` のリダイレクトも失敗します。リクエストが本文のない GET として届いてしまうためです。`307` と `308` はメソッドと本文を保ちます。Center URL には、Center のリダイレクト先のアドレスを指定してください。
+
 ローカルプレビューや信頼済みテストネットワーク以外では、HTTPS を使用してください。
 
 ## 識別子とフィンガープリント
@@ -147,6 +153,7 @@ Gateway は現在、1 つのローカルデバイス識別子のみを所有し�
 - 出荷バッチやロールアウトバッチでは、有効期限が短い、もしくは利用回数が少ないトークンを推奨します
 - ロールアウトのウィンドウが終了したトークンは revoke してください
 - 登録トークンを revoke すると、そのトークンで承認済みとなった登録済みデバイスも `revoked` になります。Center は監査用にデバイスレコードを残しますが、Gateway は次回の `Check Center status` 後にプロキシのトラフィックをロックします。同じトークンに紐づく保留中の登録申請も同時に reject されるため、後から承認されることはありません
+- revoke または archive 済みのデバイスは、ステータス要求への応答で自分の状態を受け取れますが、Center は報告内容を保存しなくなります。最終確認時刻、プラットフォームとランタイムの一覧、プロキシルール・WAF ルール・アプリ配布の適用ステータスは、revoke した時点のまま変わりません
 - Gateway は Center URL とローカルの識別子状態を保存しますが、登録トークンは保存しません
 - 登録トークンは登録時の証明用です。実行時の認可は、Gateway がキャッシュしている Center のデバイスステータスで判定します
 
@@ -181,6 +188,22 @@ Center は登録済みデバイスごとに最新のスナップショットを�
 
 スナップショットのペイロードは 2 MiB が上限です。fleet 検査に必要なランタイム／設定ドメインは含めますが、登録トークンやローカルのデバイス秘密鍵は含めません。
 
+Gateway は、スナップショットを送る前に、シークレットを `[redacted]` に置き換えます。マスクのルールがない設定ドメインは送信しません。ルールの対象は次のとおりです。
+
+- `app_config`: 管理画面のセッションシークレット、セキュリティ監査の鍵、FP Tuner の API キー、データベースの DSN、FP Tuner・トレーシング・S3・Azure Blob ストレージの各エンドポイントのユーザー情報とクエリ
+- `proxy`: アップストリーム URL とエラー時のリダイレクト URL のユーザー情報とクエリ。ヘルスチェックのヘッダー、ルートが設定または追加するリクエストヘッダー、ルートが設定または追加するクエリパラメーターは、名前が認証情報らしい場合にその値。名前は大文字小文字を区別せずに比較し、`auth`、`token`、`secret`、`key`、`pass`、`pwd`、`pw`、`credential`、`cookie`、`session`、`sig`、`bearer`、`jwt`、`hmac`、`code`、`otp`、`private`、`sas`、`verify` のいずれかを含むとマスクします。名前が似ているだけの値もマスクされるので、その場合は値を入力し直してください
+- `notification_rules`: Webhook の URL、ヘッダーの値、SMTP のユーザー名とパスワード
+- `bot_defense_rules`: `challenge_secret`
+- `ip_reputation_rules`: フィード URL のユーザー情報とクエリ
+- `scheduled_tasks`: `env` の値、`command`、`args`
+- `vhosts`: `env`、`php_value`、`php_admin_value` の値、daemon の `args`、Basic 認証のパスワードハッシュ
+
+URL のスキーム、ホスト、パスは残します。設定の名前は大文字小文字を区別せずに照合します。Gateway が設定のドメインを読めなかったときは、スナップショットにエラーの内容ではなく短い定型の文を入れます。設定のエラーには設定値が含まれることがあるためです。
+
+これらのフィールドをマスクするバージョンへ Gateway を更新すると、スナップショットの内容が変わるため、その Gateway は新しいスナップショットを 1 回送信します。Center は過去のスナップショットを保持し、削除する機能はありません。以前のバージョンの Gateway が送ったスナップショットには、シークレットが平文で残っている可能性があります。Center に登録した Gateway に設定していた SMTP のパスワード、Webhook の URL とトークン、bot defense の challenge secret、環境変数のシークレットは、更新後に変更してください。
+
+`Proxy Rules > Import current` では、シークレットを除いた箇所が `[redacted]` と表示されます。`[redacted]` を含んだままのプロキシルールを、Center はバンドルとして作成も割り当てもしません。検証でフィールドが示されるので、`[redacted]` を実際の値に置き換えてください。Gateway も同様のバンドルを拒否するため、Gateway が保持するシークレットが `[redacted]` で上書きされることはありません。
+
 この Center snapshot は、Gateway Status の `Download config` で取得するファイルとは別物です。Status export は seed／restore 用の `config-bundle.json` artifact で、Center snapshot はデバイス identity、revision metadata、domain ごとの `etag`／`raw` を持つ署名付き fleet status payload です。
 
 ## 署名付きのデバイスアップロード
@@ -204,5 +227,6 @@ Center が同時に読むアップロードは、設定スナップショット�
 - `enrollment token is required`: Center で作成したトークンを、Gateway の `Center Enrollment` に貼り付けてください
 - `invalid enrollment token`: トークンが誤っている、revoke 済み、期限切れ、利用回数の上限に到達済み、または別の Center DB のトークンです
 - `local device identity already exists with a different device_id/key_id`: 既存のローカル識別子の値を使うか、意図的にローカル Gateway の識別子状態をリセットしてください
+- `center status response exceeds the size limit`: Gateway が読むステータス応答は最大 2 MiB です。全体を読めなかった応答の割り当ては適用しません。Center が送る応答はこれよりずっと小さく、アプリ配布の切り替え前後のスクリプトは各 64 KiB までです。Gateway と Center の間にある機器と、Gateway が Runtime App について報告するルートの大きさを確認してください
 
 通常の外部 Center 登録でサポートしているオペレーターの操作起点は、Gateway の `Options > Center Enrollment`、またはその画面が使用する管理 API です。`INSTALL_ROLE=center-protected` と `CENTER_PROTECTED_PREVIEW=1` は同一 owner のローカル構成だけの例外で、enrollment token なしに Gateway identity と Center 承認を bootstrap します。

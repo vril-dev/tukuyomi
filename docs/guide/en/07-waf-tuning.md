@@ -109,6 +109,12 @@ merging with it**. The moment you write `hosts."example.com"`,
 `default.entries` no longer applies for that host. If you want both,
 you have to repeat the entries on the host scope.
 
+An entry applies to a request only when every reading of the request path
+matches it: the path as received (each `%XX` decoded once) and the normalized
+path (`..`, `//`, `;parameters` and `\` resolved). `/static/a%2Fb` and
+`/static//a` stay inside a `/static/` entry; `/static/..%2Fadmin` does not.
+The rule is in Appendix A.5.14.
+
 `extra_rule` is a **Coraza-backed tuning hook**. It applies a snippet
 managed under `Rules`, such as `orders-preview.conf`, to the targeted
 path only:
@@ -151,6 +157,12 @@ that send an absolute URL as the request target
 (`GET http://example.com/api/legacy/ HTTP/1.1`) and for HTTP/3 requests,
 so a `@beginsWith /...` condition matches the same requests on every
 protocol. To narrow by host name, use `REQUEST_HEADERS:Host`.
+
+From 1.7.3, a rule on `REQUEST_HEADERS:Transfer-Encoding` can also detect
+a body without `Content-Length` on HTTP/2 and HTTP/3. The Gateway supplies
+`chunked` to the WAF alone. After an upgrade, check custom rules on this
+header and CRS rule 920171 (`GET` or `HEAD` with `Transfer-Encoding`).
+They can now match a `GET` or `HEAD` that has a body.
 
 ### 7.4.3 Wider bypass as a last resort
 

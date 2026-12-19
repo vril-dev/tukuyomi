@@ -1,6 +1,7 @@
 package handler
 
 import (
+	"net/url"
 	"os"
 	"path/filepath"
 	"testing"
@@ -8,6 +9,7 @@ import (
 
 	"tukuyomi/internal/bypassconf"
 	"tukuyomi/internal/config"
+	"tukuyomi/internal/requestpath"
 )
 
 func TestImportPolicyJSONStorage_SeedsBypassDBFromFile(t *testing.T) {
@@ -171,7 +173,7 @@ func TestSyncBypassStorage_ImportsLegacyBlobAndAppliesRuntime(t *testing.T) {
 		t.Fatalf("sync bypass storage: %v", err)
 	}
 
-	match := bypassconf.Match("example.com", "/api/test", false)
+	match := bypassconf.Match("example.com", requestpath.FromURL(&url.URL{Path: "/api/test"}), false)
 	if match.Action != bypassconf.ACTION_BYPASS {
 		t.Fatalf("bypass runtime not reloaded from legacy blob: action=%v", match.Action)
 	}
@@ -383,7 +385,7 @@ func TestDBRuntimePolicySyncDoesNotCreateSeedFiles(t *testing.T) {
 			t.Fatalf("seed file should not be created: %s stat=%v", path, err)
 		}
 	}
-	match := bypassconf.Match("example.com", "/db-only", false)
+	match := bypassconf.Match("example.com", requestpath.FromURL(&url.URL{Path: "/db-only"}), false)
 	if match.Action != bypassconf.ACTION_BYPASS {
 		t.Fatalf("bypass was not applied from DB: %+v", match)
 	}

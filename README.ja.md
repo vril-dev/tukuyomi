@@ -276,7 +276,7 @@ make ci-local-extended
 - `ci / compose-validate`
 - `ci / waf-test (sqlite)`
 
-`go-test` は、変更のたびに Gateway と Center の競合検出（`go test -race`）を実行します。`scheduled-go-race` は、週に 1 回、対象を SQLite ライブラリ（`modernc.org/...`）まで広げて実行します。
+`go-test` は、変更のたびにデータ競合の検出（`go test -race`）を実行します。`scheduled-go-race` は、週に 1 回、対象を SQLite ライブラリ（`modernc.org/...`）まで広げて実行します。
 
 ## ライセンス
 

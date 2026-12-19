@@ -512,6 +512,7 @@ build_benchmark_proxy_raw() {
   local upstream="http://host.docker.internal:${UPSTREAM_PORT}"
   jq --arg upstream "${upstream}" --arg path "${BENCH_PATH}" '
     .upstreams = [{"name":"waf-bench-primary","url":$upstream,"weight":1,"enabled":true}]
+    | .default_route = {"name":"waf-bench-default","enabled":true,"action":{"upstream":"waf-bench-primary"}}
     | .force_http2 = false
     | .disable_compression = false
     | .buffer_request_body = false

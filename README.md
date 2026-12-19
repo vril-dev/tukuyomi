@@ -375,7 +375,7 @@ Typical required checks in CI are:
 - `ci / compose-validate`
 - `ci / waf-test (sqlite)`
 
-Every change runs through the race detector (`go test -race`) in `go-test`.
+The `go-test` job runs the race detector (`go test -race`) on every change.
 Once a week, `scheduled-go-race` extends the check to the SQLite library
 (`modernc.org/...`).
 

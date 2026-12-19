@@ -402,6 +402,8 @@ Clients using HTTP/1, HTTP/2 or HTTP/3 receive the HTTP/1 upstream's response, s
 
 Once tukuyomi has read the request body, or immediately for a request without one, an HTTP/1 client can cancel the upstream request or leave the connection queue by disconnecting. Closing just the sending side also cancels the request. tukuyomi does not retry a cancelled request or count the cancellation against the upstream for passive health or the circuit breaker.
 
+From 1.7.3, a `HEAD` response sent to an HTTP/1 client keeps the upstream's `Content-Length`. With response buffering enabled, this also holds when the reported size exceeds `max_response_buffer_bytes`.
+
 An upstream response whose body ends before its declared `Content-Length`, or before the end of a chunked body, is an upstream failure when the response is buffered (`max_response_buffer_bytes` above `0`), and is answered as above. When the response is streamed, the client already has the status, so tukuyomi aborts the response instead: HTTP/1 closes the connection before the end of the body, and HTTP/2 and HTTP/3 reset the stream. A response aborted this way, or one the client disconnects from, is not stored in the response cache.
 
 A request that tukuyomi cannot write for the upstream is never sent, so it is not counted against the upstream for passive health and the circuit breaker. When the method, query, `Host` or trailer names sent by the client are the cause, tukuyomi answers `400` and does not retry. Otherwise it answers as above: check the route (`host_rewrite`, `request_headers`), the query in the upstream URL, and, for HTTP/2 upstreams, whether the request uses `CONNECT` or HTTP/1.1 `Upgrade`, or exceeds the header list size the upstream accepts.
@@ -422,6 +424,7 @@ Routing model:
 - `action.canary_upstream` and `action.canary_weight_percent` provide route-level canary.
 - `action.host_rewrite`, `action.path_rewrite.prefix`, and `action.query_rewrite` rewrite outbound traffic.
 - `action.request_headers` and `action.response_headers` allow bounded header manipulation.
+- An `Accept-Encoding` that a route sets or removes in `request_headers` changes only the request to the upstream. From 1.7.3, the Gateway compresses a response by the `Accept-Encoding` of the client's request. Before, it used the one sent to the upstream, so a route that set it made the Gateway compress for clients that did not accept compression, and a route that removed it stopped the compression. A response that the upstream compresses because of that header still reaches every client as it is.
 - `access.allow_cidrs` and `access.deny_cidrs` restrict a matched route by
   Gateway listener source IP. Deny entries are checked first; a non-empty
   allow list requires a match. To allow only specific sources, set

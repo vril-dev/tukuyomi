@@ -209,6 +209,12 @@ make bench
 | `low-latency` | `force_http2=false`, `disable_compression=true`, `buffer_request_body=false`, `flush_interval_ms=0` | API / SSE の低遅延重視 |
 | `buffered-guard` | `force_http2=false`, `buffer_request_body=true`, `max_response_buffer_bytes=1048576`, `flush_interval_ms=0` | バッファ制御と応答サイズ上限を重視 |
 
+`disable_compression` は効かない。1.0.1 以降、tukuyomi の upstream transport は、
+自分から upstream に圧縮を求めることも、response を展開することもしないので、
+`balanced` と `low-latency` の違いは、ほかのキーだけである。client の
+`Accept-Encoding` は、そのまま upstream へ送る。このキーは、既存の設定ファイルを
+読み込めるように残してある。
+
 ## 18.2　回帰マトリクス ── どのコマンドが何を保証するか
 
 ベンチマークが性能の話であるのに対し、`make smoke` 系は **挙動の妥当性**

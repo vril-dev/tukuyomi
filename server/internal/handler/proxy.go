@@ -72,6 +72,9 @@ type proxyRequestContextState struct {
 	ResponseStatus         int
 	ResponseWritten        bool
 	ResponseBytes          int64
+	// ClientRequest is the request as the client sent it. The request sent to
+	// the upstream may carry other headers, as a route can set or remove them.
+	ClientRequest *http.Request
 	// CacheUpstreamRequest is the request sent to the upstream, and
 	// CacheUpstreamVary the header names its response varies on.
 	CacheUpstreamRequest *http.Request
@@ -675,7 +678,11 @@ func maybeInjectBotDefenseTelemetry(res *http.Response) error {
 		return nil
 	}
 	if err := bottelemetry.BufferResponseBodyWithLimit(res, rt.DeviceSignals.InvisibleMaxBodyBytes); err != nil {
-		return nil
+		if errors.Is(err, io.ErrShortBuffer) {
+			// Too large for the script: the response goes out as it is.
+			return nil
+		}
+		return err
 	}
 	body, err := io.ReadAll(res.Body)
 	if err != nil {
@@ -839,7 +846,11 @@ func maybeCompressProxyResponse(res *http.Response) error {
 		proxyResponseCompressionRuntimeMetrics.RecordSkipped(proxycompression.SkipTransform)
 		return nil
 	}
-	algorithm, ok := proxycompression.SelectAlgorithm(res.Request, compressionCfg)
+	clientReq := res.Request
+	if state, ok := proxyRequestContextStateFromContext(res.Request.Context()); ok && state.ClientRequest != nil {
+		clientReq = state.ClientRequest
+	}
+	algorithm, ok := proxycompression.SelectAlgorithm(clientReq, compressionCfg)
 	if !ok {
 		proxyResponseCompressionRuntimeMetrics.RecordSkipped(proxycompression.SkipClient)
 		return nil

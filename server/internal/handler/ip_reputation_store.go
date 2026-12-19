@@ -11,7 +11,6 @@ import (
 	"net/url"
 	"os"
 	"path/filepath"
-	"slices"
 	"strings"
 	"sync"
 	"time"
@@ -1051,11 +1050,13 @@ func dedupeIPPrefixes(in []netip.Prefix) []netip.Prefix {
 		return nil
 	}
 	out := make([]netip.Prefix, 0, len(in))
+	seen := make(map[netip.Prefix]struct{}, len(in))
 	for _, prefix := range in {
 		masked := prefix.Masked()
-		if slices.Contains(out, masked) {
+		if _, exists := seen[masked]; exists {
 			continue
 		}
+		seen[masked] = struct{}{}
 		out = append(out, masked)
 	}
 	return out

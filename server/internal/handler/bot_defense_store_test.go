@@ -2,6 +2,7 @@ package handler
 
 import (
 	"crypto/tls"
+	"errors"
 	"fmt"
 	"io"
 	"net/http"
@@ -13,6 +14,8 @@ import (
 	"strings"
 	"testing"
 	"time"
+
+	"github.com/gin-gonic/gin"
 
 	"tukuyomi/internal/botdefensestate"
 	"tukuyomi/internal/bottelemetry"
@@ -1084,6 +1087,113 @@ func TestMaybeInjectBotDefenseTelemetrySkipsStrictCSP(t *testing.T) {
 	}
 	if res.Header.Get("X-Tukuyomi-Bot-Telemetry") != "" {
 		t.Fatalf("expected no injection header, got %q", res.Header.Get("X-Tukuyomi-Bot-Telemetry"))
+	}
+}
+
+// A page of unknown length, or one over invisible_max_body_bytes, goes to the
+// client as it is, all of it.
+func TestMaybeInjectBotDefenseTelemetryKeepsBodyOverLimit(t *testing.T) {
+	rt, err := ValidateBotDefenseRaw(`{
+  "enabled": true,
+  "mode": "suspicious",
+  "path_prefixes": ["/"],
+  "device_signals": {
+    "enabled": true,
+    "invisible_html_injection": true,
+    "invisible_max_body_bytes": 4096,
+    "score_threshold": 2,
+    "risk_score_per_signal": 2
+  }
+}`)
+	if err != nil {
+		t.Fatalf("ValidateBotDefenseRaw() unexpected error: %v", err)
+	}
+	restore := saveBotDefenseStateForTest()
+	defer restore()
+	botDefenseMu.Lock()
+	botDefenseRuntime = rt
+	botDefenseMu.Unlock()
+
+	body := "<html><body>" + strings.Repeat("x", 6000) + "</body></html>"
+	for _, length := range []int64{-1, int64(len(body))} {
+		req := httptest.NewRequest(http.MethodGet, "http://example.test/", nil)
+		req.Header.Set("User-Agent", "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 Chrome/123.0.0.0 Safari/537.36")
+		req.Header.Set("Accept", "text/html,application/xhtml+xml")
+		res := &http.Response{
+			StatusCode:    http.StatusOK,
+			Header:        http.Header{"Content-Type": []string{"text/html; charset=utf-8"}},
+			Body:          io.NopCloser(strings.NewReader(body)),
+			Request:       req,
+			ContentLength: length,
+		}
+		if err := maybeInjectBotDefenseTelemetry(res); err != nil {
+			t.Fatalf("length %d: maybeInjectBotDefenseTelemetry() unexpected error: %v", length, err)
+		}
+		got, err := io.ReadAll(res.Body)
+		if err != nil || string(got) != body || res.Header.Get("X-Tukuyomi-Bot-Telemetry") != "" {
+			t.Fatalf("length %d: got %d bytes (want %d), err=%v, header=%q, want the body unchanged", length, len(got), len(body), err, res.Header.Get("X-Tukuyomi-Bot-Telemetry"))
+		}
+	}
+
+	// A body that fails while it is read is an upstream failure, as when the
+	// proxy buffers it, and not a response that is sent from the middle.
+	broken := errors.New("upstream reset")
+	req := httptest.NewRequest(http.MethodGet, "http://example.test/", nil)
+	req.Header.Set("User-Agent", "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 Chrome/123.0.0.0 Safari/537.36")
+	req.Header.Set("Accept", "text/html,application/xhtml+xml")
+	res := &http.Response{
+		StatusCode:    http.StatusOK,
+		Header:        http.Header{"Content-Type": []string{"text/html; charset=utf-8"}},
+		Body:          io.NopCloser(io.MultiReader(strings.NewReader("<html>"), readerFunc(func([]byte) (int, error) { return 0, broken }))),
+		Request:       req,
+		ContentLength: -1,
+	}
+	if err := maybeInjectBotDefenseTelemetry(res); !errors.Is(err, broken) {
+		t.Fatalf("maybeInjectBotDefenseTelemetry() error=%v, want %v", err, broken)
+	}
+}
+
+func TestServeProxyKeepsStreamedHTMLOverTelemetryLimit(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+	page := "<html><body>" + strings.Repeat("x", 6000) + "</body></html>"
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "text/html; charset=utf-8")
+		_, _ = io.WriteString(w, page[:3000])
+		w.(http.Flusher).Flush() // no Content-Length
+		_, _ = io.WriteString(w, page[3000:])
+	}))
+	defer upstream.Close()
+	initProxyRuntimeForShortBodyTest(t, shortBodyProxyConfig(upstream.URL, `"max_response_buffer_bytes": 0`))
+	rt, err := ValidateBotDefenseRaw(`{
+  "enabled": true,
+  "mode": "suspicious",
+  "path_prefixes": ["/"],
+  "device_signals": {"enabled": true, "invisible_html_injection": true, "invisible_max_body_bytes": 4096, "score_threshold": 2, "risk_score_per_signal": 2}
+}`)
+	if err != nil {
+		t.Fatalf("ValidateBotDefenseRaw() unexpected error: %v", err)
+	}
+	restore := saveBotDefenseStateForTest()
+	defer restore()
+	botDefenseMu.Lock()
+	botDefenseRuntime = rt
+	botDefenseMu.Unlock()
+	r := gin.New()
+	r.NoRoute(ProxyHandler)
+	srv := httptest.NewServer(r)
+	defer srv.Close()
+
+	req, _ := http.NewRequest(http.MethodGet, srv.URL+"/", nil)
+	req.Header.Set("User-Agent", "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 Chrome/123.0.0.0 Safari/537.36")
+	req.Header.Set("Accept", "text/html,application/xhtml+xml")
+	res, err := http.DefaultClient.Do(req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	got, err := io.ReadAll(res.Body)
+	_ = res.Body.Close()
+	if err != nil || string(got) != page {
+		t.Fatalf("got %d bytes (want %d), err=%v, want the whole page", len(got), len(page), err)
 	}
 }
 

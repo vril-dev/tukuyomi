@@ -217,6 +217,34 @@ type signableSecurityAuditRecord struct {
 	Warnings       []string                       `json:"warnings,omitempty"`
 }
 
+// signable returns the fields covered by the entry hash and signature. Writing
+// and verifying must both use it so that they cover the same fields.
+func (r *securityAuditRecord) signable() signableSecurityAuditRecord {
+	return signableSecurityAuditRecord{
+		Version:        r.Version,
+		TS:             r.TS,
+		Service:        r.Service,
+		Event:          r.Event,
+		DecisionID:     r.DecisionID,
+		ReqID:          r.ReqID,
+		TraceID:        r.TraceID,
+		IP:             r.IP,
+		Country:        r.Country,
+		CountrySource:  r.CountrySource,
+		Method:         r.Method,
+		Host:           r.Host,
+		Path:           r.Path,
+		Query:          r.Query,
+		FinalAction:    r.FinalAction,
+		FinalStatus:    r.FinalStatus,
+		TerminalPolicy: r.TerminalPolicy,
+		TerminalEvent:  r.TerminalEvent,
+		DecisionChain:  r.DecisionChain,
+		Evidence:       r.Evidence,
+		Warnings:       r.Warnings,
+	}
+}
+
 type securityAuditStreamState struct {
 	LastHash     string `json:"last_hash,omitempty"`
 	LastSequence int64  `json:"last_sequence"`
@@ -1079,29 +1107,7 @@ func (w *securityAuditWriter) Append(rt *securityAuditRuntime, record *securityA
 	if err != nil {
 		return err
 	}
-	signable := signableSecurityAuditRecord{
-		Version:        record.Version,
-		TS:             record.TS,
-		Service:        record.Service,
-		Event:          record.Event,
-		DecisionID:     record.DecisionID,
-		ReqID:          record.ReqID,
-		TraceID:        record.TraceID,
-		IP:             record.IP,
-		Country:        record.Country,
-		CountrySource:  record.CountrySource,
-		Method:         record.Method,
-		Host:           record.Host,
-		Path:           record.Path,
-		Query:          record.Query,
-		FinalAction:    record.FinalAction,
-		FinalStatus:    record.FinalStatus,
-		TerminalPolicy: record.TerminalPolicy,
-		TerminalEvent:  record.TerminalEvent,
-		DecisionChain:  record.DecisionChain,
-		Evidence:       record.Evidence,
-		Warnings:       record.Warnings,
-	}
+	signable := record.signable()
 	payload, err := json.Marshal(struct {
 		PrevHash string                      `json:"prev_hash,omitempty"`
 		Sequence int64                       `json:"sequence"`
@@ -1413,28 +1419,7 @@ func verifySecurityAuditFile(path string) securityAuditVerifyResult {
 			if keyID := strings.TrimSpace(record.Integrity.KeyID); keyID != strings.TrimSpace(rt.HMACKeyID) {
 				return fmt.Errorf("unknown security audit hmac key id sequence=%d key_id=%s", record.Integrity.Sequence, keyID)
 			}
-			signable := signableSecurityAuditRecord{
-				Version:        record.Version,
-				TS:             record.TS,
-				Service:        record.Service,
-				Event:          record.Event,
-				DecisionID:     record.DecisionID,
-				ReqID:          record.ReqID,
-				TraceID:        record.TraceID,
-				IP:             record.IP,
-				Country:        record.Country,
-				Method:         record.Method,
-				Host:           record.Host,
-				Path:           record.Path,
-				Query:          record.Query,
-				FinalAction:    record.FinalAction,
-				FinalStatus:    record.FinalStatus,
-				TerminalPolicy: record.TerminalPolicy,
-				TerminalEvent:  record.TerminalEvent,
-				DecisionChain:  record.DecisionChain,
-				Evidence:       record.Evidence,
-				Warnings:       record.Warnings,
-			}
+			signable := record.signable()
 			payload, err := json.Marshal(struct {
 				PrevHash string                      `json:"prev_hash,omitempty"`
 				Sequence int64                       `json:"sequence"`

@@ -227,6 +227,12 @@ deterministic unit test.
 | `low-latency` | `force_http2=false`, `disable_compression=true`, `buffer_request_body=false`, `flush_interval_ms=0` | Latency-sensitive API / SSE |
 | `buffered-guard` | `force_http2=false`, `buffer_request_body=true`, `max_response_buffer_bytes=1048576`, `flush_interval_ms=0` | Emphasizes buffer control and response-size cap |
 
+`disable_compression` has no effect. Since 1.0.1, the upstream transports
+of tukuyomi neither ask the upstream for compression on their own nor decode
+a response, so `balanced` and `low-latency` differ only in the other keys.
+The Gateway sends the client's `Accept-Encoding` to the upstream as it is.
+The key stays in the configuration so that existing files still load.
+
 ## 18.2 The regression matrix — what each command guarantees
 
 Where benchmarks are about performance, the `make smoke` family is

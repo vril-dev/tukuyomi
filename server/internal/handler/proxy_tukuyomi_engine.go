@@ -143,6 +143,9 @@ func prepareTukuyomiProxyRequest(r *http.Request) (*http.Request, string, error)
 		return nil, "", fmt.Errorf("client tried to switch to invalid protocol %q", reqUpType)
 	}
 
+	if state, ok := proxyRequestContextStateFromContext(r.Context()); ok {
+		state.ClientRequest = r
+	}
 	outReq := cloneTukuyomiProxyOutboundRequest(r)
 	outReq.RequestURI = ""
 	outReq.Close = false
@@ -465,6 +468,7 @@ var proxyHopByHopHeaders = []string{
 	"Keep-Alive",
 	"Proxy-Authenticate",
 	"Proxy-Authorization",
+	"Proxy-Connection",
 	"Te",
 	"Trailer",
 	"Transfer-Encoding",

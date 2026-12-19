@@ -450,6 +450,10 @@ closes only its sending side counts as disconnected. The Gateway does
 not retry the request or count the cancellation against the upstream
 for passive health or the circuit breaker.
 
+From 1.7.3, a `HEAD` response sent to an HTTP/1 client keeps the
+upstream's `Content-Length`. With buffering enabled this also holds
+when the value exceeds `max_response_buffer_bytes`.
+
 A buffered upstream response (`max_response_buffer_bytes` above `0`)
 whose body ends before its declared `Content-Length`, or before the end
 of a chunked body, is an upstream failure. A streamed one is aborted
@@ -486,6 +490,14 @@ Routing model:
   `action.query_rewrite`: outbound rewriting.
 - `action.request_headers` / `action.response_headers`: bounded
   header control.
+- An `Accept-Encoding` that a route sets or removes in
+  `request_headers` changes only the request to the upstream. From
+  1.7.3, the Gateway compresses a response by the `Accept-Encoding` of
+  the client's request. Before, it used the one sent to the upstream,
+  so a route that set it made the Gateway compress for clients that did
+  not accept compression, and a route that removed it stopped the
+  compression. A response that the upstream compresses because of that
+  header still reaches every client as it is.
 - `response_header_sanitize`: the final response-header safety gate.
 - The structured editor surfaces the workflow in this order:
   1. `Upstreams`

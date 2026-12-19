@@ -420,6 +420,10 @@ Gateway は upstream への request や接続待ちを取り消す。送信側�
 場合も切断として扱う。retry は行わず、passive health と circuit breaker で
 upstream の failure に数えない。
 
+1.7.3 から、HTTP/1 の client に返す `HEAD` の response には、upstream が返した
+`Content-Length` が付く。response を buffer する場合も同じで、値が
+`max_response_buffer_bytes` を超えていても付く。
+
 buffer する upstream の response（`max_response_buffer_bytes` が `0` より
 大きい）で、宣言した `Content-Length` より body が短い、または chunked body
 が終わりまで届かないものは failure として扱う。buffer しない response は
@@ -452,6 +456,13 @@ routing model:
 - `action.host_rewrite` / `action.path_rewrite.prefix` /
   `action.query_rewrite`: outbound rewrite
 - `action.request_headers` / `action.response_headers`: bounded header 制御
+- route の `request_headers` で `Accept-Encoding` を設定または削除しても、
+  変わるのは upstream への request だけ。1.7.3 から、Gateway は client の
+  request の `Accept-Encoding` で response を圧縮するかどうかを決める。
+  以前は upstream へ送る側の値を使っていたため、route で設定すると、圧縮を
+  受け付けない client にも圧縮して返し、route で削除すると、圧縮しなく
+  なっていた。この header のために upstream が圧縮した response は、今まで
+  どおり、どの client にもそのまま届く。
 - `response_header_sanitize`: 最終 response-header safety gate
 - structured editor は次の順で workflow を見せる
   1. `Upstreams`

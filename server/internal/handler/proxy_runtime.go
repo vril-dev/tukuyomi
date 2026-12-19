@@ -3160,6 +3160,9 @@ func maybeBufferProxyResponseBody(res *http.Response) error {
 	if cfg.MaxResponseBufferBytes <= 0 || res == nil || res.Body == nil {
 		return nil
 	}
+	if res.Request != nil && res.Request.Method == http.MethodHead {
+		return nil
+	}
 	if isDirectStaticResponse(res) {
 		return nil
 	}

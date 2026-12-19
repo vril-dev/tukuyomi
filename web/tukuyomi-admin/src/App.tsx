@@ -130,6 +130,7 @@ function App() {
             />
             <Route path="settings" element={<PageElement><SettingsPanel /></PageElement>} />
             <Route path="options" element={<PageElement><OptionsPanel /></PageElement>} />
+            <Route path="*" element={<Navigate to="/status" replace />} />
           </Route>
         </Routes>
       </AuthProvider>

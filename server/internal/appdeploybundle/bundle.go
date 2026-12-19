@@ -23,6 +23,10 @@ const (
 	MaxFiles             = 20000
 	MaxScriptBytes       = 64 * 1024
 	MaxScriptOutputBytes = 32 * 1024
+	// MaxStatusResponseBytes bounds the device status response that Center sends
+	// and a Gateway reads. The two scripts of an app deployment are most of it:
+	// 64 KiB each, and six bytes per byte at worst once escaped in JSON.
+	MaxStatusResponseBytes = 2 * 1024 * 1024
 )
 
 var (

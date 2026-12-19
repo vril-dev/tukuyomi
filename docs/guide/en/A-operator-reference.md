@@ -289,6 +289,10 @@ run it, prepare an existing bucket and set
   `403`, including those made with that user's personal access tokens. The
   tokens work again after the change, so revoke any you do not recognize.
   Gateway and Center allow this initial password change even with `admin.read_only=true`.
+- With `admin.read_only=true`, Center rejects every admin API request that is
+  not a read with `403` and `read_only: true`, such as approving enrollments,
+  revoking devices, assigning rules, runtimes and app deployments, and
+  Remote SSH sessions. Signing in and out and checking proxy rules still work.
 - Sign-in and MFA bodies are read up to 8 KiB. Passwords are checked
   with argon2id (64 MiB and about a tenth of a second of a CPU core per
   check), so at most 2 sign-in checks run at once and up to 8 more wait

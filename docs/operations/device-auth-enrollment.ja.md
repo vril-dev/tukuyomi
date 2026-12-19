@@ -122,6 +122,8 @@ Gateway は登録申請の送信先を、Center の `/v1/enroll` へ正規化し
 
 Gateway がたどるリダイレクトは、Center URL とスキーム、ホスト、ポートが同じものだけです。それ以外のリダイレクトでは登録に失敗します。`http://` のアドレスが `https://` へリダイレクトする場合は、最初から `https://` の URL を指定してください。
 
+登録後、Gateway はステータス、アップロード、ダウンロードを同じ Center URL へ送ります。これらのリクエストでは、スキーム、ホスト、ポートが同じリダイレクトと、同じホスト名で `http://` から `https://` へのリダイレクトだけをたどります。それ以外のリダイレクトは、リダイレクトを示すエラーでリクエストが失敗します。リクエストには署名があり、本文を持つものも多いため、別のホストへ送ってはならないからです。POST リクエストへの `301`、`302`、`303` のリダイレクトも失敗します。リクエストが本文のない GET として届いてしまうためです。`307` と `308` はメソッドと本文を保ちます。Center URL には、Center のリダイレクト先のアドレスを指定してください。
+
 ローカルプレビューや信頼済みテストネットワーク以外では、HTTPS を使用してください。
 
 ## 識別子とフィンガープリント
@@ -151,6 +153,7 @@ Gateway は現在、1 つのローカルデバイス識別子のみを所有し�
 - 出荷バッチやロールアウトバッチでは、有効期限が短い、もしくは利用回数が少ないトークンを推奨します
 - ロールアウトのウィンドウが終了したトークンは revoke してください
 - 登録トークンを revoke すると、そのトークンで承認済みとなった登録済みデバイスも `revoked` になります。Center は監査用にデバイスレコードを残しますが、Gateway は次回の `Check Center status` 後にプロキシのトラフィックをロックします。同じトークンに紐づく保留中の登録申請も同時に reject されるため、後から承認されることはありません
+- revoke または archive 済みのデバイスは、ステータス要求への応答で自分の状態を受け取れますが、Center は報告内容を保存しなくなります。最終確認時刻、プラットフォームとランタイムの一覧、プロキシルール・WAF ルール・アプリ配布の適用ステータスは、revoke した時点のまま変わりません
 - Gateway は Center URL とローカルの識別子状態を保存しますが、登録トークンは保存しません
 - 登録トークンは登録時の証明用です。実行時の認可は、Gateway がキャッシュしている Center のデバイスステータスで判定します
 
@@ -224,5 +227,6 @@ Center が同時に読むアップロードは、設定スナップショット�
 - `enrollment token is required`: Center で作成したトークンを、Gateway の `Center Enrollment` に貼り付けてください
 - `invalid enrollment token`: トークンが誤っている、revoke 済み、期限切れ、利用回数の上限に到達済み、または別の Center DB のトークンです
 - `local device identity already exists with a different device_id/key_id`: 既存のローカル識別子の値を使うか、意図的にローカル Gateway の識別子状態をリセットしてください
+- `center status response exceeds the size limit`: Gateway が読むステータス応答は最大 2 MiB です。全体を読めなかった応答の割り当ては適用しません。Center が送る応答はこれよりずっと小さく、アプリ配布の切り替え前後のスクリプトは各 64 KiB までです。Gateway と Center の間にある機器と、Gateway が Runtime App について報告するルートの大きさを確認してください
 
 通常の外部 Center 登録でサポートしているオペレーターの操作起点は、Gateway の `Options > Center Enrollment`、またはその画面が使用する管理 API です。`INSTALL_ROLE=center-protected` と `CENTER_PROTECTED_PREVIEW=1` は同一 owner のローカル構成だけの例外で、enrollment token なしに Gateway identity と Center 承認を bootstrap します。

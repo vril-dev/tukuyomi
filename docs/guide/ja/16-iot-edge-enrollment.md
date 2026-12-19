@@ -127,7 +127,7 @@ runtime の削除は、Center と Gateway の両側で安全確認を行いま�
 
 runtime が稼働中のとき、Gateway はインストールのために一度停止し、完了後に起動し直します。停止後にインストールが失敗した場合も runtime を起動し直し、失敗は apply status として報告します。
 
-`Runtime App Deploy` は、`php-fpm`、`psgi`、`daemon` の Runtime Apps へ小さなアプリケーションパッケージを配信する試験的なデバイス画面です。運用者は deployment root（配備ルート）を定義し、ZIP package を Center へアップロードし、package 間の差分を確認してから、1 回限りの deploy または rollback request を作成します。必要に応じて、切り替え前後に Gateway 上でシェルスクリプトを実行できます。
+`Runtime App Deploy` は、`php-fpm`、`psgi`、`daemon` の Runtime Apps へ小さなアプリケーションパッケージを配信する試験的なデバイス画面です。運用者は deployment root（配備ルート）を定義し、ZIP package を Center へアップロードし、package 間の差分を確認してから、1 回限りの deploy または rollback request を作成します。必要に応じて、切り替え前後に Gateway 上でシェルスクリプトを実行できます。各スクリプトは専用のプロセスグループでタイムアウト付き（既定は 60 秒、最大 900 秒）で実行され、タイムアウトになると Gateway は子プロセスを含むグループ全体を停止します。スクリプトが終了した後に Gateway が出力を読む時間は最大 5 秒です。スクリプトが残した子プロセスがステータス更新を止めることはありませんが、常駐サービスの起動にスクリプトは使わないでください。
 
 この画面は Center 管理を前提にしています。package 履歴、deployment profile、差分 preview、手動 rollback の選択は Center に残り、Gateway は検証済み request を実行します。baseline adoption（初回採用）は明示的な操作です。デバイスが登録された、または Runtime App を報告しただけで、Center が Gateway のソースを黙って取得することはありません。
 
@@ -239,6 +239,11 @@ Gateway が受け付ける Center URL には、いくつかの制約がありま
   たどる。それ以外の redirect では enrollment に失敗する。`http://` の URL
   が `https://` へ redirect する場合は、最初から `https://` の URL を指定
   すること
+- enrollment の後、Gateway は status、upload、download の request について、
+  scheme、host、port が同じ redirect と、同じ host 名で `http://` から
+  `https://` への redirect だけをたどる。別の host への redirect では request
+  が失敗する。POST request への `301`、`302`、`303` の redirect も、本文のない
+  request として届いてしまうため失敗する
 
 local preview や信頼済み test network 以外では、**HTTPS を使ってください**。
 

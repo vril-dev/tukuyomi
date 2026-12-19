@@ -17,6 +17,7 @@ import (
 	"strings"
 	"sync"
 	"sync/atomic"
+	"syscall"
 	"time"
 
 	"tukuyomi/internal/buildinfo"
@@ -34,6 +35,7 @@ const (
 	runtimeBuilderRootEnv     = "TUKUYOMI_CENTER_RUNTIME_BUILDER_ROOT"
 	runtimeBuildDataDirEnv    = "TUKUYOMI_RUNTIME_DATA_DIR"
 	runtimeBuildDockerTimeout = 3 * time.Second
+	runtimeBuildWaitDelay     = 5 * time.Second
 )
 
 var (
@@ -311,7 +313,17 @@ func (dockerCenterRuntimeBuildRunner) Build(ctx context.Context, req centerRunti
 	var buildLog limitedRuntimeBuildLog
 	cmd.Stdout = &buildLog
 	cmd.Stderr = &buildLog
-	if err := cmd.Run(); err != nil {
+	// Stop the children of the builder too. One that still keeps the output
+	// open must not hold the build slot.
+	cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
+	cmd.Cancel = func() error {
+		if err := syscall.Kill(-cmd.Process.Pid, syscall.SIGKILL); err != nil && !errors.Is(err, syscall.ESRCH) {
+			return err
+		}
+		return nil
+	}
+	cmd.WaitDelay = runtimeBuildWaitDelay
+	if err := cmd.Run(); err != nil && !errors.Is(err, exec.ErrWaitDelay) {
 		if ctx.Err() != nil {
 			return runtimeartifactbundle.Build{}, buildLog.String(), ctx.Err()
 		}

@@ -18,6 +18,7 @@ import (
 	"github.com/gin-gonic/gin"
 
 	"tukuyomi/internal/adminauth"
+	"tukuyomi/internal/adminhttp"
 	"tukuyomi/internal/buildinfo"
 	"tukuyomi/internal/config"
 	"tukuyomi/internal/handler"
@@ -335,6 +336,7 @@ func registerCenterAPI(r *gin.Engine, runtimeCfg RuntimeConfig) {
 		handler.AdminAuthCookieNamesMiddleware(centerAdminAuthCookieNames),
 		middleware.AdminAuthRequiredWithResolver(handler.DBAdminAuthResolverWithCookieNames(centerAdminAuthCookieNames)),
 	)
+	api.Use(centerReadOnlyGuard(apiBase))
 	passwordChecks := handler.AdminPasswordCheckLimit(handler.NewAdminPasswordCheckGuard())
 	api.GET("/", func(c *gin.Context) {
 		c.JSON(http.StatusOK, gin.H{
@@ -387,6 +389,29 @@ func registerCenterAPI(r *gin.Engine, runtimeCfg RuntimeConfig) {
 	api.POST("/auth/mfa/disable", passwordChecks, handler.PostAdminMFADisable)
 	registerCenterDeviceAdminRoutes(api, runtimeCfg)
 	registerCenterOpenAPIRuleRoutes(api)
+}
+
+// centerReadOnlyGuard applies admin.read_only to every request of the admin API
+// that is not a read, so that a route added later is covered without being
+// listed. Checking rules before they are assigned changes nothing and stays
+// available.
+func centerReadOnlyGuard(apiBase string) gin.HandlerFunc {
+	validateRules := apiBase + "/devices/:device_id/proxy-rules/validate"
+	readOnly := adminhttp.ReadOnlyMutationMiddleware()
+	return func(c *gin.Context) {
+		switch c.Request.Method {
+		case http.MethodGet, http.MethodHead, http.MethodOptions:
+			c.Next()
+		case http.MethodPost:
+			if c.FullPath() == validateRules {
+				c.Next()
+				return
+			}
+			readOnly(c)
+		default:
+			readOnly(c)
+		}
+	}
 }
 
 func normalizeBasePath(raw, fallback string) (string, error) {

@@ -1,9 +1,12 @@
 package center
 
 import (
+	"context"
+	"errors"
 	"os"
 	"path/filepath"
 	"testing"
+	"time"
 )
 
 func TestRuntimeArtifactFilesFromDirectoryDoesNotSkipAfterRootFSSymlinkDir(t *testing.T) {
@@ -181,5 +184,32 @@ func stringsHasExecutablePayload(name string) bool {
 		return true
 	default:
 		return false
+	}
+}
+
+// A child of the build script can outlive it and keep its output open.
+func TestDockerCenterRuntimeBuildRunnerStopsBuilderChildren(t *testing.T) {
+	root := t.TempDir()
+	for _, dir := range []string{"scripts", "build"} {
+		if err := os.Mkdir(filepath.Join(root, dir), 0o755); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := os.WriteFile(filepath.Join(root, "build", "Dockerfile.psgi-runtime"), nil, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(root, "scripts", "psgi_runtime_build.sh"), []byte("#!/bin/sh\necho building\nsleep 60 &\nwait\n"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv(runtimeBuilderRootEnv, root)
+	ctx, cancel := context.WithTimeout(t.Context(), 200*time.Millisecond)
+	defer cancel()
+	start := time.Now()
+	_, _, err := dockerCenterRuntimeBuildRunner{}.Build(ctx, centerRuntimeBuildExecution{RuntimeFamily: RuntimeFamilyPSGI, RuntimeID: "perl538"})
+	if !errors.Is(err, context.DeadlineExceeded) {
+		t.Fatalf("err=%v", err)
+	}
+	if elapsed := time.Since(start); elapsed >= runtimeBuildWaitDelay {
+		t.Fatalf("the build ended only after %s", elapsed)
 	}
 }

@@ -21,7 +21,6 @@ import (
 	"golang.org/x/crypto/ssh"
 
 	"tukuyomi/internal/adminauth"
-	"tukuyomi/internal/config"
 )
 
 const (
@@ -89,10 +88,6 @@ func newRemoteSSHWebTerminalManager() *remoteSSHWebTerminalManager {
 }
 
 func postCenterDeviceRemoteSSHWebTerminal(c *gin.Context) {
-	if config.AdminReadOnly {
-		c.JSON(http.StatusForbidden, gin.H{"error": "admin is read-only"})
-		return
-	}
 	deviceID, ok := parseDeviceIDParam(c)
 	if !ok {
 		return
@@ -170,10 +165,6 @@ func (w remoteSSHDeadlineClearingResponseWriter) WriteHeaderNow() {
 }
 
 func postCenterRemoteSSHSessionClose(c *gin.Context) {
-	if config.AdminReadOnly {
-		c.JSON(http.StatusForbidden, gin.H{"error": "admin is read-only"})
-		return
-	}
 	sessionID := strings.TrimSpace(c.Param("session_id"))
 	remoteSSHWebTerminals.closeSession(sessionID)
 	if err := CloseRemoteSSHSession(c.Request.Context(), sessionID, "operator closed", time.Now().UTC().Unix()); err != nil {
@@ -184,19 +175,41 @@ func postCenterRemoteSSHSessionClose(c *gin.Context) {
 }
 
 func postCenterRemoteSSHSessionTerminate(c *gin.Context) {
-	if config.AdminReadOnly {
-		c.JSON(http.StatusForbidden, gin.H{"error": "admin is read-only"})
-		return
-	}
 	sessionID := strings.TrimSpace(c.Param("session_id"))
-	session, err := TerminateRemoteSSHSession(c.Request.Context(), sessionID, "operator terminated", time.Now().UTC().Unix())
+	session, err := terminateRemoteSSHSession(c.Request.Context(), sessionID, "operator terminated")
 	if err != nil {
 		respondRemoteSSHError(c, err)
 		return
 	}
-	remoteSSHWebTerminals.closeSession(sessionID)
-	remoteSSHRelayHub.terminate(sessionID, "operator terminated")
 	c.JSON(http.StatusOK, gin.H{"status": RemoteSSHSessionStatusTerminated, "session": session})
+}
+
+// terminateRemoteSSHSession ends a session in the database, in its web terminal
+// and in the relay that carries it.
+func terminateRemoteSSHSession(ctx context.Context, sessionID string, reason string) (RemoteSSHSessionRecord, error) {
+	session, err := TerminateRemoteSSHSession(ctx, sessionID, reason, time.Now().UTC().Unix())
+	if err != nil {
+		return RemoteSSHSessionRecord{}, err
+	}
+	remoteSSHWebTerminals.closeSession(sessionID)
+	remoteSSHRelayHub.terminate(sessionID, reason)
+	return session, nil
+}
+
+// terminateRemoteSSHSessionsOfUnapprovedDevices ends every session of a device
+// that was revoked, so that a relay that is already running stops with the
+// approval. The device was revoked on its own or with its enrollment token.
+func terminateRemoteSSHSessionsOfUnapprovedDevices(ctx context.Context) error {
+	sessionIDs, err := ListRemoteSSHSessionIDsOfUnapprovedDevices(ctx)
+	if err != nil {
+		return err
+	}
+	for _, sessionID := range sessionIDs {
+		if _, err := terminateRemoteSSHSession(ctx, sessionID, "device revoked"); err != nil && !errors.Is(err, ErrRemoteSSHSessionNotFound) {
+			return err
+		}
+	}
+	return nil
 }
 
 func (m *remoteSSHWebTerminalManager) create(ctx context.Context, deviceID string, req remoteSSHWebTerminalCreateRequest, principal adminauth.Principal, operatorIP, userAgent string) (remoteSSHWebTerminalCreateResponse, error) {

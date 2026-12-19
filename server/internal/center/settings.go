@@ -68,10 +68,6 @@ func getCenterSettings(runtimeCfg RuntimeConfig) gin.HandlerFunc {
 
 func putCenterSettings(runtimeCfg RuntimeConfig) gin.HandlerFunc {
 	return func(c *gin.Context) {
-		if config.AdminReadOnly {
-			c.JSON(http.StatusForbidden, gin.H{"error": "admin is read-only"})
-			return
-		}
 		c.Request.Body = http.MaxBytesReader(c.Writer, c.Request.Body, maxCenterSettingsJSONBytes)
 		decoder := json.NewDecoder(c.Request.Body)
 		decoder.DisallowUnknownFields()

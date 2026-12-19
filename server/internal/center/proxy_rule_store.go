@@ -591,6 +591,23 @@ VALUES
 	return err
 }
 
+func proxyRuleBundleExistsTx(ctx context.Context, q queryer, driver string, revision string) (bool, error) {
+	row := q.QueryRowContext(ctx, `
+SELECT 1
+  FROM center_proxy_rule_bundles
+ WHERE bundle_revision = `+placeholder(driver, 1),
+		revision,
+	)
+	var found int
+	if err := row.Scan(&found); err != nil {
+		if errors.Is(err, sql.ErrNoRows) {
+			return false, nil
+		}
+		return false, err
+	}
+	return true, nil
+}
+
 func loadProxyRuleBundleTx(ctx context.Context, q queryer, driver string, revision string) (ProxyRuleBundleRecord, bool, error) {
 	row := q.QueryRowContext(ctx, `
 SELECT bundle_revision, device_id, source_config_revision, source_proxy_etag, payload_etag,
@@ -791,6 +808,12 @@ ON CONFLICT (device_id) DO UPDATE SET
 func upsertProxyRuleApplyHistoryTx(ctx context.Context, tx *sql.Tx, driver string, status ProxyRuleApplyStatusRecord) error {
 	if status.DesiredBundleRevision == "" {
 		return nil
+	}
+	// The history refers to a bundle of this Center. A Gateway can report a bundle
+	// that this Center does not have (a restored database): keep the status, skip
+	// the history.
+	if found, err := proxyRuleBundleExistsTx(ctx, tx, driver, status.DesiredBundleRevision); err != nil || !found {
+		return err
 	}
 	attemptedAt := status.LastAttemptAtUnix
 	if attemptedAt <= 0 {

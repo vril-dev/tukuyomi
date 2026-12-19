@@ -92,11 +92,17 @@ const (
 	edgeProxyLockReasonStoreMissing    = "store_unavailable"
 )
 
+// edgeAppDeployScriptWaitDelay is how long the output of a deploy script is read
+// after the script ended or was stopped. A child that keeps the output open does
+// not hold up the status refresh longer than this.
+var edgeAppDeployScriptWaitDelay = 5 * time.Second
+
 var (
 	edgeDeviceIDPattern = regexp.MustCompile(`^[A-Za-z0-9._:-]{1,128}$`)
 	edgeKeyIDPattern    = regexp.MustCompile(`^[A-Za-z0-9._:-]{1,128}$`)
 
 	errEdgeDeviceIdentityNotFound               = errors.New("edge device identity not found")
+	errEdgeCenterStatusResponseTooLarge         = errors.New("center status response exceeds the size limit")
 	errEdgeRemoteSSHCenterSigningKeyUnavailable = errors.New("center remote ssh signing key unavailable")
 
 	edgeDeviceStatusRefreshTriggerMu sync.RWMutex
@@ -4272,6 +4278,16 @@ func runEdgeAppDeployScript(ctx context.Context, script string, cwd string, time
 	runCtx, cancel := context.WithTimeout(ctx, time.Duration(timeoutSec)*time.Second)
 	defer cancel()
 	cmd := exec.CommandContext(runCtx, "/bin/sh", "-eu", "-c", script)
+	// The script gets its own process group so that a timeout stops the children
+	// of the shell too, which otherwise keep the output open.
+	cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
+	cmd.Cancel = func() error {
+		if err := syscall.Kill(-cmd.Process.Pid, syscall.SIGKILL); err != nil && !errors.Is(err, syscall.ESRCH) {
+			return err
+		}
+		return nil
+	}
+	cmd.WaitDelay = edgeAppDeployScriptWaitDelay
 	cmd.Dir = cwd
 	cmd.Env = []string{
 		"PATH=/usr/local/bin:/usr/bin:/bin",
@@ -4285,7 +4301,14 @@ func runEdgeAppDeployScript(ctx context.Context, script string, cwd string, time
 	cmd.Stdout = tail
 	cmd.Stderr = tail
 	err := cmd.Run()
-	if errors.Is(runCtx.Err(), context.DeadlineExceeded) {
+	if errors.Is(err, exec.ErrWaitDelay) {
+		// The script succeeded; only a child that it left behind keeps the output open.
+		err = nil
+	}
+	// The deadline may pass while the output is read after the script ended. It is
+	// a timeout only if it stopped the script.
+	if err != nil && errors.Is(runCtx.Err(), context.DeadlineExceeded) &&
+		(errors.Is(err, context.DeadlineExceeded) || cmd.ProcessState == nil || !cmd.ProcessState.Exited()) {
 		return tail.String(), fmt.Errorf("app deploy script timed out")
 	}
 	if err != nil {
@@ -5528,14 +5551,51 @@ func edgeCenterTLSConfig() centertls.Config {
 }
 
 func edgeCenterHTTPClient() (*http.Client, error) {
-	return centertls.HTTPClient(edgeCenterTLSConfig())
+	client, err := centertls.HTTPClient(edgeCenterTLSConfig())
+	if err != nil {
+		return nil, err
+	}
+	client.CheckRedirect = checkEdgeCenterRedirect
+	return client, nil
 }
 
 func edgeCenterHTTPClientForAppConfig(cfg config.AppConfigFile) (*http.Client, error) {
-	return centertls.HTTPClient(centertls.Config{
+	client, err := centertls.HTTPClient(centertls.Config{
 		CABundleFile: cfg.RemoteSSH.Gateway.CenterTLSCABundleFile,
 		ServerName:   cfg.RemoteSSH.Gateway.CenterTLSServerName,
 	})
+	if err != nil {
+		return nil, err
+	}
+	client.CheckRedirect = checkEdgeCenterRedirect
+	return client, nil
+}
+
+// checkEdgeCenterRedirect lets a request to Center follow a redirect to the same
+// origin, or from http to https on the same host: a Center that is configured
+// with an http URL and answers on https. The request carries a signature, and
+// often a body, which must not reach another host. A redirect that turns a POST
+// into a GET (301, 302, 303) would send the request without its body, so it is
+// refused as well.
+func checkEdgeCenterRedirect(req *http.Request, via []*http.Request) error {
+	if len(via) >= 10 {
+		return errTooManyRedirects
+	}
+	origin := via[0].URL
+	upgrade := strings.EqualFold(origin.Scheme, "http") && strings.EqualFold(req.URL.Scheme, "https") && strings.EqualFold(origin.Hostname(), req.URL.Hostname())
+	if !upgrade {
+		if err := checkSameOriginRedirect(req, via); err != nil {
+			return fmt.Errorf("center redirected to another host or scheme; set the Center URL to the address that it redirects to: %w", err)
+		}
+	}
+	if prev := via[len(via)-1]; prev.Method != req.Method {
+		status := 0
+		if req.Response != nil {
+			status = req.Response.StatusCode
+		}
+		return fmt.Errorf("center redirected a %s request with status %d; set the Center URL to the address that it redirects to", prev.Method, status)
+	}
+	return nil
 }
 
 func ensureRemoteSSHGatewayCenterSigningKey(ctx context.Context, cfg *config.AppConfigFile) error {
@@ -5729,9 +5789,12 @@ func sendEdgeDeviceStatus(ctx context.Context, statusURL string, wireReq edgeDev
 		return 0, nil, err
 	}
 	defer res.Body.Close()
-	resBody, readErr := io.ReadAll(io.LimitReader(res.Body, 8*1024))
+	resBody, readErr := io.ReadAll(io.LimitReader(res.Body, appdeploybundle.MaxStatusResponseBytes+1))
 	if readErr != nil {
 		return res.StatusCode, nil, readErr
+	}
+	if int64(len(resBody)) > appdeploybundle.MaxStatusResponseBytes {
+		return res.StatusCode, nil, fmt.Errorf("%w (%d bytes)", errEdgeCenterStatusResponseTooLarge, appdeploybundle.MaxStatusResponseBytes)
 	}
 	return res.StatusCode, resBody, nil
 }
@@ -6224,7 +6287,8 @@ func validCenterEnrollmentResponse(body []byte) bool {
 
 func shouldTryCenterDeviceAPIBaseFallback(status int, body []byte, err error) bool {
 	if err != nil {
-		return true
+		// The Center that answered is the right one, only its response is too large.
+		return !errors.Is(err, errEdgeCenterStatusResponseTooLarge)
 	}
 	switch status {
 	case http.StatusNotFound, http.StatusMethodNotAllowed, http.StatusTooManyRequests:

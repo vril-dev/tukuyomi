@@ -197,6 +197,16 @@ Gateway follows a redirect only to the same scheme, host and port as the
 Center URL. Any other redirect fails the enrollment, so if an `http://`
 address redirects to `https://`, enter the `https://` URL.
 
+After the enrollment, Gateway sends its status, uploads and downloads to the same
+Center URL. Gateway follows a redirect of those requests only to the same
+scheme, host and port, or from `http://` to `https://` on the same host name.
+Any other redirect fails the request with an error that names the redirect:
+the requests carry a signature and often a body, which must not reach another
+host. A `301`, `302` or `303` redirect of a POST request also fails, because
+the request would arrive as a GET without its body; `307` and `308` keep the
+method and the body. Set the Center URL to the address that Center redirects
+to.
+
 Use HTTPS outside local preview or other trusted test networks.
 
 ## Identity and Fingerprint
@@ -234,6 +244,10 @@ private key.
   status `revoked`; Gateway locks proxy traffic after the next `Check Center
   status`. Pending enrollment requests from that token are rejected at the same
   time, so they cannot be approved later.
+- A revoked or archived device still gets its state in the response to a status
+  request, but Center no longer stores anything that it reports: the last seen
+  time, the platform and runtime inventory and the apply status of proxy rules,
+  WAF rules and app deployments stay as they were at the time of the revocation.
 - Gateway stores the Center URL and local identity state, but not the enrollment
   token.
 - Enrollment tokens are registration-time proof only. Runtime authorization is
@@ -367,6 +381,12 @@ again.
 - `local device identity already exists with a different device_id/key_id`: use
   the existing local identity values or reset the local Gateway identity state
   intentionally.
+- `center status response exceeds the size limit`: Gateway reads at most 2 MiB
+  of a status response and does not apply an assignment from a response that it
+  could not read in full. A Center sends far less than that: the pre and post
+  switch scripts of an app deployment are limited to 64 KiB each. Check what
+  sits between Gateway and Center, and the size of the roots that the Gateway
+  reports for the Runtime App.
 
 For normal external Center enrollment, the supported operator entrypoint is
 Gateway `Options > Center Enrollment` or the admin API behind that screen.

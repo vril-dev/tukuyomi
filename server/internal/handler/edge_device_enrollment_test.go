@@ -1,6 +1,7 @@
 package handler
 
 import (
+	"bytes"
 	"context"
 	"crypto/ed25519"
 	"crypto/sha256"
@@ -22,6 +23,7 @@ import (
 	"strings"
 	"sync"
 	"sync/atomic"
+	"syscall"
 	"testing"
 	"time"
 
@@ -3984,5 +3986,387 @@ func TestEdgeProxyRuleAssignmentRefusesRedactedBundle(t *testing.T) {
 	raw, etag, _, _, _ := ProxyRulesSnapshot()
 	if etag != currentETag || !strings.Contains(raw, "Bearer real") {
 		t.Fatalf("the proxy rules of the Gateway were replaced: etag=%q raw=%s", etag, raw)
+	}
+}
+
+// enrollEdgeDeviceForStatusTest enrolls a device with a Center stub that answers
+// the status request with statusBody and returns the Center.
+func enrollEdgeDeviceForStatusTest(t *testing.T, statusBody []byte) *httptest.Server {
+	t.Helper()
+	gin.SetMode(gin.TestMode)
+	restoreEdgeRuntime := setEdgeRuntimeForTest(true, true)
+	t.Cleanup(restoreEdgeRuntime)
+	dbPath := filepath.Join(t.TempDir(), "edge-device-status.db")
+	if err := InitLogsStatsStoreWithBackend("db", "sqlite", dbPath, "", 30); err != nil {
+		t.Fatalf("InitLogsStatsStoreWithBackend: %v", err)
+	}
+	t.Cleanup(func() { InitLogsStatsStore(false, "", 0) })
+
+	center := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/v1/enroll":
+			w.WriteHeader(http.StatusAccepted)
+			_, _ = w.Write([]byte(`{"status":"pending"}`))
+		case "/v1/device-status":
+			_, _ = w.Write(statusBody)
+		case "/center-api/v1/device-status":
+			// The fallback address of a Center URL without a path.
+			t.Errorf("the status request was repeated on %q", r.URL.Path)
+			w.WriteHeader(http.StatusNotFound)
+		default:
+			// Uploads that follow an approval are not what the status tests look at.
+			w.WriteHeader(http.StatusServiceUnavailable)
+		}
+	}))
+	t.Cleanup(center.Close)
+	router := gin.New()
+	router.POST("/edge/device-auth/enroll", PostEdgeDeviceEnrollment)
+	body := `{"center_url":` + quoteJSON(center.URL) + `,"enrollment_token":"tky_enroll_test","device_id":"edge-device-status","key_id":"default"}`
+	if rec := performEdgeDeviceRequest(router, http.MethodPost, "/edge/device-auth/enroll", body); rec.Code != http.StatusAccepted {
+		t.Fatalf("enroll code=%d body=%s", rec.Code, rec.Body.String())
+	}
+	return center
+}
+
+func TestEdgeDeviceStatusRefreshReadsLargeStatusResponse(t *testing.T) {
+	// A Center sends the pre and post switch scripts of an app deployment in the
+	// status response: 64 KiB each, and every "<" takes six bytes in JSON.
+	script := strings.Repeat("<", appdeploybundle.MaxScriptBytes)
+	statusBody, err := json.Marshal(map[string]any{
+		"status": "approved", "device_id": "edge-device-status", "key_id": "default", "product_id": "product-a", "checked_at_unix": 1700000000,
+		"proxy_rule_assignment": map[string]any{"bundle_revision": strings.Repeat("ab", 32), "payload_hash": strings.Repeat("cd", 32), "payload_etag": "etag", "size_bytes": 10},
+		"app_deploy_assignment": map[string]any{"request_id": 1, "pre_switch_script": script, "post_switch_script": script},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(statusBody) < 8*1024*10 {
+		t.Fatalf("test status response is only %d bytes", len(statusBody))
+	}
+	enrollEdgeDeviceForStatusTest(t, statusBody)
+	t.Cleanup(func() {
+		edgeProxyRuleApplyStatusMu.Lock()
+		edgeProxyRuleApplyStatusCurrent = nil
+		edgeProxyRuleApplyStatusMu.Unlock()
+	})
+
+	status, err := refreshEdgeDeviceCenterStatus(context.Background())
+	if err != nil {
+		t.Fatalf("refreshEdgeDeviceCenterStatus: %v", err)
+	}
+	if status.EnrollmentStatus != edgeEnrollmentStatusApproved {
+		t.Fatalf("status=%+v, want approved", status)
+	}
+	// The announced proxy rules were looked at: without a base etag they are blocked.
+	applied := edgeProxyRuleApplyStatusSnapshot()
+	if applied == nil || applied.DesiredBundleRevision != strings.Repeat("ab", 32) {
+		t.Fatalf("the assignment of the status response was not handled: %+v", applied)
+	}
+}
+
+func TestEdgeDeviceStatusRefreshRejectsOversizedStatusResponse(t *testing.T) {
+	padding := strings.Repeat("x", int(appdeploybundle.MaxStatusResponseBytes))
+	statusBody := []byte(`{"status":"approved","device_id":"edge-device-status","key_id":"default","padding":"` + padding + `"}`)
+	enrollEdgeDeviceForStatusTest(t, statusBody)
+
+	_, err := refreshEdgeDeviceCenterStatus(context.Background())
+	if err == nil || !strings.Contains(err.Error(), "exceeds") {
+		t.Fatalf("err=%v, want a response size error", err)
+	}
+	identity, found, loadErr := loadEdgeDeviceIdentity(getLogsStatsStore())
+	if loadErr != nil || !found || !strings.Contains(identity.CenterStatusError, "exceeds") {
+		t.Fatalf("the size error is not recorded: found=%v err=%v status error=%q", found, loadErr, identity.CenterStatusError)
+	}
+	if identity.EnrollmentStatus == edgeEnrollmentStatusApproved {
+		t.Fatalf("a response that was not read must not approve the device")
+	}
+}
+
+func edgeProcessGoneForTest(pid int) bool {
+	stat, err := os.ReadFile("/proc/" + strconv.Itoa(pid) + "/stat")
+	if err != nil {
+		return true
+	}
+	// "pid (name) S ...": a zombie only waits to be reaped.
+	end := bytes.LastIndexByte(stat, ')')
+	return end >= 0 && end+2 < len(stat) && stat[end+2] == 'Z'
+}
+
+func TestRunEdgeAppDeployScriptStopsChildrenAtTimeout(t *testing.T) {
+	if _, err := os.Stat("/proc/self/stat"); err != nil {
+		t.Skip("needs /proc")
+	}
+	dir := t.TempDir()
+	pidFile := filepath.Join(dir, "child.pid")
+	// The shell waits for a child that holds the output open, and the timeout is
+	// shorter than the child lives.
+	script := "sleep 8 & echo $! > " + pidFile + "; wait"
+	start := time.Now()
+	_, err := runEdgeAppDeployScript(context.Background(), script, dir, 1, edgeAppDeployBinding{}, "rev", appdeploybundle.Parsed{})
+	elapsed := time.Since(start)
+	if err == nil || !strings.Contains(err.Error(), "timed out") {
+		t.Fatalf("err=%v, want a timeout", err)
+	}
+	if elapsed > 5*time.Second {
+		t.Fatalf("returned after %s although the timeout is 1s", elapsed)
+	}
+	raw, readErr := os.ReadFile(pidFile)
+	if readErr != nil {
+		t.Fatalf("read child pid: %v", readErr)
+	}
+	pid, convErr := strconv.Atoi(strings.TrimSpace(string(raw)))
+	if convErr != nil {
+		t.Fatalf("child pid %q: %v", raw, convErr)
+	}
+	defer func() { _ = syscall.Kill(pid, syscall.SIGKILL) }()
+	deadline := time.Now().Add(2 * time.Second)
+	for !edgeProcessGoneForTest(pid) {
+		if time.Now().After(deadline) {
+			t.Fatalf("the child of the script (pid %d) is still running after the timeout", pid)
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+}
+
+func TestRunEdgeAppDeployScriptDoesNotWaitForChildOutput(t *testing.T) {
+	oldDelay := edgeAppDeployScriptWaitDelay
+	edgeAppDeployScriptWaitDelay = 200 * time.Millisecond
+	defer func() { edgeAppDeployScriptWaitDelay = oldDelay }()
+
+	// The script is done at once, but a child keeps the output open.
+	start := time.Now()
+	output, err := runEdgeAppDeployScript(context.Background(), "sleep 6 & echo started", t.TempDir(), 30, edgeAppDeployBinding{}, "rev", appdeploybundle.Parsed{})
+	elapsed := time.Since(start)
+	if err != nil {
+		t.Fatalf("runEdgeAppDeployScript: %v", err)
+	}
+	if !strings.Contains(output, "started") {
+		t.Fatalf("output=%q", output)
+	}
+	if elapsed > 3*time.Second {
+		t.Fatalf("waited %s for the output of a child", elapsed)
+	}
+}
+
+func TestRunEdgeAppDeployScriptReportsFailure(t *testing.T) {
+	output, err := runEdgeAppDeployScript(context.Background(), "echo before; exit 3", t.TempDir(), 30, edgeAppDeployBinding{}, "rev", appdeploybundle.Parsed{})
+	if err == nil || !strings.Contains(err.Error(), "failed") || !strings.Contains(output, "before") {
+		t.Fatalf("output=%q err=%v, want a failure with the output", output, err)
+	}
+}
+
+type edgeRedirectSeen struct {
+	method  string
+	path    string
+	bodyLen int
+	signed  bool
+}
+
+// edgeRedirectCenterForTest is a Center on https plus an http address that
+// redirects to it (mode "upgrade") or to another host (mode "otherhost"). Mode
+// "downgrade" lets the https Center redirect to http.
+type edgeRedirectCenterForTest struct {
+	secure *httptest.Server
+	plain  *httptest.Server
+	other  *httptest.Server
+	mu     sync.Mutex
+	seen   []edgeRedirectSeen
+	others int
+	code   int
+	mode   string
+}
+
+func newEdgeRedirectCenterForTest(t *testing.T) *edgeRedirectCenterForTest {
+	t.Helper()
+	rc := &edgeRedirectCenterForTest{}
+	answer := func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/v1/remote-ssh/signing-key" {
+			_, _ = w.Write([]byte(`{"public_key":"ed25519:` + base64.StdEncoding.EncodeToString(make([]byte, ed25519.PublicKeySize)) + `","algorithm":"ed25519"}`))
+			return
+		}
+		_, _ = w.Write([]byte(`{"status":"approved"}`))
+	}
+	rc.secure = httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if rc.mode == "downgrade" {
+			http.Redirect(w, r, rc.other.URL+r.URL.Path, rc.code)
+			return
+		}
+		body, _ := io.ReadAll(r.Body)
+		rc.mu.Lock()
+		rc.seen = append(rc.seen, edgeRedirectSeen{r.Method, r.URL.Path, len(body), r.Header.Get("X-Tukuyomi-Device-ID") != ""})
+		rc.mu.Unlock()
+		answer(w, r)
+	}))
+	rc.other = httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		rc.mu.Lock()
+		rc.others++
+		rc.mu.Unlock()
+		answer(w, r)
+	}))
+	rc.plain = httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		target := rc.secure.URL
+		if rc.mode == "otherhost" {
+			// Same server, another host name.
+			target = strings.Replace(rc.other.URL, "127.0.0.1", "localhost", 1)
+		}
+		http.Redirect(w, r, target+r.URL.Path, rc.code)
+	}))
+	t.Cleanup(rc.secure.Close)
+	t.Cleanup(rc.other.Close)
+	t.Cleanup(rc.plain.Close)
+	caFile := filepath.Join(t.TempDir(), "ca.pem")
+	if err := os.WriteFile(caFile, pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: rc.secure.Certificate().Raw}), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	old := config.RemoteSSHGatewayCenterTLSCABundleFile
+	config.RemoteSSHGatewayCenterTLSCABundleFile = caFile
+	t.Cleanup(func() { config.RemoteSSHGatewayCenterTLSCABundleFile = old })
+	return rc
+}
+
+func TestEdgeCenterRequestsFollowOnlyRedirectsToTheSameHost(t *testing.T) {
+	rc := newEdgeRedirectCenterForTest(t)
+	identity := newEdgeDeviceIdentityForTest(t)
+	identity.EnrollmentStatus = edgeEnrollmentStatusApproved
+	var appCfg config.AppConfigFile
+	appCfg.RemoteSSH.Gateway.CenterTLSCABundleFile = config.RemoteSSHGatewayCenterTLSCABundleFile
+
+	// send makes the three kinds of request that a Gateway sends to Center: a POST
+	// with a body, a POST with a body and signed headers, and a GET.
+	send := func(base, call string) error {
+		identity.CenterURL = base
+		switch call {
+		case "status":
+			_, _, err := sendEdgeDeviceStatus(context.Background(), base+"/v1/device-status", edgeDeviceStatusWireRequest{DeviceID: "d"})
+			return err
+		case "snapshot":
+			_, _, err := sendEdgeDeviceConfigSnapshot(context.Background(), identity, base+"/v1/device-config-snapshot", edgeDeviceConfigSnapshotWireRequest{DeviceID: identity.DeviceID})
+			return err
+		default:
+			_, err := fetchEdgeRemoteSSHCenterSigningPublicKeyForIdentity(context.Background(), identity, appCfg)
+			return err
+		}
+	}
+	reset := func(mode string, code int) {
+		rc.mu.Lock()
+		rc.seen, rc.others, rc.mode, rc.code = nil, 0, mode, code
+		rc.mu.Unlock()
+	}
+
+	for _, code := range []int{http.StatusMovedPermanently, http.StatusFound, http.StatusSeeOther, http.StatusTemporaryRedirect, http.StatusPermanentRedirect} {
+		for _, call := range []string{"status", "snapshot", "signing-key"} {
+			name := fmt.Sprintf("%d %s", code, call)
+			keepsMethod := code == http.StatusTemporaryRedirect || code == http.StatusPermanentRedirect || call == "signing-key"
+
+			// An http Center URL whose server redirects to https on the same host.
+			reset("upgrade", code)
+			err := send(rc.plain.URL, call)
+			rc.mu.Lock()
+			seen := append([]edgeRedirectSeen(nil), rc.seen...)
+			rc.mu.Unlock()
+			if keepsMethod {
+				if err != nil || len(seen) != 1 {
+					t.Errorf("%s upgrade: err=%v seen=%+v, want the request to arrive once", name, err, seen)
+				} else if call != "signing-key" && (seen[0].method != http.MethodPost || seen[0].bodyLen == 0) {
+					t.Errorf("%s upgrade: the request changed on the way: %+v", name, seen[0])
+				} else if call == "snapshot" && !seen[0].signed {
+					t.Errorf("%s upgrade: the signed headers were dropped", name)
+				}
+			} else if err == nil || !strings.Contains(err.Error(), "redirected a POST request") || len(seen) != 0 {
+				// A POST would arrive as a GET without its body.
+				t.Errorf("%s upgrade: err=%v seen=%+v, want a refusal", name, err, seen)
+			}
+
+			// Another host name never gets the request.
+			reset("otherhost", code)
+			err = send(rc.plain.URL, call)
+			rc.mu.Lock()
+			others := rc.others
+			rc.mu.Unlock()
+			if err == nil || !strings.Contains(err.Error(), "another host") || others != 0 {
+				t.Errorf("%s other host: err=%v requests that reached the other host=%d, want a refusal", name, err, others)
+			}
+
+			// A Center on https never sends a request on to http.
+			reset("downgrade", code)
+			err = send(rc.secure.URL, call)
+			rc.mu.Lock()
+			others = rc.others
+			rc.mu.Unlock()
+			if err == nil || others != 0 {
+				t.Errorf("%s downgrade: err=%v requests that reached http=%d, want a refusal", name, err, others)
+			}
+		}
+	}
+}
+
+func TestCheckEdgeCenterRedirect(t *testing.T) {
+	newReq := func(method, rawURL string) *http.Request {
+		req, err := http.NewRequest(method, rawURL, nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return req
+	}
+	for _, tc := range []struct {
+		name string
+		from string
+		to   string
+		ok   bool
+	}{
+		{"same origin", "https://center.example/a", "https://center.example/b", true},
+		{"same origin, default port written", "https://center.example/a", "https://center.example:443/b", true},
+		{"http to https, same host", "http://center.example/a", "https://center.example/a", true},
+		{"http to https, same host, other port", "http://center.example:8080/a", "https://center.example:8443/a", true},
+		{"host name case", "http://Center.Example/a", "https://center.example/a", true},
+		{"http to https, other host", "http://center.example/a", "https://other.example/a", false},
+		{"http to https, subdomain", "http://center.example/a", "https://www.center.example/a", false},
+		{"https to http", "https://center.example/a", "http://center.example/a", false},
+		{"http to http, other port", "http://center.example/a", "http://center.example:81/a", false},
+		{"https, other port", "https://center.example/a", "https://center.example:8443/a", false},
+	} {
+		err := checkEdgeCenterRedirect(newReq(http.MethodPost, tc.to), []*http.Request{newReq(http.MethodPost, tc.from)})
+		if (err == nil) != tc.ok {
+			t.Errorf("%s: err=%v, want ok=%v", tc.name, err, tc.ok)
+		}
+	}
+	if err := checkEdgeCenterRedirect(newReq(http.MethodGet, "https://center.example/b"), []*http.Request{newReq(http.MethodPost, "https://center.example/a")}); err == nil {
+		t.Error("a POST that turns into a GET must be refused")
+	}
+	via := make([]*http.Request, 10)
+	for i := range via {
+		via[i] = newReq(http.MethodGet, "https://center.example/a")
+	}
+	if err := checkEdgeCenterRedirect(newReq(http.MethodGet, "https://center.example/b"), via); !errors.Is(err, errTooManyRedirects) {
+		t.Errorf("err=%v, want errTooManyRedirects", err)
+	}
+}
+
+// The deadline can pass while the output of a script that has ended is read,
+// because a child keeps it open. The result of the script decides.
+func TestRunEdgeAppDeployScriptDeadlineDuringOutputWait(t *testing.T) {
+	oldDelay := edgeAppDeployScriptWaitDelay
+	edgeAppDeployScriptWaitDelay = 2500 * time.Millisecond
+	defer func() { edgeAppDeployScriptWaitDelay = oldDelay }()
+
+	for _, tc := range []struct {
+		name    string
+		script  string
+		wantErr string
+	}{
+		{"succeeded", "sleep 8 & echo done", ""},
+		{"failed", "sleep 8 & echo before; exit 3", "failed: exit status 3"},
+	} {
+		start := time.Now()
+		output, err := runEdgeAppDeployScript(context.Background(), tc.script, t.TempDir(), 1, edgeAppDeployBinding{}, "rev", appdeploybundle.Parsed{})
+		if elapsed := time.Since(start); elapsed < 2*time.Second || elapsed > 6*time.Second {
+			t.Errorf("%s: returned after %s, want the output wait of 2.5s to run past the 1s deadline", tc.name, elapsed)
+		}
+		if tc.wantErr == "" && (err != nil || !strings.Contains(output, "done")) {
+			t.Errorf("%s: output=%q err=%v, want success", tc.name, output, err)
+		}
+		if tc.wantErr != "" && (err == nil || !strings.Contains(err.Error(), tc.wantErr)) {
+			t.Errorf("%s: err=%v, want %q", tc.name, err, tc.wantErr)
+		}
 	}
 }

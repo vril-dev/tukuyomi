@@ -271,6 +271,10 @@ MinIO integration test は通常回帰では skip されます。実行する場
   その user の personal access token を使っても `403` を返す。変更後はその
   token がまた使えるので、覚えの無いものは失効させる。Gateway と Center は
   `admin.read_only=true` でも、この初回の password 変更はできる
+- Center は `admin.read_only=true` のとき、参照以外の管理 API の request を
+  すべて `403`（`read_only: true`）で拒否する。enrollment の承認、device の
+  失効、rule・runtime・アプリ配布の割り当て、Remote SSH の session などが
+  対象。sign-in と sign-out、proxy rules の検証はできる
 - sign-in と MFA の body は 8 KiB まで読む。password の確認は argon2id
   （1 回あたり 64 MiB と CPU core 1 つの約 0.1 秒）なので、sign-in の確認は
   同時に 2 件まで、さらに 8 件まで最長 5 秒待たせ、超えると `503`

@@ -882,6 +882,39 @@ UPDATE center_remote_ssh_sessions
 	return out, err
 }
 
+// ListRemoteSSHSessionIDsOfUnapprovedDevices returns the sessions that can still
+// be attached or are running, of devices whose approval has ended.
+func ListRemoteSSHSessionIDsOfUnapprovedDevices(ctx context.Context) ([]string, error) {
+	out := []string{}
+	err := withCenterDB(ctx, func(db *sql.DB, driver string) error {
+		rows, err := db.QueryContext(ctx, `
+SELECT s.session_id
+  FROM center_remote_ssh_sessions s
+  JOIN center_devices d ON d.device_id = s.device_id
+ WHERE d.status <> `+placeholder(driver, 1)+`
+   AND s.status IN (`+placeholders(driver, 4, 2)+`)`,
+			DeviceStatusApproved,
+			RemoteSSHSessionStatusPending,
+			RemoteSSHSessionStatusGatewayAttached,
+			RemoteSSHSessionStatusOperatorAttached,
+			RemoteSSHSessionStatusActive,
+		)
+		if err != nil {
+			return err
+		}
+		defer rows.Close()
+		for rows.Next() {
+			var sessionID string
+			if err := rows.Scan(&sessionID); err != nil {
+				return err
+			}
+			out = append(out, sessionID)
+		}
+		return rows.Err()
+	})
+	return out, err
+}
+
 func normalizeRemoteSSHSessionCreate(in RemoteSSHSessionCreate) (RemoteSSHSessionCreate, string, error) {
 	out := in
 	out.DeviceID = strings.TrimSpace(out.DeviceID)

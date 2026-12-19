@@ -3812,3 +3812,363 @@ func TestCenterProxyRulesRefuseRedactedValues(t *testing.T) {
 		t.Fatalf("respondProxyRuleError code=%d body=%s, want 400 naming the redacted value", rec.Code, rec.Body.String())
 	}
 }
+
+func TestCenterDeviceStatusDoesNotUpdateRevokedOrArchivedDevice(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+	restore := configureCenterAuthTest(t)
+	defer restore()
+
+	driver, dsn := pgtest.Store(t)
+	if err := handler.InitLogsStatsStoreWithBackend("db", driver, config.DBPath, dsn, 32); err != nil {
+		t.Fatalf("InitLogsStatsStoreWithBackend: %v", err)
+	}
+	defer handler.InitLogsStatsStore(false, "", 0)
+
+	fixture := signedEnrollmentFixtureForTest(t, "edge-device-stale", "key-1", "nonce-stale", time.Now().UTC())
+	publicKeyPEM, err := base64.StdEncoding.DecodeString(fixture.Request.PublicKeyPEMB64)
+	if err != nil {
+		t.Fatalf("decode public key: %v", err)
+	}
+	if _, err := BootstrapApprovedDevice(context.Background(), BootstrapApprovedDeviceInput{
+		DeviceID:                   fixture.Request.DeviceID,
+		KeyID:                      fixture.Request.KeyID,
+		PublicKeyPEM:               string(publicKeyPEM),
+		PublicKeyFingerprintSHA256: fixture.Fingerprint,
+		Actor:                      "test",
+	}); err != nil {
+		t.Fatalf("BootstrapApprovedDevice: %v", err)
+	}
+	// The apply history of a bundle needs the bundle in this Center.
+	bundle, err := BuildProxyRuleBundleForDevice(context.Background(), ProxyRuleBundleBuild{
+		DeviceID:        fixture.Request.DeviceID,
+		Raw:             `{"upstreams":[{"name":"a","url":"http://127.0.0.1:8080"}]}`,
+		SourceProxyETag: "etag",
+		CreatedBy:       "test",
+	})
+	if err != nil {
+		t.Fatalf("BuildProxyRuleBundleForDevice: %v", err)
+	}
+	router := gin.New()
+	registerDeviceEnrollmentRoutes(router, RuntimeConfig{})
+
+	report := func(nonce, build string, runtimeID string) *httptest.ResponseRecorder {
+		t.Helper()
+		req := signedDeviceStatusForTest(t, fixture, nonce, time.Now().UTC())
+		req.BuildVersion = build
+		req.RuntimeInventory = []DeviceRuntimeSummary{{RuntimeFamily: "php-fpm", RuntimeID: runtimeID, DisplayName: runtimeID, DetectedVersion: "8", Source: "bundled", Available: true}}
+		req.ProxyRuleApplyStatus = &DeviceProxyRuleApplyStatus{DesiredBundleRevision: bundle.BundleRevision, LocalProxyETag: build, ApplyState: "applied"}
+		resignDeviceStatusForTest(t, fixture, &req)
+		body, err := json.Marshal(req)
+		if err != nil {
+			t.Fatal(err)
+		}
+		rec := performRequest(router, http.MethodPost, "/v1/device-status", string(body), map[string]string{"Content-Type": "application/json"})
+		if rec.Code != http.StatusOK {
+			t.Fatalf("status code=%d body=%s", rec.Code, rec.Body.String())
+		}
+		return rec
+	}
+	stored := func() (DeviceRecord, []string, string) {
+		t.Helper()
+		var device DeviceRecord
+		var runtimes []string
+		var applyETag string
+		if err := withCenterDB(context.Background(), func(db *sql.DB, driver string) error {
+			if err := loadDeviceByIDTx(context.Background(), db, driver, "edge-device-stale", &device); err != nil {
+				return err
+			}
+			rows, err := db.Query(`SELECT runtime_id FROM center_device_runtime_summaries WHERE device_id = `+placeholder(driver, 1), "edge-device-stale")
+			if err != nil {
+				return err
+			}
+			defer rows.Close()
+			for rows.Next() {
+				var id string
+				if err := rows.Scan(&id); err != nil {
+					return err
+				}
+				runtimes = append(runtimes, id)
+			}
+			if err := rows.Err(); err != nil {
+				return err
+			}
+			err = db.QueryRow(`SELECT local_proxy_etag FROM center_device_proxy_rule_apply_status WHERE device_id = `+placeholder(driver, 1), "edge-device-stale").Scan(&applyETag)
+			if errors.Is(err, sql.ErrNoRows) {
+				return nil
+			}
+			return err
+		}); err != nil {
+			t.Fatalf("load device: %v", err)
+		}
+		return device, runtimes, applyETag
+	}
+
+	if body := report("nonce-approved", "v-approved", "php83").Body.String(); !strings.Contains(body, `"status":"approved"`) {
+		t.Fatalf("approved status body=%s", body)
+	}
+	device, runtimes, applyETag := stored()
+	if device.BuildVersion != "v-approved" || len(runtimes) != 1 || runtimes[0] != "php83" || applyETag != "v-approved" {
+		t.Fatalf("an approved device must update its status: %+v runtimes=%v apply=%q", device, runtimes, applyETag)
+	}
+
+	for _, step := range []struct {
+		state string
+		do    func() error
+	}{
+		{"revoked", func() error {
+			_, err := RevokeDeviceApproval(context.Background(), "edge-device-stale", "test")
+			return err
+		}},
+		{"archived", func() error {
+			_, err := ArchiveDeviceApproval(context.Background(), "edge-device-stale", "test")
+			return err
+		}},
+	} {
+		if err := step.do(); err != nil {
+			t.Fatalf("%s: %v", step.state, err)
+		}
+		before, _, _ := stored()
+		if err := TouchApprovedDeviceHeartbeat(context.Background(), "edge-device-stale", time.Now().UTC().Unix(), DeviceRuntimeInventory{BuildVersion: "v-direct"}); !errors.Is(err, ErrDeviceStatusNotFound) {
+			t.Fatalf("TouchApprovedDeviceHeartbeat for a %s device err=%v, want ErrDeviceStatusNotFound", step.state, err)
+		}
+		body := report("nonce-"+step.state, "v-"+step.state, "php84").Body.String()
+		if !strings.Contains(body, `"status":"`+step.state+`"`) {
+			t.Fatalf("%s device must still learn its state: %s", step.state, body)
+		}
+		device, runtimes, applyETag := stored()
+		if device.BuildVersion != "v-approved" || device.LastSeenAtUnix != before.LastSeenAtUnix || device.UpdatedAtUnix != before.UpdatedAtUnix ||
+			len(runtimes) != 1 || runtimes[0] != "php83" || applyETag != "v-approved" {
+			t.Fatalf("a %s device changed its stored status: %+v runtimes=%v apply=%q", step.state, device, runtimes, applyETag)
+		}
+	}
+}
+
+func TestCenterReadOnlyBlocksEveryChangingAPIRoute(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+	restore := configureCenterAuthTest(t)
+	defer restore()
+
+	driver, dsn := pgtest.Store(t)
+	if err := handler.InitLogsStatsStoreWithBackend("db", driver, config.DBPath, dsn, 32); err != nil {
+		t.Fatalf("InitLogsStatsStoreWithBackend: %v", err)
+	}
+	defer handler.InitLogsStatsStore(false, "", 0)
+	t.Setenv(handler.AdminBootstrapUsernameEnv, "center-admin")
+	t.Setenv(handler.AdminBootstrapPasswordEnv, "center-admin-password")
+	if created, err := handler.EnsureAdminBootstrapOwnerFromEnv(); err != nil || !created {
+		t.Fatalf("EnsureAdminBootstrapOwnerFromEnv created=%v err=%v", created, err)
+	}
+	if err := handler.InitAdminGuards(); err != nil {
+		t.Fatalf("InitAdminGuards: %v", err)
+	}
+	engine, err := NewEngine(RuntimeConfig{APIBasePath: "/center-api", UIBasePath: "/center-ui", ExperimentalAppDeployEnabled: true})
+	if err != nil {
+		t.Fatalf("NewEngine: %v", err)
+	}
+	cookies, csrfCookie := loginCenterForTest(t, engine)
+
+	config.AdminReadOnly = true
+	defer func() { config.AdminReadOnly = false }()
+
+	// Routes that must keep working: signing in and out, and the check of rules
+	// that changes nothing.
+	open := map[string]bool{
+		"POST /center-api/auth/login":                              true,
+		"POST /center-api/auth/logout":                             true,
+		"POST /center-api/auth/mfa/verify":                         true,
+		"POST /center-api/devices/:device_id/proxy-rules/validate": true,
+	}
+	// Reading stays possible.
+	if rec := performRequestWithCookies(engine, http.MethodGet, "/center-api/devices", "", nil, cookies); rec.Code != http.StatusOK {
+		t.Fatalf("GET /devices in read-only mode: %d %s", rec.Code, rec.Body.String())
+	}
+	routes := engine.Routes()
+	sort.SliceStable(routes, func(i, j int) bool {
+		// Logging out ends the session that the other requests use.
+		return routes[j].Path == "/center-api/auth/logout" && routes[i].Path != routes[j].Path
+	})
+	changing := 0
+	for _, route := range routes {
+		if !strings.HasPrefix(route.Path, "/center-api/") || route.Method == http.MethodGet || route.Method == http.MethodHead || route.Method == http.MethodOptions {
+			continue
+		}
+		target := route.Path
+		for _, part := range strings.Split(route.Path, "/") {
+			if strings.HasPrefix(part, ":") {
+				target = strings.Replace(target, part, "1", 1)
+			}
+		}
+		rec := performRequestWithCookies(engine, route.Method, target, `{}`, map[string]string{
+			"Content-Type":           "application/json",
+			adminauth.CSRFHeaderName: csrfCookie.Value,
+		}, cookies)
+		blocked := rec.Code == http.StatusForbidden && strings.Contains(rec.Body.String(), `"read_only":true`)
+		key := route.Method + " " + route.Path
+		if open[key] {
+			if blocked {
+				t.Errorf("%s must work in read-only mode: %d %s", key, rec.Code, rec.Body.String())
+			}
+			continue
+		}
+		changing++
+		if !blocked {
+			t.Errorf("%s is not blocked in read-only mode: %d %s", key, rec.Code, rec.Body.String())
+		}
+	}
+	if changing < 30 {
+		t.Fatalf("only %d changing routes were found", changing)
+	}
+}
+
+func TestCenterEnrollmentTokenRevokeEndsRunningRemoteSSHRelay(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+	restore := configureCenterAuthTest(t)
+	defer restore()
+
+	driver, dsn := pgtest.Store(t)
+	if err := handler.InitLogsStatsStoreWithBackend("db", driver, config.DBPath, dsn, 32); err != nil {
+		t.Fatalf("InitLogsStatsStoreWithBackend: %v", err)
+	}
+	defer handler.InitLogsStatsStore(false, "", 0)
+	t.Setenv(handler.AdminBootstrapUsernameEnv, "center-admin")
+	t.Setenv(handler.AdminBootstrapPasswordEnv, "center-admin-password")
+	if created, err := handler.EnsureAdminBootstrapOwnerFromEnv(); err != nil || !created {
+		t.Fatalf("EnsureAdminBootstrapOwnerFromEnv created=%v err=%v", created, err)
+	}
+	if err := handler.InitAdminGuards(); err != nil {
+		t.Fatalf("InitAdminGuards: %v", err)
+	}
+	oldEnabled, oldTTL, oldTotal, oldPerDevice := config.RemoteSSHCenterEnabled, config.RemoteSSHMaxTTL, config.RemoteSSHMaxSessionsTotal, config.RemoteSSHMaxSessionsPerDevice
+	config.RemoteSSHCenterEnabled, config.RemoteSSHMaxTTL, config.RemoteSSHMaxSessionsTotal, config.RemoteSSHMaxSessionsPerDevice = true, 15*time.Minute, 16, 1
+	defer func() {
+		config.RemoteSSHCenterEnabled, config.RemoteSSHMaxTTL, config.RemoteSSHMaxSessionsTotal, config.RemoteSSHMaxSessionsPerDevice = oldEnabled, oldTTL, oldTotal, oldPerDevice
+	}()
+
+	engine, err := NewEngine(RuntimeConfig{APIBasePath: "/center-api", UIBasePath: "/center-ui"})
+	if err != nil {
+		t.Fatalf("NewEngine: %v", err)
+	}
+	cookies, csrfCookie := loginCenterForTest(t, engine)
+	adminHeaders := map[string]string{"Content-Type": "application/json", adminauth.CSRFHeaderName: csrfCookie.Value}
+	tokenResp := performRequestWithCookies(engine, http.MethodPost, "/center-api/enrollment-tokens", `{"label":"relay","max_uses":1}`, adminHeaders, cookies)
+	var createdToken struct {
+		Token  string                `json:"token"`
+		Record EnrollmentTokenRecord `json:"record"`
+	}
+	if tokenResp.Code != http.StatusCreated || json.Unmarshal(tokenResp.Body.Bytes(), &createdToken) != nil {
+		t.Fatalf("create token code=%d body=%s", tokenResp.Code, tokenResp.Body.String())
+	}
+	fixture := signedEnrollmentFixtureForTest(t, "edge-device-relay", "key-1", "nonce-relay", time.Now().UTC())
+	enrollmentBody, err := json.Marshal(fixture.Request)
+	if err != nil {
+		t.Fatal(err)
+	}
+	enroll := performRequest(engine, http.MethodPost, "/v1/enroll", string(enrollmentBody), map[string]string{"Content-Type": "application/json", "X-Enrollment-Token": createdToken.Token})
+	var enrolled struct {
+		EnrollmentID int64 `json:"enrollment_id"`
+	}
+	if enroll.Code != http.StatusAccepted || json.Unmarshal(enroll.Body.Bytes(), &enrolled) != nil {
+		t.Fatalf("enroll code=%d body=%s", enroll.Code, enroll.Body.String())
+	}
+	approve := performRequestWithCookies(engine, http.MethodPost, "/center-api/devices/enrollments/"+strconv.FormatInt(enrolled.EnrollmentID, 10)+"/approve", "", adminHeaders, cookies)
+	if approve.Code != http.StatusOK {
+		t.Fatalf("approve code=%d body=%s", approve.Code, approve.Body.String())
+	}
+
+	ctx := context.Background()
+	if _, err := UpsertRemoteSSHPolicy(ctx, RemoteSSHPolicyUpdate{DeviceID: "edge-device-relay", Enabled: true, MaxTTLSec: 600, RequireReason: true, UpdatedAtUnix: time.Now().UTC().Unix()}); err != nil {
+		t.Fatalf("UpsertRemoteSSHPolicy: %v", err)
+	}
+	session, err := CreateRemoteSSHSession(ctx, RemoteSSHSessionCreate{DeviceID: "edge-device-relay", Reason: "maintenance", OperatorPublicKey: remoteSSHPublicKeyForTest(t), CreatedAtUnix: time.Now().UTC().Unix()})
+	if err != nil {
+		t.Fatalf("CreateRemoteSSHSession: %v", err)
+	}
+	gateway, operator, attached := startRemoteSSHRelayForTest(t, session.SessionID)
+	if !relayCarriesDataForTest(t, gateway, operator) {
+		t.Fatal("the relay does not carry data before the revocation")
+	}
+
+	revoke := performRequestWithCookies(engine, http.MethodPost, "/center-api/enrollment-tokens/"+strconv.FormatInt(createdToken.Record.TokenID, 10)+"/revoke", "", adminHeaders, cookies)
+	if revoke.Code != http.StatusOK {
+		t.Fatalf("revoke token code=%d body=%s", revoke.Code, revoke.Body.String())
+	}
+	for i := 0; i < 2; i++ {
+		select {
+		case err := <-attached:
+			if err == nil || !strings.Contains(err.Error(), "device revoked") {
+				t.Fatalf("attach error=%v, want the relay to end because the device was revoked", err)
+			}
+		case <-time.After(2 * time.Second):
+			t.Fatal("the relay of a device that was revoked with its token is still running")
+		}
+	}
+}
+
+// A Gateway can report the apply status of a bundle that this Center does not
+// have, for example after the Center database was restored. On PostgreSQL the
+// history table has a foreign key to the bundles.
+func TestCenterDeviceStatusAcceptsApplyStatusOfUnknownBundle(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+	restore := configureCenterAuthTest(t)
+	defer restore()
+
+	driver, dsn := pgtest.Store(t)
+	if err := handler.InitLogsStatsStoreWithBackend("db", driver, config.DBPath, dsn, 32); err != nil {
+		t.Fatalf("InitLogsStatsStoreWithBackend: %v", err)
+	}
+	defer handler.InitLogsStatsStore(false, "", 0)
+
+	fixture := signedEnrollmentFixtureForTest(t, "edge-device-unknown-bundle", "key-1", "nonce-unknown-bundle", time.Now().UTC())
+	publicKeyPEM, err := base64.StdEncoding.DecodeString(fixture.Request.PublicKeyPEMB64)
+	if err != nil {
+		t.Fatalf("decode public key: %v", err)
+	}
+	if _, err := BootstrapApprovedDevice(context.Background(), BootstrapApprovedDeviceInput{
+		DeviceID:                   fixture.Request.DeviceID,
+		KeyID:                      fixture.Request.KeyID,
+		PublicKeyPEM:               string(publicKeyPEM),
+		PublicKeyFingerprintSHA256: fixture.Fingerprint,
+		Actor:                      "test",
+	}); err != nil {
+		t.Fatalf("BootstrapApprovedDevice: %v", err)
+	}
+	router := gin.New()
+	registerDeviceEnrollmentRoutes(router, RuntimeConfig{})
+
+	req := signedDeviceStatusForTest(t, fixture, "nonce-unknown-bundle-status", time.Now().UTC())
+	req.ProxyRuleApplyStatus = &DeviceProxyRuleApplyStatus{DesiredBundleRevision: strings.Repeat("a", 64), LocalProxyETag: "etag-proxy", ApplyState: "applied"}
+	req.WAFRuleApplyStatus = &DeviceWAFRuleApplyStatus{DesiredBundleRevision: strings.Repeat("b", 64), LocalBundleRevision: strings.Repeat("c", 64), ApplyState: "applied"}
+	resignDeviceStatusForTest(t, fixture, &req)
+	body, err := json.Marshal(req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	rec := performRequest(router, http.MethodPost, "/v1/device-status", string(body), map[string]string{"Content-Type": "application/json"})
+	if rec.Code != http.StatusOK || !strings.Contains(rec.Body.String(), `"status":"approved"`) {
+		t.Fatalf("status code=%d body=%s", rec.Code, rec.Body.String())
+	}
+
+	var proxyETag, wafLocal string
+	var history int
+	if err := withCenterDB(context.Background(), func(db *sql.DB, driver string) error {
+		if err := db.QueryRow(`SELECT local_proxy_etag FROM center_device_proxy_rule_apply_status WHERE device_id = `+placeholder(driver, 1), "edge-device-unknown-bundle").Scan(&proxyETag); err != nil {
+			return err
+		}
+		if err := db.QueryRow(`SELECT local_bundle_revision FROM center_device_waf_rule_apply_status WHERE device_id = `+placeholder(driver, 1), "edge-device-unknown-bundle").Scan(&wafLocal); err != nil {
+			return err
+		}
+		for _, table := range []string{"center_device_proxy_rule_apply_history", "center_device_waf_rule_apply_history"} {
+			var rows int
+			if err := db.QueryRow(`SELECT COUNT(*) FROM `+table+` WHERE device_id = `+placeholder(driver, 1), "edge-device-unknown-bundle").Scan(&rows); err != nil {
+				return err
+			}
+			history += rows
+		}
+		return nil
+	}); err != nil {
+		t.Fatalf("load apply status: %v", err)
+	}
+	if proxyETag != "etag-proxy" || wafLocal != strings.Repeat("c", 64) || history != 0 {
+		t.Fatalf("the reported status was not kept, or a history of an unknown bundle was written: proxy=%q waf=%q history rows=%d", proxyETag, wafLocal, history)
+	}
+}

@@ -169,7 +169,12 @@ small application package delivery to `php-fpm`, `psgi`, and `daemon`
 Runtime Apps. Operators define deployment roots, upload a ZIP package
 to Center, review the package-to-package diff, and then create a
 one-shot deploy or rollback request. Optional pre-switch and post-switch
-shell scripts run on the Gateway during that request.
+shell scripts run on the Gateway during that request. Each script runs in its
+own process group with a timeout (60 seconds by default, 900 at most). When the
+timeout ends, the Gateway stops the whole group, children included. After a
+script ends, the Gateway reads its output for 5 more seconds at most, so a
+child that a script leaves running does not hold up the status refresh; do not
+use a script to start a long-running service.
 
 This page is intentionally Center-owned: package history, deployment
 profiles, diff previews, and manual rollback choices live in Center,
@@ -341,6 +346,11 @@ The Center URL accepted by the Gateway has constraints:
   port** as the Center URL. Any other redirect fails the enrollment, so
   if an `http://` address redirects to `https://`, enter the `https://`
   URL.
+- After the enrollment, the Gateway follows a redirect of its status,
+  upload and download requests only to the same scheme, host and port, or
+  from `http://` to `https://` on the same host name. A redirect to
+  another host fails the request, and so does a `301`, `302` or `303`
+  redirect of a POST request, which would arrive without its body.
 
 Outside local previews and trusted test networks, **use HTTPS**.
 

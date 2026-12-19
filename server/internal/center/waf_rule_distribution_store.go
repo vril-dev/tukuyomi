@@ -1445,6 +1445,12 @@ func upsertWAFRuleApplyHistoryTx(ctx context.Context, tx *sql.Tx, driver string,
 	if status.DesiredBundleRevision == "" {
 		return nil
 	}
+	// The history refers to a bundle of this Center. A Gateway can report a bundle
+	// that this Center does not have (a restored database): keep the status, skip
+	// the history.
+	if _, found, err := loadRuleArtifactBundleTx(ctx, tx, driver, status.DeviceID, status.DesiredBundleRevision); err != nil || !found {
+		return err
+	}
 	attemptedAt := status.LastAttemptAtUnix
 	if attemptedAt <= 0 {
 		attemptedAt = status.UpdatedAtUnix

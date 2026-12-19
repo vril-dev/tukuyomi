@@ -190,5 +190,8 @@ Gateways.
 - Idle timeout closes sessions that stop sending traffic.
 - Terminating a session from Center closes any active Web Terminal or CLI
   relay pair and releases the per-device session limit.
+- Revoking a device, or revoking the enrollment token that the device was
+  approved with, terminates all its sessions that are waiting or running and
+  closes their relays at once. The close reason is `device revoked`.
 - Center signing key rotation requires Gateway trust refresh. Approved
   Center-managed Gateways can refresh the key from the approved Center.

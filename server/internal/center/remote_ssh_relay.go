@@ -25,6 +25,10 @@ import (
 const (
 	remoteSSHUpgradeProtocol = "tukuyomi-remote-ssh"
 	remoteSSHRelayPairWait   = 24 * time.Hour
+	// remoteSSHRelayTerminatedMemory is how long the hub refuses a session that was
+	// terminated. A stream handler checks the session in the database and joins the
+	// hub a moment later; a termination in between must still stop it.
+	remoteSSHRelayTerminatedMemory = 10 * time.Minute
 )
 
 var errRemoteSSHRelayTerminated = errors.New("operator terminated")
@@ -254,8 +258,14 @@ func remoteSSHGatewayStreamBodyHash(sessionID string, hostKeyFingerprint string,
 }
 
 type remoteSSHRelayHubState struct {
-	mu       sync.Mutex
-	sessions map[string]*remoteSSHRelayPair
+	mu         sync.Mutex
+	sessions   map[string]*remoteSSHRelayPair
+	terminated map[string]remoteSSHRelayTermination
+}
+
+type remoteSSHRelayTermination struct {
+	err   error
+	until time.Time
 }
 
 type remoteSSHRelayPair struct {
@@ -271,7 +281,10 @@ type remoteSSHRelayPair struct {
 }
 
 func newRemoteSSHRelayHub() *remoteSSHRelayHubState {
-	return &remoteSSHRelayHubState{sessions: map[string]*remoteSSHRelayPair{}}
+	return &remoteSSHRelayHubState{
+		sessions:   map[string]*remoteSSHRelayPair{},
+		terminated: map[string]remoteSSHRelayTermination{},
+	}
 }
 
 func (h *remoteSSHRelayHubState) attach(ctx context.Context, sessionID string, role string, conn net.Conn) error {
@@ -315,6 +328,9 @@ func (h *remoteSSHRelayHubState) attach(ctx context.Context, sessionID string, r
 func (h *remoteSSHRelayHubState) add(sessionID string, role string, conn net.Conn) (*remoteSSHRelayPair, error) {
 	h.mu.Lock()
 	defer h.mu.Unlock()
+	if termination, found := h.terminated[sessionID]; found && time.Now().Before(termination.until) {
+		return nil, termination.err
+	}
 	pair := h.sessions[sessionID]
 	if pair == nil {
 		pair = &remoteSSHRelayPair{
@@ -424,7 +440,18 @@ func (h *remoteSSHRelayHubState) terminate(sessionID string, reason string) bool
 	if reason == "" {
 		reason = "operator terminated"
 	}
+	closeErr := errRemoteSSHRelayTerminated
+	if reason != errRemoteSSHRelayTerminated.Error() {
+		closeErr = fmt.Errorf("%s", reason)
+	}
+	now := time.Now()
 	h.mu.Lock()
+	for id, termination := range h.terminated {
+		if !now.Before(termination.until) {
+			delete(h.terminated, id)
+		}
+	}
+	h.terminated[sessionID] = remoteSSHRelayTermination{err: closeErr, until: now.Add(remoteSSHRelayTerminatedMemory)}
 	pair := h.sessions[sessionID]
 	if pair != nil {
 		delete(h.sessions, sessionID)
@@ -433,11 +460,7 @@ func (h *remoteSSHRelayHubState) terminate(sessionID string, reason string) bool
 	if pair == nil {
 		return false
 	}
-	if reason == errRemoteSSHRelayTerminated.Error() {
-		pair.setCloseErr(errRemoteSSHRelayTerminated)
-	} else {
-		pair.setCloseErr(fmt.Errorf("%s", reason))
-	}
+	pair.setCloseErr(closeErr)
 	if pair.gateway != nil {
 		_ = pair.gateway.Close()
 	}

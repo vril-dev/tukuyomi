@@ -309,7 +309,9 @@ func postDeviceStatus(c *gin.Context) {
 	ruleArtifactUploadRequired := false
 	configSnapshotUploadRequired := false
 	var remoteSSHSession *RemoteSSHDeviceSession
-	if record.FromApprovedDevice {
+	// A revoked or archived device still learns its state from the response, but
+	// it no longer updates anything that Center stores about it.
+	if record.FromApprovedDevice && record.Status == DeviceStatusApproved {
 		if err := TouchApprovedDeviceHeartbeat(c.Request.Context(), verified.DeviceID, checkedAt, DeviceRuntimeInventory{
 			RuntimeRole:                verified.RuntimeRole,
 			BuildVersion:               verified.BuildVersion,
@@ -327,6 +329,10 @@ func postDeviceStatus(c *gin.Context) {
 			WAFRuleApplyStatus:         verified.WAFRuleApplyStatus,
 			AppDeployApplyStatus:       verified.AppDeployApplyStatus,
 		}); err != nil {
+			if errors.Is(err, ErrDeviceStatusNotFound) {
+				c.JSON(http.StatusForbidden, gin.H{"error": "device is not approved"})
+				return
+			}
 			c.JSON(http.StatusInternalServerError, gin.H{"error": "failed to update device last seen"})
 			return
 		}
@@ -993,6 +999,10 @@ func postCenterDeviceRevoke(c *gin.Context) {
 			return
 		}
 		c.JSON(http.StatusInternalServerError, gin.H{"error": "failed to revoke device approval"})
+		return
+	}
+	if err := terminateRemoteSSHSessionsOfUnapprovedDevices(c.Request.Context()); err != nil {
+		c.JSON(http.StatusInternalServerError, gin.H{"error": "device approval was revoked, but its remote ssh sessions could not be terminated; revoke it again"})
 		return
 	}
 	c.JSON(http.StatusOK, gin.H{"device": record})
@@ -1981,10 +1991,6 @@ func getCenterRemoteSSHSigningKey(c *gin.Context) {
 }
 
 func postCenterRemoteSSHSigningKeyRotate(c *gin.Context) {
-	if config.AdminReadOnly {
-		c.JSON(http.StatusForbidden, gin.H{"error": "admin is read-only"})
-		return
-	}
 	c.Request.Body = http.MaxBytesReader(c.Writer, c.Request.Body, 1024)
 	decoder := json.NewDecoder(c.Request.Body)
 	decoder.DisallowUnknownFields()
@@ -2194,6 +2200,10 @@ func postCenterEnrollmentTokenRevoke(c *gin.Context) {
 			return
 		}
 		c.JSON(http.StatusInternalServerError, gin.H{"error": "failed to revoke enrollment token"})
+		return
+	}
+	if err := terminateRemoteSSHSessionsOfUnapprovedDevices(c.Request.Context()); err != nil {
+		c.JSON(http.StatusInternalServerError, gin.H{"error": "enrollment token was revoked, but remote ssh sessions of its devices could not be terminated; revoke it again"})
 		return
 	}
 	c.JSON(http.StatusOK, gin.H{"token": record})

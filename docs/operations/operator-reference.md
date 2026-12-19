@@ -271,6 +271,11 @@ routing runs.
   `403`, including those made with that user's personal access tokens. The
   tokens work again after the change, so revoke any you do not recognize.
   Gateway and Center allow this initial password change even with `admin.read_only=true`.
+- With `admin.read_only=true`, Center rejects every admin API request that is not
+  a read with `403` and `read_only: true`: approving or rejecting enrollments,
+  revoking devices, enrollment tokens, assignments of rules, runtimes and app
+  deployments, Remote SSH sessions, account and token changes. Signing in and
+  out and checking proxy rules still work.
 - Sign-in and MFA bodies are read up to 8 KiB. Passwords are checked with argon2id, which uses 64 MiB and about a tenth of a second of a CPU core per check, so at most 2 sign-in checks run at once and up to 8 more wait for at most 5 seconds; the rest get `503` with `scope=admin_login`. Password checks of signed-in users (account and password changes, API token creation, MFA setup, disable and recovery-code regeneration) have their own limit with the same values (`scope=admin_password_check`). Rejections increment `tukuyomi_admin_password_check_rejected_total`, and a `[ADMIN][PASSWORD_CHECK][WARN]` line is logged at most once a minute. During a sign-in flood, operators inside `admin.trusted_cidrs` cannot sign in either; existing sessions and API tokens keep working. Throttle sign-ins with `admin.rate_limit` or a proxy in front. Unknown and disabled users take the same password check, so the answer time does not show which user names exist.
 - Operators can enable local TOTP two-step verification from each admin UI's **User > Two-step verification** section.
   The QR code is generated in the browser from an `otpauth://` URI; no external MFA service is contacted.

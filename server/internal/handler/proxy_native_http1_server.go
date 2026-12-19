@@ -905,6 +905,12 @@ func (w *nativeHTTP1ResponseWriter) writeHeader(status int) error {
 	if !w.bodyAllowed {
 		w.contentLength = 0
 		w.trailers = nil
+		// A HEAD response states the length that GET would return.
+		if hasLength && lengthErr == nil && nativeHTTP1ResponseAllowsBody(nil, w.status) {
+			if length, err := strconv.ParseInt(rawLength, 10, 64); err == nil && length >= 0 {
+				header.Set("Content-Length", strconv.FormatInt(length, 10))
+			}
+		}
 	} else if hasLength && lengthErr == nil {
 		length, err := strconv.ParseInt(rawLength, 10, 64)
 		if err == nil && length >= 0 {

@@ -7,6 +7,7 @@ import (
 	"net"
 	"net/http"
 	"net/textproto"
+	"strconv"
 	"strings"
 	"testing"
 	"time"
@@ -449,5 +450,34 @@ func nativeHTTP1ExpectRawLine(t *testing.T, br *bufio.Reader, want string) {
 	}
 	if got := strings.TrimRight(line, "\r\n"); got != want {
 		t.Fatalf("line=%q want %q", got, want)
+	}
+}
+
+func TestNativeHTTP1HeadResponseKeepsContentLength(t *testing.T) {
+	srv, addr := nativeHTTP1StartTestServer(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		status, _ := strconv.Atoi(strings.TrimPrefix(r.URL.Path, "/"))
+		w.Header().Set("Content-Length", "5")
+		w.WriteHeader(status)
+		_, _ = io.WriteString(w, "hello")
+	}))
+	defer srv.Close()
+	conn, br := nativeHTTP1DialRaw(t, addr)
+	defer conn.Close()
+	// One connection: a body after a response would break the next one.
+	for _, tc := range []struct{ request, length string }{
+		{"HEAD /200", "5"},
+		{"HEAD /404", "5"},
+		{"HEAD /204", ""},
+		{"HEAD /304", ""},
+		{"GET /304", ""},
+		{"HEAD /200", "5"},
+	} {
+		if _, err := io.WriteString(conn, tc.request+" HTTP/1.1\r\nHost: example.com\r\n\r\n"); err != nil {
+			t.Fatal(err)
+		}
+		status, header := nativeHTTP1ReadRawResponseHead(t, br)
+		if !strings.Contains(status, strings.SplitN(tc.request, "/", 2)[1]) || header.Get("Content-Length") != tc.length || header.Get("Transfer-Encoding") != "" {
+			t.Fatalf("%s: %q %v, want Content-Length %q", tc.request, status, header, tc.length)
+		}
 	}
 }

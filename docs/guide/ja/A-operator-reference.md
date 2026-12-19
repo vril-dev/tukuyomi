@@ -261,6 +261,16 @@ MinIO integration test は通常回帰では skip されます。実行する場
 - CLI / automation は user ごとの **personal access token** を使う
 - Gateway と Center の管理 UI は username / password login と
   DB-backed session cookie を使う
+- seed ファイル（`make setup`）から作った管理者は、Gateway と Center の
+  どちらでも、初回の sign-in で password を変更し、新しい password で
+  sign-in し直す。`TUKUYOMI_ADMIN_BOOTSTRAP_*` で作った管理者は、指定した
+  password をそのまま使える。ただし、1.7.2 以前に作ってから password を一度も
+  変えていない場合は、更新後に 1 回だけ変更が必要になる
+- `must_change_password` が有効な間にできるのは、session の確認、password
+  の変更、sign-in に必要な MFA、sign-out だけ。それ以外の管理 API は、
+  その user の personal access token を使っても `403` を返す。変更後はその
+  token がまた使えるので、覚えの無いものは失効させる。Gateway と Center は
+  `admin.read_only=true` でも、この初回の password 変更はできる
 - sign-in と MFA の body は 8 KiB まで読む。password の確認は argon2id
   （1 回あたり 64 MiB と CPU core 1 つの約 0.1 秒）なので、sign-in の確認は
   同時に 2 件まで、さらに 8 件まで最長 5 秒待たせ、超えると `503`

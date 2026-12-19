@@ -101,9 +101,10 @@ When startup succeeds, the following URLs are reachable from a browser:
 - Gateway UI: `http://localhost:9090/tukuyomi-ui`
 - Gateway API: `http://localhost:9090/tukuyomi-api`
 
-Open `tukuyomi-ui` first; you will be asked to sign in as a configured
-administrator. Use the initial credentials provided by the `minimal` preset,
-and the status screen (the same screenshot we showed in Chapter 1) appears.
+Open `tukuyomi-ui` and sign in as `admin` with the initial password in
+`seeds/conf/config-bundle.json`. On first sign-in, change the password when
+prompted.
+Sign in again with the new password to open the status screen shown in Chapter 1.
 
 ## 2.5 Persisting preview state
 

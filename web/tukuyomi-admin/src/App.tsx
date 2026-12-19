@@ -1,5 +1,5 @@
-import { lazy, Suspense, type ReactNode } from 'react';
-import { BrowserRouter, Routes, Route, Navigate, useLocation } from 'react-router-dom';
+import { lazy, Suspense, useState, type ReactNode } from 'react';
+import { BrowserRouter, Routes, Route, Navigate, Outlet, useLocation } from 'react-router-dom';
 import Layout from './components/Layout';
 import Login from './pages/Login';
 import { useAuth } from './lib/auth';
@@ -40,6 +40,9 @@ function ProtectedLayout() {
   if (!session.authenticated) {
     return <Navigate to="/login" replace state={{ from: `${location.pathname}${location.search}${location.hash}` }} />;
   }
+  if (session.must_change_password) {
+    return location.pathname === "/user" ? <Outlet /> : <Navigate to="/user" replace />;
+  }
   return (
     <AdminRuntimeProvider>
       <Layout />
@@ -47,7 +50,13 @@ function ProtectedLayout() {
   );
 }
 
-function LoginRoute() {
+function LoginRoute({
+  noticeKey,
+  clearNotice,
+}: {
+  noticeKey: string;
+  clearNotice: () => void;
+}) {
   const { initialized, session } = useAuth();
   const { tx } = useI18n();
   const location = useLocation();
@@ -59,7 +68,7 @@ function LoginRoute() {
   if (session.authenticated) {
     return <Navigate to={from} replace />;
   }
-  return <Login />;
+  return <Login noticeKey={noticeKey} clearNotice={clearNotice} />;
 }
 
 function PageFallback() {
@@ -83,11 +92,16 @@ function loginReturnPath(state: unknown) {
 }
 
 function App() {
+  const [loginNoticeKey, setLoginNoticeKey] = useState('');
+
   return (
     <BrowserRouter basename="/tukuyomi-ui">
       <AuthProvider>
         <Routes>
-          <Route path="/login" element={<LoginRoute />} />
+          <Route
+            path="/login"
+            element={<LoginRoute noticeKey={loginNoticeKey} clearNotice={() => setLoginNoticeKey('')} />}
+          />
           <Route path="/" element={<ProtectedLayout />}>
             <Route index element={<Navigate to="/status" />} />
             <Route path="status" element={<PageElement><Status /></PageElement>} />
@@ -110,7 +124,10 @@ function App() {
             <Route path="tls" element={<PageElement><TLSPanel /></PageElement>} />
             <Route path="runtime-apps" element={<PageElement><RuntimeAppsPanel /></PageElement>} />
             <Route path="scheduled-tasks" element={<PageElement><ScheduledTasksPanel /></PageElement>} />
-            <Route path="user" element={<PageElement><UserPanel /></PageElement>} />
+            <Route
+              path="user"
+              element={<PageElement><UserPanel onPasswordChanged={() => setLoginNoticeKey('Password changed. Sign in again.')} /></PageElement>}
+            />
             <Route path="settings" element={<PageElement><SettingsPanel /></PageElement>} />
             <Route path="options" element={<PageElement><OptionsPanel /></PageElement>} />
           </Route>

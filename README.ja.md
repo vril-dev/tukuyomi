@@ -260,6 +260,8 @@ Runtime Apps の管理アプリケーションでは、ランタイムの待ち�
 make ci-local
 ```
 
+`make ci-local` は、ローカルの Compose 環境にサインインします。先に初期パスワードを変更してください（[回帰テストマトリクス](docs/operations/regression-matrix.ja.md#コマンドの役割)）。
+
 配備ガイドの再生成まで含む拡張ローカル回帰テスト:
 
 ```bash

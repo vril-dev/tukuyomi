@@ -221,11 +221,8 @@ func TestAdminAuthDBPasswordSessionFlow(t *testing.T) {
 	protectedReq.AddCookie(csrfCookie)
 	protectedRes := httptest.NewRecorder()
 	r.ServeHTTP(protectedRes, protectedReq)
-	if protectedRes.Code != http.StatusOK {
-		t.Fatalf("protected status=%d want=%d body=%s", protectedRes.Code, http.StatusOK, protectedRes.Body.String())
-	}
-	if !bytes.Contains(protectedRes.Body.Bytes(), []byte(`"mode":"session"`)) {
-		t.Fatalf("expected session mode, got=%s", protectedRes.Body.String())
+	if protectedRes.Code != http.StatusForbidden || !strings.Contains(protectedRes.Body.String(), "password change required") {
+		t.Fatalf("protected status=%d body=%s", protectedRes.Code, protectedRes.Body.String())
 	}
 
 	logoutReq := httptest.NewRequest(http.MethodPost, config.APIBasePath+"/auth/logout", nil)
@@ -246,6 +243,71 @@ func TestAdminAuthDBPasswordSessionFlow(t *testing.T) {
 	r.ServeHTTP(afterLogoutRes, afterLogoutReq)
 	if afterLogoutRes.Code != http.StatusUnauthorized {
 		t.Fatalf("after logout status=%d want=%d body=%s", afterLogoutRes.Code, http.StatusUnauthorized, afterLogoutRes.Body.String())
+	}
+}
+
+func TestAdminAuthRequiresPasswordChangeForSessionsAndTokens(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+	restore := saveAdminAuthConfig()
+	defer restore()
+
+	config.APIBasePath = "/custom-api"
+	config.APIAuthDisable = false
+	config.AdminSessionSecret = "session-secret-123456"
+	config.AdminSessionTTL = time.Hour
+	allowAdminGuardsForTest(t)
+
+	store := initConfigDBStoreForTest(t)
+	hash, err := adminauth.HashPassword("correct horse battery staple")
+	if err != nil {
+		t.Fatal(err)
+	}
+	user, err := store.createAdminUser("admin", "", adminauth.AdminRoleOwner, hash, true, time.Now().UTC())
+	if err != nil {
+		t.Fatal(err)
+	}
+	pat, _, err := store.createAdminPersonalAccessToken(user.UserID, "ci", []string{"admin:write"}, nil, config.AdminSessionSecret, time.Now().UTC())
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	r := gin.New()
+	registerAdminAuthManagementRoutesForTest(r)
+	r.GET(config.APIBasePath+"/status", middleware.AdminAuth(), func(c *gin.Context) { c.Status(http.StatusOK) })
+	session, csrf := loginAdminForTest(t, r, "admin", "correct horse battery staple")
+	for _, path := range []string{"/status", "/auth/account", "/auth/mfa", "/auth/api-tokens"} {
+		req := httptest.NewRequest(http.MethodGet, config.APIBasePath+path, nil)
+		req.AddCookie(session)
+		res := httptest.NewRecorder()
+		r.ServeHTTP(res, req)
+		if res.Code != http.StatusForbidden || !strings.Contains(res.Body.String(), "password change required") {
+			t.Errorf("%s status=%d body=%s", path, res.Code, res.Body.String())
+		}
+	}
+
+	tokenReq := httptest.NewRequest(http.MethodGet, config.APIBasePath+"/status", nil)
+	tokenReq.Header.Set("Authorization", "Bearer "+pat.Token)
+	res := httptest.NewRecorder()
+	r.ServeHTTP(res, tokenReq)
+	if res.Code != http.StatusForbidden || !strings.Contains(res.Body.String(), "password change required") {
+		t.Errorf("token status=%d body=%s", res.Code, res.Body.String())
+	}
+
+	body := `{"current_password":"correct horse battery staple","new_password":"new secure password"}`
+	req := httptest.NewRequest(http.MethodPut, config.APIBasePath+"/auth/password", strings.NewReader(body))
+	req.Header.Set("Content-Type", "application/json")
+	req.Header.Set(adminauth.CSRFHeaderName, csrf.Value)
+	req.AddCookie(session)
+	req.AddCookie(csrf)
+	res = httptest.NewRecorder()
+	r.ServeHTTP(res, req)
+	if res.Code != http.StatusOK {
+		t.Fatalf("password status=%d body=%s", res.Code, res.Body.String())
+	}
+	res = httptest.NewRecorder()
+	r.ServeHTTP(res, tokenReq)
+	if res.Code != http.StatusOK {
+		t.Fatalf("token after password change status=%d body=%s", res.Code, res.Body.String())
 	}
 }
 
@@ -829,6 +891,9 @@ func TestEnsureAdminBootstrapOwnerFromEnvCreatesOnlyWhenEmpty(t *testing.T) {
 	}
 	if principal.Role != adminauth.AdminRoleOwner {
 		t.Fatalf("role=%q want owner", principal.Role)
+	}
+	if principal.MustChangePassword {
+		t.Fatal("a password that the operator chose must be changed")
 	}
 
 	created, err = EnsureAdminBootstrapOwnerFromEnv()

@@ -357,6 +357,10 @@ Local verification:
 make ci-local
 ```
 
+`make ci-local` signs in to the local Compose stack. Change the initial password
+first, as described in the
+[regression matrix](docs/operations/regression-matrix.md#command-intent).
+
 Extended local regression, including deployment-guide replay:
 
 ```bash

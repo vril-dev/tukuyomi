@@ -279,6 +279,16 @@ run it, prepare an existing bucket and set
 - CLI / automation use **per-user personal access tokens**.
 - Gateway and Center admin UIs use username / password login plus a
   DB-backed session cookie.
+- An administrator created from a seed file (`make setup`) changes the password
+  at first sign-in on Gateway or Center, then signs in again. An administrator
+  created from `TUKUYOMI_ADMIN_BOOTSTRAP_*` keeps the password you chose.
+  The exception is one created by 1.7.2 or earlier whose first password was
+  never changed: change it once after the upgrade.
+  While `must_change_password` is set, you can check the session, change the
+  password, complete sign-in MFA and sign out. Other admin API requests return
+  `403`, including those made with that user's personal access tokens. The
+  tokens work again after the change, so revoke any you do not recognize.
+  Gateway and Center allow this initial password change even with `admin.read_only=true`.
 - Sign-in and MFA bodies are read up to 8 KiB. Passwords are checked
   with argon2id (64 MiB and about a tenth of a second of a CPU core per
   check), so at most 2 sign-in checks run at once and up to 8 more wait

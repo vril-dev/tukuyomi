@@ -184,6 +184,11 @@ proxy_api_login_session() {
     rm -f "${response_file}"
     return 1
   fi
+  if jq -e '.must_change_password == true' "${response_file}" >/dev/null; then
+    echo "[proxy-api][ERROR] change the initial password of ${WAF_ADMIN_USERNAME} in the admin UI, then set WAF_ADMIN_PASSWORD to the new password" >&2
+    rm -f "${response_file}"
+    return 1
+  fi
   rm -f "${response_file}"
   proxy_api_refresh_csrf_token
   if [[ -z "${PROXY_CSRF_TOKEN}" ]]; then
@@ -191,6 +196,26 @@ proxy_api_login_session() {
     return 1
   fi
 }
+
+# Only the smoke tests that create their own admin DB change the initial password.
+proxy_api_change_initial_password() (
+  local base_url="$1" username="$2" password="$3" new_password="$4"
+  shift 4
+  local payload
+  PROXY_COOKIE_JAR="$(mktemp)"
+  trap 'rm -f "${PROXY_COOKIE_JAR}"' EXIT
+  payload="$(jq -n --arg username "${username}" --arg password "${password}" '{username: $username, password: $password}')"
+  curl -fsS "$@" -o /dev/null -c "${PROXY_COOKIE_JAR}" -H "Content-Type: application/json" \
+    -X POST --data "${payload}" "${base_url}/auth/login"
+  proxy_api_refresh_csrf_token
+  if [[ -z "${PROXY_CSRF_TOKEN}" ]]; then
+    echo "[proxy-api][ERROR] initial login did not issue csrf cookie" >&2
+    return 1
+  fi
+  payload="$(jq -n --arg current "${password}" --arg new "${new_password}" '{current_password: $current, new_password: $new}')"
+  curl -fsS "$@" -o /dev/null -b "${PROXY_COOKIE_JAR}" -H "Content-Type: application/json" \
+    -H "X-CSRF-Token: ${PROXY_CSRF_TOKEN}" -X PUT --data "${payload}" "${base_url}/auth/password"
+)
 
 proxy_api_logout_session() {
   local response_file code

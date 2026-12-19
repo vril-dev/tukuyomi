@@ -40,6 +40,8 @@ make psgi-down RUNTIME_APP=mt-site
 
 The same controls are available from `/options` under PSGI Processes.
 
+These `make` targets sign in to the admin API as `WAF_ADMIN_USERNAME` with `WAF_ADMIN_PASSWORD`. While that administrator still has the initial password they stop and tell you to change it in the admin UI first, then set `WAF_ADMIN_PASSWORD` to the new password.
+
 ## Build
 
 ```sh

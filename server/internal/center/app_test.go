@@ -338,6 +338,65 @@ func TestCenterLoginFlowUsesIsolatedAdminCookies(t *testing.T) {
 	}
 }
 
+func TestCenterRequiresInitialPasswordChange(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+	restore := configureCenterAuthTest(t)
+	defer restore()
+
+	driver, dsn := pgtest.Store(t)
+	if err := handler.InitLogsStatsStoreWithBackend("db", driver, config.DBPath, dsn, 32); err != nil {
+		t.Fatalf("InitLogsStatsStoreWithBackend: %v", err)
+	}
+	defer handler.InitLogsStatsStore(false, "", 0)
+
+	t.Setenv(handler.AdminBootstrapUsernameEnv, "center-admin")
+	t.Setenv(handler.AdminBootstrapPasswordEnv, "center-admin-password")
+	created, err := handler.EnsureAdminBootstrapOwnerFromEnv()
+	if err != nil {
+		t.Fatalf("EnsureAdminBootstrapOwnerFromEnv: %v", err)
+	}
+	if !created {
+		t.Fatal("bootstrap admin was not created")
+	}
+	// As for an administrator from a seed file.
+	if err := handler.WithConfigDBStore(func(db *sql.DB, _ string) error {
+		_, err := db.Exec("UPDATE admin_users SET must_change_password = TRUE")
+		return err
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if err := handler.InitAdminGuards(); err != nil {
+		t.Fatalf("InitAdminGuards: %v", err)
+	}
+
+	engine, err := NewEngine(RuntimeConfig{
+		APIBasePath: "/center-api",
+		UIBasePath:  "/center-ui",
+	})
+	if err != nil {
+		t.Fatalf("NewEngine: %v", err)
+	}
+
+	cookies, csrf := loginCenterForTest(t, engine)
+	status := performRequestWithCookies(engine, http.MethodGet, "/center-api/status", "", nil, cookies)
+	if status.Code != http.StatusForbidden || !strings.Contains(status.Body.String(), "password change required") {
+		t.Fatalf("initial status code=%d body=%s", status.Code, status.Body.String())
+	}
+	password := performRequestWithCookies(engine, http.MethodPut, "/center-api/auth/password",
+		`{"current_password":"center-admin-password","new_password":"updated center password"}`, map[string]string{
+			"Content-Type":           "application/json",
+			adminauth.CSRFHeaderName: csrf.Value,
+		}, cookies)
+	if password.Code != http.StatusOK {
+		t.Fatalf("initial password change code=%d body=%s", password.Code, password.Body.String())
+	}
+	cookies, _ = loginCenterWithCredentialsForTest(t, engine, "center-admin", "updated center password")
+	status = performRequestWithCookies(engine, http.MethodGet, "/center-api/status", "", nil, cookies)
+	if status.Code != http.StatusOK {
+		t.Fatalf("status after password change code=%d body=%s", status.Code, status.Body.String())
+	}
+}
+
 func TestCenterAuthIgnoresGlobalAuthDisable(t *testing.T) {
 	gin.SetMode(gin.TestMode)
 	restore := configureCenterAuthTest(t)

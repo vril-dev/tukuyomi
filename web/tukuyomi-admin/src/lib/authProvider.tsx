@@ -28,6 +28,7 @@ export function AuthProvider({ children }: { children: ReactNode }) {
         mode: next.mode || "none",
         expires_at: next.expires_at,
         must_change_password: next.must_change_password === true,
+        user: next.user,
       });
     } catch (error) {
       if (!(error instanceof APIUnauthorizedError)) {
@@ -74,6 +75,7 @@ export function AuthProvider({ children }: { children: ReactNode }) {
         mode: next.mode || "session",
         expires_at: next.expires_at,
         must_change_password: next.must_change_password === true,
+        user: next.user,
       });
       return next;
     } finally {
@@ -93,6 +95,7 @@ export function AuthProvider({ children }: { children: ReactNode }) {
         mode: next.mode || "session",
         expires_at: next.expires_at,
         must_change_password: next.must_change_password === true,
+        user: next.user,
       });
       return next;
     } finally {

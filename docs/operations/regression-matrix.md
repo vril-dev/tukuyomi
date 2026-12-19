@@ -5,6 +5,13 @@ Use it when you need to choose the smallest command that still proves the behavi
 
 ## Command intent
 
+The standard Compose stack starts with the seed administrator, who must change
+the initial password first. Before the first `make smoke` or `make ci-local`,
+run `make compose-up`, change the password in the admin UI, and set
+`WAF_ADMIN_PASSWORD` to the new one. Other scripts that sign in to this stack,
+such as the FP tuner tests and the PHP-FPM and PSGI runtime controls, need the
+same variable.
+
 | Command | Primary purpose | When to run it |
 | --- | --- | --- |
 | `make smoke` | Fast admin and routed-proxy regression against the normal compose stack | Before everyday commits and config changes |

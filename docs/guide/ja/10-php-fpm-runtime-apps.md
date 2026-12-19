@@ -297,6 +297,11 @@ make php-fpm-reload RUNTIME=php83
 make php-fpm-down   RUNTIME=php83
 ```
 
+これらの `make` target は、`WAF_ADMIN_USERNAME` と `WAF_ADMIN_PASSWORD` で admin API に
+sign in します。その管理者がまだ初期パスワードのときは、そこで止まり、先に管理画面で
+パスワードを変更するよう表示します。変更後は `WAF_ADMIN_PASSWORD` を新しいパスワードに
+設定してください。
+
 参照が無い runtime bundle を削除するときは次を使います。
 
 ```bash

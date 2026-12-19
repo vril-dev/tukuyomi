@@ -62,6 +62,12 @@ func adminAuthWithResolver(resolver AdminAuthResolver, allowDisabled bool) gin.H
 			c.AbortWithStatus(http.StatusUnauthorized)
 			return
 		} else if ok {
+			// Session status, sign-in (including MFA) and logout have their own routes.
+			if result.Principal.MustChangePassword && (result.Principal.AuthKind != adminauth.AuthKindSession ||
+				c.Request.Method != http.MethodPut || !strings.HasSuffix(c.FullPath(), "/auth/password")) {
+				c.AbortWithStatusJSON(http.StatusForbidden, gin.H{"error": "admin password change required before continuing"})
+				return
+			}
 			if !adminPrincipalAllowsMethod(result.Principal, c.Request.Method) {
 				c.AbortWithStatusJSON(http.StatusForbidden, gin.H{"error": "admin token scope does not allow this request"})
 				return

@@ -3,10 +3,10 @@
 # Publishing (KDP): an EPUB 3 file and a separate cover JPEG.
 #
 # Usage:
-#   VERSION=v1.6.10 docs/guide/build-kindle.sh ja
+#   VERSION=v1.6.10 docs/guide/build-kindle.sh ja|en
 #
 # VERSION must be a release tag (vMAJOR.MINOR.PATCH); when it is not given,
-# it is detected from Git. Only the Japanese guide has a Kindle edition.
+# it is detected from Git. Each language is a separate book on KDP.
 #
 # Differences from the release EPUB (build-epub.sh):
 # - The title and subtitle name only the major series (for example v1.x),
@@ -37,10 +37,10 @@ source "$SCRIPT_DIR/lib/guide_epub.sh"
 source "$SCRIPT_DIR/lib/guide_cover.sh"
 
 usage() {
-  echo "usage: $0 ja" >&2
+  echo "usage: $0 ja|en" >&2
 }
 
-if [[ $# -ne 1 || "$1" != "ja" ]]; then
+if [[ $# -ne 1 || ( "$1" != "ja" && "$1" != "en" ) ]]; then
   usage
   exit 64
 fi
@@ -96,7 +96,7 @@ for chapter in "${GUIDE_BOOK_CHAPTERS[@]}"; do
   files+=("$path")
 done
 
-issue_date="$(date -d "$TODAY" "+$GUIDE_KINDLE_DATE_FORMAT")"
+issue_date="$(LC_ALL=C date -d "$TODAY" "+$GUIDE_KINDLE_DATE_FORMAT")"
 colophon="$tmp/colophon.md"
 cat > "$colophon" <<EOF
 # ${GUIDE_KINDLE_COLOPHON_TITLE}

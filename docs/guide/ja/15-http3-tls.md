@@ -273,7 +273,7 @@ release readiness や operator validation には有用ですが、通常の高�
 - HTTP/3 の確認は **`make http3-public-entry-smoke`** を別に回す。
   通常 smoke には混ぜない。
 
-## 15.7　次章への橋渡し
+## 15.8　次章への橋渡し
 
 第VI部はあと 2 章です。次の第16章では、Web / VPS の通常配備では OFF にして
 おく optional 機能、**IoT / Edge デバイス登録（device-auth-enrollment）** を

@@ -70,11 +70,13 @@ guide_book_load() {
 #
 # Calls guide_book_load, then sets the Kindle edition metadata:
 # GUIDE_KINDLE_TITLE, GUIDE_KINDLE_SUBTITLE, GUIDE_KINDLE_EDITION,
-# GUIDE_KINDLE_AUTHOR and the colophon labels GUIDE_KINDLE_COLOPHON_TITLE,
+# GUIDE_KINDLE_AUTHOR, GUIDE_KINDLE_PUBLISHER, GUIDE_KINDLE_DATE_FORMAT (a
+# date(1) format) and the colophon labels GUIDE_KINDLE_COLOPHON_TITLE,
 # GUIDE_KINDLE_LABEL_VERSION, GUIDE_KINDLE_LABEL_DATE,
-# GUIDE_KINDLE_LABEL_AUTHOR and GUIDE_KINDLE_LABEL_PROJECT. VERSION must be a
-# release tag (vMAJOR.MINOR.PATCH); the subtitle names only the major series,
-# because the title and subtitle of a published Kindle eBook cannot change.
+# GUIDE_KINDLE_LABEL_AUTHOR, GUIDE_KINDLE_LABEL_PUBLISHER and
+# GUIDE_KINDLE_LABEL_PROJECT. VERSION must be a release tag
+# (vMAJOR.MINOR.PATCH); the subtitle names only the major series, because the
+# title and subtitle of a published Kindle eBook cannot change.
 # Returns 1 for a LANG without a Kindle edition and for any other VERSION.
 guide_book_load_kindle() {
   local lang="$1"
@@ -92,10 +94,13 @@ guide_book_load_kindle() {
       GUIDE_KINDLE_EDITION="v${major}.x 対応"
       GUIDE_KINDLE_SUBTITLE="${GUIDE_BOOK_SUBTITLE}（${GUIDE_KINDLE_EDITION}）"
       GUIDE_KINDLE_AUTHOR="Kazu"
+      GUIDE_KINDLE_PUBLISHER="vril"
+      GUIDE_KINDLE_DATE_FORMAT="%Y年%-m月%-d日"
       GUIDE_KINDLE_COLOPHON_TITLE="奥付"
-      GUIDE_KINDLE_LABEL_VERSION="内容の時点"
+      GUIDE_KINDLE_LABEL_VERSION="執筆時のバージョン"
       GUIDE_KINDLE_LABEL_DATE="発行日"
       GUIDE_KINDLE_LABEL_AUTHOR="著者"
+      GUIDE_KINDLE_LABEL_PUBLISHER="発行"
       GUIDE_KINDLE_LABEL_PROJECT="プロジェクト"
       ;;
     *)

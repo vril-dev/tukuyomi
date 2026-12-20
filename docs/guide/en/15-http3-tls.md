@@ -288,7 +288,7 @@ fronting LB; for direct exposure it pays to run this once.
 - Validate HTTP/3 via the dedicated **`make http3-public-entry-smoke`**.
   Do not mix it into the fast smoke suite.
 
-## 15.7 Bridge to the next chapter
+## 15.8 Bridge to the next chapter
 
 Part VI has one more chapter. Chapter 16 covers an optional feature
 that is OFF by default in normal Web / VPS deployments — **IoT / Edge

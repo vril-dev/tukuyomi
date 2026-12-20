@@ -40,10 +40,14 @@ Gateway の組み込み SSH サーバーは、ポート転送、SFTP、SCP、SSH
 
 ## 17.3　Center / Gateway 設定
 
-Remote SSH は既定では無効です。まず Center 側の Remote SSH サービスを有効化します。
+Remote SSH は既定では無効です。Center と Gateway のどちらも `edge.enabled=true` が必要で、
+指定がない設定は検証で拒否されます。まず Center 側の Remote SSH サービスを有効化します。
 
 ```json
 {
+  "edge": {
+    "enabled": true
+  },
   "remote_ssh": {
     "center": {
       "enabled": true,
@@ -60,6 +64,9 @@ Remote SSH は既定では無効です。まず Center 側の Remote SSH サー�
 
 ```json
 {
+  "edge": {
+    "enabled": true
+  },
   "remote_ssh": {
     "gateway": {
       "enabled": true,
@@ -76,6 +83,11 @@ Remote SSH は既定では無効です。まず Center 側の Remote SSH サー�
   }
 }
 ```
+
+Gateway で `edge.enabled=true` にすると、第16章のデバイス承認も有効になります。
+Center がデバイスを承認するまで、公開プロキシは `503` を返します。登録にもこの設定が
+要るため、すでに通信を受けている Gateway では、再起動から承認までの停止を見込んで
+作業してください。
 
 Center-protected install / preview では、初期設定処理が同じ信頼設定を Gateway 設定に書き込みます。
 手動で配備する場合は、Center の署名公開鍵を次のエンドポイントから取得します。

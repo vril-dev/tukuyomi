@@ -44,10 +44,15 @@ the embedded server refuses to start a shell unless `run_as_user` is set.
 
 ## 17.3 Center and Gateway configuration
 
-Remote SSH is disabled by default. Enable the Center service first:
+Remote SSH is disabled by default. On both sides it requires
+`edge.enabled=true`; without it, the configuration is rejected. Enable the
+Center service first:
 
 ```json
 {
+  "edge": {
+    "enabled": true
+  },
   "remote_ssh": {
     "center": {
       "enabled": true,
@@ -64,6 +69,9 @@ Each Gateway must also trust the Center signing key:
 
 ```json
 {
+  "edge": {
+    "enabled": true
+  },
   "remote_ssh": {
     "gateway": {
       "enabled": true,
@@ -80,6 +88,11 @@ Each Gateway must also trust the Center signing key:
   }
 }
 ```
+
+On a Gateway, `edge.enabled=true` also turns on the device approval described in
+Chapter 16: the public proxy answers `503` until Center approves the device.
+Enrollment itself needs this setting, so on a Gateway that already carries
+traffic, plan for an interruption from the restart until the approval.
 
 For Center-protected installs and previews, the bootstrap path writes the same
 trust settings into the Gateway config. For manual deployments, fetch the

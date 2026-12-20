@@ -87,7 +87,7 @@ operator contract は次のとおりです。
   外れる
 - admin への到達可否は、引き続き `admin.external_mode` と
   `admin.trusted_cidrs` で決まる
-- built-in TLS / HTTP redirect / HTTP/3 は、この slice では public listener
+- built-in TLS / HTTP redirect / HTTP/3 は、現在の実装では public listener
   専用
 - listener 分離と source guard は別物なので混同しない
 - コンテナ platform では、意図的に private network へ出すのでない限り、
@@ -99,7 +99,9 @@ operator contract は次のとおりです。
 扱います。具体的には次のようなルールです。
 
 - readiness は public listener を見る
-- old task / pod を外す前に new task / pod を起動する
+- frontend を複製する構成（Tier 2）では、old task / pod を外す前に
+  new task / pod を起動する。single-instance（Tier 1）では revision を
+  重ねられないので、old task / pod を先に止める（4.2 節）
 - ingress / load balancer から old task / pod への新規 connection を止める
 - old task / pod は少なくとも `server.graceful_shutdown_timeout_sec` 以上残す
 - 通常の Docker / Kubernetes 内では **systemd socket activation には依存
@@ -404,7 +406,7 @@ dedicated scheduler artifact:
 - `proxyphpfpm`
 
 Azure Container Apps sample は primary ingress を 1 つだけ持ちます。
-`admin.listen_addr` を有効にする場合も、この first slice では admin port は
+`admin.listen_addr` を有効にする場合も、この sample では admin port は
 **private path のまま** にし、別途 internal exposure を外側で組んでください。
 
 将来 frontend instance を複数にするときのルール:
@@ -474,7 +476,7 @@ client -> ALB / nginx / ingress -> tukuyomi container -> app container/service
   PUID="$(id -u)" GUID="$(id -g)" docker compose build coraza
   PUID="$(id -u)" GUID="$(id -g)" docker compose --profile scheduled-tasks stop coraza scheduled-task-runner
   PUID="$(id -u)" GUID="$(id -g)" docker compose run --rm --no-deps coraza /app/server bootstrap-scheduled-task-defaults
-  PUID="$(id -u)" GUID="$(id -g)" docker compose --profile scheduled-tasks up -d coraza scheduled-task-runner
+  PUID="$(id -u)" GUID="$(id -g)" docker compose --profile scheduled-tasks up -d --build coraza scheduled-task-runner
   ```
 
 - `artisan schedule:run` のような application command を動かすには、

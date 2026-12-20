@@ -433,7 +433,7 @@ DB `app_config` の `waf.request_body` で、リクエストボディを WAF に
 - オーバーライドが無いバックエンドは、DB `proxy_rules` の設定どおりに動作します。`data/conf/proxy.json` はそのシード／インポート／エクスポート素材です
 - ランタイム操作の対象は、静的な直接アップストリームと DNS ディスカバリでマテリアライズされたターゲットです
 - Runtime App が生成したターゲットは `Runtime Apps` 側で扱い、`Backends` には表示されません
-- ルートに直書きされた URL と Runtime App が生成したターゲットは、ランタイム操作の対象外です
+- Runtime App が生成したターゲットは、ランタイム操作の対象外です
 - `draining` ／ `disabled` ／ `unhealthy` のバックエンドは、新規ターゲット選定から外されます
 - `proxy_access` ログには、選択されたバックエンドのランタイム状態として次が出力されます
   - `selected_upstream_admin_state`
@@ -453,7 +453,7 @@ DB `app_config` の `waf.request_body` で、リクエストボディを WAF に
 
 - `X-Tukuyomi-Upstream-Name`
 
-これは内部のオブザーバビリティ用ヘッダーです。`[proxy]` は受信側に存在する同名ヘッダーを一度除去し、最終ターゲットが `Proxy Rules > Upstreams` の設定済みの名前付きアップストリームであった場合にのみ付け直します。
+これは内部のオブザーバビリティ用ヘッダーです。プロキシは受信側に存在する同名ヘッダーを一度除去し、最終ターゲットが `Proxy Rules > Upstreams` の設定済みの名前付きアップストリームであった場合にのみ付け直します。
 
 これらのランタイム管理ヘッダーは、ルートレベルの `request_headers` から上書きできません。
 

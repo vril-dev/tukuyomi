@@ -10,7 +10,7 @@ Coraza exclusion rule** を AI provider に提案させ、operator の承認の�
 
 本章で扱うのは v1 の API contract です。HTTP provider 経由の Coraza
 false-positive exclusion tuning flow について、Propose と Apply の 2 つの
-endpoint、approval token、audit、関連 env、OpenAI / Claude Messages 互換の
+endpoint、approval token、audit、関連設定、OpenAI / Claude Messages 互換の
 command provider までをまとめます。
 
 ## 8.1　なぜ FP Tuner が要るのか
@@ -164,7 +164,7 @@ proposal を返さず、`no_proposal` を返します。
 - `rule_line` は **strict な allow-list pattern** で validation されます。
   許容されるのは scoped exclusion 形式のみです。任意の `SecRule` を流し込む
   ような使い方はできません。
-- `WAF_FP_TUNER_REQUIRE_APPROVAL=true` かつ `simulate=false` の場合は、
+- `fp_tuner.require_approval=true` かつ `simulate=false` の場合は、
   **`approval_token` が必須** です。
 
 ### 8.4.2　Response（simulate）
@@ -216,20 +216,21 @@ FP Tuner の安全側の挙動は次のとおりです。
   secret query key。
 - **apply で受け付けるのは scoped exclusion format だけ**。任意の rule
   insertion はできない。
-- propose / apply の action は、**`WAF_FP_TUNER_AUDIT_FILE`**（default
+- propose / apply の action は、**`fp_tuner.audit_file`**（default
   `audit/fp-tuner-audit.ndjson`）へ追記される。
 - audit path は runtime UID / GID（`PUID` / `GUID`）で書き込めるよう設定
   すること。
 
-## 8.6　Related Env Vars
+## 8.6　Related Settings
 
-FP Tuner の主な環境変数は次の 3 つです。
+FP Tuner の主な設定は次の 3 つです。DB `app_config` の `fp_tuner` block に
+あります。
 
-| 変数 | default | 用途 |
+| 設定 | default | 用途 |
 |---|---|---|
-| `WAF_FP_TUNER_REQUIRE_APPROVAL` | `true` | apply に approval token を必須にするか |
-| `WAF_FP_TUNER_APPROVAL_TTL_SEC` | `600` | approval token の有効期間（秒） |
-| `WAF_FP_TUNER_AUDIT_FILE` | `audit/fp-tuner-audit.ndjson` | audit 出力先 |
+| `fp_tuner.require_approval` | `true` | apply に approval token を必須にするか |
+| `fp_tuner.approval_ttl_sec` | `600` | approval token の有効期間（秒、10〜86400） |
+| `fp_tuner.audit_file` | `audit/fp-tuner-audit.ndjson` | audit 出力先 |
 
 approval token を切ると、operator が承認なしで apply を投げられます。本番
 運用では **`true` のまま運用するのが安全側既定** です。
@@ -295,9 +296,9 @@ Anthropic Claude Messages API を呼ぶ provider も同梱されています。
 - Script: `scripts/fp_tuner_provider_claude.sh`
 - Required env:
   - `FP_TUNER_CLAUDE_API_KEY`（または `ANTHROPIC_API_KEY`）
-  - `FP_TUNER_CLAUDE_MODEL`（または `ANTHROPIC_MODEL`、または provider
-    request の `model`）
 - Optional env:
+  - `FP_TUNER_CLAUDE_MODEL`（または `ANTHROPIC_MODEL`、または provider
+    request の `model`。どれも無ければ script の既定値を使う）
   - `FP_TUNER_CLAUDE_BASE_URL`（default `https://api.anthropic.com`）
   - `FP_TUNER_CLAUDE_ENDPOINT`（full endpoint URL を override。default
     `/v1/messages`）
@@ -324,7 +325,7 @@ approval token）に従います。**FP Tuner の安全境界は provider 種別
 - propose / apply の 2 endpoint は **strict allow-list / approval token /
   audit ログ** で守る。
 - provider は OpenAI / Claude などの command provider 形式で差し替えられる。
-- 安全側 default は `simulate=true` と `WAF_FP_TUNER_REQUIRE_APPROVAL=true`。
+- 安全側 default は `simulate=true` と `fp_tuner.require_approval=true`。
 
 ## 8.10　次章への橋渡し
 

@@ -2,7 +2,7 @@
 
 `tukuyomi` は以前から `force_http2` によって、HTTPS 上流サーバーとの HTTP/2 交渉を扱っていました。ただし、この設定は「すべての上流接続を厳密に HTTP/2 へ固定するスイッチ」と誤解されやすい名前です。
 
-この文書では、現在の運用モデル、runtime 全体へ適用する平文 HTTP/2 設定、名前付き upstream と route 直指定 upstream を混在させる場合の考え方を整理します。
+この文書では、現在の運用モデル、runtime 全体へ適用する平文 HTTP/2 設定、HTTP と HTTPS の名前付き upstream を混在させる場合の考え方を整理します。
 
 このページが扱うのは Gateway から upstream への transport です。client から
 Gateway への受信側 HTTP/2 は、公開 HTTPS リスナー設定の `server.http2.enabled`
@@ -28,10 +28,9 @@ Gateway への受信側 HTTP/2 は、公開 HTTPS リスナー設定の `server.
 - 影響対象は runtime が扱う上流向け通信全体
   - primary upstream
   - 名前付き upstream
-  - route に直接書いた upstream URL
   - active health check
 - 設定される upstream はすべて `http://` スキームである必要がある
-- `tls_client_cert` / `tls_client_key` とは併用できない
+- upstream の TLS 設定（runtime 全体と upstream 単位の両方）や `upstreams[].http2_mode` とは併用できない
 - 1 つの runtime で `http://` と `https://` を混在させる構成はサポートしない
 
 `h2c_upstream` は、信頼済みの内部ネットワーク上で、上流サーバーが平文 HTTP/2 を明示的に待ち受けている場合だけを想定しています。HTTP/1.1 の Upgrade 方式ではありません。
@@ -105,31 +104,7 @@ runtime 全体の既定値:
 
 - runtime 全体の TLS 既定値は HTTPS upstream に適用される。名前付き upstream 側に TLS 設定があれば、その値で上書きされる
 - upstream 単位の TLS 設定は `https://` upstream にだけ有効
-- この対象範囲では、絶対 URL で直接指定した route target は runtime 全体の TLS 設定だけを使う。route 単位の TLS 上書きは未対応
 - `h2c_prior_knowledge` は引き続き `http://` 専用で、upstream TLS 設定は使わない
-
-### route 直指定 target
-
-route の target が絶対 URL で直接指定した upstream の時だけ、`action.upstream_http2_mode` または `action.canary_upstream_http2_mode` を使います:
-
-```json
-{
-  "routes": [
-    {
-      "name": "h2c-direct",
-      "match": { "path": { "type": "prefix", "value": "/bench" } },
-      "action": {
-        "upstream": "http://h2c-direct.internal:8080",
-        "upstream_http2_mode": "h2c_prior_knowledge"
-      }
-    }
-  ]
-}
-```
-
-- route 単位の上書きは、名前付き upstream 参照には適用しない
-- route 直指定 target はリクエスト単位で扱う。active health や `/status.backends` 用の管理対象 backend state は作らない
-- health 管理された混在構成と安定した可観測性が必要な場合は、名前付き upstream を使う
 
 ## runtime で確認できる項目
 
@@ -151,8 +126,7 @@ Status API の主な項目:
 - 単純に runtime 全体で HTTPS upstream の HTTP/2 優先度を上げたい場合は、`force_http2=true` を使う
 - `h2c_upstream=true` は、runtime 配下の upstream がすべて平文 HTTP/2 に対応している時だけ使う
 - HTTP と HTTPS が混在する upstream 構成では、`h2c_upstream=false` を維持し、`upstreams[].http2_mode` を使う
-- 絶対 URL で直接指定した HTTPS route target の TLS は runtime 全体の既定値を使う。upstream 単位の TLS 上書きは名前付き upstream 向け
-- route 単位の `*_http2_mode` は、名前付き upstream 参照ではなく、絶対 URL で直接指定した upstream 向け
+- mode は route ではなく upstream に指定する。`action.upstream_http2_mode` に `default` 以外を指定した route は、検証で拒否される
 - retry、passive health、active health check は、実際に選ばれた接続先と同じ transport mode に追従する
 - ヘッダー指定 / body 条件付き health check も、同じ transport mode に追従する
 - `upstream_keepalive_sec` で HTTP/1.1 / HTTPS / h2c upstream への TCP keepalive 間隔を制御できます。reload 後の実効値は `/status` で確認してください

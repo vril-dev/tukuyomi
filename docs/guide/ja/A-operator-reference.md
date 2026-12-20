@@ -5,9 +5,6 @@
 Cache を **辞書代わりに引ける形** でまとめたものです。本文で「設定 key
 を直接引きたい」と感じたとき、ここに戻ってきてください。
 
-各セクションは、上流の `docs/operations/operator-reference.ja.md` を
-日本語書籍向けに整文しつつ、構造はそのまま保つようにしています。
-
 ## A.1　実行時設定
 
 `.env` は **Docker / 実行差分だけ** に使います。`data/conf/config.json` は
@@ -361,9 +358,6 @@ sudo sysctl --system
 | `/scheduled-tasks` | cron-style command task と last-run status |
 | `/settings` | DB `app_config` 編集（restart-required 設定） |
 
-UI sample は共通の `docs/images/ui-samples/` にあります。本書からは
-`../../images/ui-samples/` で参照します。
-
 ### A.2.1　起動
 
 ```bash
@@ -548,7 +542,7 @@ request body の検査（1.6.0 から。再起動後に反映）:
   された target
 - Runtime App generated target は `Runtime Apps` 側で扱い、`Backends` には
   表示しない
-- route 直書き URL と Runtime App generated target は runtime 操作対象外
+- Runtime App generated target は runtime 操作対象外
 - `draining` / `disabled` / `unhealthy` backend は新規 target selection
   から外れる
 - `proxy_access` log の selected backend 系 field（5.3.1 節を参照）
@@ -563,7 +557,7 @@ request body の検査（1.6.0 から。再起動後に反映）:
 
 - `X-Tukuyomi-Upstream-Name`
 
-これは internal observability 用 header。`[proxy]` は inbound の同名 header
+これは internal observability 用 header。proxy は inbound の同名 header
 を一度除去し、最終 target が `Proxy Rules > Upstreams` の configured named
 upstream のときだけ付け直す。これらの runtime 管理 header は route-level
 `request_headers` から override 不可。

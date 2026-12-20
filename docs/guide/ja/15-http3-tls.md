@@ -152,7 +152,6 @@ ACME を使う場合の前提:
 
 - `server.http2.enabled`: client -> Gateway の HTTPS listener
 - `upstreams[].http2_mode`: Gateway -> 名前付き upstream
-- `action.upstream_http2_mode`: Gateway -> route に直接指定した upstream URL
 
 PHP-FPM と PSGI は HTTP upstream transport ではないため、upstream HTTP/2 mode
 の対象外です。

@@ -275,7 +275,7 @@ JSON アーティファクトを追加しても、このタスクではベンチ
 | `low-latency` | `force_http2=false`、`disable_compression=true`、`buffer_request_body=false`、`flush_interval_ms=0` | API ／ SSE の低遅延重視 |
 | `buffered-guard` | `force_http2=false`、`buffer_request_body=true`、`max_response_buffer_bytes=1048576`、`flush_interval_ms=0` | バッファ制御と応答サイズ上限を重視 |
 
-`disable_compression` は効きません。1.0.1 以降、tukuyomi のアップストリーム向けトランスポートは、自分からアップストリームに圧縮を求めることも、応答を展開することもしないので、`balanced` と `low-latency` の違いは、ほかのキーだけです。クライアントの `Accept-Encoding` は、そのままアップストリームへ送ります。このキーは、既存の設定ファイルを読み込めるように残してあります。
+`disable_compression` は効きません。1.0.1 以降、tukuyomi のアップストリーム向けトランスポートは、自分からアップストリームに圧縮を求めることも、応答を展開することもしません。`balanced` と `low-latency` の違いはこのキーだけなので、現在は同じ動作になります。クライアントの `Accept-Encoding` は、そのままアップストリームへ送ります。このキーは、既存の設定ファイルを読み込めるように残してあります。
 
 ## 関連ドキュメント
 

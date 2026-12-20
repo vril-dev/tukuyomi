@@ -22,7 +22,7 @@ the current runtime responsibilities, the conclusion is:
   upstream.
 - **Route selection / retry / health / circuit** decisions go into
   upstream selection.
-- **Response-header sanitation** applies to both live responses and
+- **Response-header sanitization** applies to both live responses and
   cached replays.
 - **Client-facing compression** requires body buffering for
   transformable responses.
@@ -69,8 +69,8 @@ rather than a generic static-file fast-path:
 - **Even file-backed cache hits avoid the upstream call.**
 - **Upgrade / WebSocket traffic** does not go through buffering or
   response compression.
-- Runtime presets (Chapter 18) let you switch among **low-latency**
-  and **buffered-control** modes.
+- Transport presets (§18.1.11) let you switch between **`low-latency`**
+  and **`buffered-guard`**.
 
 The design is "**add bounded fast-paths matched to specific use
 cases**", not "make every response zero-copy".
@@ -90,8 +90,8 @@ At minimum, one of the following needs to hold:
 - **The majority of the target workload is cache-hit static
   delivery**, with the security / rewrite layer effectively a no-op.
 
-In other words, **without that evidence, the policy is not to steer
-toward "introduce a sendfile-style fast-path"**.
+In other words, **without that evidence, we do not introduce a
+`sendfile`-style fast-path**.
 
 ## 19.6 The narrow slice if reopened
 
@@ -101,7 +101,7 @@ narrow**:
 - Targeting only **the file-backed cache replay body path**.
 - **No change to live upstream proxying.**
 - **Request WAF inspection is not bypassed.**
-- **Response-header sanitation is not bypassed.**
+- **Response-header sanitization is not bypassed.**
 - Cache-safety rules around **auth / cookie / API path / `Set-Cookie`**
   are not weakened.
 
@@ -117,18 +117,17 @@ not slip** through any optimization.
   **user-space-bound layers** (WAF / routing / sanitize / compression
   / header injection on cache replay).
 - **Bounded fast-paths already exist** (in-memory L1 cache, the
-  file-backed L2, upgrade tunneling, runtime presets).
+  file-backed L2, upgrade tunneling, transport presets).
 - Reopening is justified **only with empirical evidence that the
   cache replay copy path is the bottleneck**, and even then WAF /
   sanitize / cache-safety rules do not bend.
 
 ## 19.8 Bridge to the next chapter
 
-The main body ends here. The appendices that follow gather the
-**operator reference** (every block of `data/conf/config.json` and
-DB `app_config_*`, the admin API, the Make target index) — which
-many earlier chapters reference — into a dictionary you can read
-alongside the prose.
+The main body ends here. Appendix A, which follows, is the **operator
+reference**. It gathers every block of `data/conf/config.json` and DB
+`app_config_*`, the admin API, and the common Make targets into a
+dictionary you can read alongside the prose.
 
 For the changes in each release, treat the release notes attached to
 each GitHub Releases tag as the authoritative source.

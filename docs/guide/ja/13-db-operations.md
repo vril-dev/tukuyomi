@@ -353,8 +353,7 @@ DB が missing / corrupted の場合:
    `0600` にするため、他の user の所有だと起動に失敗する）。
 3. **stack を起動** する（`docker compose up -d coraza`）。schema bootstrap
    と initial seed が走る。
-4. service を起動する。新しい WAF / access event は `waf_events` に直接
-   書き込まれる。古い `waf-events.ndjson` を明示的に取り込む場合だけ、
+4. 新しい WAF / access event は `waf_events` に直接書き込まれる。古い `waf-events.ndjson` を明示的に取り込む場合だけ、
    legacy log file を設定して `/tukuyomi-api/logs/stats` を呼ぶ。
 
 ### 13.7.2　MySQL / PostgreSQL

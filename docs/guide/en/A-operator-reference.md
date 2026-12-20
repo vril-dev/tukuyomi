@@ -6,10 +6,6 @@ Make targets, policy files, security controls, and logs / cache. Use
 it as the place to look up a configuration key directly when reading
 the main text.
 
-Each section keeps the structure of the upstream
-`docs/operations/operator-reference.md` while polishing the prose for a
-book-length read.
-
 ## A.1 Runtime configuration
 
 `.env` is **only for container / runtime deltas**.
@@ -237,7 +233,7 @@ not in the DB**, such as the ACME cache.
 ```
 
 - `local` is for a single node or an operator-prepared shared mount.
-- S3 stores **only non-secret information** in DB `app_config`:
+- The S3 settings in DB `app_config` hold **only non-secret information**:
   provider name, bucket, region, endpoint, prefix, etc. Use
   `force_path_style=true` for MinIO and other S3-compatible
   endpoints.
@@ -385,9 +381,6 @@ main screens:
 | `/runtime-apps` | Runtime listener / docroot / runtime / generated backend management for static / `php-fpm` / `psgi` apps |
 | `/scheduled-tasks` | Cron-style command tasks and last-run status |
 | `/settings` | Edit DB `app_config` (restart-required settings) |
-
-The UI samples live under the shared `docs/images/ui-samples/` directory. This
-book references them with `../../images/ui-samples/`.
 
 ### A.2.1 Bringing it up
 
@@ -597,7 +590,7 @@ Request body inspection (since 1.6.0, applied after a restart):
   targets are **not operable** at runtime.
 - Backends in `draining` / `disabled` / `unhealthy` are excluded
   from new target selection.
-- `proxy_access` log fields about the selected backend (see Chapter
+- The `proxy_access` log records the selected backend (see Chapter
   5 §5.3.1).
 
 For ordinary `http://` / `https://` upstream proxying, the following
@@ -611,7 +604,7 @@ With `emit_upstream_name_request_header=true`:
 
 - `X-Tukuyomi-Upstream-Name`
 
-This is an internal observability header. `[proxy]` strips any inbound
+This is an internal observability header. The proxy strips any inbound
 header of the same name first and re-emits only when the final target
 is a configured named upstream from `Proxy Rules > Upstreams`. These
 runtime-managed headers cannot be overridden from a route-level
@@ -656,16 +649,16 @@ A minimal route-scoped backend pool (same as Chapter 5 §5.1.4):
 
 See Chapter 5 §5.5. `type=dns` resolves A / AAAA;
 `type=dns_srv` resolves SRV. Refresh cadence is governed by
-`refresh_interval_sec`. With a first-failure and no last-good, there
-are zero selectable targets; on subsequent failure, the last-good set
-is retained.
+`refresh_interval_sec`. If the first lookup fails, there is no
+last-good set and no target can be selected. If a later lookup fails, the
+last-good set is retained.
 
 ### A.3.6 Backend pool sticky sessions
 
 See Chapter 5 §5.6.
 `backend_pools[].sticky_session.enabled=true` makes the proxy issue a
-signed cookie. Sticky targets that are tampered / expired / unknown /
-disabled / draining / unhealthy are ignored. `same_site=none`
+signed cookie. A tampered or expired cookie is ignored, and so is a
+target that is unknown, disabled, draining or unhealthy. `same_site=none`
 requires `secure=true`.
 
 ### A.3.7 Dry-run
@@ -725,7 +718,7 @@ groups:
 
 ## A.5 Policy files and security controls
 
-### A.5.1 WAF Bypass / special rule
+### A.5.1 WAF bypass / special rule
 
 `paths.bypass_file` defaults to `conf/waf-bypass.json`.
 
@@ -919,7 +912,7 @@ value of every setting applies.
 - `/rules` shows Coraza CRS assets and base WAF rule assets in
   runtime order.
 - The active DB-backed base rule asset is editable.
-- Base WAF rule assets are disable-able. A disabled asset stays
+- Base WAF rule assets can be disabled. A disabled asset stays
   editable but drops out of the live WAF load set.
 - Toggle DB-backed CRS assets named like
   `rules/crs/rules/*.conf`.
@@ -992,7 +985,7 @@ every reading and stay exempt; `/static/..%2Fadmin` is not.
 The match types keep their meaning: an entry that ends in `/` is a prefix,
 other entries name one path (a bypass entry also accepts repeated
 slashes and one trailing slash on the request), and paths are compared
-case-sensitively. A bypass entry is read as an escaped path once, when it is
+case-sensitively. The `%XX` escapes in a bypass entry are decoded once, when it is
 loaded, so `/a%2Fb/` and `/a/b/` are one entry. Route matching, route
 `access` and cache rules read the path as received.
 

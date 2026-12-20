@@ -108,7 +108,8 @@ tukuyomi が想定する運用のシーンを、いくつか具体的に見て�
 ECS / Fargate、Kubernetes（AKS / GKE）、Azure Container Apps などのコンテナ
 プラットフォーム上で動かす配備形態です。tukuyomi は **single-instance（mutable）**、
 **replicated（immutable rolling update）**、**distributed（mutable cluster）**
-の 3 段階のサポート tier を持ち、それぞれに合った deployment 例を提供します。
+の 3 段階に tier を分けています。現時点で正式にサポートしているのは
+single-instance だけで、deployment 例もこの tier を前提にしています（第4章）。
 
 ### 既存 PHP / Movable Type 環境の置き換え
 

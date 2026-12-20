@@ -7,7 +7,6 @@
 
 - `force_http2` / `h2c_upstream` という runtime-wide のスイッチ
 - `upstreams[].http2_mode` による named upstream 単位の制御
-- direct route target に対する `action.upstream_http2_mode`
 - HTTP / HTTPS が混在する topology の作り方
 
 を順に整理します。HTTP/2 を「どこまで強く要求するか」「cleartext で話すか
@@ -27,7 +26,8 @@ model では、次の 3 種類のモードを使い分けます。
   **HTTP/1.1 のまま**
 - HTTP upstream は HTTP/1.1 のまま
 
-つまり「runtime-wide では HTTP/2 を要求しない」状態の既定値です。
+つまり「runtime-wide では HTTP/2 を要求しない」状態で、key を書かないときは
+この値になります。同梱の seed の設定は `force_http2=true` です。
 
 ### 6.1.2　`force_http2=true`
 
@@ -50,10 +50,10 @@ HTTP/1.1」の挙動です。
 - 影響対象は **runtime 配下の upstream traffic 全体**
   - primary upstream
   - named upstream
-  - route に直接書いた upstream URL
   - active health check
 - 設定される upstream は **すべて `http://` scheme** である必要がある
-- `tls_client_cert` / `tls_client_key` とは併用できない
+- upstream の TLS 設定（runtime-wide と per-upstream の両方）や
+  `upstreams[].http2_mode` とは併用できない
 - 1 つの runtime で `http://` と `https://` を混在させる topology は
   **サポートしません**
 
@@ -92,6 +92,9 @@ named upstream の mode は、active health check、passive health、retry、
 `/status` の backend 情報まで一貫して追従します。`health_check_headers` や
 `health_check_expected_body` / `health_check_expected_body_regex` を使う
 active health check も、選ばれた backend と同じ mode に従います。
+
+mode は route ではなく upstream に指定します。`action.upstream_http2_mode` に
+`default` 以外を指定した route は、検証で拒否されます。
 
 ### 6.2.2　upstream TLS 制御
 
@@ -147,43 +150,8 @@ TLS 設定の前提は次のとおりです。
 - runtime-wide TLS default は HTTPS upstream に適用され、named upstream の
   設定があればそれで上書きされる
 - per-upstream TLS 設定は **`https://` upstream にだけ有効**
-- この slice では direct absolute route target は runtime-wide TLS だけを
-  使い、**per-route TLS override は未対応**
 - `h2c_prior_knowledge` は引き続き `http://` 専用で、upstream TLS 設定は
   使わない
-
-### 6.2.3　direct route target の `upstream_http2_mode`
-
-route の target が **direct absolute upstream URL** のときだけ、
-`action.upstream_http2_mode` または `action.canary_upstream_http2_mode` を
-使います。
-
-```json
-{
-  "routes": [
-    {
-      "name": "h2c-direct",
-      "match": { "path": { "type": "prefix", "value": "/bench" } },
-      "action": {
-        "upstream": "http://h2c-direct.internal:8080",
-        "upstream_http2_mode": "h2c_prior_knowledge"
-      }
-    }
-  ]
-}
-```
-
-direct route target に関する制約:
-
-- route-level override は **named upstream reference には適用しない**
-- direct route target は request 単位の扱いで、active health や
-  `/status.backends` 用の managed backend state は作らない
-- health 管理された混在 topology と安定した observability が必要なら、
-  direct URL ではなく **named upstream** を使う
-
-「実験的に 1 経路だけ h2c で叩きたい」というユースケースには direct route
-target が便利ですが、本番運用で health と observability を求めるなら named
-upstream に寄せるのが基本方針です。
 
 ## 6.3　Runtime で見える項目
 
@@ -211,10 +179,6 @@ Status API では、現在の HTTP/2 / h2c 関連設定を次の field で確認
   に対応しているとき** だけ使う
 - HTTP と HTTPS が混在する upstream topology では、`h2c_upstream=false` を
   維持し、**`upstreams[].http2_mode` を使う**
-- direct absolute HTTPS route target の TLS は runtime-wide default を使う。
-  per-upstream TLS override は named upstream 向け
-- route-level `*_http2_mode` は named upstream reference ではなく
-  **direct absolute upstream URL 用**
 - retry、passive health、active health check、header 付き / body match 付き
   health check は、選ばれた live target と同じ transport mode に追従する
 - `upstream_keepalive_sec` で HTTP/1.1 / HTTPS / h2c upstream dial の TCP

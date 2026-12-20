@@ -107,7 +107,8 @@ scope の側にも entry を再掲する必要があります。
 
 entry が request に適用されるのは、request path の読み方がすべて
 entry に合うときだけです。受信したままの path（`%XX` を 1 回だけ decode）と、
-正規化した path（`..`、`//`、`;parameters`、`\` を解決）です。`/static/a%2Fb` と
+正規化した path（`..`、`//`、`;parameters`、`\` を解決）です。escape が二重に
+書かれた path は、もう一度 decode した形も調べます。`/static/a%2Fb` と
 `/static//a` は `/static/` の entry の中にあり、`/static/..%2Fadmin` は
 中にありません。規則は Appendix A.5.14 にあります。
 
@@ -136,7 +137,7 @@ SecRule ARGS:q "@rx (?i)(<script|union([[:space:]]+all)?[[:space:]]+select|bench
 snippets` に、対象 rule を `ctl:ruleRemoveById` で外す `*.conf` を用意します。
 
 ```conf
-SecRule REQUEST_URI "@beginsWith /api/legacy/"
+SecRule REQUEST_URI "@beginsWith /api/legacy/" \
   "id:200001,phase:1,pass,nolog,ctl:ruleRemoveById=942100"
 ```
 

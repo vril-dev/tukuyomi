@@ -102,7 +102,7 @@ boundary**:
 
 ## 15.3 TLS Binding ACME
 
-TLS binding ACME picks **`mode=acme`** on the `TLS` screen.
+For ACME on a TLS binding, select **`mode=acme`** on the `TLS` screen.
 `production` and `staging` choose Let's Encrypt's production or staging CA,
 and the account email is optional.
 
@@ -162,9 +162,8 @@ This is intentionally separate from upstream HTTP/2:
 
 - `server.http2.enabled`: client -> Gateway HTTPS listener.
 - `upstreams[].http2_mode`: Gateway -> named upstream.
-- `action.upstream_http2_mode`: Gateway -> direct route upstream URL.
 
-PHP-FPM and PSGI do not speak HTTP upstream transport, so upstream HTTP/2 mode
+PHP-FPM and PSGI do not use the HTTP upstream transport, so upstream HTTP/2 mode
 does not apply to them.
 
 ## 15.5 Built-in HTTP/3
@@ -277,8 +276,8 @@ fronting LB; for direct exposure it pays to run this once.
 - Enable built-in TLS with `server.tls.enabled=true`. TLS is required
   for `http3.enabled=true`. HTTP/3 uses **the same numeric port over
   UDP**.
-- ACME auto TLS is configured on TLS bindings, **port 80 reachability is
-  required** for HTTP-01, certificate cache lives under the
+- ACME auto TLS is configured on TLS bindings. **Port 80 reachability is
+  required** for HTTP-01, and the certificate cache lives under the
   `acme/` namespace of `persistent_storage`.
 - Inbound timeouts are bounded by **five settings**:
   `read_header_timeout_sec` / `read_timeout_sec` /
@@ -290,8 +289,8 @@ fronting LB; for direct exposure it pays to run this once.
 
 ## 15.8 Bridge to the next chapter
 
-Part VI has one more chapter. Chapter 16 covers an optional feature
+Part VI has two more chapters. Chapter 16 covers an optional feature
 that is OFF by default in normal Web / VPS deployments — **IoT / Edge
 device enrollment (`device-auth-enrollment`)**. It is the procedure
 for deployments that require a device identity approved by Tukuyomi
-Center.
+Center. Chapter 17 builds on it and covers **Remote SSH**.

@@ -10,8 +10,8 @@
 - どの順番で叩けば「どこまで安心できるか」が決まる **confidence ladder**
 - 公開 release tarball を確認する `make release-binary-smoke`
 
-までを扱います。本書の前章までに何度も「`make bench` で測ってください」と
-書いてきた、その本体です。
+までを扱います。第14章など、これまでの章で触れたベンチマークのコマンドは、
+この章で説明します。
 
 ## 18.1　ベンチマーク ── 何のためのコマンドか
 
@@ -119,8 +119,8 @@ branch 間比較をする場合は、**同じホスト・同じ concurrency・�
 
 | 変数 | 既定値 | 意味 |
 |---|---|---|
-| `BENCH_REQUESTS` | Makefile 経由は `120`、script 直接実行は `600` | preset / concurrency ごとの計測 request 数。判断用 run は `>=600` |
-| `WARMUP_REQUESTS` | Makefile 経由は `20`、script 直接実行は `100` | 計測前の warm-up request 数 |
+| `BENCH_REQUESTS` | Makefile 経由は `120`。直接実行は `benchmark_proxy_tuning.sh` が `600`、`benchmark_waf.sh` が `300` | preset / concurrency ごとの計測 request 数。判断用 run は `>=600` |
+| `WARMUP_REQUESTS` | Makefile 経由は `20`。直接実行は `benchmark_proxy_tuning.sh` が `100`、`benchmark_waf.sh` が `50` | 計測前の warm-up request 数 |
 | `BENCH_CONCURRENCY` | `1,10,50` | カンマ区切りの concurrency 一覧 |
 | `BENCH_PATH` | `/bench` | `tukuyomi` 越しに叩く path |
 | `BENCH_TIMEOUT_SEC` | `30` | ApacheBench timeout |
@@ -210,8 +210,8 @@ make bench
 | `buffered-guard` | `force_http2=false`, `buffer_request_body=true`, `max_response_buffer_bytes=1048576`, `flush_interval_ms=0` | バッファ制御と応答サイズ上限を重視 |
 
 `disable_compression` は効かない。1.0.1 以降、tukuyomi の upstream transport は、
-自分から upstream に圧縮を求めることも、response を展開することもしないので、
-`balanced` と `low-latency` の違いは、ほかのキーだけである。client の
+自分から upstream に圧縮を求めることも、response を展開することもしない。
+`balanced` と `low-latency` の違いはこのキーだけなので、現在は同じ動作になる。client の
 `Accept-Encoding` は、そのまま upstream へ送る。このキーは、既存の設定ファイルを
 読み込めるように残してある。
 
@@ -237,7 +237,7 @@ make bench
 ### 18.2.1　保証マトリクス
 
 これらのコマンドが「何を直接保証しているか」を 1 つの表にまとめたのが、
-保証マトリクスです。`yes` は直接見ている、`partial` は間接的に通る、`no`
+保証マトリクスです。`yes` は直接見ている、`no`
 は通常自動化に入っていない、という意味です。
 
 | 観点 | `make smoke` | `deployment-smoke` | `release-binary-smoke` | `http3-public-entry-smoke` | `smoke-extended` | `ci-local` | `ci-local-extended` | `gotestwaf` |

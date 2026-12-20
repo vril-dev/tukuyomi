@@ -99,7 +99,9 @@ Graceful process reload inside a container should be handled as a platform
 rollout, not as in-container reexec.
 
 - keep readiness pointed at the public listener
-- start the new task/pod before removing the old one
+- for replicated frontends, start the new task/pod before removing the old
+  one; the single-instance topology stops the old one first, because revisions
+  must not overlap
 - let the ingress or load balancer stop sending new connections to the old
   task/pod
 - keep the old task/pod alive for at least `server.graceful_shutdown_timeout_sec`
@@ -456,7 +458,7 @@ make compose-up
 PUID="$(id -u)" GUID="$(id -g)" docker compose build coraza
 PUID="$(id -u)" GUID="$(id -g)" docker compose --profile scheduled-tasks stop coraza scheduled-task-runner
 PUID="$(id -u)" GUID="$(id -g)" docker compose run --rm --no-deps coraza /app/server bootstrap-scheduled-task-defaults
-PUID="$(id -u)" GUID="$(id -g)" docker compose --profile scheduled-tasks up -d coraza scheduled-task-runner
+PUID="$(id -u)" GUID="$(id -g)" docker compose --profile scheduled-tasks up -d --build coraza scheduled-task-runner
 ```
 
 - application commands such as `artisan schedule:run` need the application tree mounted into both `coraza` and `scheduled-task-runner`

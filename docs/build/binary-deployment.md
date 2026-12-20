@@ -594,7 +594,7 @@ descriptors instead of falling back to direct bind.
 Graceful replacement:
 
 ```bash
-sudo install -m 755 build/tukuyomi /opt/tukuyomi/bin/tukuyomi
+sudo install -m 755 bin/tukuyomi /opt/tukuyomi/bin/tukuyomi
 sudo systemctl restart tukuyomi.service
 ```
 

@@ -7,7 +7,6 @@ Specifically:
 
 - The runtime-wide switches `force_http2` and `h2c_upstream`.
 - Per-named-upstream control via `upstreams[].http2_mode`.
-- Direct-route-target control via `action.upstream_http2_mode`.
 - How to compose mixed topologies that contain both HTTP and HTTPS
   upstreams.
 
@@ -30,7 +29,8 @@ current operator model splits the question into three modes.
   explicitly requires HTTP/2.
 - HTTP upstreams stay HTTP/1.1.
 
-This is the "do not require HTTP/2 runtime-wide" default.
+This is the "do not require HTTP/2 runtime-wide" value, and it applies when
+the key is not set. The bundled seed configuration sets `force_http2=true`.
 
 ### 6.1.2 `force_http2=true`
 
@@ -52,10 +52,10 @@ otherwise HTTP/1.1".
 - The scope is **all upstream traffic in the runtime**:
   - The primary upstream
   - Named upstreams
-  - URLs written directly into routes
   - Active health checks
 - Every configured upstream **must** use the `http://` scheme.
-- Cannot be combined with `tls_client_cert` / `tls_client_key`.
+- Cannot be combined with upstream TLS settings (runtime-wide or per
+  upstream) or with `upstreams[].http2_mode`.
 - A single runtime **cannot** mix `http://` and `https://`.
 
 `h2c_upstream` is for the case where a **trusted internal network
@@ -91,9 +91,12 @@ Use `upstreams[].http2_mode`:
 
 The named-upstream mode is honored consistently by active health checks,
 passive health, retry, and the `/status` backend information.
-`health_check_headers`, `health_check_expected_body` /
-`health_check_expected_body_regex` active health checks also follow the
-chosen backend's mode.
+Active health checks that use `health_check_headers`,
+`health_check_expected_body` or `health_check_expected_body_regex` also
+follow the mode of the chosen backend.
+
+Set the mode on the upstream, not on the route: the validation rejects a
+route whose `action.upstream_http2_mode` is anything but `default`.
 
 ### 6.2.2 Upstream TLS controls
 
@@ -149,43 +152,8 @@ TLS rules:
 - The runtime-wide TLS defaults apply to HTTPS upstreams; per-named
   overrides take precedence.
 - Per-upstream TLS settings apply **only to `https://` upstreams**.
-- Direct absolute route targets use only the runtime-wide TLS in this
-  slice; **per-route TLS overrides are not yet supported**.
 - `h2c_prior_knowledge` is `http://` only and ignores upstream TLS
   settings.
-
-### 6.2.3 `upstream_http2_mode` on a direct route target
-
-Use `action.upstream_http2_mode` (or `action.canary_upstream_http2_mode`)
-**only when the route's target is a direct absolute upstream URL**:
-
-```json
-{
-  "routes": [
-    {
-      "name": "h2c-direct",
-      "match": { "path": { "type": "prefix", "value": "/bench" } },
-      "action": {
-        "upstream": "http://h2c-direct.internal:8080",
-        "upstream_http2_mode": "h2c_prior_knowledge"
-      }
-    }
-  ]
-}
-```
-
-Direct route target constraints:
-
-- The route-level override **does not apply to named upstream
-  references**.
-- Direct route targets are per-request and do not produce managed
-  backend state for active health or `/status.backends`.
-- For mixed topologies that need health management and stable
-  observability, prefer **named upstreams** over direct URLs.
-
-A direct route target is convenient when you experimentally want to
-hit one path with h2c. For production setups that rely on health and
-observability, the principle is to lean on named upstreams.
 
 ## 6.3 Runtime visibility
 
@@ -212,10 +180,6 @@ defaults:
   speaks cleartext HTTP/2.
 - For HTTP / HTTPS mixed topologies, keep `h2c_upstream=false` and use
   **`upstreams[].http2_mode`**.
-- Direct absolute HTTPS route targets use the runtime-wide TLS
-  default. Per-upstream TLS overrides are for named upstreams.
-- Route-level `*_http2_mode` is **for direct absolute upstream URLs**,
-  not named-upstream references.
 - Retry, passive health, active health checks (including
   header-augmented and body-match checks) follow the same transport
   mode as the chosen live target.

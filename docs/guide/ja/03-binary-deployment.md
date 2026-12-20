@@ -506,7 +506,7 @@ operator contract は次のとおりです。
   HTTPS 行を追加する段階移行に使います。
 - `admin.external_mode` と `admin.trusted_cidrs` は admin listener 上でも継続
   して効きます。
-- built-in TLS / HTTP redirect / HTTP/3 は、この slice では public listener
+- built-in TLS / HTTP redirect / HTTP/3 は、現在の実装では public listener
   専用です。
 - 明示的な `server.public_listeners` を使う場合、ACME 用に `:80` の HTTP 行を
   残します。HTTPS 確認後に HTTP から HTTPS へ redirect したい場合は、
@@ -722,7 +722,7 @@ socket activation を有効化するときの注意点は次のとおりです�
 ### 3.11.4　Graceful replacement
 
 ```bash
-sudo install -m 755 build/tukuyomi /opt/tukuyomi/bin/tukuyomi
+sudo install -m 755 bin/tukuyomi /opt/tukuyomi/bin/tukuyomi
 sudo systemctl restart tukuyomi.service
 ```
 

@@ -156,7 +156,7 @@ make compose-up
 PUID="$(id -u)" GUID="$(id -g)" docker compose build coraza
 PUID="$(id -u)" GUID="$(id -g)" docker compose --profile scheduled-tasks stop coraza scheduled-task-runner
 PUID="$(id -u)" GUID="$(id -g)" docker compose run --rm --no-deps coraza /app/server bootstrap-scheduled-task-defaults
-PUID="$(id -u)" GUID="$(id -g)" docker compose --profile scheduled-tasks up -d coraza scheduled-task-runner
+PUID="$(id -u)" GUID="$(id -g)" docker compose --profile scheduled-tasks up -d --build coraza scheduled-task-runner
 ```
 
 `artisan schedule:run` のようなアプリケーション側ジョブは、アプリケーションツリーを `coraza` と `scheduled-task-runner` の両方へマウントする必要があります。配置環境ごとの上書きファイルとして [docs/build/docker-compose.scheduled-tasks.app.example.yml](../build/docker-compose.scheduled-tasks.app.example.yml) を使ってください。

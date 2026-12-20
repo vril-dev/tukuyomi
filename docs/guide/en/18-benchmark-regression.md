@@ -12,8 +12,8 @@ regression-check frameworks** tukuyomi ships with:
 - `make release-binary-smoke` for verifying the public release
   tarball.
 
-This is the chapter that lives behind every "benchmark with `make
-bench`" instruction earlier in the book.
+Earlier chapters that mention benchmarks, such as Chapter 14, rely on the
+commands described here.
 
 ## 18.1 Benchmark — what these commands are for
 
@@ -37,18 +37,18 @@ a **controlled local baseline**. Even so, it is enough for:
 ### 18.1.1 What `make bench-proxy` does
 
 `make bench` and `make bench-proxy` wrap
-`./scripts/benchmark_proxy_tuning.sh`, which runs:
+`./scripts/benchmark_proxy_tuning.sh`, which does the following:
 
-- **A temporary benchmark-only config / SQLite DB** (default).
-- The local `tukuyomi` compose stack.
-- **A concurrency-capable Go upstream mock**
-  (`scripts/benchmark_upstream.go`), launched temporarily.
+- Prepares **a temporary benchmark-only config / SQLite DB** (default).
+- Starts the local `tukuyomi` compose stack.
+- Temporarily launches **a concurrency-capable Go upstream mock**
+  (`scripts/benchmark_upstream.go`).
 - Applies the proxy preset via `/tukuyomi-api/proxy-rules`.
 - Unless `BENCH_PROXY_MODE=proxy-only` is set, measures **the normal
   proxy listener path including WAF inspection**.
-- A warm-up.
-- Load with **ApacheBench (`ab`)** against the target path.
-- **CPU / heap / allocation profiles** when `BENCH_PROFILE=1`.
+- Runs a warm-up.
+- Generates load with **ApacheBench (`ab`)** against the target path.
+- Captures **CPU / heap / allocation profiles** when `BENCH_PROFILE=1`.
 - On exit, restores proxy rules, rate-limit rules, the temporarily
   disabled request-security guard files, and the temporary
   proxy-only WAF bypass to their original state.
@@ -58,8 +58,8 @@ The upstream mock is a **Go HTTP server** rather than Python's
 
 ### 18.1.2 What `make bench-waf` does
 
-`make bench-waf` wraps `./scripts/benchmark_waf.sh`. It does similar
-preparation as the proxy side, then measures WAF scenarios. The
+`make bench-waf` wraps `./scripts/benchmark_waf.sh`. It prepares the
+environment as the proxy benchmark does, then measures WAF scenarios. The
 defaults are:
 
 | Scenario | Expected status | Purpose |
@@ -123,8 +123,8 @@ and the same request count**.
 
 | Variable | Default | Meaning |
 |---|---|---|
-| `BENCH_REQUESTS` | `120` via Makefile, `600` via direct script | Request count per preset / concurrency. Use `>=600` for decision-grade runs. |
-| `WARMUP_REQUESTS` | `20` via Makefile, `100` via direct script | Warm-up request count before measurement. |
+| `BENCH_REQUESTS` | `120` via Makefile; run directly, `600` in `benchmark_proxy_tuning.sh` and `300` in `benchmark_waf.sh` | Request count per preset / concurrency. Use `>=600` for decision-grade runs. |
+| `WARMUP_REQUESTS` | `20` via Makefile; run directly, `100` in `benchmark_proxy_tuning.sh` and `50` in `benchmark_waf.sh` | Warm-up request count before measurement. |
 | `BENCH_CONCURRENCY` | `1,10,50` | Comma-separated list of concurrencies. |
 | `BENCH_PATH` | `/bench` | The path requested through `tukuyomi`. |
 | `BENCH_TIMEOUT_SEC` | `30` | ApacheBench timeout. |
@@ -165,7 +165,7 @@ not want to parse Markdown**.
 
 ### 18.1.8 Hot-path logging and profile capture
 
-The framework's request log is **disabled by default** because it
+Gin's own request log is **disabled by default** because it
 overlaps the proxy's product access log. Enable
 `observability.request_log.enabled=true` only for ad hoc
 investigation. **For performance benchmarks, keep it `false`.**
@@ -229,7 +229,8 @@ deterministic unit test.
 
 `disable_compression` has no effect. Since 1.0.1, the upstream transports
 of tukuyomi neither ask the upstream for compression on their own nor decode
-a response, so `balanced` and `low-latency` differ only in the other keys.
+a response. It is the only key that differs between `balanced` and
+`low-latency`, so the two presets currently behave the same.
 The Gateway sends the client's `Accept-Encoding` to the upstream as it is.
 The key stays in the configuration so that existing files still load.
 
@@ -255,7 +256,7 @@ about **behavioral correctness**:
 ### 18.2.1 The assurance matrix
 
 A single table summarizes "what each command directly guarantees".
-`yes` means directly checked, `partial` means indirectly covered,
+`yes` means directly checked and
 `no` means not covered by routine automation.
 
 | Concern | `make smoke` | `deployment-smoke` | `release-binary-smoke` | `http3-public-entry-smoke` | `smoke-extended` | `ci-local` | `ci-local-extended` | `gotestwaf` |
@@ -307,11 +308,11 @@ Brief notes on the major commands:
 - **`make ci-local-extended`**: everything in `ci-local` + `smoke-extended`.
   Use before tagging, packaging, or deployment-doc changes.
 - **`make gotestwaf`**: confirms the current WAF setting **blocks
-  true-positive attacks above the threshold**, and where required
-  retains the **false-positive / bypass thresholds**. The report goes
+  at least the threshold share of attacks** and, when they are set, meets
+  the **false-positive / bypass thresholds**. The report goes
   under `data/tmp/gotestwaf/`.
 - **`make bench` / `make bench-proxy` / `make bench-waf` /
-  `make bench-full`**: see §17.1.
+  `make bench-full`**: see §18.1.
 
 ## 18.3 Release-binary smoke — verifying the public artifact
 

@@ -129,7 +129,7 @@ Coraza によるブロックが誤検知と見込まれるリクエストにつ�
 
 - `simulate` のデフォルトは `true` です。
 - `rule_line` は厳格な許可リストで検証されます。
-- `WAF_FP_TUNER_REQUIRE_APPROVAL=true` かつ `simulate=false` の場合、`approval_token` が必要です。
+- `fp_tuner.require_approval=true` かつ `simulate=false` の場合、`approval_token` が必要です。
 
 ### レスポンス (simulate)
 
@@ -165,14 +165,16 @@ Coraza によるブロックが誤検知と見込まれるリクエストにつ�
 - `http:80` / `https:443` では、host の条件に `^example\.com(:80)?$` や `^example\.com(:443)?$` のような、デフォルトポートだけを任意扱いにする正規表現を使うことがあります。
 - マスク対象には、Bearer / JWT 形式に近いトークン、email、IPv4、一般的な secret query key が含まれます。
 - apply で受け付けるのは、範囲限定の除外ルール形式のみです。
-- propose / apply の操作は `WAF_FP_TUNER_AUDIT_FILE` に追記されます。デフォルトは `audit/fp-tuner-audit.ndjson` です。
+- propose / apply の操作は `fp_tuner.audit_file` のファイルに追記されます。デフォルトは `audit/fp-tuner-audit.ndjson` です。
 - 監査ログの出力先は、実行時 UID/GID、つまり `PUID` / `GUID`、で書き込めるようにしてください。
 
-## 関連する環境変数
+## 関連する設定
 
-- `WAF_FP_TUNER_REQUIRE_APPROVAL`、デフォルトは `true`
-- `WAF_FP_TUNER_APPROVAL_TTL_SEC`、デフォルトは `600`
-- `WAF_FP_TUNER_AUDIT_FILE`、デフォルトは `audit/fp-tuner-audit.ndjson`
+DB `app_config` の `fp_tuner` ブロックにあります。
+
+- `fp_tuner.require_approval`、デフォルトは `true`
+- `fp_tuner.approval_ttl_sec`、デフォルトは `600`（10〜86400）
+- `fp_tuner.audit_file`、デフォルトは `audit/fp-tuner-audit.ndjson`
 
 ## ローカル HTTP モードの仕様確認
 
@@ -211,8 +213,8 @@ Coraza によるブロックが誤検知と見込まれるリクエストにつ�
 - スクリプト: `scripts/fp_tuner_provider_claude.sh`
 - 必須環境変数:
   - `FP_TUNER_CLAUDE_API_KEY`、または `ANTHROPIC_API_KEY`
-  - `FP_TUNER_CLAUDE_MODEL`、または `ANTHROPIC_MODEL`、またはプロバイダーへ送るリクエストの `model`
 - 任意環境変数:
+  - `FP_TUNER_CLAUDE_MODEL`、または `ANTHROPIC_MODEL`、またはプロバイダーへ送るリクエストの `model`。どれも無ければスクリプトの既定値を使います
   - `FP_TUNER_CLAUDE_BASE_URL`、デフォルトは `https://api.anthropic.com`
   - `FP_TUNER_CLAUDE_ENDPOINT`、エンドポイント URL 全体を上書き。デフォルトは `/v1/messages`
   - `FP_TUNER_CLAUDE_API_VERSION`、デフォルトは `2023-06-01`

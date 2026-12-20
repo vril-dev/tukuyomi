@@ -17,7 +17,7 @@ machine. If you have the following ready, you can move straight on:
 - Linux or WSL2 (macOS works too, but the book assumes Linux).
 - A Go toolchain plus the build dependencies (`make`, the Go compiler,
   Node.js).
-- `make` and `git`.
+- `git`, `python3`, and Docker with the Docker Compose plugin.
 
 WAF and CRS rule assets are arranged automatically by the Make targets that
 need them. You do not need to lay them down by hand.
@@ -117,10 +117,12 @@ in to persist mode with an environment variable:
 
 ```bash
 GATEWAY_PREVIEW_PERSIST=1 make gateway-preview-up
+GATEWAY_PREVIEW_PERSIST=1 make gateway-preview-down
 ```
 
 In this mode the preview configuration and DB state are kept between
-`gateway-preview-down` and `gateway-preview-up`.
+`gateway-preview-down` and `gateway-preview-up`. Set the variable on both
+commands: `gateway-preview-down` without it deletes the saved state.
 
 ## 2.6 A guided tour of the Gateway UI
 
@@ -136,7 +138,7 @@ easier to follow.
      to open when you tune false positives (Chapter 7).
 3. **Rules**
    - Lists the base WAF and CRS rule assets imported into the DB.
-4. **Override Rules**
+4. **Bypass Rules**
    - The screen where you register **narrow mitigations** for WAF false
      positives as managed bypass entries (Chapter 7).
 5. **Proxy Rules**
@@ -146,17 +148,22 @@ easier to follow.
    - The operations panel for direct named upstreams: drain / disable /
      weight override (Chapter 5).
 7. **Sites**
-   - Site routing and TLS bindings (Chapter 15).
+   - Fallback routing by host name. Certificates and SNI bindings are on the
+     separate **TLS** screen (Chapter 15).
 8. **Cache Rules / Country Block / Rate Limit / Bot Defense / Semantic
    Security / IP Reputation / Notifications**
-   - Per-policy request-boundary controls. Covered across Chapters 7 to 9.
-9. **vhosts**
-   - Editor for PHP-FPM / PSGI Runtime Apps (Chapters 10–11).
+   - Per-policy request-boundary controls. Their settings are in Appendix
+     A.5, and the cache rules in A.6.
+9. **Runtime Apps**
+   - Editor for PHP-FPM / PSGI Runtime Apps (Chapters 10–11). The menu shows
+     it once a runtime has been built.
 10. **Scheduled Tasks**
     - Editor and runner for scheduled jobs (Chapter 12).
 11. **Options / Settings**
-    - Product-wide settings — listener / admin / storage / paths and so on,
-      saved to `app_config_*` (Appendix A).
+    - Options shows the runtime inventory and updates the GeoIP database
+      (Chapters 10 and 12). Settings edits product-wide settings — listener /
+      admin / storage / paths and so on — saved to `app_config_*`
+      (Appendix A).
 12. **FP Tuner**
     - The operator screen for the AI-assisted false-positive reduction
       flow (Chapter 8).
@@ -173,7 +180,7 @@ Stop the preview with:
 make gateway-preview-down
 ```
 
-If you did not pass `GATEWAY_PREVIEW_PERSIST=1`, the preview DB and
+If you do not pass `GATEWAY_PREVIEW_PERSIST=1` here, the preview DB and
 configuration files are cleared at this point. The next `make
 gateway-preview-up` starts from a clean slate again.
 

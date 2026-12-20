@@ -492,7 +492,7 @@ admin、redirect、HTTP/3 のソケットユニットを有効化する場合は
 無停止入れ替え:
 
 ```bash
-sudo install -m 755 build/tukuyomi /opt/tukuyomi/bin/tukuyomi
+sudo install -m 755 bin/tukuyomi /opt/tukuyomi/bin/tukuyomi
 sudo systemctl restart tukuyomi.service
 ```
 

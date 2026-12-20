@@ -1,6 +1,6 @@
 # 第16章　IoT / Edge デバイス登録
 
-第VI部の最後の章では、tukuyomi がオプションとして持っている **IoT / Edge
+本章では、tukuyomi がオプションとして持っている **IoT / Edge
 デバイス登録（device-auth-enrollment）** を扱います。これは、Tukuyomi
 Gateway から **Tukuyomi Center へ device identity を登録する** ための
 ワークフローで、edge / device 向けの制御が必要な環境向けの

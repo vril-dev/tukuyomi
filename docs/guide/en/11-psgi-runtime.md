@@ -89,7 +89,7 @@ make psgi-down   RUNTIME_APP=mt-site
 The same operations are available from **PSGI Processes** in
 `/options`.
 
-These `make` targets sign in to the admin API as `WAF_ADMIN_USERNAME` with `WAF_ADMIN_PASSWORD`. While that administrator still has the initial password they stop and tell you to change it in the admin UI first, then set `WAF_ADMIN_PASSWORD` to the new password.
+These `make` targets sign in to the admin API as `WAF_ADMIN_USERNAME` with `WAF_ADMIN_PASSWORD`. If that administrator still has the initial password, the targets stop and tell you to change it in the admin UI first. Then set `WAF_ADMIN_PASSWORD` to the new password.
 
 PHP-FPM controls are at the **runtime (language version) level** with
 `make php-fpm-up RUNTIME=php83`, while PSGI controls are at the
@@ -124,8 +124,8 @@ The build produces these artifacts under
 Docker is required only at build time. Each build pulls the current
 official Perl base image (`docker build --pull`), so the build host
 needs access to the container registry (Docker Hub by default). Rebuild
-and replace the bundle to pick up security updates for Perl / base
-image library.
+and replace the bundle to pick up security updates for Perl and the
+libraries of the base image.
 
 ### 11.4.1 Major modules included in the bundled runtime
 
@@ -172,7 +172,8 @@ Imager` on the Movable Type side.
 
 ## 11.7 Bridge to the next chapter
 
-Chapter 12 covers the third leg of Runtime Apps: **scheduled tasks**.
+Chapter 12 covers **scheduled tasks**, which tukuyomi runs next to Runtime
+Apps.
 The chapter is about running cron-style PHP CLI tasks on tukuyomi in
 a structured way and choosing the right deployment pattern for binary
 or container deployment.

@@ -43,7 +43,7 @@ bootstrap 後の runtime source of truth ではありません。第3章でも�
 
 - `paths.scheduled_task_config_file`
 
-## 12.2.1　組み込み archive task
+### 12.2.1　組み込み archive task
 
 `make install` が scheduled tasks 有効の Gateway role を配置するとき、または
 `make compose-up` が compose の構成を起動するとき、次の組み込み task を
@@ -188,7 +188,7 @@ make compose-up
 PUID="$(id -u)" GUID="$(id -g)" docker compose build coraza
 PUID="$(id -u)" GUID="$(id -g)" docker compose --profile scheduled-tasks stop coraza scheduled-task-runner
 PUID="$(id -u)" GUID="$(id -g)" docker compose run --rm --no-deps coraza /app/server bootstrap-scheduled-task-defaults
-PUID="$(id -u)" GUID="$(id -g)" docker compose --profile scheduled-tasks up -d coraza scheduled-task-runner
+PUID="$(id -u)" GUID="$(id -g)" docker compose --profile scheduled-tasks up -d --build coraza scheduled-task-runner
 ```
 
 `artisan schedule:run` のような **application job** は、application tree を

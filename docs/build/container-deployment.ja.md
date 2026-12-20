@@ -89,7 +89,7 @@
 コンテナ内でプロセスを再 exec するのではなく、プラットフォームのロールアウトとして扱います。
 
 - レディネスは公開リスナーで判定する
-- 旧タスク／Pod を外す前に新タスク／Pod を起動する
+- フロントエンドを複製する構成では、旧タスク／Pod を外す前に新タスク／Pod を起動する。シングルインスタンス構成ではリビジョンを重ねられないので、旧タスク／Pod を先に止める
 - ingress ／ロードバランサから旧タスク／Pod への新規コネクションを止める
 - 旧タスク／Pod は少なくとも `server.graceful_shutdown_timeout_sec` 以上は残す
 - 通常の Docker ／ Kubernetes コンテナでは、systemd のソケットアクティベーションには依存しない
@@ -407,7 +407,7 @@ make compose-up
 PUID="$(id -u)" GUID="$(id -g)" docker compose build coraza
 PUID="$(id -u)" GUID="$(id -g)" docker compose --profile scheduled-tasks stop coraza scheduled-task-runner
 PUID="$(id -u)" GUID="$(id -g)" docker compose run --rm --no-deps coraza /app/server bootstrap-scheduled-task-defaults
-PUID="$(id -u)" GUID="$(id -g)" docker compose --profile scheduled-tasks up -d coraza scheduled-task-runner
+PUID="$(id -u)" GUID="$(id -g)" docker compose --profile scheduled-tasks up -d --build coraza scheduled-task-runner
 ```
 
 - `artisan schedule:run` のようなアプリケーションコマンドを動かすには、アプリケーションツリーを `coraza` と `scheduled-task-runner` の両方にマウントする必要があります

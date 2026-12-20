@@ -23,8 +23,8 @@
 1. プロキシのリクエスト受け付け
 2. リクエストメタデータリゾルバ
 3. 国別ブロック
-4. レート制限
-5. リクエストセキュリティプラグイン
+4. リクエストセキュリティプラグイン
+5. レート制限
 6. WAF ／ CRS
 
 ルール:
@@ -45,7 +45,7 @@ type requestSecurityPlugin interface {
     Name() string
     Phase() requestSecurityPluginPhase
     Enabled() bool
-    Handle(c *gin.Context, ctx *requestSecurityPluginContext) bool
+    Handle(c *proxyServeContext, ctx *requestSecurityPluginContext) bool
 }
 ```
 
@@ -165,8 +165,6 @@ type requestSecurityPluginFactory func() requestSecurityPlugin
 ```go
 package handler
 
-import "github.com/gin-gonic/gin"
-
 type sampleRequestSecurityPlugin struct{}
 
 func init() {
@@ -189,7 +187,7 @@ func (p *sampleRequestSecurityPlugin) Enabled() bool {
     return true
 }
 
-func (p *sampleRequestSecurityPlugin) Handle(c *gin.Context, ctx *requestSecurityPluginContext) bool {
+func (p *sampleRequestSecurityPlugin) Handle(c *proxyServeContext, ctx *requestSecurityPluginContext) bool {
     if c.GetHeader("X-Tukuyomi-Sample-Block") == "1" {
         c.AbortWithStatus(451)
         return false

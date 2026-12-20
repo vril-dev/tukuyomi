@@ -169,7 +169,7 @@ Optional:
 - `php_admin_value`
 - `php_fpm_pool_settings` for allowlisted PHP-FPM pool tuning
 
-When `try_files` is empty, Tukuyomi only serves the requested path or
+When `try_files` is empty, tukuyomi only serves the requested path or
 directory index. Missing paths return `404`; they do not implicitly fall
 through to `index.php`. Add `/index.php?$query_string` explicitly when the
 application is a front-controller framework such as Laravel.
@@ -225,7 +225,7 @@ request_slowlog_trace_depth = 30
 ```
 
 Setting `request_slowlog_timeout` enables the PHP-FPM pool slowlog without
-installing Xdebug. Tukuyomi still generates the `slowlog` path under
+installing Xdebug. tukuyomi still generates the `slowlog` path under
 `data/php-fpm/runtime/<runtime_id>/slowlogs/`; operators cannot provide that
 path. The slowlog records a PHP stack trace after the threshold is exceeded. It
 is not a profiler timeline, and it does not apply to PSGI, static, or daemon
@@ -242,9 +242,9 @@ operators review changes through the UI and trace who changed what.
 
 ## 10.5 The boundary between Upstreams and Runtime Apps
 
-**Stop placing PHP-FPM applications as direct backends in `Proxy Rules
-> Upstreams`**. Connection settings move into `/runtime-apps`. This is
-the most important takeaway in Part V.
+**Stop placing PHP-FPM applications as direct backends in
+`Proxy Rules > Upstreams`**. Connection settings move into `/runtime-apps`.
+This is the most important takeaway in Part V.
 
 | Screen | What it owns |
 |---|---|
@@ -331,7 +331,7 @@ make php-fpm-reload RUNTIME=php83
 make php-fpm-down   RUNTIME=php83
 ```
 
-These `make` targets sign in to the admin API as `WAF_ADMIN_USERNAME` with `WAF_ADMIN_PASSWORD`. While that administrator still has the initial password they stop and tell you to change it in the admin UI first, then set `WAF_ADMIN_PASSWORD` to the new password.
+These `make` targets sign in to the admin API as `WAF_ADMIN_USERNAME` with `WAF_ADMIN_PASSWORD`. If that administrator still has the initial password, the targets stop and tell you to change it in the admin UI first. Then set `WAF_ADMIN_PASSWORD` to the new password.
 
 Remove an unreferenced runtime bundle with:
 

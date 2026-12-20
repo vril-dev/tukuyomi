@@ -124,8 +124,8 @@ Notes:
 
 Notes:
 - `simulate` defaults to `true`.
-- `rule_line` is validated against a strict allow-list pattern.
-- When `WAF_FP_TUNER_REQUIRE_APPROVAL=true` and `simulate=false`, `approval_token` is required.
+- `rule_line` is validated against a strict allowlist pattern.
+- When `fp_tuner.require_approval=true` and `simulate=false`, `approval_token` is required.
 
 ### Response (simulate)
 
@@ -161,14 +161,16 @@ Notes:
 - For `http:80` and `https:443`, host scope may use a narrow optional-default-port regex such as `^example\.com(:80)?$` or `^example\.com(:443)?$`.
 - Masked categories include bearer/jwt-like tokens, email, IPv4, and common secret query keys.
 - Only scoped exclusion format is accepted for apply.
-- Propose/apply actions are appended to `WAF_FP_TUNER_AUDIT_FILE` (default `audit/fp-tuner-audit.ndjson`).
+- Propose/apply actions are appended to `fp_tuner.audit_file` (default `audit/fp-tuner-audit.ndjson`).
 - Ensure the audit path is writable by the runtime UID/GID (`PUID`/`GUID`).
 
-## Related Env Vars
+## Related Settings
 
-- `WAF_FP_TUNER_REQUIRE_APPROVAL` (`true` by default)
-- `WAF_FP_TUNER_APPROVAL_TTL_SEC` (default `600`)
-- `WAF_FP_TUNER_AUDIT_FILE` (default `audit/fp-tuner-audit.ndjson`)
+These settings are in the `fp_tuner` block of DB `app_config`:
+
+- `fp_tuner.require_approval` (`true` by default)
+- `fp_tuner.approval_ttl_sec` (default `600`, 10 to 86400)
+- `fp_tuner.audit_file` (default `audit/fp-tuner-audit.ndjson`)
 
 ## Local HTTP Mode Contract Test
 
@@ -207,8 +209,8 @@ Local mock validation:
 - Script: `scripts/fp_tuner_provider_claude.sh`
 - Required envs:
   - `FP_TUNER_CLAUDE_API_KEY` (or `ANTHROPIC_API_KEY`)
-  - `FP_TUNER_CLAUDE_MODEL` (or `ANTHROPIC_MODEL`, or provider request `model`)
 - Optional envs:
+  - `FP_TUNER_CLAUDE_MODEL` (or `ANTHROPIC_MODEL`, or provider request `model`; without any of them, the default in the script is used)
   - `FP_TUNER_CLAUDE_BASE_URL` (default `https://api.anthropic.com`)
   - `FP_TUNER_CLAUDE_ENDPOINT` (override full endpoint URL, default `/v1/messages`)
   - `FP_TUNER_CLAUDE_API_VERSION` (default `2023-06-01`)

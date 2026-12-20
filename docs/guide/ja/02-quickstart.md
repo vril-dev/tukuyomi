@@ -16,7 +16,7 @@
 
 - Linux または WSL2（macOS でも動きますが、本書は Linux を想定します）
 - Go の build に必要な toolchain（`make`、Go コンパイラ、Node.js）
-- `make` / `git`
+- `git`、`python3`、Docker（Docker Compose プラグインを含む）
 
 WAF や CRS のルール資産は、`make` ターゲットが必要なものをすべて自動的に揃えます。
 事前に手動で配置する必要はありません。
@@ -113,10 +113,12 @@ preview 用の設定ファイルもあわせて初期化されるため、`down 
 
 ```bash
 GATEWAY_PREVIEW_PERSIST=1 make gateway-preview-up
+GATEWAY_PREVIEW_PERSIST=1 make gateway-preview-down
 ```
 
 この場合は、preview 用の設定と DB 状態が `gateway-preview-down` と
-`gateway-preview-up` の間で保持されます。
+`gateway-preview-up` の間で保持されます。変数は両方のコマンドに付けてください。
+付けずに `gateway-preview-down` を実行すると、保存した状態が消えます。
 
 ## 2.6　Gateway UI の歩き方（最初に見ておく画面）
 
@@ -131,7 +133,7 @@ Gateway UI には、運用上よく使う画面がひととおり揃っていま
      誤検知チューニングのときに最初に開く画面でもあります（第7章）。
 3. **Rules**
    - DB に取り込まれた base WAF と CRS の rule asset が一覧されます。
-4. **Override Rules**
+4. **Bypass Rules**
    - WAF 誤検知に対する **狭い緩和** を、managed bypass として登録する画面です
      （第7章）。
 5. **Proxy Rules**
@@ -140,17 +142,22 @@ Gateway UI には、運用上よく使う画面がひととおり揃っていま
    - direct named upstream を、drain / disable / weight override する運用画面
      です（第5章）。
 7. **Sites**
-   - site routing と TLS binding を編集する画面です（第15章）。
+   - ホスト名ごとの fallback routing を編集する画面です。証明書と SNI の
+     binding は、別の **TLS** 画面で編集します（第15章）。
 8. **Cache Rules / Country Block / Rate Limit / Bot Defense / Semantic Security
    / IP Reputation / Notifications**
-   - 各種リクエスト境界の制御を扱う画面です。第7〜9章で順次扱います。
-9. **vhosts**
-   - PHP-FPM / PSGI の Runtime Apps を編集する画面です（第10〜11章）。
+   - 各種リクエスト境界の制御を扱う画面です。設定項目は付録A の A.5、
+     cache rule は A.6 にまとめています。
+9. **Runtime Apps**
+   - PHP-FPM / PSGI の Runtime Apps を編集する画面です（第10〜11章）。runtime を
+     build するとメニューに表示されます。
 10. **Scheduled Tasks**
     - scheduled jobs を編集・実行する画面です（第12章）。
 11. **Options / Settings**
-    - listener / admin / storage / paths などの product-wide 設定を編集します。
-      `app_config_*` テーブルに保存されます（付録A）。
+    - Options は runtime inventory の確認と GeoIP DB の更新に使います（第10章、
+      第12章）。Settings では listener / admin / storage / paths などの
+      product-wide 設定を編集します。`app_config_*` テーブルに保存されます
+      （付録A）。
 12. **FP Tuner**
     - WAF 誤検知を AI 助言で削減する FP Tuner の操作画面です（第8章）。
 
@@ -165,7 +172,7 @@ preview を止めるときは次のコマンドを使います。
 make gateway-preview-down
 ```
 
-`GATEWAY_PREVIEW_PERSIST=1` を指定していなければ、ここで preview 用 DB と設定
+このコマンドに `GATEWAY_PREVIEW_PERSIST=1` を付けなければ、ここで preview 用 DB と設定
 ファイルがクリアされます。次回 `make gateway-preview-up` を叩くと、また clean な
 状態から始まります。
 

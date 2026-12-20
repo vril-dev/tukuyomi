@@ -66,8 +66,8 @@ cache 設計でかなり吸収できています。さらに踏み込んで zero
 - **file-backed cache hit でも upstream call 自体は回避** できる
 - **upgrade / websocket 系トラフィック** は buffering や response compression
   を通らない
-- runtime preset（第18章）で **low-latency / buffered-control** を切り替え
-  られる
+- transport の preset（18.1.11 節）で **`low-latency`** と **`buffered-guard`** を
+  切り替えられる
 
 これらは「全部のレスポンスを zero-copy にする」のではなく、**用途に応じた
 bounded な fast-path を積んでいる**、という設計です。
@@ -113,15 +113,15 @@ safety rule）は、いずれの最適化でも崩さない、というのがこ
   （WAF / routing / sanitize / compression / cache replay の header 注入）
   が複数あるため。
 - すでに **bounded な fast-path**（in-memory L1 cache、file-backed L2、
-  upgrade tunnel、runtime preset）が入っている。
+  upgrade tunnel、transport の preset）が入っている。
 - reopen は、**実測ボトルネック が cache replay copy path にあるとわかった
   ときだけ**。reopen 時も WAF / sanitize / cache safety rule は崩さない。
 
 ## 19.8　次章への橋渡し
 
-これで本書の本編は完結です。続く付録では、第3章以降で何度も参照してきた
+これで本書の本編は完結です。続く付録A では、本文でも参照してきた
 **運用リファレンス**（`data/conf/config.json` と DB `app_config_*` の
-全 block、admin API、Make ターゲット一覧）を辞書代わりにまとめます。
+全 block、admin API、よく使う Make ターゲット）を辞書代わりにまとめます。
 本文を読みながら設定 key を引きたいときは、付録A を行き来してください。
 
 リリースごとの変更点は、GitHub Releases の release tag に置かれている

@@ -1,6 +1,6 @@
 # Chapter 16. IoT / Edge device enrollment
 
-The closing chapter of Part VI covers the optional **IoT / Edge device
+This chapter covers the optional **IoT / Edge device
 enrollment (`device-auth-enrollment`)** feature. It is the workflow for
 **registering a device identity from Tukuyomi Gateway with Tukuyomi
 Center**, used by deployments that need edge / device controls.
@@ -13,8 +13,8 @@ A note up front:
 > deployment.**
 
 Normal Web / VPS deployments can leave `IoT / Edge Mode` **OFF**.
-Device authentication / Center approval covered here is the feature
-for **wanting a device identity confirmed centrally per deployment** —
+Device authentication / Center approval covered here is for deployments
+that need **a device identity confirmed centrally** —
 
 - An **edge gateway** that obtains its identity at install time at the
   field site after factory shipment.
@@ -303,10 +303,10 @@ CENTER_PREVIEW_PERSIST=1 \
 make fleet-preview-up
 ```
 
-In that mode, Center still runs separately, while Gateway seeds `/center-ui`,
-the operator-facing `/center-manage-api`, and the Gateway/device-facing
-`/center-api` path to Center over the shared Docker preview network. Remote
-Gateways poll below `/center-api/v1`.
+In that mode, Center still runs separately, while Gateway seeds routes for
+`/center-ui`, the operator-facing `/center-manage-api`, and the
+Gateway/device-facing `/center-api` that forward to Center over the shared
+Docker preview network. Remote Gateways poll under `/center-api/v1`.
 Open Center through Gateway at `http://localhost:9090/center-ui`. Protected
 preview also enables Gateway IoT / Edge mode and bootstraps the matching Center
 approval against the preview Center DB.
@@ -372,7 +372,7 @@ Ed25519 public key
 ```
 
 That is, it is the **SHA-256 of the PKIX DER public-key bytes (lowercase
-hex), not the raw 32-byte Ed25519**. Both sides compute the fingerprint
+hex), not of the raw 32-byte Ed25519 public key**. Both sides compute the fingerprint
 the same way so it can be confirmed at a glance.
 
 ## 16.7 Local-identity constraint

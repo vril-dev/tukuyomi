@@ -261,8 +261,8 @@ Optional `emit_upstream_name_request_header=true` also adds:
 - `X-Tukuyomi-Upstream-Name`
 
 This internal observability header is emitted only when the final target is a
-configured named upstream from `Proxy Rules > Upstreams`. Direct route URLs and
-generated Runtime Apps targets do not receive it, and route-level `request_headers`
+configured named upstream from `Proxy Rules > Upstreams`. Generated
+Runtime Apps targets do not receive it, and route-level `request_headers`
 cannot override it.
 
 ### Minimal Route-Scoped Backend Pool Example

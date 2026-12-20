@@ -4,7 +4,7 @@ Part VI — "Operations and troubleshooting" — covers what you need to
 keep tukuyomi running in production. The first chapter is the most
 fundamental, accident-prone area: **DB operations**.
 
-**Tukuyomi's runtime storage is DB-only.** At startup, tukuyomi opens
+**The runtime storage of tukuyomi is DB-only.** At startup, tukuyomi opens
 the DB store, runs schema bootstrap, and **fails to start if the DB
 is unavailable or invalid**. There is no runtime fallback to file
 storage. That single sentence frames most of the decisions in this
@@ -367,7 +367,7 @@ If the DB is missing or corrupted:
    to `0600` and fails if another user owns it.
 3. **Start the stack** (`docker compose up -d coraza`). Schema
    bootstrap and initial seed run.
-4. Start the service. New WAF / access events go directly to
+4. New WAF / access events go directly to
    `waf_events`. Configure the legacy log file and call
    `/tukuyomi-api/logs/stats` only if you explicitly want to ingest an
    old `waf-events.ndjson`.
@@ -439,7 +439,7 @@ does not change.
   a first install has none and cannot start without the import. By
   default the installer restarts a running service at the end.
 - **The imported rules are in use once the service restarts.**
-- **Rules fixed in the UI exist only in the DB.** Before the import, save
+- **Rules edited in the UI exist only in the DB.** Before the import, save
   the full response of `GET <admin.api_base_path>/rules`
   (`/tukuyomi-api/rules` by default). After it, put the rules back on the
   `Rules` screen or with `PUT <admin.api_base_path>/rules`, bypass

@@ -26,7 +26,7 @@ tukuyomi の `Proxy Rules` 画面は、operator workflow を次の順で見せ�
 です。各行は次のいずれかを使います。
 
 - 静的な `url`（例: `http://app.internal:8080`）
-- DNS による `discovery`（次節で扱います）
+- DNS による `discovery`（5.5 節で扱います）
 
 各 upstream は `name` を持ち、これが Backend Pool や Route から参照される
 **唯一の identifier** になります。
@@ -167,7 +167,7 @@ tukuyomi 内部で辿る順序を押さえておきます。
    - 選ばれた target に対して proxy するか、static / PHP-FPM へ直接 serving
      する
 
-`proxy_access` と post-selection の transport log は、4 で final target が
+`proxy_access` と post-selection の transport log は、5 で final target が
 確定したあとに `selected_upstream` / `selected_upstream_url` を出します。
 **route 段階の log（`proxy_route`）と、target 確定後の log（`proxy_access`）
 は意味が違う** という点に注意してください。
@@ -238,12 +238,9 @@ override が無い backend は、DB `proxy_rules` の設定どおりに動きま
 | static direct upstream（`Upstreams` 行） | できる |
 | DNS discovery で materialize された target | できる |
 | Runtime App generated target | **できない**（`Runtime Apps` 側で扱う） |
-| route 直書きの URL | できない |
 
 つまり、Runtime Apps が動的に生成した backend は `Backends` には現れず、
-`Runtime Apps` 画面の Process Lifecycle 制御がそれに相当します。route の
-`action.upstream` に **直書きで URL を入れた** 場合も runtime 操作対象外で、
-proxy rule 自体を編集することになります。
+`Runtime Apps` 画面の Process Lifecycle 制御がそれに相当します。
 
 ### 5.3.1　drain / disable / unhealthy の扱い
 
@@ -280,10 +277,10 @@ block された request には、これらの selected-backend 系 field は **�
 これは内部 observability 用の header です。挙動には次の安全側仕様が入って
 います。
 
-- `[proxy]` は inbound 側の同名 header を **一度除去** してから付け直す
+- proxy は inbound 側の同名 header を **一度除去** してから付け直す
 - 最終 target が **`Proxy Rules > Upstreams` の configured named upstream で
   あったとき** だけ付与される
-- direct route URL や Runtime App generated target には **付与しない**
+- Runtime App generated target には **付与しない**
 - route-level の `request_headers` から **上書きできない**
 
 これらの runtime 管理 header は、route-level `request_headers` で override
@@ -388,7 +385,7 @@ discovery のルールは次のとおりです。
   Cookie は安全に拒否され、次の応答で更新されます。
 - `same_site=none` を選ぶ場合は `secure=true` が必須です。
 
-route から sticky pool を使う側の例は、第5.1 節の最小例どおりに `action.backend_pool`
+route から sticky pool を使う側の例は、5.1.4 節の最小例どおりに `action.backend_pool`
 を pool 名に向けるだけです。
 
 ## 5.7　Rewrite と route action の使い分け

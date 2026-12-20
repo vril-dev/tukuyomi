@@ -34,7 +34,7 @@ all assume Tier 1.
 
 ### Tier 2: immutable replicated rollout
 
-**Not yet closed.** Some implementation guards are still pending:
+**Not yet complete.** Some implementation guards are still pending:
 
 - Multi-replica frontend is a follow-up.
 - Configuration changes assume **rollout**, not live admin mutation.
@@ -42,7 +42,7 @@ all assume Tier 1.
 - Scheduler ownership must move from "co-located on each frontend" to a
   **dedicated singleton role**.
 
-Until these guards are closed, replicated mutable admin deployment is not
+Until these guards are in place, replicated mutable admin deployment is not
 treated as an official path.
 
 ### Tier 3: distributed mutable cluster
@@ -102,7 +102,9 @@ Rather than re-execing the process inside the container, treat replacement
 as a **platform rollout**:
 
 - Readiness watches the public listener.
-- Start the new task / pod before removing the old one.
+- For replicated frontends (Tier 2), start the new task / pod before
+  removing the old one. The single-instance topology (Tier 1) stops the old
+  one first, because revisions must not overlap (§4.2).
 - Stop new connections to the old task / pod at the ingress / load
   balancer.
 - Keep the old task / pod alive for at least
@@ -265,14 +267,15 @@ Typical production pattern:
   the container to apply listener / runtime / storage policy /
   observability changes.
 
-ACME picks `mode=acme` on the `TLS` screen. The ACME cache lives under the
+For ACME, select `mode=acme` on the `TLS` screen. The ACME cache lives under the
 `acme/` namespace of `persistent_storage`.
 For single-instance with the local backend, mount
 `/app/data/persistent`; for replicated / node-replacement scenarios use
 the **S3 backend or a shared mount**. Azure Blob / GCS backends are
 fail-closed until a provider adapter ships.
 
-Proxy engine selection is, as in Chapter 3, a restart-required surface:
+As in Chapter 3, the proxy engine setting is currently fixed to
+`tukuyomi_proxy`:
 
 ```json
 { "proxy": { "engine": { "mode": "tukuyomi_proxy" } } }
@@ -410,7 +413,7 @@ exist in the Container Apps environment:
 
 The Azure Container Apps sample keeps a single primary ingress. Even when
 `admin.listen_addr` is enabled, keep the admin port **on the private
-path** in this slice and arrange separate internal exposure outside.
+path** and set up any internal exposure of it separately, outside the sample.
 
 When moving to a replicated frontend:
 
@@ -481,7 +484,7 @@ enable built-in HTTP/3, **open both TCP and UDP** on the listener port.
   PUID="$(id -u)" GUID="$(id -g)" docker compose build coraza
   PUID="$(id -u)" GUID="$(id -g)" docker compose --profile scheduled-tasks stop coraza scheduled-task-runner
   PUID="$(id -u)" GUID="$(id -g)" docker compose run --rm --no-deps coraza /app/server bootstrap-scheduled-task-defaults
-  PUID="$(id -u)" GUID="$(id -g)" docker compose --profile scheduled-tasks up -d coraza scheduled-task-runner
+  PUID="$(id -u)" GUID="$(id -g)" docker compose --profile scheduled-tasks up -d --build coraza scheduled-task-runner
   ```
 
 - To run an application command like `artisan schedule:run`, mount the
@@ -563,9 +566,9 @@ enable built-in HTTP/3, **open both TCP and UDP** on the listener port.
 ## 4.13 Bridge to the next chapter
 
 We have walked through the two official deployment paths — systemd
-(Chapter 3) and containers (this chapter). In both, **the DB is the
-runtime authority and JSON is seed / import / export material** stays
-the same.
+(Chapter 3) and containers (this chapter). In both, the rule is the same:
+**the DB is the runtime authority, and JSON is seed / import / export
+material**.
 
 Part III — "Reverse proxy" (Chapters 5 and 6) — explains how that
 configuration plane drives **actual routing**: the three-layer model of

@@ -78,8 +78,8 @@ authoritative runtime state **in the database**:
 
 These are written through the UI / API, persisted to the DB, and read by
 tukuyomi at runtime. The JSON files (`proxy.json` / `sites.json` /
-`scheduled-tasks.json` and so on) are reorganized as **seed for an empty DB**
-and as **import / export material**. The runtime authority lives in the DB.
+`scheduled-tasks.json` and so on) serve as **seed data for an empty
+DB** and as **import / export material**. The runtime authority lives in the DB.
 
 The result is:
 
@@ -94,7 +94,7 @@ That operational character is why this layer earns the name "control plane".
 Here are some concrete shapes tukuyomi is designed for. Treat them as a map
 to the topics covered in later chapters.
 
-### WAF + reverse proxy on a Web / VPS
+### WAF + reverse proxy on a Web / VPS host
 
 This is the most basic shape. You install tukuyomi on a single Linux host
 (VPS, bare metal, or a cloud VM) with `make install TARGET=linux-systemd`,
@@ -106,10 +106,11 @@ In this shape, IoT / Edge mode stays OFF.
 ### WAF + reverse proxy on containers / Kubernetes
 
 This shape runs tukuyomi on a container platform — ECS / Fargate, Kubernetes
-(AKS / GKE), Azure Container Apps, and so on. tukuyomi defines three support
-tiers — **single-instance (mutable)**, **replicated (immutable rolling
-update)**, and **distributed (mutable cluster)** — and provides deployment
-samples for each.
+(AKS / GKE), Azure Container Apps, and so on. tukuyomi defines three
+tiers: **single-instance (mutable)**, **replicated (immutable rolling
+update)**, and **distributed (mutable cluster)**. Only the single-instance
+tier is officially supported today, and the deployment samples are written
+for it (Chapter 4).
 
 ### Replacing an existing PHP / Movable Type host
 

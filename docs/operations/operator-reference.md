@@ -536,7 +536,7 @@ DB `app_config` controls how request bodies reach the WAF under `waf.request_bod
 - No override means configured behavior from DB `proxy_rules`; `data/conf/proxy.json` is only seed/import/export material.
 - Runtime operations apply to static direct upstreams and DNS-discovered materialized targets.
 - Runtime App-generated targets stay on the `Runtime Apps` surface and are not listed in `Backends`.
-- Direct route URLs and Runtime App-generated targets are not runtime operation targets.
+- Runtime App-generated targets are not runtime operation targets.
 - `draining`, `disabled`, and `unhealthy` backends are excluded from new target selection.
 - `proxy_access` logs now expose the selected backend runtime state via:
   - `selected_upstream_admin_state`
@@ -556,7 +556,7 @@ Optional `emit_upstream_name_request_header=true` also adds:
 
 - `X-Tukuyomi-Upstream-Name`
 
-This is an internal observability header. `[proxy]` strips any inbound value and
+This is an internal observability header. The proxy strips any inbound value and
 re-emits it only when the final selected target is a configured named upstream
 from `Proxy Rules > Upstreams`.
 

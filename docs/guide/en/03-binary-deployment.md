@@ -31,7 +31,7 @@ afterwards".
 
 First, build the tukuyomi binary on the build host or your workstation.
 
-You need `make`, Go toolchain 1.26.12 or newer, and Node.js 24 LTS + npm 11+
+You need `make`, a Go toolchain 1.26.12 or newer, and Node.js 24 LTS + npm 11+
 for the Gateway / Center UI build. When local Node.js 24 LTS + npm 11+ is not
 available, the default `tools/npm-node24.sh` wrapper uses Docker image
 `node:24-alpine`. On a minimal VPS, that means Docker must not only be
@@ -123,8 +123,8 @@ Each behavior is described below.
 - If `PREFIX` is under the home directory of the user running install,
   `INSTALL_CREATE_USER=auto` reuses that user as the runtime user and
   does not run `useradd`.
-- A runtime tree under home is owned by the user's login user / primary
-  group.
+- A runtime tree under the home directory is owned by that login user and
+  the user's primary group.
 - For a system path such as `/opt/tukuyomi`, the default is to create
   (or reuse) the system user / group `tukuyomi`.
 - When deployed to a system path under a service account, the
@@ -159,7 +159,7 @@ The `center-protected` role is the packaged same-host shape for exposing
 Center safely. Center keeps its loopback listener, and the Gateway front
 starts with path-scoped routes for `/center-ui`, the operator-facing
 `/center-manage-api`, and the Gateway/device-facing `/center-api` path to
-`http://127.0.0.1:9092`. Remote Gateways poll below `/center-api/v1`.
+`http://127.0.0.1:9092`. Remote Gateways poll under `/center-api/v1`.
 During install, the role also enables Gateway
 IoT / Edge device authentication and bootstraps the matching Center approval
 locally. The Gateway private key stays in the Gateway DB; Center receives only
@@ -197,7 +197,7 @@ not `X-Forwarded-For`.
 - The first-run DB seed creates a default upstream named `primary`.
   Adjust it to your real backend endpoint before pointing real proxy
   traffic at it.
-- When re-run with an existing DB, only `db migrate` and a WAF/CRS
+- When re-run with an existing DB, only `db-migrate` and a WAF/CRS
   asset re-import happen. The re-import **replaces every WAF rule asset**,
   including rules edited in the UI. On an installed environment, pass
   `INSTALL_REFRESH_WAF_ASSETS=0` to keep the current assets (a first install
@@ -436,7 +436,7 @@ The default backend is local:
 - Azure Blob Storage / Google Cloud Storage are fail-closed until a
   provider adapter ships — there is no implicit fallback to local.
 
-ACME selects `mode=acme` on the `TLS` screen. `production` / `staging`
+For ACME, select `mode=acme` on the `TLS` screen. `production` / `staging`
 chooses Let's Encrypt's production or staging CA, and the account email is
 optional. Because HTTP-01 is used, the DNS name must resolve to this host and
 external TCP/80 and TCP/443 must reach it.
@@ -463,7 +463,8 @@ the DNS name. Always verify with the DNS name configured in the TLS binding
 warning state; after switching to `production`, confirm again in a new tab or
 private window.
 
-Proxy engine selection is a restart-required DB `app_config` setting:
+The proxy engine setting in DB `app_config` is currently fixed to
+`tukuyomi_proxy`:
 
 ```json
 {
@@ -534,8 +535,8 @@ Operator contract:
   online while adding HTTP on `:80` and HTTPS on `:443`.
 - `admin.external_mode` and `admin.trusted_cidrs` continue to apply on
   the admin listener.
-- Built-in TLS / HTTP redirect / HTTP/3 are public-listener-only in
-  this slice.
+- Built-in TLS / HTTP redirect / HTTP/3 are currently
+  public-listener-only.
 - With explicit `server.public_listeners`, keep `:80` as an HTTP row for ACME.
   If you later want HTTP-to-HTTPS redirect, express it with
   `http_behavior=redirect`. Do not combine it with legacy
@@ -697,7 +698,7 @@ listen address, API/UI base paths, and manual TLS certificate/key paths.
 Listener and TLS changes apply after restarting `tukuyomi-center`.
 
 For graceful binary replacement, use systemd **socket activation**.
-The socket units hold the public / admin / redirect / HTTP3 listeners,
+The socket units hold the public / admin / redirect / HTTP/3 listeners,
 which separates the service-process shutdown / restart from the
 listener-bind race.
 
@@ -757,7 +758,7 @@ Notes for socket activation:
 ### 3.11.4 Graceful replacement
 
 ```bash
-sudo install -m 755 build/tukuyomi /opt/tukuyomi/bin/tukuyomi
+sudo install -m 755 bin/tukuyomi /opt/tukuyomi/bin/tukuyomi
 sudo systemctl restart tukuyomi.service
 ```
 
@@ -792,8 +793,8 @@ connections do not survive process replacement.
   has no built-in TLS. Operate it on a trusted private network or
   behind a front proxy that terminates TLS. Center standalone has its
   own manual TLS listener controls in Center `Settings`.
-- This capability is **for low-port binds only**. Switching `php-fpm`
-  to a UID/GID other than `tukuyomi` (for example, `www-data`) still
+- `CAP_NET_BIND_SERVICE` is **for low-port binds only**. Switching
+  `php-fpm` to a UID/GID other than `tukuyomi` (for example, `www-data`) still
   needs root start-up.
 - If you expose `tukuyomi` directly and enable built-in HTTP/3, open
   both TCP and UDP on the listener port.

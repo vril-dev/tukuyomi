@@ -41,7 +41,7 @@ This means a generic "sendfile like nginx" path would only help a narrow subset 
 - cache hits can now replay from the in-memory front cache without re-reading the body from disk
 - file-backed cache hits avoid upstream calls entirely
 - upgrade / websocket style traffic bypasses buffering and response compression
-- runtime knobs already allow low-latency vs buffered/control-heavy presets
+- runtime knobs already allow switching between the low-latency and buffered-guard presets
 
 ## What would justify reopening this
 

@@ -111,7 +111,8 @@ you have to repeat the entries on the host scope.
 
 An entry applies to a request only when every reading of the request path
 matches it: the path as received (each `%XX` decoded once) and the normalized
-path (`..`, `//`, `;parameters` and `\` resolved). `/static/a%2Fb` and
+path (`..`, `//`, `;parameters` and `\` resolved). A path in which an escape
+is written twice is also decoded again. `/static/a%2Fb` and
 `/static//a` stay inside a `/static/` entry; `/static/..%2Fadmin` does not.
 The rule is in Appendix A.5.14.
 
@@ -143,7 +144,7 @@ Add a `*.conf` under `Rules > Advanced > Bypass snippets` that uses
 `ctl:ruleRemoveById`:
 
 ```conf
-SecRule REQUEST_URI "@beginsWith /api/legacy/"
+SecRule REQUEST_URI "@beginsWith /api/legacy/" \
   "id:200001,phase:1,pass,nolog,ctl:ruleRemoveById=942100"
 ```
 

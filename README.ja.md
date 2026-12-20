@@ -23,6 +23,17 @@ Coraza + CRS WAF 搭載のリバースプロキシ／API Gateway
 - Center で OpenAPI の仕様書から作る、オプションの許可リスト型 WAF ルール
 - シングルバイナリまたは Docker 配備
 
+## 運用ガイド
+
+『tukuyomi 運用ガイド』は、ローカルでの最初のプレビューから本番運用までを 19 章で解説した本です。配備、ルーティング、WAF の誤検知チューニング、HTTP/3 と TLS、Runtime Apps、DB の運用、IoT／Edge デバイス登録などを扱っています。
+
+- GitHub で無料で読めます:
+  - [docs/guide/ja/index.md](docs/guide/ja/index.md)
+  - PDF 版と EPUB 版は、各[リリース](https://github.com/vril-dev/tukuyomi/releases/latest)に添付しています。
+- Kindle 版（有料）:
+  - [Amazon の『tukuyomi 運用ガイド』](https://www.amazon.co.jp/dp/B0HVZZFMYB)
+  - 同じガイドを Kindle 向けに整えたものです。ご購入いただくと、プロジェクトの応援になります。
+
 ## IoT／Edge デバイス登録
 
 Gateway には、Tukuyomi Center で承認されたローカルのデバイス識別子を必須とする IoT／Edge 配備向けのオプションモードがあります。Center が登録トークンを発行し、Gateway が Ed25519 のデバイス識別子を生成して署名付きの登録申請を送信し、Center 側でオペレーターが承認します。IoT／Edge モードでは、Gateway が Center から `approved` のデバイスステータスを取得するまで、公開プロキシのトラフィックはロックされたままです。承認後は、ステータス更新時にリビジョンが変化したタイミングで、Gateway がマスク済みの設定スナップショットに署名して Center へ送信します。

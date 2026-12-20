@@ -24,6 +24,21 @@ It is designed for operators who want one product to cover:
 - optional allow-list WAF rules generated in Center from OpenAPI descriptions
 - single-binary or Docker deployment
 
+## Operator Guide
+
+The tukuyomi Operation Guide takes you from a first local preview to production
+in 19 chapters: deployment, routing, WAF false-positive tuning, HTTP/3 and TLS,
+Runtime Apps, database operations, IoT / Edge device enrollment, and more.
+
+- Read it free on GitHub:
+  - [docs/guide/en/index.md](docs/guide/en/index.md)
+  - PDF and EPUB editions are attached to each
+    [release](https://github.com/vril-dev/tukuyomi/releases/latest).
+- Kindle edition (paid):
+  - [tukuyomi Operation Guide on Amazon](https://www.amazon.com/dp/B0HWQ5KGS7)
+  - Built from the same guide and formatted for Kindle. Buying it helps support
+    the project.
+
 ## IoT / Edge Device Enrollment
 
 The Gateway includes an optional IoT / Edge mode for deployments that need a

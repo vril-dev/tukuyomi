@@ -1806,12 +1806,9 @@ func (s *psgiRuntimeSupervisor) handleExit(mat PSGIRuntimeMaterializedStatus, pr
 
 func psgiRuntimeLogErrorSummary(runtimeDir string, fallback string) string {
 	logPath := filepath.Join(runtimeDir, "starman-supervisor.log")
-	body, err := os.ReadFile(logPath)
+	body, err := runtimefiles.ReadTail(runtimeDir, logPath, 64*1024)
 	if err != nil || len(body) == 0 {
 		return trimStatusError(fallback)
-	}
-	if len(body) > 64*1024 {
-		body = body[len(body)-64*1024:]
 	}
 	lines := strings.Split(string(body), "\n")
 	patterns := []string{"error while loading", "can't locate", "compilation failed"}

@@ -248,3 +248,65 @@ func TestChownTreeStaysInsideDirectoryWhileADirectoryIsSwapped(t *testing.T) {
 		}
 	}
 }
+
+func TestReadTailRefusesLinkOutOfDirectory(t *testing.T) {
+	base := t.TempDir()
+	dir, secret := filepath.Join(base, "runtime"), filepath.Join(base, "secret")
+	writeTestFile(t, secret, "SECRET\n")
+	if err := os.MkdirAll(dir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	log := filepath.Join(dir, "supervisor.log")
+	if err := os.Symlink(secret, log); err != nil {
+		t.Fatal(err)
+	}
+	if body, err := ReadTail(dir, log, 1024); err == nil {
+		t.Fatalf("ReadTail followed a link out of the directory: %q", body)
+	}
+	if _, err := ReadTail(dir, filepath.Join(base, "secret"), 1024); err == nil {
+		t.Error("ReadTail accepted a path outside the directory")
+	}
+}
+
+func TestReadTailReturnsLastBytes(t *testing.T) {
+	dir := t.TempDir()
+	log := filepath.Join(dir, "supervisor.log")
+	writeTestFile(t, log, "0123456789")
+	for _, tc := range []struct {
+		limit int64
+		want  string
+	}{{4, "6789"}, {10, "0123456789"}, {1024, "0123456789"}} {
+		body, err := ReadTail(dir, log, tc.limit)
+		if err != nil || string(body) != tc.want {
+			t.Errorf("ReadTail(limit=%d)=%q, %v; want %q", tc.limit, body, err, tc.want)
+		}
+	}
+	writeTestFile(t, log, "")
+	if body, err := ReadTail(dir, log, 4); err != nil || len(body) != 0 {
+		t.Errorf("ReadTail of an empty file=%q, %v", body, err)
+	}
+	if _, err := ReadTail(dir, filepath.Join(dir, "missing.log"), 4); !os.IsNotExist(err) {
+		t.Errorf("ReadTail of a missing file: %v", err)
+	}
+}
+
+func TestReadTailRefusesPipe(t *testing.T) {
+	dir := t.TempDir()
+	log := filepath.Join(dir, "supervisor.log")
+	if err := syscall.Mkfifo(log, 0o644); err != nil {
+		t.Skipf("mkfifo: %v", err)
+	}
+	done := make(chan error, 1)
+	go func() {
+		_, err := ReadTail(dir, log, 1024)
+		done <- err
+	}()
+	select {
+	case err := <-done:
+		if err == nil {
+			t.Fatal("ReadTail read a pipe")
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("ReadTail waits for a writer on a pipe")
+	}
+}

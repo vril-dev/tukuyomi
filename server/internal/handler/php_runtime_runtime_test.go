@@ -640,6 +640,23 @@ func TestPSGIRuntimeLogErrorSummaryPrefersLoadError(t *testing.T) {
 	}
 }
 
+func TestPSGIRuntimeLogErrorSummaryDoesNotReadOutsideRuntimeDirectory(t *testing.T) {
+	base := t.TempDir()
+	dir, secret := filepath.Join(base, "runtime"), filepath.Join(base, "secret")
+	if err := os.MkdirAll(dir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(secret, []byte("SECRET-CONTENT-OUTSIDE\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(secret, filepath.Join(dir, "starman-supervisor.log")); err != nil {
+		t.Fatal(err)
+	}
+	if got := psgiRuntimeLogErrorSummary(dir, "fallback"); got != "fallback" {
+		t.Fatalf("summary=%q want fallback", got)
+	}
+}
+
 func TestPSGIRuntimeStatusErrorUsesRelativePaths(t *testing.T) {
 	psgiPath := filepath.ToSlash(absoluteRuntimePath("data/runtime-sites/perl-site/MT-9.0.7/mt.psgi"))
 	got := trimStatusError("Error while loading " + psgiPath + ": Bad CGIPath config")

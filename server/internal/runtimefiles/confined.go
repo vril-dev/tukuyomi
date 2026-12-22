@@ -2,10 +2,12 @@ package runtimefiles
 
 import (
 	"fmt"
+	"io"
 	"io/fs"
 	"os"
 	"path/filepath"
 	"strconv"
+	"syscall"
 	"time"
 )
 
@@ -92,6 +94,40 @@ func OpenAppend(dir, path string, perm os.FileMode) (*os.File, error) {
 	}
 	defer root.Close()
 	return root.OpenFile(rel, os.O_CREATE|os.O_WRONLY|os.O_APPEND, perm)
+}
+
+// ReadTail returns the last limit bytes of path, which must be inside dir. It
+// opens the file without waiting and refuses anything that is not a regular
+// file, so a pipe left at path cannot hold the reader.
+func ReadTail(dir, path string, limit int64) ([]byte, error) {
+	rel, err := relativeTo(dir, path)
+	if err != nil {
+		return nil, err
+	}
+	root, err := openDir(dir, false)
+	if err != nil {
+		return nil, err
+	}
+	defer root.Close()
+	file, err := root.OpenFile(rel, os.O_RDONLY|syscall.O_NONBLOCK, 0)
+	if err != nil {
+		return nil, err
+	}
+	defer file.Close()
+	info, err := file.Stat()
+	if err != nil {
+		return nil, err
+	}
+	if !info.Mode().IsRegular() {
+		return nil, fmt.Errorf("%q is not a regular file", path)
+	}
+	offset := max(info.Size()-limit, 0)
+	body := make([]byte, info.Size()-offset)
+	n, err := file.ReadAt(body, offset)
+	if err != nil && err != io.EOF {
+		return nil, err
+	}
+	return body[:n], nil
 }
 
 // ReadDir lists path, which must be inside dir.

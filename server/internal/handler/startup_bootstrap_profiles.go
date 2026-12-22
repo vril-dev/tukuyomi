@@ -276,6 +276,11 @@ const nextJSBootstrapProxyRaw = `{
       "enabled": true
     }
   ],
+  "default_route": {
+    "name": "default",
+    "enabled": true,
+    "action": { "upstream": "nextjs" }
+  },
   "dial_timeout": 5,
   "response_header_timeout": 10,
   "idle_conn_timeout": 90,
@@ -411,6 +416,11 @@ const wordPressBootstrapProxyRaw = `{
       "enabled": true
     }
   ],
+  "default_route": {
+    "name": "default",
+    "enabled": true,
+    "action": { "upstream": "wordpress" }
+  },
   "dial_timeout": 5,
   "response_header_timeout": 10,
   "idle_conn_timeout": 90,

@@ -144,8 +144,8 @@ Gateway DB; Center stores only the public identity.
 Gateway installs use the supervisor/worker runtime internally: the supervisor
 owns TCP listeners and activates the initial worker after readiness. Center is
 installed as a separate control-plane role and does not use the Gateway
-request-path supervisor. HTTP/3 is rejected by the Gateway supervisor until UDP
-handoff lands.
+request-path supervisor. HTTP/3 UDP socket handoff is supported, but existing
+QUIC connections do not survive process replacement.
 
 For detailed install options such as `PREFIX`, `INSTALL_USER`, scheduled task
 units, or container/platform deployment instead of host install, see:

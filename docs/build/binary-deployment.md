@@ -120,8 +120,9 @@ Behavior:
   owns TCP listeners and activates the initial worker after readiness. Existing
   Gateway configs are migrated with a targeted `runtime.process_model` update
   during install. The first migration from a legacy single-process Gateway still
-  needs a normal service restart because listener ownership changes. HTTP/3 is
-  rejected until UDP handoff is implemented.
+  needs a normal service restart because listener ownership changes. HTTP/3 UDP
+  socket handoff is supported, but existing QUIC connections do not survive
+  process replacement.
 - `INSTALL_ROLE=center` installs `tukuyomi-center.service`,
   `tukuyomi-center.env`, and `conf/config.center.json`; it runs DB migration
   only and skips WAF/CRS import, gateway seed, and scheduled tasks

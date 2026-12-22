@@ -10,7 +10,9 @@ import (
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -1351,4 +1353,252 @@ func TestProxyRoundTripperForCandidateDoesNotFallbackToDefaultTransport(t *testi
 	if _, err := rt.RoundTrip(req); err == nil {
 		t.Fatal("RoundTrip succeeded for missing proxy transport")
 	}
+}
+
+func TestUpstreamHealthMonitorStatusFollowsRequests(t *testing.T) {
+	cfg := mustValidateProxyRulesRaw(t, `{
+  "passive_health_enabled": true,
+  "passive_failure_threshold": 1,
+  "circuit_breaker_enabled": true,
+  "circuit_breaker_open_sec": 30,
+  "upstreams": [
+    { "name": "a", "url": "http://127.0.0.1:18081", "weight": 1, "enabled": true },
+    { "name": "b", "url": "http://127.0.0.1:18082", "weight": 1, "enabled": true }
+  ]
+}`)
+	tracker := newUpstreamHealthMonitorForTest(t, cfg)
+	keyA := proxyBackendLookupKey("a", "http://127.0.0.1:18081")
+
+	byKey := func(step string) upstreamBackendStatus {
+		t.Helper()
+		backend, ok := tracker.BackendStatusByKey(keyA)
+		if !ok {
+			t.Fatalf("%s: backend status not found", step)
+		}
+		return backend
+	}
+	snapshot := func(step string) upstreamHealthStatus {
+		t.Helper()
+		status := tracker.Snapshot()
+		if len(status.Backends) != 2 || status.Backends[0].Key != keyA {
+			t.Fatalf("%s: backends=%+v", step, status.Backends)
+		}
+		if status.Backends[0] != byKey(step) {
+			t.Fatalf("%s: list entry %+v differs from by-key entry %+v", step, status.Backends[0], byKey(step))
+		}
+		return status
+	}
+
+	if !tracker.AcquireTarget(keyA) {
+		t.Fatal("AcquireTarget refused a healthy backend")
+	}
+	if got := byKey("acquire"); got.InFlight != 1 || !got.EffectiveSelectable {
+		t.Fatalf("after acquire status=%+v", got)
+	}
+	if got := snapshot("acquire").Backends[0]; got.InFlight != 1 {
+		t.Fatalf("after acquire snapshot in_flight=%d want 1", got.InFlight)
+	}
+
+	tracker.RecordPassiveFailure(keyA, http.StatusServiceUnavailable, nil)
+	if got := byKey("failure"); got.CircuitState != "open" || got.EffectiveSelectable || got.Healthy {
+		t.Fatalf("after failure status=%+v", got)
+	}
+	if got := snapshot("failure"); got.ActiveBackends != 2 || got.HealthyBackends != 1 || got.Status != "disabled" || got.Backends[0].CircuitState != "open" {
+		t.Fatalf("after failure snapshot=%+v", got)
+	}
+
+	tracker.ReleaseTarget(keyA)
+	tracker.RecordPassiveSuccess(keyA, http.StatusOK)
+	if got := byKey("recovery"); got.InFlight != 0 || got.CircuitState != "" || !got.EffectiveSelectable {
+		t.Fatalf("after recovery status=%+v", got)
+	}
+	if got := snapshot("recovery"); got.HealthyBackends != 2 || got.Backends[0].InFlight != 0 {
+		t.Fatalf("after recovery snapshot=%+v", got)
+	}
+	if _, ok := tracker.BackendStatusByKey("missing"); ok {
+		t.Fatal("BackendStatusByKey found a backend that does not exist")
+	}
+}
+
+func TestUpstreamHealthMonitorStatusIsComputedWhenRead(t *testing.T) {
+	cfg := mustValidateProxyRulesRaw(t, `{
+  "circuit_breaker_enabled": true,
+  "circuit_breaker_open_sec": 3600,
+  "upstreams": [
+    { "name": "a", "url": "http://127.0.0.1:18081", "weight": 1, "enabled": true }
+  ]
+}`)
+	tracker := newUpstreamHealthMonitorForTest(t, cfg)
+	key := proxyBackendLookupKey("a", "http://127.0.0.1:18081")
+
+	tracker.RecordPassiveFailure(key, http.StatusServiceUnavailable, nil)
+	tracker.RecordPassiveFailure(key, http.StatusServiceUnavailable, nil)
+	tracker.RecordPassiveFailure(key, http.StatusServiceUnavailable, nil)
+	if got, _ := tracker.BackendStatusByKey(key); got.CircuitState != "open" || got.EffectiveSelectable {
+		t.Fatalf("open circuit status=%+v", got)
+	}
+
+	// The reopen time passes without another request.
+	tracker.mu.Lock()
+	tracker.backends[0].CircuitReopenAt = time.Now().UTC().Add(-time.Second)
+	tracker.mu.Unlock()
+
+	byKey, ok := tracker.BackendStatusByKey(key)
+	if !ok || !byKey.EffectiveSelectable {
+		t.Fatalf("by-key status after the reopen time=%+v ok=%v", byKey, ok)
+	}
+	if list := tracker.Snapshot().Backends; len(list) != 1 || list[0] != byKey {
+		t.Fatalf("snapshot %+v differs from by-key status %+v", list, byKey)
+	}
+}
+
+func TestUpstreamHealthMonitorStatusAggregates(t *testing.T) {
+	cfg := mustValidateProxyRulesRaw(t, `{
+  "passive_health_enabled": true,
+  "passive_failure_threshold": 1,
+  "upstreams": [
+    { "name": "off", "url": "http://127.0.0.1:18081", "weight": 1, "enabled": false },
+    { "name": "a", "url": "http://127.0.0.1:18082", "weight": 1, "enabled": true },
+    { "name": "b", "url": "http://127.0.0.1:18083", "weight": 1, "enabled": true }
+  ]
+}`)
+	tracker := newUpstreamHealthMonitorForTest(t, cfg)
+	keyA := proxyBackendLookupKey("a", "http://127.0.0.1:18082")
+	keyB := proxyBackendLookupKey("b", "http://127.0.0.1:18083")
+
+	tracker.RecordPassiveFailure(keyB, http.StatusBadGateway, nil)
+	got := tracker.Snapshot()
+	// The first enabled backend gives the last-result fields.
+	if got.ActiveBackends != 2 || got.HealthyBackends != 1 || len(got.Backends) != 3 {
+		t.Fatalf("counts: %+v", got)
+	}
+	if got.Endpoint != got.Backends[1].Endpoint || got.LastStatusCode != 0 {
+		t.Fatalf("aggregate fields follow %+v", got.Backends[1])
+	}
+
+	tracker.RecordPassiveFailure(keyA, http.StatusBadGateway, nil)
+	got = tracker.Snapshot()
+	if got.HealthyBackends != 0 || got.LastStatusCode != http.StatusBadGateway || got.LastError == "" {
+		t.Fatalf("after both failed: %+v", got)
+	}
+}
+
+func TestUpstreamHealthMonitorRequestPathDoesNotBuildStatusList(t *testing.T) {
+	const backends = 500
+	var raw strings.Builder
+	raw.WriteString(`{"upstreams": [`)
+	for i := range backends {
+		if i > 0 {
+			raw.WriteString(",")
+		}
+		fmt.Fprintf(&raw, `{ "name": "b%d", "url": "http://127.0.0.1:%d", "weight": 1, "enabled": true }`, i, 20000+i)
+	}
+	raw.WriteString(`]}`)
+	tracker := newUpstreamHealthMonitorForTest(t, mustValidateProxyRulesRaw(t, raw.String()))
+	key := proxyBackendLookupKey("b250", "http://127.0.0.1:20250")
+
+	const cycles = 200
+	var before, after runtime.MemStats
+	runtime.ReadMemStats(&before)
+	for range cycles {
+		tracker.AcquireTarget(key)
+		tracker.RecordPassiveSuccess(key, http.StatusOK)
+		tracker.ReleaseTarget(key)
+		tracker.BackendStatusByKey(key)
+	}
+	runtime.ReadMemStats(&after)
+	// A list of every backend is hundreds of KiB; one request allocates a few bytes.
+	if perCycle := (after.TotalAlloc - before.TotalAlloc) / cycles; perCycle > 16<<10 {
+		t.Fatalf("a request cycle allocated %d bytes with %d backends", perCycle, backends)
+	}
+	if status := tracker.Snapshot(); len(status.Backends) != backends || status.Backends[250].InFlight != 0 {
+		t.Fatalf("snapshot after requests: backends=%d", len(status.Backends))
+	}
+}
+
+func TestUpstreamHealthMonitorConcurrentRequestsAndSnapshots(t *testing.T) {
+	raw := `{
+  "passive_health_enabled": true,
+  "passive_failure_threshold": 2,
+  "circuit_breaker_enabled": true,
+  "upstreams": [
+    { "name": "a", "url": "http://127.0.0.1:18081", "weight": 1, "enabled": true },
+    { "name": "b", "url": "http://127.0.0.1:18082", "weight": 1, "enabled": true }
+  ]
+}`
+	cfg := mustValidateProxyRulesRaw(t, raw)
+	tracker := newUpstreamHealthMonitorForTest(t, cfg)
+	key := proxyBackendLookupKey("a", "http://127.0.0.1:18081")
+
+	var wg sync.WaitGroup
+	for range 4 {
+		wg.Add(2)
+		go func() {
+			defer wg.Done()
+			for i := range 200 {
+				if !tracker.AcquireTarget(key) {
+					continue
+				}
+				if i%3 == 0 {
+					tracker.RecordPassiveFailure(key, http.StatusBadGateway, nil)
+				} else {
+					tracker.RecordPassiveSuccess(key, http.StatusOK)
+				}
+				tracker.BackendStatusByKey(key)
+				tracker.ReleaseTarget(key)
+			}
+		}()
+		go func() {
+			defer wg.Done()
+			for range 200 {
+				if status := tracker.Snapshot(); len(status.Backends) != 2 {
+					t.Errorf("snapshot has %d backends", len(status.Backends))
+					return
+				}
+			}
+		}()
+	}
+	wg.Wait()
+	if backend, ok := tracker.BackendStatusByKey(key); !ok || backend.InFlight != 0 {
+		t.Fatalf("in flight after all requests finished: %+v ok=%v", backend, ok)
+	}
+}
+
+func TestUpstreamHealthMonitorConcurrentUpdateAndStatusReads(t *testing.T) {
+	cfg := mustValidateProxyRulesRaw(t, `{
+  "upstreams": [
+    { "name": "a", "url": "http://127.0.0.1:18081", "weight": 1, "enabled": true },
+    { "name": "b", "url": "http://127.0.0.1:18082", "weight": 1, "enabled": true }
+  ]
+}`)
+	tracker := newUpstreamHealthMonitorForTest(t, cfg)
+	key := proxyBackendLookupKey("a", "http://127.0.0.1:18081")
+
+	var wg sync.WaitGroup
+	wg.Add(3)
+	go func() {
+		defer wg.Done()
+		for range 20 {
+			if err := tracker.Update(cfg); err != nil {
+				t.Errorf("Update: %v", err)
+				return
+			}
+		}
+	}()
+	go func() {
+		defer wg.Done()
+		for range 200 {
+			tracker.Snapshot()
+		}
+	}()
+	go func() {
+		defer wg.Done()
+		for range 200 {
+			if _, ok := tracker.BackendStatusByKey(key); !ok {
+				t.Error("backend status not found during Update")
+				return
+			}
+		}
+	}()
+	wg.Wait()
 }

@@ -127,7 +127,7 @@ func TestBuildProxyBackendStatesAppliesRuntimeOverrides(t *testing.T) {
 	if backends[0].WeightOverride == nil || *backends[0].WeightOverride != 7 {
 		t.Fatalf("primary weight_override=%v want=7", backends[0].WeightOverride)
 	}
-	if got := backends[0].EffectiveWeight; got != 7 {
+	if got := proxyBackendEffectiveWeight(backends[0]); got != 7 {
 		t.Fatalf("primary effective_weight=%d want=7", got)
 	}
 	if got := backends[1].AdminState; got != upstreamAdminStateEnabled {
@@ -136,7 +136,7 @@ func TestBuildProxyBackendStatesAppliesRuntimeOverrides(t *testing.T) {
 	if backends[1].WeightOverride != nil {
 		t.Fatalf("secondary weight_override=%v want=nil", backends[1].WeightOverride)
 	}
-	if got := backends[1].EffectiveWeight; got != 1 {
+	if got := proxyBackendEffectiveWeight(backends[1]); got != 1 {
 		t.Fatalf("secondary effective_weight=%d want=1", got)
 	}
 }

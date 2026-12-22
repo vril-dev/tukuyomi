@@ -532,7 +532,7 @@ export default function ProxyRulesPanel() {
 
           <SectionCard
             title="Upstreams"
-            subtitle="Define direct backend nodes here. PHP-FPM/PSGI app backends belong in Runtime Apps."
+            subtitle="Define direct backend nodes here. PHP-FPM/PSGI apps are defined in Runtime Apps; to publish one, add an upstream with its listen host and port (fcgi:// or psgi://) and select it from a route."
             actions={
               <ActionButton
                 disabled={readOnly}
@@ -549,7 +549,7 @@ export default function ProxyRulesPanel() {
           >
             <div className="space-y-3">
               {routingState.upstreams.length === 0 ? (
-                <EmptyState>{tx("No named upstreams configured. Add upstreams only for direct route targets outside Runtime Apps.")}</EmptyState>
+                <EmptyState>{tx("No named upstreams configured. Add one for each direct backend, and one for each Runtime App you publish.")}</EmptyState>
               ) : null}
               {routingState.upstreams.map((upstream, index) => (
                 <div key={`upstream-${index}`} className="rounded-xl border border-neutral-200 bg-neutral-50 p-4 space-y-3">

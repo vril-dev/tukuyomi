@@ -394,12 +394,10 @@ const JA_STRINGS: Record<string, string> = {
   Name: "名前",
   URL: "URL",
   Weight: "重み",
-  "Define direct backend nodes here. PHP-FPM/PSGI app backends belong in Runtime Apps.":
-    "ここでは direct backend node を定義します。PHP-FPM/PSGI app の backend は Runtime Apps 側です。",
-  "Named upstreams are direct backends. Define PHP-FPM/PSGI app backends in Runtime Apps instead.":
-    "名前付き upstream は direct backend 用です。PHP-FPM/PSGI app の backend は Runtime Apps で定義してください。",
-  "No named upstreams configured. Add upstreams only for direct route targets outside Runtime Apps.":
-    "名前付き upstream は未設定です。Runtime Apps 外の direct route target が必要な場合だけ upstream を追加してください。",
+  "Define direct backend nodes here. PHP-FPM/PSGI apps are defined in Runtime Apps; to publish one, add an upstream with its listen host and port (fcgi:// or psgi://) and select it from a route.":
+    "ここでは direct backend node を定義します。PHP-FPM/PSGI app は Runtime Apps で定義します。公開するときは、その待ち受け host と port を指す upstream（fcgi:// または psgi://）を追加し、route で選びます。",
+  "No named upstreams configured. Add one for each direct backend, and one for each Runtime App you publish.":
+    "名前付き upstream は未設定です。direct backend ごと、公開する Runtime App ごとに upstream を追加してください。",
   "Upstream #{index}": "upstream #{index}",
   "Name is referenced from route action.upstream.":
     "この名前は route の action.upstream から参照されます。",

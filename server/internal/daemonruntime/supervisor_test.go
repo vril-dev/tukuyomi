@@ -5,12 +5,14 @@ import (
 	"errors"
 	"io"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"strconv"
 	"strings"
 	"sync"
 	"syscall"
 	"testing"
+	"testing/synctest"
 	"time"
 )
 
@@ -594,4 +596,42 @@ func TestSupervisorReconcileStartsOtherAppsWhenOneCannotStart(t *testing.T) {
 	if err := sup.StartProcess("broken", desired); err == nil {
 		t.Fatal("starting the broken app by name should report its error")
 	}
+}
+
+// An app whose stop fails keeps neither the other apps from being stopped nor
+// the configured ones from being tried.
+func TestSupervisorGoesOnWhenOneStopFails(t *testing.T) {
+	withTempCWD(t)
+	root := t.TempDir()
+	synctest.Test(t, func(t *testing.T) {
+		sup := New(Options{})
+		// "a" and "c" never end, so stopping them times out. "b" has ended.
+		addProcesses := func() {
+			for _, appID := range []string{"a", "b", "c"} {
+				done := make(chan error, 1)
+				if appID == "b" {
+					done <- nil
+				}
+				sup.processes[appID] = &managedProcess{spec: Spec{AppID: appID}, cmd: &exec.Cmd{}, done: done, desired: true}
+			}
+		}
+		check := func(what string, err error, want ...string) {
+			t.Helper()
+			for _, part := range want {
+				if err == nil || !strings.Contains(err.Error(), part) {
+					t.Errorf("%s error=%v, want %q", what, err, part)
+				}
+			}
+			if len(sup.processes) != 0 {
+				t.Errorf("processes left after %s: %v", what, sup.processes)
+			}
+		}
+
+		addProcesses()
+		err := sup.Reconcile([]Spec{{AppID: "kept", ProcessID: "kept", Enabled: true, AppRoot: root, Command: "bin/missing"}})
+		check("reconcile", err, `daemon app "a": timeout`, `daemon app "c": timeout`, `daemon app "kept": `)
+
+		addProcesses()
+		check("shutdown", sup.Shutdown(), `daemon app "a": timeout`, `daemon app "c": timeout`)
+	})
 }

@@ -193,18 +193,19 @@ func (s *Supervisor) Reconcile(desired []Spec) error {
 	}
 	s.mu.Unlock()
 	sort.Strings(existingIDs)
+	// One that fails to stop does not keep the others from being stopped.
+	var failed []error
 	for _, appID := range existingIDs {
 		if _, ok := desiredMap[appID]; ok {
 			continue
 		}
 		if err := s.stop(appID, true); err != nil {
-			return err
+			failed = append(failed, fmt.Errorf("daemon app %q: %w", appID, err))
 		}
 	}
 
 	// An app that cannot be started does not keep the apps after it from being
 	// tried. ensureProcess has recorded in the status why it is down.
-	var failed []error
 	for _, spec := range desired {
 		if err := s.ensureProcess(spec, false); err != nil {
 			failed = append(failed, fmt.Errorf("daemon app %q: %w", spec.AppID, err))
@@ -226,12 +227,13 @@ func (s *Supervisor) Shutdown() error {
 	}
 	s.mu.Unlock()
 	sort.Strings(appIDs)
+	var failed []error
 	for _, appID := range appIDs {
 		if err := s.stop(appID, true); err != nil {
-			return err
+			failed = append(failed, fmt.Errorf("daemon app %q: %w", appID, err))
 		}
 	}
-	return nil
+	return errors.Join(failed...)
 }
 
 func (s *Supervisor) ensureProcess(spec Spec, explicit bool) error {

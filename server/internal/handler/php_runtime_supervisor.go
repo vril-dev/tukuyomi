@@ -808,6 +808,8 @@ func (s *phpRuntimeSupervisor) reconcile(desired []PHPRuntimeMaterializedStatus)
 	}
 	s.mu.Unlock()
 	sort.Strings(existingIDs)
+	// One that fails to stop does not keep the others from being stopped.
+	var failed []error
 	for _, runtimeID := range existingIDs {
 		if _, ok := desiredMap[runtimeID]; ok {
 			continue
@@ -816,13 +818,12 @@ func (s *phpRuntimeSupervisor) reconcile(desired []PHPRuntimeMaterializedStatus)
 		delete(s.manuallyStopped, runtimeID)
 		s.mu.Unlock()
 		if err := s.stop(runtimeID, true); err != nil {
-			return err
+			failed = append(failed, fmt.Errorf("php runtime %q: %w", runtimeID, err))
 		}
 	}
 
 	// A runtime that cannot be started does not keep the runtimes after it from
 	// being tried. ensureRuntime has recorded in the status why it is down.
-	var failed []error
 	for _, runtimeID := range runtimeIDs {
 		mat := desiredMap[runtimeID]
 		if err := s.ensureRuntime(mat); err != nil {
@@ -842,12 +843,13 @@ func (s *phpRuntimeSupervisor) shutdown() error {
 	}
 	s.mu.Unlock()
 	sort.Strings(runtimeIDs)
+	var failed []error
 	for _, runtimeID := range runtimeIDs {
 		if err := s.stop(runtimeID, true); err != nil {
-			return err
+			failed = append(failed, fmt.Errorf("php runtime %q: %w", runtimeID, err))
 		}
 	}
-	return nil
+	return errors.Join(failed...)
 }
 
 func (s *phpRuntimeSupervisor) ensureRuntime(mat PHPRuntimeMaterializedStatus) error {
@@ -1395,6 +1397,8 @@ func (s *psgiRuntimeSupervisor) reconcile(desired []PSGIRuntimeMaterializedStatu
 	}
 	s.mu.Unlock()
 	sort.Strings(existingIDs)
+	// One that fails to stop does not keep the others from being stopped.
+	var failed []error
 	for _, processID := range existingIDs {
 		if _, ok := desiredMap[processID]; ok {
 			continue
@@ -1403,13 +1407,12 @@ func (s *psgiRuntimeSupervisor) reconcile(desired []PSGIRuntimeMaterializedStatu
 		delete(s.manuallyStopped, processID)
 		s.mu.Unlock()
 		if err := s.stop(processID, true); err != nil {
-			return err
+			failed = append(failed, fmt.Errorf("psgi process %q: %w", processID, err))
 		}
 	}
 
 	// A process that cannot be started does not keep the processes after it from
 	// being tried. ensureProcess has recorded in the status why it is down.
-	var failed []error
 	for _, processID := range processIDs {
 		mat := desiredMap[processID]
 		if err := s.ensureProcess(mat); err != nil {
@@ -1429,12 +1432,13 @@ func (s *psgiRuntimeSupervisor) shutdown() error {
 	}
 	s.mu.Unlock()
 	sort.Strings(processIDs)
+	var failed []error
 	for _, processID := range processIDs {
 		if err := s.stop(processID, true); err != nil {
-			return err
+			failed = append(failed, fmt.Errorf("psgi process %q: %w", processID, err))
 		}
 	}
-	return nil
+	return errors.Join(failed...)
 }
 
 func (s *psgiRuntimeSupervisor) ensureProcess(mat PSGIRuntimeMaterializedStatus) error {

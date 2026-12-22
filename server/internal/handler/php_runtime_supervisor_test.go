@@ -7,6 +7,7 @@ import (
 	"net"
 	"net/http"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"strconv"
 	"strings"
@@ -1322,4 +1323,66 @@ func TestPSGIRuntimeSupervisorKillsWorkersOfKilledMaster(t *testing.T) {
 		}
 		// Starts again for the next round: an operator stop is cleared by Start.
 	}
+}
+
+// A runtime whose stop fails keeps neither the other runtimes from being
+// stopped nor the configured ones from being tried.
+func TestRuntimeSupervisorsGoOnWhenOneStopFails(t *testing.T) {
+	t.Chdir(t.TempDir())
+	synctest.Test(t, func(t *testing.T) {
+		// "a" and "c" never end, so stopping them times out. "b" has ended.
+		newDone := func(id string) chan error {
+			done := make(chan error, 1)
+			if id == "b" {
+				done <- nil
+			}
+			return done
+		}
+		check := func(what string, err error, left int, want ...string) {
+			t.Helper()
+			for _, part := range want {
+				if err == nil || !strings.Contains(err.Error(), part) {
+					t.Errorf("%s error=%v, want %q", what, err, part)
+				}
+			}
+			if left != 0 {
+				t.Errorf("%d processes left after %s", left, what)
+			}
+		}
+
+		phpSup := &phpRuntimeSupervisor{
+			processes:       map[string]*phpRuntimeManagedProcess{},
+			statuses:        map[string]PHPRuntimeProcessStatus{},
+			restarts:        map[string]phpRuntimeRestartState{},
+			manuallyStopped: map[string]bool{},
+		}
+		addPHP := func() {
+			for _, id := range []string{"a", "b", "c"} {
+				phpSup.processes[id] = &phpRuntimeManagedProcess{cmd: &exec.Cmd{}, done: newDone(id), desired: true}
+			}
+		}
+		addPHP()
+		err := phpSup.reconcile([]PHPRuntimeMaterializedStatus{{RuntimeID: "kept"}})
+		check("php reconcile", err, len(phpSup.processes), `php runtime "a": timeout`, `php runtime "c": timeout`, `php runtime "kept": `)
+		addPHP()
+		err = phpSup.shutdown()
+		check("php shutdown", err, len(phpSup.processes), `php runtime "a": timeout`, `php runtime "c": timeout`)
+
+		psgiSup := &psgiRuntimeSupervisor{
+			processes:       map[string]*psgiRuntimeManagedProcess{},
+			statuses:        map[string]PSGIRuntimeProcessStatus{},
+			manuallyStopped: map[string]bool{},
+		}
+		addPSGI := func() {
+			for _, id := range []string{"a", "b", "c"} {
+				psgiSup.processes[id] = &psgiRuntimeManagedProcess{cmd: &exec.Cmd{}, done: newDone(id), desired: true}
+			}
+		}
+		addPSGI()
+		err = psgiSup.reconcile([]PSGIRuntimeMaterializedStatus{{ProcessID: "kept"}})
+		check("psgi reconcile", err, len(psgiSup.processes), `psgi process "a": timeout`, `psgi process "c": timeout`, `psgi process "kept": `)
+		addPSGI()
+		err = psgiSup.shutdown()
+		check("psgi shutdown", err, len(psgiSup.processes), `psgi process "a": timeout`, `psgi process "c": timeout`)
+	})
 }

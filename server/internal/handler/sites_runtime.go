@@ -84,7 +84,7 @@ func PutSites(c *gin.Context) {
 		c.JSON(http.StatusPreconditionRequired, gin.H{"error": "If-Match header is required"})
 		return
 	}
-	etag, cfg, statuses, err := ApplySiteConfigRaw(ifMatch, in.Raw)
+	etag, cfg, statuses, err := applySiteConfigRaw(ifMatch, in.Raw, adminAuditActor(c))
 	if err != nil {
 		var conflict proxyRulesConflictError
 		if asProxyRulesConflict(err, &conflict) {
@@ -106,7 +106,7 @@ func PutSites(c *gin.Context) {
 }
 
 func RollbackSites(c *gin.Context) {
-	etag, cfg, statuses, restored, err := RollbackSiteConfig()
+	etag, cfg, statuses, restored, err := rollbackSiteConfig(adminAuditActor(c))
 	if err != nil {
 		if strings.Contains(err.Error(), "no rollback snapshot") {
 			c.JSON(http.StatusConflict, gin.H{"error": "no rollback snapshot"})
@@ -422,7 +422,7 @@ func ValidateSiteConfigRaw(raw string) (SiteConfigFile, []SiteRuntimeStatus, err
 	return prepared.cfg, cloneSiteRuntimeStatuses(prepared.statuses), nil
 }
 
-func ApplySiteConfigRaw(ifMatch string, raw string) (string, SiteConfigFile, []SiteRuntimeStatus, error) {
+func applySiteConfigRaw(ifMatch string, raw string, actor string) (string, SiteConfigFile, []SiteRuntimeStatus, error) {
 	rt := siteRuntimeInstance()
 	if rt == nil {
 		return "", SiteConfigFile{}, nil, fmt.Errorf("site runtime is not initialized")
@@ -445,7 +445,7 @@ func ApplySiteConfigRaw(ifMatch string, raw string) (string, SiteConfigFile, []S
 	if _, err := prepareProxyRulesRawWithSites(currentProxyRawConfigRaw(), prepared.cfg); err != nil {
 		return "", SiteConfigFile{}, nil, err
 	}
-	nextETag, nextVersionID, err := persistSiteConfigAuthoritative(rt.configPath, rt.etag, prepared, configVersionSourceApply, 0)
+	nextETag, nextVersionID, err := persistSiteConfigAuthoritative(rt.configPath, rt.etag, prepared, configVersionSourceApply, actor, 0)
 	if err != nil {
 		if errors.Is(err, errConfigVersionConflict) {
 			return "", SiteConfigFile{}, nil, proxyRulesConflictError{CurrentETag: rt.etag}
@@ -458,7 +458,7 @@ func ApplySiteConfigRaw(ifMatch string, raw string) (string, SiteConfigFile, []S
 	rt.applyPreparedLocked(prepared)
 	if err := reloadProxyRuntimeWithSites(prepared.cfg); err != nil {
 		rt.restoreLocked(prev)
-		if restoredETag, restoredVersionID, restoreErr := persistSiteConfigAuthoritative(rt.configPath, prepared.etag, sitePreparedConfig{raw: prevRaw, etag: prevETag, cfg: prev.cfg}, configVersionSourceRollback, prevVersionID); restoreErr == nil {
+		if restoredETag, restoredVersionID, restoreErr := persistSiteConfigAuthoritative(rt.configPath, prepared.etag, sitePreparedConfig{raw: prevRaw, etag: prevETag, cfg: prev.cfg}, configVersionSourceRollback, actor, prevVersionID); restoreErr == nil {
 			rt.etag = restoredETag
 			rt.versionID = restoredVersionID
 		}
@@ -473,7 +473,7 @@ func ApplySiteConfigRaw(ifMatch string, raw string) (string, SiteConfigFile, []S
 	return rt.etag, rt.cfg, cloneSiteRuntimeStatuses(rt.statuses), nil
 }
 
-func RollbackSiteConfig() (string, SiteConfigFile, []SiteRuntimeStatus, proxyRollbackEntry, error) {
+func rollbackSiteConfig(actor string) (string, SiteConfigFile, []SiteRuntimeStatus, proxyRollbackEntry, error) {
 	rt := siteRuntimeInstance()
 	if rt == nil {
 		return "", SiteConfigFile{}, nil, proxyRollbackEntry{}, fmt.Errorf("site runtime is not initialized")
@@ -507,7 +507,7 @@ func RollbackSiteConfig() (string, SiteConfigFile, []SiteRuntimeStatus, proxyRol
 			restoredVersionID = foundID
 		}
 	}
-	nextETag, nextVersionID, err := persistSiteConfigAuthoritative(rt.configPath, rt.etag, prepared, configVersionSourceRollback, restoredVersionID)
+	nextETag, nextVersionID, err := persistSiteConfigAuthoritative(rt.configPath, rt.etag, prepared, configVersionSourceRollback, actor, restoredVersionID)
 	if err != nil {
 		if errors.Is(err, errConfigVersionConflict) {
 			return "", SiteConfigFile{}, nil, proxyRollbackEntry{}, proxyRulesConflictError{CurrentETag: rt.etag}
@@ -521,7 +521,7 @@ func RollbackSiteConfig() (string, SiteConfigFile, []SiteRuntimeStatus, proxyRol
 	rt.applyPreparedLocked(prepared)
 	if err := reloadProxyRuntimeWithSites(prepared.cfg); err != nil {
 		rt.restoreLocked(prev)
-		if restoredETag, restoredVersionID, restoreErr := persistSiteConfigAuthoritative(rt.configPath, prepared.etag, sitePreparedConfig{raw: prevRaw, etag: prevETag, cfg: prev.cfg}, configVersionSourceApply, prevVersionID); restoreErr == nil {
+		if restoredETag, restoredVersionID, restoreErr := persistSiteConfigAuthoritative(rt.configPath, prepared.etag, sitePreparedConfig{raw: prevRaw, etag: prevETag, cfg: prev.cfg}, configVersionSourceApply, actor, prevVersionID); restoreErr == nil {
 			rt.etag = restoredETag
 			rt.versionID = restoredVersionID
 		}
@@ -1127,12 +1127,12 @@ func (rt *siteRuntime) pushRollbackLocked(entry proxyRollbackEntry) {
 	}
 }
 
-func persistSiteConfigAuthoritative(path string, expectedETag string, prepared sitePreparedConfig, source string, restoredFromVersionID int64) (string, int64, error) {
+func persistSiteConfigAuthoritative(path string, expectedETag string, prepared sitePreparedConfig, source string, actor string, restoredFromVersionID int64) (string, int64, error) {
 	store, err := requireConfigDBStore()
 	if err != nil {
 		return "", 0, err
 	}
-	rec, err := store.writeSiteConfigVersion(expectedETag, prepared.cfg, source, "", "sites config update", restoredFromVersionID)
+	rec, err := store.writeSiteConfigVersion(expectedETag, prepared.cfg, source, actor, "sites config update", restoredFromVersionID)
 	if err != nil {
 		return "", 0, err
 	}

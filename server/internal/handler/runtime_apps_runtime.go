@@ -95,7 +95,7 @@ func PutRuntimeApps(c *gin.Context) {
 		c.JSON(http.StatusPreconditionRequired, gin.H{"error": "If-Match header is required"})
 		return
 	}
-	etag, cfg, err := ApplyVhostConfigRaw(ifMatch, in.Raw)
+	etag, cfg, err := applyVhostConfigRaw(ifMatch, in.Raw, adminAuditActor(c))
 	if err != nil {
 		var conflict proxyRulesConflictError
 		if asProxyRulesConflict(err, &conflict) {
@@ -116,7 +116,7 @@ func PutRuntimeApps(c *gin.Context) {
 }
 
 func RollbackRuntimeApps(c *gin.Context) {
-	etag, cfg, restored, err := RollbackVhostConfig()
+	etag, cfg, restored, err := rollbackVhostConfig(adminAuditActor(c))
 	if err != nil {
 		if strings.Contains(err.Error(), "no rollback snapshot") {
 			c.JSON(http.StatusConflict, gin.H{"error": "no rollback snapshot"})
@@ -472,6 +472,10 @@ func validatePSGIVhostRuntimePreflight(cfg VhostConfigFile, psgiInventory PSGIRu
 }
 
 func ApplyVhostConfigRaw(ifMatch string, raw string) (string, VhostConfigFile, error) {
+	return applyVhostConfigRaw(ifMatch, raw, "")
+}
+
+func applyVhostConfigRaw(ifMatch string, raw string, actor string) (string, VhostConfigFile, error) {
 	rt := vhostRuntimeInstance()
 	if rt == nil {
 		return "", VhostConfigFile{}, fmt.Errorf("vhost runtime is not initialized")
@@ -503,7 +507,7 @@ func ApplyVhostConfigRaw(ifMatch string, raw string) (string, VhostConfigFile, e
 	if err := validatePSGIVhostRuntimePreflight(prepared.cfg, currentPSGIRuntimeInventoryConfig()); err != nil {
 		return "", VhostConfigFile{}, err
 	}
-	nextETag, nextVersionID, err := persistVhostConfigAuthoritative(rt.configPath, rt.etag, prepared, configVersionSourceApply, 0)
+	nextETag, nextVersionID, err := persistVhostConfigAuthoritative(rt.configPath, rt.etag, prepared, configVersionSourceApply, actor, 0)
 	if err != nil {
 		if errors.Is(err, errConfigVersionConflict) {
 			return "", VhostConfigFile{}, proxyRulesConflictError{CurrentETag: currentConfigVersionETag(vhostConfigDomain, rt.etag)}
@@ -523,7 +527,7 @@ func ApplyVhostConfigRaw(ifMatch string, raw string) (string, VhostConfigFile, e
 		rt.versionID = prevVersionID
 		rt.cfg = prevCfg
 		rt.loadError = prevLoadError
-		if restoredETag, restoredVersionID, restoreErr := persistVhostConfigAuthoritative(rt.configPath, prepared.etag, vhostPreparedConfig{raw: prevRaw, etag: prevETag, cfg: prevCfg}, configVersionSourceRollback, prevVersionID); restoreErr == nil {
+		if restoredETag, restoredVersionID, restoreErr := persistVhostConfigAuthoritative(rt.configPath, prepared.etag, vhostPreparedConfig{raw: prevRaw, etag: prevETag, cfg: prevCfg}, configVersionSourceRollback, actor, prevVersionID); restoreErr == nil {
 			rt.etag = restoredETag
 			rt.versionID = restoredVersionID
 		}
@@ -535,7 +539,7 @@ func ApplyVhostConfigRaw(ifMatch string, raw string) (string, VhostConfigFile, e
 		rt.versionID = prevVersionID
 		rt.cfg = prevCfg
 		rt.loadError = prevLoadError
-		if restoredETag, restoredVersionID, restoreErr := persistVhostConfigAuthoritative(rt.configPath, prepared.etag, vhostPreparedConfig{raw: prevRaw, etag: prevETag, cfg: prevCfg}, configVersionSourceRollback, prevVersionID); restoreErr == nil {
+		if restoredETag, restoredVersionID, restoreErr := persistVhostConfigAuthoritative(rt.configPath, prepared.etag, vhostPreparedConfig{raw: prevRaw, etag: prevETag, cfg: prevCfg}, configVersionSourceRollback, actor, prevVersionID); restoreErr == nil {
 			rt.etag = restoredETag
 			rt.versionID = restoredVersionID
 		}
@@ -552,7 +556,7 @@ func ApplyVhostConfigRaw(ifMatch string, raw string) (string, VhostConfigFile, e
 		rt.versionID = prevVersionID
 		rt.cfg = prevCfg
 		rt.loadError = prevLoadError
-		if restoredETag, restoredVersionID, restoreErr := persistVhostConfigAuthoritative(rt.configPath, prepared.etag, vhostPreparedConfig{raw: prevRaw, etag: prevETag, cfg: prevCfg}, configVersionSourceRollback, prevVersionID); restoreErr == nil {
+		if restoredETag, restoredVersionID, restoreErr := persistVhostConfigAuthoritative(rt.configPath, prepared.etag, vhostPreparedConfig{raw: prevRaw, etag: prevETag, cfg: prevCfg}, configVersionSourceRollback, actor, prevVersionID); restoreErr == nil {
 			rt.etag = restoredETag
 			rt.versionID = restoredVersionID
 		}
@@ -569,7 +573,7 @@ func ApplyVhostConfigRaw(ifMatch string, raw string) (string, VhostConfigFile, e
 		rt.versionID = prevVersionID
 		rt.cfg = prevCfg
 		rt.loadError = prevLoadError
-		if restoredETag, restoredVersionID, restoreErr := persistVhostConfigAuthoritative(rt.configPath, prepared.etag, vhostPreparedConfig{raw: prevRaw, etag: prevETag, cfg: prevCfg}, configVersionSourceRollback, prevVersionID); restoreErr == nil {
+		if restoredETag, restoredVersionID, restoreErr := persistVhostConfigAuthoritative(rt.configPath, prepared.etag, vhostPreparedConfig{raw: prevRaw, etag: prevETag, cfg: prevCfg}, configVersionSourceRollback, actor, prevVersionID); restoreErr == nil {
 			rt.etag = restoredETag
 			rt.versionID = restoredVersionID
 		}
@@ -586,7 +590,7 @@ func ApplyVhostConfigRaw(ifMatch string, raw string) (string, VhostConfigFile, e
 		rt.versionID = prevVersionID
 		rt.cfg = prevCfg
 		rt.loadError = prevLoadError
-		if restoredETag, restoredVersionID, restoreErr := persistVhostConfigAuthoritative(rt.configPath, prepared.etag, vhostPreparedConfig{raw: prevRaw, etag: prevETag, cfg: prevCfg}, configVersionSourceRollback, prevVersionID); restoreErr == nil {
+		if restoredETag, restoredVersionID, restoreErr := persistVhostConfigAuthoritative(rt.configPath, prepared.etag, vhostPreparedConfig{raw: prevRaw, etag: prevETag, cfg: prevCfg}, configVersionSourceRollback, actor, prevVersionID); restoreErr == nil {
 			rt.etag = restoredETag
 			rt.versionID = restoredVersionID
 		}
@@ -603,7 +607,7 @@ func ApplyVhostConfigRaw(ifMatch string, raw string) (string, VhostConfigFile, e
 		rt.versionID = prevVersionID
 		rt.cfg = prevCfg
 		rt.loadError = prevLoadError
-		if restoredETag, restoredVersionID, restoreErr := persistVhostConfigAuthoritative(rt.configPath, prepared.etag, vhostPreparedConfig{raw: prevRaw, etag: prevETag, cfg: prevCfg}, configVersionSourceRollback, prevVersionID); restoreErr == nil {
+		if restoredETag, restoredVersionID, restoreErr := persistVhostConfigAuthoritative(rt.configPath, prepared.etag, vhostPreparedConfig{raw: prevRaw, etag: prevETag, cfg: prevCfg}, configVersionSourceRollback, actor, prevVersionID); restoreErr == nil {
 			rt.etag = restoredETag
 			rt.versionID = restoredVersionID
 		}
@@ -623,6 +627,10 @@ func ApplyVhostConfigRaw(ifMatch string, raw string) (string, VhostConfigFile, e
 }
 
 func RollbackVhostConfig() (string, VhostConfigFile, proxyRollbackEntry, error) {
+	return rollbackVhostConfig("")
+}
+
+func rollbackVhostConfig(actor string) (string, VhostConfigFile, proxyRollbackEntry, error) {
 	rt := vhostRuntimeInstance()
 	if rt == nil {
 		return "", VhostConfigFile{}, proxyRollbackEntry{}, fmt.Errorf("vhost runtime is not initialized")
@@ -657,7 +665,7 @@ func RollbackVhostConfig() (string, VhostConfigFile, proxyRollbackEntry, error) 
 			restoredVersionID = foundID
 		}
 	}
-	nextETag, nextVersionID, err := persistVhostConfigAuthoritative(rt.configPath, rt.etag, prepared, configVersionSourceRollback, restoredVersionID)
+	nextETag, nextVersionID, err := persistVhostConfigAuthoritative(rt.configPath, rt.etag, prepared, configVersionSourceRollback, actor, restoredVersionID)
 	if err != nil {
 		if errors.Is(err, errConfigVersionConflict) {
 			return "", VhostConfigFile{}, proxyRollbackEntry{}, proxyRulesConflictError{CurrentETag: currentConfigVersionETag(vhostConfigDomain, rt.etag)}
@@ -679,7 +687,7 @@ func RollbackVhostConfig() (string, VhostConfigFile, proxyRollbackEntry, error) 
 		rt.versionID = prevVersionID
 		rt.cfg = prevCfg
 		rt.loadError = prevLoadError
-		if restoredETag, restoredVersionID, restoreErr := persistVhostConfigAuthoritative(rt.configPath, prepared.etag, vhostPreparedConfig{raw: prevRaw, etag: prevETag, cfg: prevCfg}, configVersionSourceApply, prevVersionID); restoreErr == nil {
+		if restoredETag, restoredVersionID, restoreErr := persistVhostConfigAuthoritative(rt.configPath, prepared.etag, vhostPreparedConfig{raw: prevRaw, etag: prevETag, cfg: prevCfg}, configVersionSourceApply, actor, prevVersionID); restoreErr == nil {
 			rt.etag = restoredETag
 			rt.versionID = restoredVersionID
 		}
@@ -697,7 +705,7 @@ func RollbackVhostConfig() (string, VhostConfigFile, proxyRollbackEntry, error) 
 		rt.versionID = prevVersionID
 		rt.cfg = prevCfg
 		rt.loadError = prevLoadError
-		if restoredETag, restoredVersionID, restoreErr := persistVhostConfigAuthoritative(rt.configPath, prepared.etag, vhostPreparedConfig{raw: prevRaw, etag: prevETag, cfg: prevCfg}, configVersionSourceApply, prevVersionID); restoreErr == nil {
+		if restoredETag, restoredVersionID, restoreErr := persistVhostConfigAuthoritative(rt.configPath, prepared.etag, vhostPreparedConfig{raw: prevRaw, etag: prevETag, cfg: prevCfg}, configVersionSourceApply, actor, prevVersionID); restoreErr == nil {
 			rt.etag = restoredETag
 			rt.versionID = restoredVersionID
 		}
@@ -715,7 +723,7 @@ func RollbackVhostConfig() (string, VhostConfigFile, proxyRollbackEntry, error) 
 		rt.versionID = prevVersionID
 		rt.cfg = prevCfg
 		rt.loadError = prevLoadError
-		if restoredETag, restoredVersionID, restoreErr := persistVhostConfigAuthoritative(rt.configPath, prepared.etag, vhostPreparedConfig{raw: prevRaw, etag: prevETag, cfg: prevCfg}, configVersionSourceApply, prevVersionID); restoreErr == nil {
+		if restoredETag, restoredVersionID, restoreErr := persistVhostConfigAuthoritative(rt.configPath, prepared.etag, vhostPreparedConfig{raw: prevRaw, etag: prevETag, cfg: prevCfg}, configVersionSourceApply, actor, prevVersionID); restoreErr == nil {
 			rt.etag = restoredETag
 			rt.versionID = restoredVersionID
 		}
@@ -733,7 +741,7 @@ func RollbackVhostConfig() (string, VhostConfigFile, proxyRollbackEntry, error) 
 		rt.versionID = prevVersionID
 		rt.cfg = prevCfg
 		rt.loadError = prevLoadError
-		if restoredETag, restoredVersionID, restoreErr := persistVhostConfigAuthoritative(rt.configPath, prepared.etag, vhostPreparedConfig{raw: prevRaw, etag: prevETag, cfg: prevCfg}, configVersionSourceApply, prevVersionID); restoreErr == nil {
+		if restoredETag, restoredVersionID, restoreErr := persistVhostConfigAuthoritative(rt.configPath, prepared.etag, vhostPreparedConfig{raw: prevRaw, etag: prevETag, cfg: prevCfg}, configVersionSourceApply, actor, prevVersionID); restoreErr == nil {
 			rt.etag = restoredETag
 			rt.versionID = restoredVersionID
 		}
@@ -751,7 +759,7 @@ func RollbackVhostConfig() (string, VhostConfigFile, proxyRollbackEntry, error) 
 		rt.versionID = prevVersionID
 		rt.cfg = prevCfg
 		rt.loadError = prevLoadError
-		if restoredETag, restoredVersionID, restoreErr := persistVhostConfigAuthoritative(rt.configPath, prepared.etag, vhostPreparedConfig{raw: prevRaw, etag: prevETag, cfg: prevCfg}, configVersionSourceApply, prevVersionID); restoreErr == nil {
+		if restoredETag, restoredVersionID, restoreErr := persistVhostConfigAuthoritative(rt.configPath, prepared.etag, vhostPreparedConfig{raw: prevRaw, etag: prevETag, cfg: prevCfg}, configVersionSourceApply, actor, prevVersionID); restoreErr == nil {
 			rt.etag = restoredETag
 			rt.versionID = restoredVersionID
 		}
@@ -769,7 +777,7 @@ func RollbackVhostConfig() (string, VhostConfigFile, proxyRollbackEntry, error) 
 		rt.versionID = prevVersionID
 		rt.cfg = prevCfg
 		rt.loadError = prevLoadError
-		if restoredETag, restoredVersionID, restoreErr := persistVhostConfigAuthoritative(rt.configPath, prepared.etag, vhostPreparedConfig{raw: prevRaw, etag: prevETag, cfg: prevCfg}, configVersionSourceApply, prevVersionID); restoreErr == nil {
+		if restoredETag, restoredVersionID, restoreErr := persistVhostConfigAuthoritative(rt.configPath, prepared.etag, vhostPreparedConfig{raw: prevRaw, etag: prevETag, cfg: prevCfg}, configVersionSourceApply, actor, prevVersionID); restoreErr == nil {
 			rt.etag = restoredETag
 			rt.versionID = restoredVersionID
 		}
@@ -1247,12 +1255,12 @@ func countVhostsByMode(cfg VhostConfigFile, mode string) int {
 	return count
 }
 
-func persistVhostConfigAuthoritative(path string, expectedETag string, prepared vhostPreparedConfig, source string, restoredFromVersionID int64) (string, int64, error) {
+func persistVhostConfigAuthoritative(path string, expectedETag string, prepared vhostPreparedConfig, source string, actor string, restoredFromVersionID int64) (string, int64, error) {
 	store, err := requireConfigDBStore()
 	if err != nil {
 		return "", 0, err
 	}
-	rec, err := store.writeVhostConfigVersion(expectedETag, prepared.cfg, source, "", "Runtime Apps config update", restoredFromVersionID)
+	rec, err := store.writeVhostConfigVersion(expectedETag, prepared.cfg, source, actor, "Runtime Apps config update", restoredFromVersionID)
 	if err != nil {
 		return "", 0, err
 	}

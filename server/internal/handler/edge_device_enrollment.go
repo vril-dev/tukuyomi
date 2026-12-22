@@ -3173,7 +3173,7 @@ func applyEdgeAppDeployAssignment(ctx context.Context, identity edgeDeviceIdenti
 			setEdgeAppDeployApplyStatus(status)
 			return
 		}
-		if err := updateEdgeAppDeployRuntimeBinding(binding); err != nil {
+		if err := updateEdgeAppDeployRuntimeBinding(binding, "center:"+identity.DeviceID); err != nil {
 			status.ApplyState = "failed_after_switch"
 			status.ApplyError = err.Error()
 			status.LocalPackageRevision = downloaded.PackageRevision
@@ -3246,7 +3246,7 @@ func applyEdgeAppDeployAssignment(ctx context.Context, identity edgeDeviceIdenti
 		setEdgeAppDeployApplyStatus(status)
 		return
 	}
-	if err := updateEdgeAppDeployRuntimeBinding(binding); err != nil {
+	if err := updateEdgeAppDeployRuntimeBinding(binding, "center:"+identity.DeviceID); err != nil {
 		status.ApplyState = "failed_after_switch"
 		status.ApplyError = err.Error()
 		status.LocalPackageRevision = downloaded.PackageRevision
@@ -3586,7 +3586,7 @@ func edgeRuntimePathForDeployRoot(vhost VhostConfig, runtimeField string) string
 	}
 }
 
-func updateEdgeAppDeployRuntimeBinding(binding edgeAppDeployBinding) error {
+func updateEdgeAppDeployRuntimeBinding(binding edgeAppDeployBinding, actor string) error {
 	_, etag, cfg, _ := VhostConfigSnapshot()
 	if len(cfg.Vhosts) == 0 {
 		return fmt.Errorf("Runtime Apps config has no bindings")
@@ -3616,7 +3616,7 @@ func updateEdgeAppDeployRuntimeBinding(binding edgeAppDeployBinding) error {
 		if !updated {
 			return nil
 		}
-		_, _, err := ApplyVhostConfigRaw(etag, mustJSON(cfg))
+		_, _, err := applyVhostConfigRaw(etag, mustJSON(cfg), actor)
 		return err
 	}
 	return fmt.Errorf("Runtime Apps binding for app_id %q was not found", binding.AppID)

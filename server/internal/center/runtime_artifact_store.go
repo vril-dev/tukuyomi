@@ -838,7 +838,7 @@ func RuntimeArtifactDownloadForDevice(ctx context.Context, deviceID, runtimeFami
 	if err != nil {
 		return RuntimeArtifactRecord{}, nil, ErrRuntimeArtifactNotFound
 	}
-	return out, append([]byte(nil), blob...), nil
+	return out, blob, nil
 }
 
 func loadLegacyRuntimeArtifactBlobAndMigrate(ctx context.Context, rec RuntimeArtifactRecord) ([]byte, error) {

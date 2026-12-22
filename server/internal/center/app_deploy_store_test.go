@@ -5,15 +5,18 @@ import (
 	"bytes"
 	"compress/gzip"
 	"context"
+	cryptorand "crypto/rand"
 	"crypto/sha256"
 	"database/sql"
 	"encoding/hex"
 	"errors"
+	"runtime"
 	"strings"
 	"testing"
 	"time"
 
 	"tukuyomi/internal/appdeploybundle"
+	"tukuyomi/internal/runtimeartifactbundle"
 )
 
 func TestNormalizeAppDeployRootsAllowsSourceRoot(t *testing.T) {
@@ -471,6 +474,118 @@ func TestMigrateCenterPayloadBlobsRemovesOrphanPayloadFiles(t *testing.T) {
 	}
 	if _, err := readCenterPayloadFile(centerPayloadAppDeploy, appRevision, centerPayloadAppDeployExt, int64(len(appBody)), hex.EncodeToString(appHash[:])); !errors.Is(err, errCenterPayloadFileNotFound) {
 		t.Fatalf("app orphan read err=%v want not found", err)
+	}
+}
+
+// A download of a payload of up to hundreds of megabytes must hold one copy of
+// it, not two.
+func TestCenterPayloadDownloadsHoldOneCopyOfTheBody(t *testing.T) {
+	setupRemoteSSHStoreTest(t)
+	ctx := context.Background()
+	// Random bytes, so that the stored payloads are at least this large.
+	large := make([]byte, 8<<20)
+	if _, err := cryptorand.Read(large); err != nil {
+		t.Fatal(err)
+	}
+	build, err := runtimeArtifactBundleForStoreTest(time.Unix(1000, 0).UTC(), runtimeartifactbundle.File{ArchivePath: "rootfs/usr/lib/large.bin", FileKind: "rootfs", Mode: 0o644, Body: large})
+	if err != nil {
+		t.Fatalf("build runtime artifact: %v", err)
+	}
+	artifact, err := StoreRuntimeArtifactBundle(ctx, build.Compressed, "test")
+	if err != nil {
+		t.Fatalf("StoreRuntimeArtifactBundle: %v", err)
+	}
+	deviceID := "tky-payload-download"
+	insertRemoteSSHApprovedDeviceForTest(t, deviceID)
+	if err := withCenterDB(ctx, func(db *sql.DB, driver string) error {
+		_, err := db.ExecContext(ctx, `
+UPDATE center_devices
+   SET os = 'linux', arch = 'amd64', kernel_version = '6.8.0-test', distro_id = 'ubuntu',
+       distro_id_like = 'debian', distro_version = '24.04', runtime_deployment_supported = 1
+ WHERE device_id = `+placeholder(driver, 1), deviceID)
+		return err
+	}); err != nil {
+		t.Fatalf("update device platform: %v", err)
+	}
+	if _, err := AssignRuntimeArtifactToDevice(ctx, RuntimeAssignmentUpdate{
+		DeviceID:         deviceID,
+		RuntimeFamily:    RuntimeFamilyPHPFPM,
+		RuntimeID:        "php83",
+		ArtifactRevision: artifact.ArtifactRevision,
+		Reason:           "test",
+		AssignedBy:       "test",
+		AssignedAtUnix:   1002,
+	}); err != nil {
+		t.Fatalf("AssignRuntimeArtifactToDevice: %v", err)
+	}
+	roots := []AppDeployRootRecord{{
+		RootID:         "document_root",
+		RuntimeField:   "document_root",
+		SourcePath:     "data/runtime-sites/app-1/public",
+		PackagePrefix:  "public",
+		TargetSubpath:  "public",
+		RuntimeSubpath: "public",
+		Required:       true,
+	}}
+	if err := UpsertAppDeployCandidates(ctx, deviceID, []AppDeployCandidateRecord{{
+		AppID:         "app-1",
+		RuntimeFamily: "php-fpm",
+		RuntimeID:     "php85",
+		Roots:         roots,
+	}}, 1000); err != nil {
+		t.Fatalf("UpsertAppDeployCandidates: %v", err)
+	}
+	pkg, _, err := StoreAppDeployPackage(ctx, AppDeployPackageImport{
+		DeviceID:       deviceID,
+		AppID:          "app-1",
+		RuntimeFamily:  "php-fpm",
+		RuntimeID:      "php85",
+		Roots:          roots,
+		SourceType:     AppDeploySourceUpload,
+		Archive:        testAppDeployZip(t, map[string]string{"public/large.bin": string(large)}),
+		UploadedBy:     "operator",
+		UploadedAtUnix: 1001,
+		UpsertProfile:  true,
+	})
+	if err != nil {
+		t.Fatalf("StoreAppDeployPackage: %v", err)
+	}
+	if _, err := CreateAppDeployRequest(ctx, AppDeployRequestUpdate{
+		DeviceID:        deviceID,
+		AppID:           "app-1",
+		Operation:       AppDeployOperationDeploy,
+		PackageRevision: pkg.PackageRevision,
+		Reason:          "test",
+		RequestedBy:     "test",
+		RequestedAtUnix: 1003,
+	}); err != nil {
+		t.Fatalf("CreateAppDeployRequest: %v", err)
+	}
+
+	for _, tc := range []struct {
+		name     string
+		size     int64
+		download func() ([]byte, error)
+	}{
+		{"runtime artifact", artifact.CompressedSize, func() ([]byte, error) {
+			_, body, err := RuntimeArtifactDownloadForDevice(ctx, deviceID, RuntimeFamilyPHPFPM, "php83", artifact.ArtifactRevision, artifact.ArtifactHash)
+			return body, err
+		}},
+		{"app deploy package", pkg.CompressedSize, func() ([]byte, error) {
+			_, body, err := AppDeployPackageDownloadForDevice(ctx, deviceID, "app-1", pkg.PackageRevision, pkg.PackageHash)
+			return body, err
+		}},
+	} {
+		var before, after runtime.MemStats
+		runtime.ReadMemStats(&before)
+		body, err := tc.download()
+		runtime.ReadMemStats(&after)
+		if err != nil || int64(len(body)) != tc.size {
+			t.Fatalf("%s: len=%d err=%v, want %d bytes", tc.name, len(body), err, tc.size)
+		}
+		if allocated := after.TotalAlloc - before.TotalAlloc; allocated > uint64(tc.size)*3/2 {
+			t.Errorf("%s: allocated %d bytes for a payload of %d bytes", tc.name, allocated, tc.size)
+		}
 	}
 }
 

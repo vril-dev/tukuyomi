@@ -3736,7 +3736,7 @@ func runtimeBuildJobListContains(jobs []RuntimeBuildJob, jobID string) bool {
 	return false
 }
 
-func runtimeArtifactBundleForStoreTest(generatedAt time.Time) (runtimeartifactbundle.Build, error) {
+func runtimeArtifactBundleForStoreTest(generatedAt time.Time, extra ...runtimeartifactbundle.File) (runtimeartifactbundle.Build, error) {
 	return runtimeartifactbundle.BuildBundle(runtimeartifactbundle.BuildInput{
 		RuntimeFamily:   runtimeartifactbundle.RuntimeFamilyPHPFPM,
 		RuntimeID:       "php83",
@@ -3753,7 +3753,7 @@ func runtimeArtifactBundleForStoreTest(generatedAt time.Time) (runtimeartifactbu
 		BuilderVersion: "test-builder",
 		BuilderProfile: "ubuntu-24.04-amd64",
 		GeneratedAt:    generatedAt,
-		Files: []runtimeartifactbundle.File{
+		Files: append([]runtimeartifactbundle.File{
 			{
 				ArchivePath: "runtime.json",
 				FileKind:    "metadata",
@@ -3766,7 +3766,7 @@ func runtimeArtifactBundleForStoreTest(generatedAt time.Time) (runtimeartifactbu
 			{ArchivePath: "rootfs/usr/local/sbin/php-fpm", FileKind: "rootfs", Mode: 0o755, Body: []byte("php-fpm-binary")},
 			{ArchivePath: "rootfs/usr/bin/php", FileKind: "rootfs", Mode: 0o755, Body: []byte("php-binary")},
 			{ArchivePath: "rootfs/usr/lib/x86_64-linux-gnu/ld-linux-x86-64.so.2", FileKind: "rootfs", Mode: 0o755, Body: []byte("loader")},
-		},
+		}, extra...),
 	})
 }
 

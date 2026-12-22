@@ -672,6 +672,9 @@ type phpRuntimeSupervisor struct {
 	statuses        map[string]PHPRuntimeProcessStatus
 	restarts        map[string]phpRuntimeRestartState
 	manuallyStopped map[string]bool
+	// closed is set by shutdown and guarded by opMu. A start that waited for
+	// the shutdown to finish must not leave a process behind.
+	closed bool
 }
 
 var (
@@ -836,6 +839,7 @@ func (s *phpRuntimeSupervisor) reconcile(desired []PHPRuntimeMaterializedStatus)
 func (s *phpRuntimeSupervisor) shutdown() error {
 	s.opMu.Lock()
 	defer s.opMu.Unlock()
+	s.closed = true
 	s.mu.Lock()
 	runtimeIDs := make([]string, 0, len(s.processes))
 	for runtimeID := range s.processes {
@@ -958,6 +962,9 @@ func (s *phpRuntimeSupervisor) reloadRuntime(runtimeID string) error {
 }
 
 func (s *phpRuntimeSupervisor) start(mat PHPRuntimeMaterializedStatus, signature string, identity phpRuntimeResolvedIdentity) error {
+	if s.closed {
+		return fmt.Errorf("php runtime supervisor is closed")
+	}
 	if strings.TrimSpace(mat.BinaryPath) == "" {
 		return fmt.Errorf("runtime %q binary_path is empty", mat.RuntimeID)
 	}
@@ -1265,6 +1272,9 @@ type psgiRuntimeSupervisor struct {
 	statuses        map[string]PSGIRuntimeProcessStatus
 	restarts        map[string]phpRuntimeRestartState
 	manuallyStopped map[string]bool
+	// closed is set by shutdown and guarded by opMu. A start that waited for
+	// the shutdown to finish must not leave a process behind.
+	closed bool
 }
 
 var (
@@ -1425,6 +1435,7 @@ func (s *psgiRuntimeSupervisor) reconcile(desired []PSGIRuntimeMaterializedStatu
 func (s *psgiRuntimeSupervisor) shutdown() error {
 	s.opMu.Lock()
 	defer s.opMu.Unlock()
+	s.closed = true
 	s.mu.Lock()
 	processIDs := make([]string, 0, len(s.processes))
 	for processID := range s.processes {
@@ -1591,6 +1602,9 @@ func (s *psgiRuntimeSupervisor) waitForExplicitStartup(mat PSGIRuntimeMaterializ
 }
 
 func (s *psgiRuntimeSupervisor) start(mat PSGIRuntimeMaterializedStatus, signature string, identity phpRuntimeResolvedIdentity) error {
+	if s.closed {
+		return fmt.Errorf("psgi runtime supervisor is closed")
+	}
 	if strings.TrimSpace(mat.StarmanPath) == "" {
 		return fmt.Errorf("psgi process %q starman_path is empty", mat.ProcessID)
 	}

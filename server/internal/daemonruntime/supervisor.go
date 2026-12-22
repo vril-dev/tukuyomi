@@ -139,6 +139,9 @@ type Supervisor struct {
 	statuses  map[string]ProcessStatus
 	restarts  map[string]restartState
 	manual    map[string]bool
+	// closed is set by Shutdown and guarded by opMu. A start that waited for
+	// the shutdown to finish must not leave a process behind.
+	closed bool
 }
 
 func New(options Options) *Supervisor {
@@ -224,6 +227,7 @@ func (s *Supervisor) Shutdown() error {
 	}
 	s.opMu.Lock()
 	defer s.opMu.Unlock()
+	s.closed = true
 	s.mu.Lock()
 	appIDs := make([]string, 0, len(s.processes))
 	for appID := range s.processes {
@@ -346,6 +350,9 @@ func daemonRuntimeSpecByAppID(appID string, desired []Spec) (Spec, bool) {
 }
 
 func (s *Supervisor) start(spec Spec, signature string, identity Identity) error {
+	if s.closed {
+		return fmt.Errorf("daemon runtime supervisor is closed")
+	}
 	cmdPath, workingDir, err := s.launchPaths(spec)
 	if err != nil {
 		return err

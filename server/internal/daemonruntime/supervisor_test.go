@@ -744,3 +744,28 @@ func TestSupervisorNoticesExitOfDaemonWhoseChildLeftTheGroup(t *testing.T) {
 		return !status.Running && status.PID == 0
 	})
 }
+
+// A restart scheduled before the shutdown may get its turn after it. Nothing
+// would stop what it starts.
+func TestSupervisorStartsNothingAfterShutdown(t *testing.T) {
+	withTempCWD(t)
+	root := t.TempDir()
+	if err := os.MkdirAll(filepath.Join(root, "bin"), 0o755); err != nil {
+		t.Fatalf("mkdir daemon bin: %v", err)
+	}
+	if err := os.WriteFile(filepath.Join(root, "bin", "daemon"), []byte("#!/bin/sh\nexec sleep 60\n"), 0o755); err != nil {
+		t.Fatalf("write daemon script: %v", err)
+	}
+	sup := New(Options{})
+	if err := sup.Shutdown(); err != nil {
+		t.Fatalf("shutdown: %v", err)
+	}
+	spec := Spec{AppID: "late", ProcessID: "late", Enabled: true, AppRoot: root, Command: "bin/daemon", RestartPolicy: "never"}
+	err := sup.Reconcile([]Spec{spec})
+	defer func() { _ = sup.Shutdown() }()
+	for _, status := range sup.Snapshot() {
+		if status.Running {
+			t.Fatalf("the daemon was started after the shutdown (pid %d, err=%v)", status.PID, err)
+		}
+	}
+}

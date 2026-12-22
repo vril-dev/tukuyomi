@@ -712,6 +712,33 @@ func TestPSGIRuntimeSupervisorStartsOneProcessWhenAskedTwiceAtOnce(t *testing.T)
 	}
 }
 
+// A delayed start after a crash may have looked up the supervisor just before
+// the shutdown and get its turn after it. Nothing would stop what it starts.
+func TestRuntimeSupervisorsStartNothingAfterShutdown(t *testing.T) {
+	t.Run("php-fpm", func(t *testing.T) {
+		sup, mat := installSleepingPHPRuntimeForTest(t)
+		if err := sup.shutdown(); err != nil {
+			t.Fatalf("shutdown: %v", err)
+		}
+		before := liveChildrenForTest(t)
+		err := sup.reconcile([]PHPRuntimeMaterializedStatus{mat})
+		if started := newChildrenForTest(t, before); len(started) != 0 {
+			t.Fatalf("%d php-fpm masters were started after the shutdown (err=%v)", len(started), err)
+		}
+	})
+	t.Run("psgi", func(t *testing.T) {
+		sup, mat := installSleepingPSGIRuntimeForTest(t)
+		if err := sup.shutdown(); err != nil {
+			t.Fatalf("shutdown: %v", err)
+		}
+		before := liveChildrenForTest(t)
+		err := sup.reconcile([]PSGIRuntimeMaterializedStatus{mat})
+		if started := newChildrenForTest(t, before); len(started) != 0 {
+			t.Fatalf("%d starman masters were started after the shutdown (err=%v)", len(started), err)
+		}
+	})
+}
+
 // Reload on a runtime that is down because it crashed (and waits for its next
 // start) starts it now. Reload on a runtime that an operator stopped does not
 // undo that stop.

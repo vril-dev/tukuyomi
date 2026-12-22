@@ -333,6 +333,7 @@ HTTP/1 のクライアントは、tukuyomi がリクエストの本文を読み�
 - `action.host_rewrite`、`action.path_rewrite.prefix`、`action.query_rewrite` で outbound のリライトを設定します
 - `action.request_headers`、`action.response_headers` で上限付きのヘッダー制御を行います
 - ルートの `request_headers` で `Accept-Encoding` を設定または削除しても、変わるのはアップストリームへのリクエストだけです。1.7.3 から、Gateway は、クライアントのリクエストの `Accept-Encoding` で応答を圧縮するかどうかを決めます。以前はアップストリームへ送る側の値を使っていたため、ルートで設定すると、圧縮を受け付けないクライアントにも圧縮して返し、ルートで削除すると、圧縮しなくなりました。このヘッダーのためにアップストリームが圧縮した応答は、今までどおり、どのクライアントにもそのまま届きます。
+- Gateway は、一部だけの応答（206）を圧縮しません。`Content-Range` は、アップストリームが送った応答のバイト数を指すためです。
 - `access.allow_cidrs` と `access.deny_cidrs` で、マッチしたルートを Gateway listener が見ている送信元 IP によって制限できます。拒否 CIDR を先に評価し、許可 CIDR が 1 件でもある場合は一致を必須にします。特定の送信元だけを許可する場合は `access.allow_cidrs` だけを設定し、`access.deny_cidrs` は空にします。`*` は使えません。`X-Forwarded-For` は信頼しません
 - `response_header_sanitize` は最終的なレスポンスヘッダーの安全性ゲートです
 - 構造化エディタは、運用フローを次の順序で表示します

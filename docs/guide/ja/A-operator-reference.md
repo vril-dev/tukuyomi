@@ -457,6 +457,8 @@ routing model:
   受け付けない client にも圧縮して返し、route で削除すると、圧縮しなく
   なっていた。この header のために upstream が圧縮した response は、今まで
   どおり、どの client にもそのまま届く。
+- Gateway は、一部だけの response（206）を圧縮しない。`Content-Range` は、
+  upstream が送った response の byte 数を指すため。
 - `response_header_sanitize`: 最終 response-header safety gate
 - structured editor は次の順で workflow を見せる
   1. `Upstreams`

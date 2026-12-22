@@ -702,6 +702,8 @@ func maybeInjectBotDefenseTelemetry(res *http.Response) error {
 	if res.Header != nil {
 		res.Header.Set("Content-Length", strconv.FormatInt(res.ContentLength, 10))
 		res.Header.Del("ETag")
+		// Ranges of the file would not match the changed body.
+		res.Header.Del("Accept-Ranges")
 		res.Header.Set("X-Tukuyomi-Bot-Telemetry", "injected")
 	}
 	return nil
@@ -836,6 +838,12 @@ func maybeCompressProxyResponse(res *http.Response) error {
 	proxycompression.AppendVaryHeader(res.Header, "Accept-Encoding")
 	if !proxycompression.HasEntityBody(res.Request.Method, res.StatusCode) {
 		proxyResponseCompressionRuntimeMetrics.RecordSkipped(proxycompression.SkipBodyless)
+		return nil
+	}
+	// Content-Range counts the bytes of the form that was selected, which a
+	// compressed part would no longer be.
+	if res.StatusCode == http.StatusPartialContent {
+		proxyResponseCompressionRuntimeMetrics.RecordSkipped(proxycompression.SkipTransform)
 		return nil
 	}
 	if proxycompression.IsUpgrade(res) {

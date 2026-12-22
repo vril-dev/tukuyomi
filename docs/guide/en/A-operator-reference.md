@@ -491,6 +491,8 @@ Routing model:
   not accept compression, and a route that removed it stopped the
   compression. A response that the upstream compresses because of that
   header still reaches every client as it is.
+- The Gateway does not compress a partial response (206): `Content-Range`
+  counts the bytes of the response as the upstream sent it.
 - `response_header_sanitize`: the final response-header safety gate.
 - The structured editor surfaces the workflow in this order:
   1. `Upstreams`

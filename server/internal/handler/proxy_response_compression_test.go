@@ -12,6 +12,7 @@ import (
 	"strings"
 	"sync/atomic"
 	"testing"
+	"time"
 
 	"github.com/andybalholm/brotli"
 	"github.com/gin-gonic/gin"
@@ -92,6 +93,54 @@ func TestProxyResponseCompressionGzip(t *testing.T) {
 	}
 	if got := upstreamRequests.Load(); got != 1 {
 		t.Fatalf("unexpected upstream count: %d", got)
+	}
+}
+
+// A part of a response is sent as it is: Content-Range names bytes of the form
+// that the upstream selected.
+func TestProxyResponseCompressionSkipsPartialContent(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+	payload := strings.Repeat("hello proxy compression ", 32)
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "text/plain")
+		http.ServeContent(w, r, "payload.txt", time.Unix(1_700_000_000, 0), strings.NewReader(payload))
+	}))
+	defer upstream.Close()
+	proxyCfgPath := filepath.Join(t.TempDir(), "proxy.json")
+	raw := `{
+  "upstreams": [
+    { "name": "primary", "url": ` + strconv.Quote(upstream.URL) + `, "weight": 1, "enabled": true }
+  ],
+  "default_route": {"name":"fallback","action":{"upstream":"primary"}},
+  "max_response_buffer_bytes": 1048576,
+  "response_compression": {"enabled": true, "algorithms": ["gzip"], "min_bytes": 1, "mime_types": ["text/*"]}
+}`
+	if err := os.WriteFile(proxyCfgPath, []byte(raw), 0o600); err != nil {
+		t.Fatalf("write proxy config: %v", err)
+	}
+	if err := InitProxyRuntime(proxyCfgPath, 8); err != nil {
+		t.Fatalf("init proxy runtime: %v", err)
+	}
+	r := gin.New()
+	r.NoRoute(ProxyHandler)
+	srv := httptest.NewServer(r)
+	defer srv.Close()
+
+	client := &http.Client{Transport: &http.Transport{DisableCompression: true}}
+	req, _ := http.NewRequest(http.MethodGet, srv.URL+"/payload.txt", nil)
+	req.Header.Set("Accept-Encoding", "gzip")
+	req.Header.Set("Range", "bytes=0-99")
+	res, err := client.Do(req)
+	if err != nil {
+		t.Fatalf("request failed: %v", err)
+	}
+	defer res.Body.Close()
+	body, err := io.ReadAll(res.Body)
+	if err != nil {
+		t.Fatalf("read body: %v", err)
+	}
+	if res.StatusCode != http.StatusPartialContent || res.Header.Get("Content-Encoding") != "" || string(body) != payload[:100] || res.Header.Get("Content-Range") != "bytes 0-99/"+strconv.Itoa(len(payload)) {
+		t.Fatalf("status=%d Content-Encoding=%q Content-Range=%q body length=%d", res.StatusCode, res.Header.Get("Content-Encoding"), res.Header.Get("Content-Range"), len(body))
 	}
 }
 

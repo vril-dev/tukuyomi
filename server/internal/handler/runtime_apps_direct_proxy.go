@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"io"
 	"log"
+	"math"
 	"mime"
 	"net"
 	"net/http"
@@ -582,6 +583,27 @@ func buildStaticVhostResponse(r *http.Request, resolved vhostResolvedRequest) (*
 		_ = file.Close()
 		body = io.NopCloser(bytes.NewReader(nil))
 	} else {
+		header.Set("Accept-Ranges", "bytes")
+		switch start, length, result := staticRequestedRange(r, contentLength, etag, modTime); result {
+		case staticRangePartial:
+			// The size, the validators and the bytes all come from the opened file.
+			if _, err := file.Seek(start, io.SeekStart); err != nil {
+				_ = file.Close()
+				return nil, err
+			}
+			statusCode = http.StatusPartialContent
+			header.Set("Content-Range", fmt.Sprintf("bytes %d-%d/%d", start, start+length-1, contentLength))
+			body = struct {
+				io.Reader
+				io.Closer
+			}{io.LimitReader(file, length), file}
+			contentLength = length
+		case staticRangeUnsatisfiable:
+			_ = file.Close()
+			res := buildDirectStatusResponse(r, http.StatusRequestedRangeNotSatisfiable)
+			res.Header.Set("Content-Range", "bytes */"+strconv.FormatInt(contentLength, 10))
+			return res, nil
+		}
 		header.Set("Content-Length", strconv.FormatInt(contentLength, 10))
 	}
 	return &http.Response{
@@ -642,6 +664,90 @@ func shouldReturnNotModifiedForStatic(r *http.Request, etag string, modTime time
 		return false
 	}
 	return !modTime.After(ims.Add(time.Second))
+}
+
+type staticRangeResult int
+
+const (
+	// staticRangeNone sends the whole file.
+	staticRangeNone staticRangeResult = iota
+	staticRangePartial
+	staticRangeUnsatisfiable
+)
+
+// staticRequestedRange evaluates the Range header of a GET or HEAD request for
+// a file of the given size, as net/http.ServeContent does for one byte range:
+// the answer is 206 with the range, 416 for an invalid or unsatisfiable range,
+// and the whole file when If-Range does not match. The whole file is also sent,
+// which RFC 9110 section 14.2 permits, for another unit, for a header without a
+// range, for several ranges (they would multiply the response), and for an
+// empty file. A suffix of zero bytes is unsatisfiable, and a last position
+// beyond the size is cut to the end, however large the number is.
+func staticRequestedRange(r *http.Request, size int64, etag string, modTime time.Time) (start, length int64, result staticRangeResult) {
+	if r == nil || (r.Method != http.MethodGet && r.Method != http.MethodHead) || size <= 0 {
+		return 0, 0, staticRangeNone
+	}
+	const unit = "bytes="
+	raw := r.Header.Get("Range")
+	if len(raw) < len(unit) || !strings.EqualFold(raw[:len(unit)], unit) {
+		return 0, 0, staticRangeNone
+	}
+	spec := textproto.TrimString(raw[len(unit):])
+	if spec == "" || strings.Contains(spec, ",") || !staticIfRangeAllows(r, etag, modTime) {
+		return 0, 0, staticRangeNone
+	}
+	first, last, ok := strings.Cut(spec, "-")
+	if !ok {
+		return 0, 0, staticRangeUnsatisfiable
+	}
+	first, last = textproto.TrimString(first), textproto.TrimString(last)
+	if first == "" {
+		suffix, ok := parseStaticRangeNumber(last)
+		if !ok || suffix == 0 {
+			return 0, 0, staticRangeUnsatisfiable
+		}
+		suffix = min(suffix, size)
+		return size - suffix, suffix, staticRangePartial
+	}
+	start, ok = parseStaticRangeNumber(first)
+	if !ok || start >= size {
+		return 0, 0, staticRangeUnsatisfiable
+	}
+	end := size - 1
+	if last != "" {
+		position, ok := parseStaticRangeNumber(last)
+		if !ok || position < start {
+			return 0, 0, staticRangeUnsatisfiable
+		}
+		end = min(position, end)
+	}
+	return start, end - start + 1, staticRangePartial
+}
+
+// parseStaticRangeNumber reads the digits of a byte position. A number beyond
+// the int64 range is the largest value, so that it is cut to the file size.
+func parseStaticRangeNumber(in string) (int64, bool) {
+	n, err := strconv.ParseUint(in, 10, 63)
+	if errors.Is(err, strconv.ErrRange) {
+		return math.MaxInt64, true
+	}
+	return int64(n), err == nil
+}
+
+// staticIfRangeAllows reports whether the validator in If-Range, if there is
+// one, still describes the file (RFC 9110 section 13.1.5): an entity tag by
+// strong comparison, so that the weak tag of a static file never matches, or
+// the modification time to the second.
+func staticIfRangeAllows(r *http.Request, etag string, modTime time.Time) bool {
+	raw := textproto.TrimString(r.Header.Get("If-Range"))
+	if raw == "" {
+		return true
+	}
+	if strings.HasPrefix(raw, `"`) || strings.HasPrefix(raw, "W/") {
+		return raw == etag && !strings.HasPrefix(etag, "W/")
+	}
+	since, err := http.ParseTime(raw)
+	return err == nil && !modTime.IsZero() && since.Unix() == modTime.Unix()
 }
 
 func staticIfNoneMatchMatches(raw string, etag string) bool {

@@ -158,6 +158,31 @@ Runtime App の直接配信では、PHP-FPM / PSGI へリクエストを渡す�
 - `Proxy` リクエストヘッダーは Runtime App backend へ渡さないため、
   PHP-FPM の `HTTP_PROXY` にもなりません
 
+静的ファイルは Gateway 自身が返します。static Runtime App のファイルと、
+PHP-FPM app / PSGI app が `try_files` でドキュメントルートから返すファイルが
+対象です。ファイルを返す応答（200 と 206）には、`ETag`、`Last-Modified`、
+`Accept-Ranges: bytes` を付けます。
+
+- `If-None-Match` と `If-Modified-Since` には 304 を返します
+- 1 つのバイト範囲を求めるリクエスト（`Range: bytes=0-1023`、
+  `bytes=1024-`、`bytes=-500`）には、`Content-Range` を付けて 206 を返します。
+  ファイルの末尾より後ろから始まる範囲には 416 と
+  `Content-Range: bytes */<size>` を返します。末尾より後ろの終了位置は、
+  ファイルの末尾までに切り詰めます
+- `If-Range` は、更新時刻（`Last-Modified` の形）で判定します。静的ファイルの
+  `ETag` は弱いタグなので、`ETag` を入れた `If-Range` は一致せず、
+  ファイル全体を返します
+- 範囲が複数ある、単位が `bytes` 以外、`If-Range` が一致しない、ファイルが
+  空、のいずれかのときは、200 でファイル全体を返します。HEAD には、ファイル
+  そのもののヘッダーを返します（後で述べるスクリプトを差し込むページでも
+  同じです）
+- 一部だけの応答は、圧縮せず、レスポンスキャッシュにも保存しません。
+  `Range` 付きのリクエストはキャッシュを通りません。Gateway は静的ファイルを
+  圧縮しないため、レスポンス圧縮の対象にもなりません
+- Bot Defense のデバイスシグナル用スクリプトを差し込んだページには、`ETag` も
+  `Accept-Ranges` も付けません。そのページへの範囲指定のリクエストには、
+  スクリプトを入れない、ファイルそのものの範囲を返します
+
 PHP-FPM app では、`php_fpm_pool_settings` に PHP-FPM pool directive を 1 行
 ずつ書けます。ただし raw PHP-FPM passthrough ではありません。tukuyomi は
 listener、実行 identity、path、include、PHP ini override など、生成 runtime

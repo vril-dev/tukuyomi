@@ -212,6 +212,33 @@ Runtime Apps also enforce a web-server style public-file boundary:
 - the request header `Proxy` is stripped before Runtime App backend
   delivery, so PHP-FPM never receives it as `HTTP_PROXY`
 
+The Gateway sends static files itself: the files of static Runtime Apps, and
+the files that PHP-FPM and PSGI apps serve from their document root through
+`try_files`. An answer with the file (200 or 206) carries `ETag`,
+`Last-Modified` and `Accept-Ranges: bytes`:
+
+- `If-None-Match` and `If-Modified-Since` are answered with 304.
+- A request for one byte range (`Range: bytes=0-1023`, `bytes=1024-` or
+  `bytes=-500`) is answered with 206 and a `Content-Range` header, so that
+  players can seek in audio and video and a download can be resumed. A range
+  that starts beyond the end of the file is answered with 416 and
+  `Content-Range: bytes */<size>`. A last position beyond the end is cut to
+  the end of the file.
+- `If-Range` is honoured with the modification time, in the form of
+  `Last-Modified`. The tag of a static file is weak, so an `If-Range` that
+  holds the `ETag` never matches, and the whole file is sent.
+- The whole file is sent, with 200, when the request has several ranges, a
+  unit other than `bytes`, an `If-Range` that no longer matches, or when the
+  file is empty. HEAD gets the headers of the file itself, also for a page
+  into which GET gets a script (see below).
+- A partial answer is never compressed and never stored in the response
+  cache. A request with `Range` bypasses the cache and is read from the
+  file. The Gateway does not compress static files at all: response
+  compression does not apply to them.
+- A page into which the Bot Defense device-signal script is injected has no
+  `ETag` and no `Accept-Ranges`, and a request for a range of it is answered
+  with the range of the file, without the script.
+
 For PHP-FPM apps, `php_fpm_pool_settings` accepts one allowlisted PHP-FPM pool
 directive per line. It is not raw PHP-FPM passthrough: tukuyomi rejects
 listener, identity, path, include, and PHP ini override directives that would

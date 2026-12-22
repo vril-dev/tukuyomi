@@ -425,6 +425,7 @@ Routing model:
 - `action.host_rewrite`, `action.path_rewrite.prefix`, and `action.query_rewrite` rewrite outbound traffic.
 - `action.request_headers` and `action.response_headers` allow bounded header manipulation.
 - An `Accept-Encoding` that a route sets or removes in `request_headers` changes only the request to the upstream. From 1.7.3, the Gateway compresses a response by the `Accept-Encoding` of the client's request. Before, it used the one sent to the upstream, so a route that set it made the Gateway compress for clients that did not accept compression, and a route that removed it stopped the compression. A response that the upstream compresses because of that header still reaches every client as it is.
+- The Gateway does not compress a partial response (206): `Content-Range` counts the bytes of the response as the upstream sent it.
 - `access.allow_cidrs` and `access.deny_cidrs` restrict a matched route by
   Gateway listener source IP. Deny entries are checked first; a non-empty
   allow list requires a match. To allow only specific sources, set

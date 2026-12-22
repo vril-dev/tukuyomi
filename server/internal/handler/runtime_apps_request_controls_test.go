@@ -5,6 +5,7 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 
 	"net/http"
 	"net/http/httptest"
@@ -306,6 +307,101 @@ func TestValidateVhostConfigRejectsPlaintextBasicAuthHash(t *testing.T) {
 	if _, err := ValidateVhostConfigRawWithInventory(raw, PHPRuntimeInventoryFile{}); err == nil || !strings.Contains(err.Error(), "password_hash must be a valid bcrypt hash") {
 		t.Fatalf("ValidateVhostConfigRawWithInventory err=%v", err)
 	}
+}
+
+// An unknown user name is answered after the same password check as a known
+// one, so that the answer time does not show which names exist.
+func TestVhostBasicAuthChecksPasswordOfUnknownUser(t *testing.T) {
+	hash, err := bcrypt.GenerateFromPassword([]byte("s3cret"), bcrypt.DefaultCost)
+	if err != nil {
+		t.Fatalf("GenerateFromPassword: %v", err)
+	}
+	auth := &VhostBasicAuth{Users: []VhostBasicAuthUser{{Username: "alice", PasswordHash: string(hash)}}}
+	refused := func(username, password string) time.Duration {
+		t.Helper()
+		req := httptest.NewRequest(http.MethodGet, "http://example.test/", nil)
+		req.SetBasicAuth(username, password)
+		start := time.Now()
+		resp, err := enforceVhostBasicAuth(req, auth)
+		elapsed := time.Since(start)
+		if err != nil || resp == nil || resp.StatusCode != http.StatusUnauthorized {
+			t.Fatalf("user %q: resp=%v err=%v, want 401", username, resp, err)
+		}
+		return elapsed
+	}
+	shortest := func(username string) time.Duration {
+		return min(refused(username, "wrong"), refused(username, "wrong"), refused(username, "wrong"))
+	}
+	known, unknown := shortest("alice"), shortest("mallory")
+	if unknown < known/4 {
+		t.Errorf("unknown user refused in %s, known user in %s", unknown, known)
+	}
+	// The password of a configured user does not let another name in.
+	refused("mallory", "s3cret")
+}
+
+// Rewrite patterns are compiled when the configuration is read, not again for
+// every request.
+func TestVhostRewriteRulesAreNotCompiledPerRequest(t *testing.T) {
+	cfg, err := ValidateVhostConfigRawWithInventory(`{"vhosts":[{"name":"docs","mode":"static","hostname":"127.0.0.1","listen_port":9401,"document_root":"data/runtime-sites/docs/public","rewrite_rules":[{"pattern":"^/old/([a-z]+)$","replacement":"/new/$1"}]}]}`, PHPRuntimeInventoryFile{})
+	if err != nil {
+		t.Fatalf("ValidateVhostConfigRawWithInventory: %v", err)
+	}
+	rules := cfg.Vhosts[0].RewriteRules
+	if path, _, _, err := applyVhostRewriteRules("/old/page", "", rules); err != nil || path != "/new/page" {
+		t.Fatalf("path=%q err=%v want /new/page", path, err)
+	}
+	// A path that no rule matches needs next to no memory; compiling the
+	// pattern takes dozens of allocations.
+	allocs := testing.AllocsPerRun(100, func() {
+		_, _, _, _ = applyVhostRewriteRules("/other", "", rules)
+	})
+	if allocs > 5 {
+		t.Errorf("allocations per request=%.0f", allocs)
+	}
+}
+
+// Requests read a copy of the configuration that the runtime holds, so the
+// compiled patterns have to reach it at startup and on a save.
+func TestRuntimeAppsConfigKeepsCompiledRewritePatterns(t *testing.T) {
+	restore := resetPHPProxyFoundationForTest(t)
+	defer restore()
+	t.Chdir(t.TempDir())
+
+	raw := func(pattern string) string {
+		return `{"vhosts":[{"name":"docs","mode":"static","hostname":"127.0.0.1","listen_port":9401,"document_root":"data/runtime-sites/docs/public","rewrite_rules":[{"pattern":"` + pattern + `","replacement":"/new"}]}]}`
+	}
+	check := func(when string) {
+		t.Helper()
+		rules := currentVhostConfig().Vhosts[0].RewriteRules
+		if rules[0].compiled == nil || rules[0].compiled.String() != rules[0].Pattern {
+			t.Errorf("%s: pattern %q is compiled as %v", when, rules[0].Pattern, rules[0].compiled)
+		}
+	}
+
+	inventoryPath := filepath.Join("data", "php-fpm", "inventory.json")
+	vhostPath := filepath.Join("data", "php-fpm", "vhosts.json")
+	initConfigDBStoreForTest(t)
+	inventory := importPHPRuntimeInventoryDBForTest(t, defaultPHPRuntimeInventoryRaw, inventoryPath)
+	importVhostRuntimeDBForTest(t, raw("^/old$"), inventory)
+	if err := InitPHPRuntimeInventoryRuntime(inventoryPath, 2); err != nil {
+		t.Fatalf("InitPHPRuntimeInventoryRuntime: %v", err)
+	}
+	if err := InitVhostRuntime(vhostPath, 2); err != nil {
+		t.Fatalf("InitVhostRuntime: %v", err)
+	}
+	check("startup")
+
+	_, etag, _, _ := VhostConfigSnapshot()
+	if _, _, err := ApplyVhostConfigRaw(etag, raw("^/older$")); err != nil {
+		t.Fatalf("ApplyVhostConfigRaw: %v", err)
+	}
+	check("save")
+
+	if _, _, _, err := RollbackVhostConfig(); err != nil {
+		t.Fatalf("RollbackVhostConfig: %v", err)
+	}
+	check("rollback")
 }
 
 func serveProxyTestRequest(t *testing.T, req *http.Request) *httptest.ResponseRecorder {

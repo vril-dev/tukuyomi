@@ -184,6 +184,7 @@ type VhostRewriteRule struct {
 	Replacement   string `json:"replacement,omitempty"`
 	Flag          string `json:"flag,omitempty"`
 	PreserveQuery bool   `json:"preserve_query,omitempty"`
+	compiled      *regexp.Regexp
 }
 
 type VhostAccessRule struct {
@@ -1701,9 +1702,11 @@ func validateVhostRewriteRules(rules []VhostRewriteRule, field string) error {
 		if strings.ContainsAny(rule.Pattern, "\r\n") {
 			return fmt.Errorf("%s.pattern must be a single line", ruleField)
 		}
-		if _, err := regexp.Compile(rule.Pattern); err != nil {
+		compiled, err := regexp.Compile(rule.Pattern)
+		if err != nil {
 			return fmt.Errorf("%s.pattern: %w", ruleField, err)
 		}
+		rules[i].compiled = compiled
 		if strings.ContainsAny(rule.Replacement, "\r\n") {
 			return fmt.Errorf("%s.replacement must be a single line", ruleField)
 		}

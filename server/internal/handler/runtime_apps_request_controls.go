@@ -102,7 +102,7 @@ func applyVhostRewriteRules(requestPath string, rawQuery string, rules []VhostRe
 		restart := false
 		matched := false
 		for _, rule := range rules {
-			re, err := regexp.Compile(rule.Pattern)
+			re, err := vhostRewriteCompiledRegexp(rule)
 			if err != nil {
 				return "", "", nil, err
 			}
@@ -134,6 +134,16 @@ func applyVhostRewriteRules(requestPath string, rawQuery string, rules []VhostRe
 		}
 	}
 	return "", "", nil, fmt.Errorf("rewrite limit exceeded for %q", requestPath)
+}
+
+// vhostRewriteCompiledRegexp returns the pattern that validation compiled. A
+// rule that was not validated is compiled here; the result is not stored,
+// because requests share the rules.
+func vhostRewriteCompiledRegexp(rule VhostRewriteRule) (*regexp.Regexp, error) {
+	if rule.compiled != nil {
+		return rule.compiled, nil
+	}
+	return regexp.Compile(rule.Pattern)
 }
 
 func splitVhostRewriteResult(rewritten string, originalQuery string, preserveQuery bool) (string, string) {
@@ -225,6 +235,12 @@ func enforceVhostBasicAuth(r *http.Request, auth *VhostBasicAuth) (*http.Respons
 			return buildVhostUnauthorizedResponse(r, auth.Realm), nil
 		}
 		return nil, nil
+	}
+	// An unknown name takes the same check, against a configured hash so that
+	// it costs the same, and the result is not used. The answer time then does
+	// not show which names exist.
+	if len(auth.Users) > 0 {
+		_ = bcrypt.CompareHashAndPassword([]byte(auth.Users[0].PasswordHash), []byte(password))
 	}
 	return buildVhostUnauthorizedResponse(r, auth.Realm), nil
 }

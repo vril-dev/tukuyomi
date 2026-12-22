@@ -22,14 +22,18 @@ import (
 
 const (
 	daemonRuntimeDefaultStopSec = 5
-	daemonRuntimeMaxRestart     = 5
-	daemonRuntimeRestartWindow  = time.Minute
-	daemonRuntimeRestartDelay   = 2 * time.Second
-	daemonRuntimeDefaultLogTail = 16 * 1024
-	daemonRuntimeMaxLogTail     = 64 * 1024
-	daemonRuntimeMaxLogBytes    = 10 * 1024 * 1024
-	daemonRuntimeLocalArchives  = 3
-	daemonRuntimeArchiveSuffix  = ".log.gz"
+	// daemonRuntimeOutputWaitDelay is how long the output of a daemon that has
+	// exited is read, when a child that left its process group keeps it open. It
+	// is shorter than the wait after the kill in stop.
+	daemonRuntimeOutputWaitDelay = 2 * time.Second
+	daemonRuntimeMaxRestart      = 5
+	daemonRuntimeRestartWindow   = time.Minute
+	daemonRuntimeRestartDelay    = 2 * time.Second
+	daemonRuntimeDefaultLogTail  = 16 * 1024
+	daemonRuntimeMaxLogTail      = 64 * 1024
+	daemonRuntimeMaxLogBytes     = 10 * 1024 * 1024
+	daemonRuntimeLocalArchives   = 3
+	daemonRuntimeArchiveSuffix   = ".log.gz"
 )
 
 type ProcessStatus struct {
@@ -359,6 +363,7 @@ func (s *Supervisor) start(spec Spec, signature string, identity Identity) error
 	cmd.Env = s.launchEnv(spec)
 	cmd.Stdout = logFile
 	cmd.Stderr = logFile
+	cmd.WaitDelay = daemonRuntimeOutputWaitDelay
 	if uint32(os.Geteuid()) != identity.UID || uint32(os.Getegid()) != identity.GID {
 		cmd.SysProcAttr = &syscall.SysProcAttr{
 			Credential: &syscall.Credential{
@@ -390,6 +395,9 @@ func (s *Supervisor) start(spec Spec, signature string, identity Identity) error
 
 	go func() {
 		err := procgroup.Wait(cmd)
+		if errors.Is(err, exec.ErrWaitDelay) {
+			err = nil // it exited successfully; only its output was still open
+		}
 		proc.done <- err
 		close(proc.done)
 		s.handleExit(proc, err)

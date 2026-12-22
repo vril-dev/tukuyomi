@@ -695,3 +695,52 @@ func TestSupervisorStopsDaemonThatAnswersSIGTERMWithItsOwnStatus(t *testing.T) {
 		t.Fatalf("shutdown: %v", err)
 	}
 }
+
+// A child that left the process group survives the daemon and keeps its output
+// open. The exit of the daemon has to be noticed all the same.
+func TestSupervisorNoticesExitOfDaemonWhoseChildLeftTheGroup(t *testing.T) {
+	if _, err := exec.LookPath("setsid"); err != nil {
+		t.Skip("setsid is not installed")
+	}
+	withTempCWD(t)
+	root := t.TempDir()
+	if err := os.MkdirAll(filepath.Join(root, "bin"), 0o755); err != nil {
+		t.Fatalf("mkdir daemon bin: %v", err)
+	}
+	if err := os.WriteFile(filepath.Join(root, "bin", "daemon"), []byte("#!/bin/sh\nsetsid sleep 60 &\necho \"child $!\"\nexec sleep 60\n"), 0o755); err != nil {
+		t.Fatalf("write daemon script: %v", err)
+	}
+	sup := New(Options{})
+	spec := Spec{AppID: "detaching", ProcessID: "detaching", Enabled: true, AppRoot: root, Command: "bin/daemon", RestartPolicy: "never"}
+	childPID := 0
+	t.Cleanup(func() {
+		if childPID > 0 {
+			_ = syscall.Kill(childPID, syscall.SIGKILL)
+		}
+		_ = sup.Shutdown()
+	})
+	if err := sup.Reconcile([]Spec{spec}); err != nil {
+		t.Fatalf("reconcile: %v", err)
+	}
+	waitUntil(t, func() bool {
+		log, err := sup.LogTail(spec.AppID, 0)
+		if err != nil {
+			t.Fatalf("log tail: %v", err)
+		}
+		line, _, complete := strings.Cut(strings.TrimPrefix(log.Tail, "child "), "\n")
+		if !complete {
+			return false
+		}
+		childPID, err = strconv.Atoi(line)
+		if err != nil {
+			t.Fatalf("pid of the child: %v (log %q)", err, log.Tail)
+		}
+		return true
+	})
+	if err := syscall.Kill(sup.Snapshot()[0].PID, syscall.SIGKILL); err != nil {
+		t.Fatalf("kill daemon: %v", err)
+	}
+	waitDaemonStatus(t, sup, spec.AppID, func(status ProcessStatus) bool {
+		return !status.Running && status.PID == 0
+	})
+}

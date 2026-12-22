@@ -219,14 +219,15 @@ defaults:
   no empty chunked body to an HTTP/1 upstream and no empty DATA frame to
   an HTTP/2 upstream. `POST`, `PUT` and `PATCH` without a body carry
   `Content-Length: 0`.
-- A request from an HTTP/2 or HTTP/3 client keeps its trailers when it is
-  forwarded to an HTTP/2 or HTTP/1 upstream, whether or not it has body
-  data. The Gateway reads the trailers when the body ends, so they can carry
-  a value that the client knows only then, such as a checksum or a final
-  status. A request that announces trailers goes to an HTTP/1 upstream as a
-  chunked body and to an HTTP/2 upstream without a `content-length` field. A
-  request without trailers keeps the framing that the client sent. Trailers
-  of an HTTP/1 client are not forwarded.
+- Trailers that an HTTP/2 or HTTP/3 client announces in the `Trailer` header
+  are forwarded to an HTTP/2 or HTTP/1 upstream, whether or not the request
+  has body data. The Gateway reads their values when the body ends, so they
+  can carry a value that the client knows only then, such as a checksum or a
+  final status. A request that announces trailers goes to an HTTP/1 upstream
+  as a chunked body and to an HTTP/2 upstream without a `content-length`
+  field. Trailers that the client does not announce may not reach the
+  upstream. A request that announces none keeps the framing that the client
+  sent. Trailers of an HTTP/1 client are not forwarded.
 
 ## 6.5 Bridge to the next chapter
 

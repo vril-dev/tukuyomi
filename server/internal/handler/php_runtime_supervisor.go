@@ -10,7 +10,6 @@ import (
 	"fmt"
 	"io"
 	"log"
-	"math"
 	"net"
 	"net/http"
 	"os"
@@ -1195,9 +1194,7 @@ func phpRuntimeMaterializationSignature(mat PHPRuntimeMaterializedStatus) (strin
 	sum.Write([]byte{0})
 	sum.Write([]byte(mat.RunGroup))
 	sum.Write([]byte{0})
-	// The runtime user can write here. ReadTail with no limit on the length
-	// reads the whole file and does not wait on a pipe left in its place.
-	configBody, err := runtimefiles.ReadTail(mat.RuntimeDir, mat.ConfigFile, math.MaxInt64)
+	configBody, err := readRuntimeSignatureFile(mat.RuntimeDir, mat.ConfigFile)
 	if err != nil {
 		return "", err
 	}
@@ -1206,7 +1203,7 @@ func phpRuntimeMaterializationSignature(mat PHPRuntimeMaterializedStatus) (strin
 	for _, poolFile := range mat.PoolFiles {
 		sum.Write([]byte(poolFile))
 		sum.Write([]byte{0})
-		body, err := runtimefiles.ReadTail(mat.RuntimeDir, poolFile, math.MaxInt64)
+		body, err := readRuntimeSignatureFile(mat.RuntimeDir, poolFile)
 		if err != nil {
 			return "", err
 		}
@@ -1214,6 +1211,25 @@ func phpRuntimeMaterializationSignature(mat PHPRuntimeMaterializedStatus) (strin
 		sum.Write([]byte{0})
 	}
 	return hex.EncodeToString(sum.Sum(nil)), nil
+}
+
+// runtimeSignatureFileMaxBytes caps a file that a signature reads. The files
+// that the Gateway writes there are far smaller.
+const runtimeSignatureFileMaxBytes = 1 << 20
+
+// readRuntimeSignatureFile reads a whole file of a runtime directory for a
+// signature. The runtime user can write there, so the file is read with
+// ReadTail, which does not wait on a pipe left in its place, and one larger
+// than runtimeSignatureFileMaxBytes is refused before it is read.
+func readRuntimeSignatureFile(dir, path string) ([]byte, error) {
+	body, err := runtimefiles.ReadTail(dir, path, runtimeSignatureFileMaxBytes+1)
+	if err != nil {
+		return nil, err
+	}
+	if len(body) > runtimeSignatureFileMaxBytes {
+		return nil, fmt.Errorf("%q is larger than %d bytes", path, runtimeSignatureFileMaxBytes)
+	}
+	return body, nil
 }
 
 func currentMaterializedRuntime(runtimeID string) (PHPRuntimeMaterializedStatus, bool) {
@@ -2139,8 +2155,7 @@ func psgiRuntimeMaterializationSignature(mat PSGIRuntimeMaterializedStatus) (str
 		writeHashPart(key)
 		writeHashPart(mat.Env[key])
 	}
-	// Not os.ReadFile: see phpRuntimeMaterializationSignature.
-	manifest, err := runtimefiles.ReadTail(mat.RuntimeDir, mat.ManifestFile, math.MaxInt64)
+	manifest, err := readRuntimeSignatureFile(mat.RuntimeDir, mat.ManifestFile)
 	if err != nil {
 		return "", err
 	}

@@ -9,6 +9,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"runtime"
 	"strconv"
 	"strings"
 	"sync"
@@ -780,6 +781,45 @@ func TestRuntimeMaterializationSignaturesDoNotWaitForPipe(t *testing.T) {
 				_ = writer.Close()
 			}
 			<-done
+		}
+	}
+}
+
+// The runtime user can also leave a huge file, which may be sparse, where a
+// signature reads. It is refused without reading it into memory.
+func TestRuntimeMaterializationSignaturesRefuseHugeFiles(t *testing.T) {
+	dir := t.TempDir()
+	regular := filepath.Join(dir, "regular")
+	if err := os.WriteFile(regular, []byte("x"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	huge := filepath.Join(dir, "huge")
+	if err := os.WriteFile(huge, nil, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Truncate(huge, 256<<20); err != nil {
+		t.Fatal(err)
+	}
+	for name, sign := range map[string]func() (string, error){
+		"php-fpm config": func() (string, error) {
+			return phpRuntimeMaterializationSignature(PHPRuntimeMaterializedStatus{RuntimeDir: dir, ConfigFile: huge})
+		},
+		"php-fpm pool": func() (string, error) {
+			return phpRuntimeMaterializationSignature(PHPRuntimeMaterializedStatus{RuntimeDir: dir, ConfigFile: regular, PoolFiles: []string{huge}})
+		},
+		"psgi manifest": func() (string, error) {
+			return psgiRuntimeMaterializationSignature(PSGIRuntimeMaterializedStatus{RuntimeDir: dir, ManifestFile: huge})
+		},
+	} {
+		var before, after runtime.MemStats
+		runtime.ReadMemStats(&before)
+		_, err := sign()
+		runtime.ReadMemStats(&after)
+		if err == nil {
+			t.Errorf("%s: a huge file was accepted", name)
+		}
+		if allocated := after.TotalAlloc - before.TotalAlloc; allocated > 8<<20 {
+			t.Errorf("%s: allocated %d bytes", name, allocated)
 		}
 	}
 }

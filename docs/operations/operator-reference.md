@@ -771,6 +771,10 @@ Main endpoint groups:
 
 ## Policy Files and Security Controls
 
+A policy is rejected when two keys under `hosts` name the same host after
+normalization, such as `example.com` and `example.com.`, or keys that differ
+only in letter case.
+
 ### WAF Bypass / Special Rule Application
 
 `paths.bypass_file` defaults to `conf/waf-bypass.json`.

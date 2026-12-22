@@ -656,6 +656,8 @@ curl -sS \
 
 ## ポリシーファイルとセキュリティ制御
 
+`hosts` のキーを正規化すると同じホストになるものが 2 つあるポリシーは、エラーになります（`example.com` と `example.com.`、大文字と小文字だけが違うキーなど）。
+
 ### WAF バイパス ／特殊ルール
 
 `paths.bypass_file` の既定は `conf/waf-bypass.json` です。

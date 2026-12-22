@@ -744,6 +744,10 @@ groups:
 
 ## A.5 Policy files and security controls
 
+A policy is rejected when two keys under `hosts` name the same host after
+normalization, such as `example.com` and `example.com.`, or keys that differ
+only in letter case.
+
 ### A.5.1 WAF bypass / special rule
 
 `paths.bypass_file` defaults to `conf/waf-bypass.json`.

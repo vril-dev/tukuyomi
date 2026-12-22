@@ -687,6 +687,10 @@ endpoint 群:
 
 ## A.5　Policy Files と Security Controls
 
+`hosts` の下に、正規化すると同じ host になる key が 2 つある policy は、
+エラーになる（`example.com` と `example.com.`、大文字と小文字だけが違う
+key など）。
+
 ### A.5.1　WAF Bypass / Special Rule
 
 `paths.bypass_file` の既定は `conf/waf-bypass.json`。

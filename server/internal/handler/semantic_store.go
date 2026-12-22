@@ -779,6 +779,9 @@ func buildSemanticRuntimeFromRaw(raw []byte) (*runtimeSemanticConfig, error) {
 		if err != nil {
 			return nil, fmt.Errorf("hosts[%q]: %w", rawHost, err)
 		}
+		if _, exists := runtime.Hosts[hostKey]; exists {
+			return nil, fmt.Errorf("hosts[%q]: duplicate normalized host scope %q", rawHost, hostKey)
+		}
 		hostObject, err := decodeSemanticObjectValue(rawScope, fmt.Sprintf("hosts[%q]", rawHost))
 		if err != nil {
 			return nil, err

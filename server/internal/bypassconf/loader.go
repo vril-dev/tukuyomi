@@ -267,6 +267,9 @@ func parseJSON(raw string) (File, error) {
 		if err != nil {
 			return File{}, fmt.Errorf("hosts[%q]: %w", rawHost, err)
 		}
+		if _, exists := next.Hosts[hostKey]; exists {
+			return File{}, fmt.Errorf("hosts[%q]: duplicate normalized host scope %q", rawHost, hostKey)
+		}
 		entries, err := normalizeEntries(scope.Entries, fmt.Sprintf("hosts[%q].entries", rawHost))
 		if err != nil {
 			return File{}, err

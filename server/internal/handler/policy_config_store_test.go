@@ -10,9 +10,9 @@ import (
 	"strings"
 	"testing"
 
-	"github.com/gin-gonic/gin"
-
 	"tukuyomi/internal/bypassconf"
+
+	"github.com/gin-gonic/gin"
 )
 
 func TestNormalizedPolicyConfigStoresTypedRowsAndVersions(t *testing.T) {
@@ -274,4 +274,44 @@ func countPolicyRowsForTest(t *testing.T, db *sql.DB, table string) int {
 		t.Fatalf("count %s: %v", table, err)
 	}
 	return count
+}
+
+// Two host keys that normalize to the same name would make the scope in effect
+// depend on map iteration order, so every per-host policy rejects them.
+func TestPolicyHostScopesRejectDuplicateNormalizedHosts(t *testing.T) {
+	parsers := map[string]func(string) error{
+		"rate_limit": func(raw string) error {
+			_, err := ValidateRateLimitRaw(raw)
+			return err
+		},
+		"country_block": func(raw string) error {
+			_, err := ParseCountryBlockRaw(raw)
+			return err
+		},
+		"bot_defense": func(raw string) error {
+			_, err := ValidateBotDefenseRaw(raw)
+			return err
+		},
+		"semantic": func(raw string) error {
+			_, err := ValidateSemanticRaw(raw)
+			return err
+		},
+		"ip_reputation": func(raw string) error {
+			_, err := ValidateIPReputationRaw(raw)
+			return err
+		},
+	}
+	for name, parse := range parsers {
+		t.Run(name, func(t *testing.T) {
+			if err := parse(`{"default":{},"hosts":{"example.com":{},"example.org.":{}}}`); err != nil {
+				t.Fatalf("distinct hosts: %v", err)
+			}
+			for _, other := range []string{"example.com.", "EXAMPLE.com"} {
+				err := parse(`{"default":{},"hosts":{"example.com":{},"` + other + `":{}}}`)
+				if err == nil || !strings.Contains(err.Error(), `duplicate normalized host scope "example.com"`) {
+					t.Fatalf("hosts example.com and %s: error = %v, want duplicate host scope", other, err)
+				}
+			}
+		})
+	}
 }

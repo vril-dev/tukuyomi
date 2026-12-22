@@ -507,6 +507,9 @@ func buildIPReputationRuntimeFromRaw(raw []byte) (runtimeIPReputationConfig, err
 		if err != nil {
 			return runtimeIPReputationConfig{}, fmt.Errorf("hosts[%q]: %w", rawHost, err)
 		}
+		if _, exists := runtime.Hosts[hostKey]; exists {
+			return runtimeIPReputationConfig{}, fmt.Errorf("hosts[%q]: duplicate normalized host scope %q", rawHost, hostKey)
+		}
 		hostObject, err := decodeIPReputationObjectValue(rawScope, fmt.Sprintf("hosts[%q]", rawHost))
 		if err != nil {
 			return runtimeIPReputationConfig{}, err

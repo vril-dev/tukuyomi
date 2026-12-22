@@ -175,6 +175,11 @@ Optional:
 - `php_admin_value`
 - `php_fpm_pool_settings` for allowlisted PHP-FPM pool tuning
 
+Give the users of a basic auth password hashes of the same bcrypt cost. A user
+name that is not configured is checked against the costliest hash, so that it
+takes as long as a known name; a user with a cheaper hash is answered sooner,
+which shows that the name exists.
+
 When `try_files` is empty, tukuyomi only serves the requested path or
 directory index. Missing paths return `404`; they do not implicitly fall
 through to `index.php`. Add `/index.php?$query_string` explicitly when the

@@ -123,6 +123,8 @@ PHP-FPM Runtime App の必須項目は次のとおりです。
 - `max_request_body_bytes`
 - allowlist された PHP-FPM pool tuning 用 `php_fpm_pool_settings`
 
+Basic 認証の利用者のパスワードハッシュは、bcrypt のコストをそろえてください。設定に無い利用者名は、コストが最も大きいハッシュで照合するので、設定にある利用者名と同じだけ時間がかかります。コストの小さいハッシュの利用者はそれより早く答えるため、その名前があることが分かってしまいます。
+
 `try_files` を省略した場合、Tukuyomi は `index.php` へフォールバックしません。
 存在しない静的 path は `404` を返します。front controller 型のアプリでは
 `/index.php?$query_string` を明示的に設定してください。

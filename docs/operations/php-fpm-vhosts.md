@@ -124,6 +124,8 @@ Optional controls:
 - `max_request_body_bytes`
 - `php_fpm_pool_settings` for allowlisted PHP-FPM pool tuning
 
+Give the users of a basic auth password hashes of the same bcrypt cost. A user name that is not configured is checked against the costliest hash, so that it takes as long as a known name; a user with a cheaper hash is answered sooner, which shows that the name exists.
+
 If `try_files` is omitted, Tukuyomi does not fall back to `index.php`.
 Missing static paths return `404`. Configure `/index.php?$query_string`
 explicitly for front-controller applications.

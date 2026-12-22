@@ -340,6 +340,46 @@ func TestVhostBasicAuthChecksPasswordOfUnknownUser(t *testing.T) {
 	refused("mallory", "s3cret")
 }
 
+// Users may have hashes of different costs, as when some come from another
+// tool. An unknown name takes the check of the most costly one, so that it is
+// not answered faster than the slowest configured name.
+func TestVhostBasicAuthChecksUnknownUserAgainstCostliestHash(t *testing.T) {
+	cheap, err := bcrypt.GenerateFromPassword([]byte("s3cret"), bcrypt.MinCost)
+	if err != nil {
+		t.Fatalf("GenerateFromPassword: %v", err)
+	}
+	costly, err := bcrypt.GenerateFromPassword([]byte("s3cret"), bcrypt.DefaultCost)
+	if err != nil {
+		t.Fatalf("GenerateFromPassword: %v", err)
+	}
+	auth := &VhostBasicAuth{Users: []VhostBasicAuthUser{
+		{Username: "bob", PasswordHash: string(cheap)},
+		{Username: "alice", PasswordHash: string(costly)},
+	}}
+	refused := func(username string) time.Duration {
+		t.Helper()
+		shortest := time.Duration(0)
+		for range 3 {
+			req := httptest.NewRequest(http.MethodGet, "http://example.test/", nil)
+			req.SetBasicAuth(username, "wrong")
+			start := time.Now()
+			resp, err := enforceVhostBasicAuth(req, auth)
+			elapsed := time.Since(start)
+			if err != nil || resp == nil || resp.StatusCode != http.StatusUnauthorized {
+				t.Fatalf("user %q: resp=%v err=%v, want 401", username, resp, err)
+			}
+			if shortest == 0 || elapsed < shortest {
+				shortest = elapsed
+			}
+		}
+		return shortest
+	}
+	known, unknown := refused("alice"), refused("mallory")
+	if unknown < known/4 {
+		t.Errorf("unknown user refused in %s, user with the costliest hash in %s", unknown, known)
+	}
+}
+
 // Rewrite patterns are compiled when the configuration is read, not again for
 // every request.
 func TestVhostRewriteRulesAreNotCompiledPerRequest(t *testing.T) {

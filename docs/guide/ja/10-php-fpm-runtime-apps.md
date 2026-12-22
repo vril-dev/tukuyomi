@@ -165,6 +165,11 @@ sudo make php-fpm-prune RUNTIME=php83
 - `php_admin_value`
 - allowlist された PHP-FPM pool tuning 用 `php_fpm_pool_settings`
 
+basic auth の利用者のパスワードハッシュは、bcrypt の cost をそろえてください。
+設定に無い利用者名は、cost が最も大きいハッシュで照合するので、設定にある
+利用者名と同じだけ時間がかかります。cost の小さいハッシュの利用者はそれより早く答える
+ため、その名前があることが分かってしまいます。
+
 `try_files` が空の場合、Tukuyomi は要求された path または directory
 index だけを返します。存在しない path は `404` になり、暗黙的に
 `index.php` へフォールバックしません。Laravel のような front controller

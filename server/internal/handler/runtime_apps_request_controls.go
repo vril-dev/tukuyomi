@@ -236,13 +236,29 @@ func enforceVhostBasicAuth(r *http.Request, auth *VhostBasicAuth) (*http.Respons
 		}
 		return nil, nil
 	}
-	// An unknown name takes the same check, against a configured hash so that
-	// it costs the same, and the result is not used. The answer time then does
-	// not show which names exist.
-	if len(auth.Users) > 0 {
-		_ = bcrypt.CompareHashAndPassword([]byte(auth.Users[0].PasswordHash), []byte(password))
+	// An unknown name takes the same check, against the configured hash that
+	// costs the most, and the result is not used. The answer time then does
+	// not show which names exist, as long as the hashes have the same cost.
+	if hash := vhostBasicAuthCostliestHash(auth.Users); hash != "" {
+		_ = bcrypt.CompareHashAndPassword([]byte(hash), []byte(password))
 	}
 	return buildVhostUnauthorizedResponse(r, auth.Realm), nil
+}
+
+// vhostBasicAuthCostliestHash returns the password hash of the highest bcrypt
+// cost. Reading the cost does not run the hash.
+func vhostBasicAuthCostliestHash(users []VhostBasicAuthUser) string {
+	hash, highest := "", -1
+	for _, user := range users {
+		cost, err := bcrypt.Cost([]byte(user.PasswordHash))
+		if err != nil {
+			continue
+		}
+		if cost > highest {
+			hash, highest = user.PasswordHash, cost
+		}
+	}
+	return hash
 }
 
 func buildVhostUnauthorizedResponse(r *http.Request, realm string) *http.Response {

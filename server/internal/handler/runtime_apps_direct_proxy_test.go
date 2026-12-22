@@ -1704,6 +1704,36 @@ func TestBuildFastCGIVhostResponseRejectsResponseWithoutEndRecord(t *testing.T) 
 	}
 }
 
+// What PHP wrote to stderr is kept for the log however the response was cut
+// short: between records, inside a record, or in its padding.
+func TestReadFastCGIResponseKeepsStderrOfCutResponse(t *testing.T) {
+	var stream bytes.Buffer
+	if err := writeFastCGIRecord(&stream, fcgiStderr, fcgiRequestID, []byte("PHP Fatal error")); err != nil {
+		t.Fatal(err)
+	}
+	stderrEnd := stream.Len()
+	if err := writeFastCGIRecord(&stream, fcgiStdout, fcgiRequestID, []byte("Content-Type: text/plain\r\n\r\nbody")); err != nil {
+		t.Fatal(err)
+	}
+	full := stream.Bytes()
+	for name, cut := range map[string]int{
+		"between records": stderrEnd,
+		"in the header":   stderrEnd + 4,
+		"in the content":  stderrEnd + 8 + 10,
+		"in the padding":  len(full) - 1,
+	} {
+		t.Run(name, func(t *testing.T) {
+			stdout, stderr, err := readFastCGIResponse(bytes.NewReader(full[:cut]))
+			if !errors.Is(err, io.ErrUnexpectedEOF) {
+				t.Fatalf("err=%v want io.ErrUnexpectedEOF", err)
+			}
+			if stdout != nil || string(stderr) != "PHP Fatal error" {
+				t.Fatalf("stdout=%q stderr=%q", stdout, stderr)
+			}
+		})
+	}
+}
+
 func TestServeProxyRunsFastCGIOverUnixSocket(t *testing.T) {
 	restore := resetPHPProxyFoundationForTest(t)
 	defer restore()

@@ -1272,28 +1272,32 @@ func readFastCGIResponse(r io.Reader) ([]byte, []byte, error) {
 	var stdout bytes.Buffer
 	var stderr bytes.Buffer
 	header := make([]byte, 8)
+	// Only the end record completes a response. A connection closed before it
+	// has cut the response short, and what PHP wrote to stderr is still kept
+	// for the log.
+	cutShort := func(err error) ([]byte, []byte, error) {
+		if errors.Is(err, io.EOF) {
+			err = io.ErrUnexpectedEOF
+		}
+		return nil, stderr.Bytes(), err
+	}
 	for {
 		if _, err := io.ReadFull(r, header); err != nil {
-			// Only the end record completes a response. A connection closed
-			// before it has cut the response short.
-			if errors.Is(err, io.EOF) {
-				err = io.ErrUnexpectedEOF
-			}
-			return nil, stderr.Bytes(), err
+			return cutShort(err)
 		}
 		if header[0] != fcgiVersion1 {
-			return nil, nil, fmt.Errorf("unsupported fastcgi version %d", header[0])
+			return nil, stderr.Bytes(), fmt.Errorf("unsupported fastcgi version %d", header[0])
 		}
 		recordType := header[1]
 		contentLength := int(header[4])<<8 | int(header[5])
 		paddingLength := int(header[6])
 		content := make([]byte, contentLength)
 		if _, err := io.ReadFull(r, content); err != nil {
-			return nil, nil, err
+			return cutShort(err)
 		}
 		if paddingLength > 0 {
 			if _, err := io.CopyN(io.Discard, r, int64(paddingLength)); err != nil {
-				return nil, nil, err
+				return cutShort(err)
 			}
 		}
 		switch recordType {

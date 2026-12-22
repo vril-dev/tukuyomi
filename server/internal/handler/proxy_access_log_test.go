@@ -270,6 +270,57 @@ func TestEmitProxyAccessLogCanceledRequestWithoutResponseUses499(t *testing.T) {
 	}
 }
 
+func TestProxyAccessLogStatusAfterClientClosesOnNativeHTTP1(t *testing.T) {
+	cases := []struct {
+		name       string
+		answer     bool
+		wantStatus int
+	}{
+		{"closed after the full answer", true, http.StatusOK},
+		{"closed before any answer", false, proxyStatusClientClosedRequest},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			statuses := make(chan int, 1)
+			handler := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				if tc.answer {
+					w.Header().Set("Content-Length", "2")
+					_, _ = w.Write([]byte("ok"))
+				}
+				// The server cancels the request when the client closes the connection.
+				<-r.Context().Done()
+				statuses <- proxyAccessLogStatus(r, w)
+			})
+			srv, addr := nativeHTTP1StartConfiguredTestServer(t, &nativeHTTP1Server{Handler: handler})
+			defer srv.Close()
+
+			conn, err := net.Dial("tcp", addr)
+			if err != nil {
+				t.Fatalf("Dial: %v", err)
+			}
+			defer conn.Close()
+			if _, err := io.WriteString(conn, "GET / HTTP/1.1\r\nHost: proxy.local\r\n\r\n"); err != nil {
+				t.Fatalf("write request: %v", err)
+			}
+			if tc.answer {
+				if _, err := io.ReadFull(conn, make([]byte, len("HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok"))); err != nil {
+					t.Fatalf("read answer: %v", err)
+				}
+			}
+			_ = conn.Close()
+
+			select {
+			case got := <-statuses:
+				if got != tc.wantStatus {
+					t.Fatalf("access log status=%d want=%d", got, tc.wantStatus)
+				}
+			case <-time.After(5 * time.Second):
+				t.Fatal("the request was not canceled after the client closed the connection")
+			}
+		})
+	}
+}
+
 func TestEmitProxyAccessLogOffSkipsAccessEvent(t *testing.T) {
 	initConfigDBStoreForTest(t)
 

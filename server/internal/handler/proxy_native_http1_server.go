@@ -721,6 +721,12 @@ func (w *nativeHTTP1ResponseWriter) Size() int {
 	return int(w.written)
 }
 
+// Written reports whether the status line has been sent, as the other response
+// writers do, so that the access log does not call an answered request canceled.
+func (w *nativeHTTP1ResponseWriter) Written() bool {
+	return w != nil && w.wroteHeader
+}
+
 func (w *nativeHTTP1ResponseWriter) WriteHeader(status int) {
 	if w.hijacked {
 		w.writeErr = http.ErrHijacked

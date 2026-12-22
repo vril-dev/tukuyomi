@@ -158,7 +158,7 @@ func InitDaemonRuntimeSupervisor() error {
 	daemonRuntimeSupervisorMu.Lock()
 	daemonRuntimeSupervisorRt = sup
 	daemonRuntimeSupervisorMu.Unlock()
-	return ReconcileDaemonRuntimeSupervisor()
+	return reconcileDaemonRuntimeSupervisorWithConfig(currentVhostConfig())
 }
 
 func ShutdownDaemonRuntimeSupervisor() error {
@@ -223,7 +223,30 @@ func localReconcileDaemonRuntimeSupervisor() error {
 	if sup == nil {
 		return nil
 	}
-	return sup.Reconcile(currentDaemonRuntimeAppSpecs())
+	return sup.Reconcile(daemonRuntimeAppSpecsSnapshot())
+}
+
+var (
+	daemonRuntimeAppSpecsMu sync.RWMutex
+	daemonRuntimeAppSpecs   []daemonRuntimeAppSpec
+)
+
+// reconcileDaemonRuntimeSupervisorWithConfig reconciles the daemon apps of cfg.
+// The apps come from cfg and not from the Runtime Apps runtime, whose lock the
+// caller may hold (apply and rollback do), like the php-fpm and psgi
+// materializations that are refreshed from the prepared config first.
+func reconcileDaemonRuntimeSupervisorWithConfig(cfg VhostConfigFile) error {
+	specs := daemonRuntimeAppSpecsFromConfig(cfg)
+	daemonRuntimeAppSpecsMu.Lock()
+	daemonRuntimeAppSpecs = specs
+	daemonRuntimeAppSpecsMu.Unlock()
+	return ReconcileDaemonRuntimeSupervisor()
+}
+
+func daemonRuntimeAppSpecsSnapshot() []daemonRuntimeAppSpec {
+	daemonRuntimeAppSpecsMu.RLock()
+	defer daemonRuntimeAppSpecsMu.RUnlock()
+	return append([]daemonRuntimeAppSpec(nil), daemonRuntimeAppSpecs...)
 }
 
 func localStartDaemonProcess(appID string) error {
@@ -251,7 +274,10 @@ func localReloadDaemonProcess(appID string) error {
 }
 
 func currentDaemonRuntimeAppSpecs() []daemonRuntimeAppSpec {
-	cfg := currentVhostConfig()
+	return daemonRuntimeAppSpecsFromConfig(currentVhostConfig())
+}
+
+func daemonRuntimeAppSpecsFromConfig(cfg VhostConfigFile) []daemonRuntimeAppSpec {
 	out := make([]daemonRuntimeAppSpec, 0, len(cfg.Vhosts))
 	for _, vhost := range cfg.Vhosts {
 		if normalizeVhostMode(vhost.Mode) != "daemon" {

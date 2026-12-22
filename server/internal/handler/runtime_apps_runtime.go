@@ -285,7 +285,7 @@ func InitVhostRuntime(path string, rollbackMax int) error {
 			if err := ReconcilePSGIRuntimeSupervisor(); err != nil {
 				return fmt.Errorf("reconcile psgi runtime supervisor: %w", err)
 			}
-			if err := ReconcileDaemonRuntimeSupervisor(); err != nil {
+			if err := reconcileDaemonRuntimeSupervisorWithConfig(prepared.cfg); err != nil {
 				return fmt.Errorf("reconcile daemon runtime supervisor: %w", err)
 			}
 			return nil
@@ -317,7 +317,7 @@ func InitVhostRuntime(path string, rollbackMax int) error {
 		if err := ReconcilePSGIRuntimeSupervisor(); err != nil {
 			return fmt.Errorf("reconcile isolated psgi runtime supervisor: %w", err)
 		}
-		if err := ReconcileDaemonRuntimeSupervisor(); err != nil {
+		if err := reconcileDaemonRuntimeSupervisorWithConfig(VhostConfigFile{}); err != nil {
 			return fmt.Errorf("reconcile isolated daemon runtime supervisor: %w", err)
 		}
 		return startupErr
@@ -346,7 +346,7 @@ func InitVhostRuntime(path string, rollbackMax int) error {
 	if err := ReconcilePSGIRuntimeSupervisor(); err != nil {
 		return fmt.Errorf("reconcile psgi runtime supervisor: %w", err)
 	}
-	if err := ReconcileDaemonRuntimeSupervisor(); err != nil {
+	if err := reconcileDaemonRuntimeSupervisorWithConfig(prepared.cfg); err != nil {
 		return fmt.Errorf("reconcile daemon runtime supervisor: %w", err)
 	}
 	return nil
@@ -513,7 +513,7 @@ func ApplyVhostConfigRaw(ifMatch string, raw string) (string, VhostConfigFile, e
 		_ = ReconcilePHPRuntimeSupervisor()
 		_ = refreshPSGIRuntimeMaterializationWithConfig(currentPSGIRuntimeInventoryConfig(), prevCfg)
 		_ = ReconcilePSGIRuntimeSupervisor()
-		_ = ReconcileDaemonRuntimeSupervisor()
+		_ = reconcileDaemonRuntimeSupervisorWithConfig(prevCfg)
 		return "", VhostConfigFile{}, err
 	}
 	if err := refreshPSGIRuntimeMaterializationWithConfig(currentPSGIRuntimeInventoryConfig(), prepared.cfg); err != nil {
@@ -530,7 +530,7 @@ func ApplyVhostConfigRaw(ifMatch string, raw string) (string, VhostConfigFile, e
 		_ = ReconcilePHPRuntimeSupervisor()
 		_ = refreshPSGIRuntimeMaterializationWithConfig(currentPSGIRuntimeInventoryConfig(), prevCfg)
 		_ = ReconcilePSGIRuntimeSupervisor()
-		_ = ReconcileDaemonRuntimeSupervisor()
+		_ = reconcileDaemonRuntimeSupervisorWithConfig(prevCfg)
 		return "", VhostConfigFile{}, err
 	}
 	if err := ReconcilePSGIRuntimeSupervisor(); err != nil {
@@ -547,10 +547,10 @@ func ApplyVhostConfigRaw(ifMatch string, raw string) (string, VhostConfigFile, e
 		_ = ReconcilePHPRuntimeSupervisor()
 		_ = refreshPSGIRuntimeMaterializationWithConfig(currentPSGIRuntimeInventoryConfig(), prevCfg)
 		_ = ReconcilePSGIRuntimeSupervisor()
-		_ = ReconcileDaemonRuntimeSupervisor()
+		_ = reconcileDaemonRuntimeSupervisorWithConfig(prevCfg)
 		return "", VhostConfigFile{}, err
 	}
-	if err := ReconcileDaemonRuntimeSupervisor(); err != nil {
+	if err := reconcileDaemonRuntimeSupervisorWithConfig(prepared.cfg); err != nil {
 		rt.raw = prevRaw
 		rt.etag = prevETag
 		rt.versionID = prevVersionID
@@ -564,7 +564,7 @@ func ApplyVhostConfigRaw(ifMatch string, raw string) (string, VhostConfigFile, e
 		_ = ReconcilePHPRuntimeSupervisor()
 		_ = refreshPSGIRuntimeMaterializationWithConfig(currentPSGIRuntimeInventoryConfig(), prevCfg)
 		_ = ReconcilePSGIRuntimeSupervisor()
-		_ = ReconcileDaemonRuntimeSupervisor()
+		_ = reconcileDaemonRuntimeSupervisorWithConfig(prevCfg)
 		return "", VhostConfigFile{}, err
 	}
 	if err := reloadProxyRuntimeWithSitesAndVhosts(currentSiteConfig(), prepared.cfg); err != nil {
@@ -581,7 +581,7 @@ func ApplyVhostConfigRaw(ifMatch string, raw string) (string, VhostConfigFile, e
 		_ = ReconcilePHPRuntimeSupervisor()
 		_ = refreshPSGIRuntimeMaterializationWithConfig(currentPSGIRuntimeInventoryConfig(), prevCfg)
 		_ = ReconcilePSGIRuntimeSupervisor()
-		_ = ReconcileDaemonRuntimeSupervisor()
+		_ = reconcileDaemonRuntimeSupervisorWithConfig(prevCfg)
 		return "", VhostConfigFile{}, err
 	}
 	rt.pushRollbackLocked(proxyRollbackEntry{
@@ -657,7 +657,7 @@ func RollbackVhostConfig() (string, VhostConfigFile, proxyRollbackEntry, error) 
 		_ = ReconcilePHPRuntimeSupervisor()
 		_ = refreshPSGIRuntimeMaterializationWithConfig(currentPSGIRuntimeInventoryConfig(), prevCfg)
 		_ = ReconcilePSGIRuntimeSupervisor()
-		_ = ReconcileDaemonRuntimeSupervisor()
+		_ = reconcileDaemonRuntimeSupervisorWithConfig(prevCfg)
 		rt.pushRollbackLocked(entry)
 		return "", VhostConfigFile{}, proxyRollbackEntry{}, err
 	}
@@ -675,7 +675,7 @@ func RollbackVhostConfig() (string, VhostConfigFile, proxyRollbackEntry, error) 
 		_ = ReconcilePHPRuntimeSupervisor()
 		_ = refreshPSGIRuntimeMaterializationWithConfig(currentPSGIRuntimeInventoryConfig(), prevCfg)
 		_ = ReconcilePSGIRuntimeSupervisor()
-		_ = ReconcileDaemonRuntimeSupervisor()
+		_ = reconcileDaemonRuntimeSupervisorWithConfig(prevCfg)
 		rt.pushRollbackLocked(entry)
 		return "", VhostConfigFile{}, proxyRollbackEntry{}, err
 	}
@@ -693,7 +693,7 @@ func RollbackVhostConfig() (string, VhostConfigFile, proxyRollbackEntry, error) 
 		_ = ReconcilePHPRuntimeSupervisor()
 		_ = refreshPSGIRuntimeMaterializationWithConfig(currentPSGIRuntimeInventoryConfig(), prevCfg)
 		_ = ReconcilePSGIRuntimeSupervisor()
-		_ = ReconcileDaemonRuntimeSupervisor()
+		_ = reconcileDaemonRuntimeSupervisorWithConfig(prevCfg)
 		rt.pushRollbackLocked(entry)
 		return "", VhostConfigFile{}, proxyRollbackEntry{}, err
 	}
@@ -711,11 +711,11 @@ func RollbackVhostConfig() (string, VhostConfigFile, proxyRollbackEntry, error) 
 		_ = ReconcilePHPRuntimeSupervisor()
 		_ = refreshPSGIRuntimeMaterializationWithConfig(currentPSGIRuntimeInventoryConfig(), prevCfg)
 		_ = ReconcilePSGIRuntimeSupervisor()
-		_ = ReconcileDaemonRuntimeSupervisor()
+		_ = reconcileDaemonRuntimeSupervisorWithConfig(prevCfg)
 		rt.pushRollbackLocked(entry)
 		return "", VhostConfigFile{}, proxyRollbackEntry{}, err
 	}
-	if err := ReconcileDaemonRuntimeSupervisor(); err != nil {
+	if err := reconcileDaemonRuntimeSupervisorWithConfig(prepared.cfg); err != nil {
 		rt.raw = prevRaw
 		rt.etag = prevETag
 		rt.versionID = prevVersionID
@@ -729,7 +729,7 @@ func RollbackVhostConfig() (string, VhostConfigFile, proxyRollbackEntry, error) 
 		_ = ReconcilePHPRuntimeSupervisor()
 		_ = refreshPSGIRuntimeMaterializationWithConfig(currentPSGIRuntimeInventoryConfig(), prevCfg)
 		_ = ReconcilePSGIRuntimeSupervisor()
-		_ = ReconcileDaemonRuntimeSupervisor()
+		_ = reconcileDaemonRuntimeSupervisorWithConfig(prevCfg)
 		rt.pushRollbackLocked(entry)
 		return "", VhostConfigFile{}, proxyRollbackEntry{}, err
 	}
@@ -747,7 +747,7 @@ func RollbackVhostConfig() (string, VhostConfigFile, proxyRollbackEntry, error) 
 		_ = ReconcilePHPRuntimeSupervisor()
 		_ = refreshPSGIRuntimeMaterializationWithConfig(currentPSGIRuntimeInventoryConfig(), prevCfg)
 		_ = ReconcilePSGIRuntimeSupervisor()
-		_ = ReconcileDaemonRuntimeSupervisor()
+		_ = reconcileDaemonRuntimeSupervisorWithConfig(prevCfg)
 		rt.pushRollbackLocked(entry)
 		return "", VhostConfigFile{}, proxyRollbackEntry{}, err
 	}

@@ -5,6 +5,8 @@ import (
 	"bytes"
 	"compress/gzip"
 	"encoding/json"
+	"fmt"
+	"math"
 	"os"
 	"path/filepath"
 	"strings"
@@ -369,6 +371,44 @@ func buildTestArtifact(t *testing.T) Build {
 		t.Fatalf("BuildBundle: %v", err)
 	}
 	return build
+}
+
+// The total is judged from the size an entry declares, before the entry is read:
+// the last entry here has no data, so reading it fails.
+func TestParseJudgesTotalSizeBeforeReading(t *testing.T) {
+	overLimit := fmt.Sprintf("exceeds %d uncompressed bytes", MaxUncompressedBytes)
+	for _, tc := range []struct {
+		name     string
+		earlier  string
+		declared int64
+		want     string
+	}{
+		{"at the limit", "", MaxUncompressedBytes, "unexpected EOF"},
+		{"over the limit", "", MaxUncompressedBytes + 1, overLimit},
+		{"over the limit with an earlier entry", "x", MaxUncompressedBytes, overLimit},
+		{"sum that wraps around", "x", math.MaxInt64, overLimit},
+	} {
+		var compressed bytes.Buffer
+		gw := gzip.NewWriter(&compressed)
+		tw := tar.NewWriter(gw)
+		if tc.earlier != "" {
+			if err := tw.WriteHeader(&tar.Header{Name: "rootfs/earlier", Typeflag: tar.TypeReg, Mode: 0o644, Size: int64(len(tc.earlier))}); err != nil {
+				t.Fatalf("%s: write header: %v", tc.name, err)
+			}
+			if _, err := tw.Write([]byte(tc.earlier)); err != nil {
+				t.Fatalf("%s: write body: %v", tc.name, err)
+			}
+		}
+		if err := tw.WriteHeader(&tar.Header{Name: "rootfs/large", Typeflag: tar.TypeReg, Mode: 0o644, Size: tc.declared}); err != nil {
+			t.Fatalf("%s: write header: %v", tc.name, err)
+		}
+		if err := gw.Close(); err != nil {
+			t.Fatalf("%s: close gzip: %v", tc.name, err)
+		}
+		if _, err := Parse(compressed.Bytes()); err == nil || !strings.Contains(err.Error(), tc.want) {
+			t.Errorf("%s: Parse err=%v, want %q", tc.name, err, tc.want)
+		}
+	}
 }
 
 func gzipTarForTest(t *testing.T, files map[string][]byte) []byte {

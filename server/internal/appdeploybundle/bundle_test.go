@@ -3,6 +3,8 @@ package appdeploybundle
 import (
 	"archive/zip"
 	"bytes"
+	"fmt"
+	"math"
 	"strings"
 	"testing"
 )
@@ -106,6 +108,43 @@ func TestParseZIPRejectsDuplicateCleanPath(t *testing.T) {
 
 	if _, err := ParseZIP(buf.Bytes()); err == nil {
 		t.Fatal("ParseZIP succeeded for duplicate clean path")
+	}
+}
+
+// The total of the declared sizes is judged before any entry is read: the
+// entries here hold one byte whatever they declare, so reading one fails.
+func TestParseZIPJudgesTotalSizeBeforeReading(t *testing.T) {
+	atLimit := make([]uint64, MaxUncompressedBytes/MaxFileBytes)
+	for i := range atLimit {
+		atLimit[i] = MaxFileBytes
+	}
+	overLimit := fmt.Sprintf("exceeds %d uncompressed bytes", MaxUncompressedBytes)
+	for _, tc := range []struct {
+		name  string
+		sizes []uint64
+		want  string
+	}{
+		{"at the limit", atLimit, "unexpected EOF"},
+		{"over the limit", append(atLimit[:len(atLimit):len(atLimit)], 1), overLimit},
+		{"sum that wraps around", []uint64{1, math.MaxUint64}, overLimit},
+	} {
+		var buf bytes.Buffer
+		zw := zip.NewWriter(&buf)
+		for i, size := range tc.sizes {
+			w, err := zw.CreateRaw(&zip.FileHeader{Name: fmt.Sprintf("file-%d", i), Method: zip.Store, CompressedSize64: 1, UncompressedSize64: size})
+			if err != nil {
+				t.Fatalf("%s: create zip entry: %v", tc.name, err)
+			}
+			if _, err := w.Write([]byte("x")); err != nil {
+				t.Fatalf("%s: write zip entry: %v", tc.name, err)
+			}
+		}
+		if err := zw.Close(); err != nil {
+			t.Fatalf("%s: close zip: %v", tc.name, err)
+		}
+		if _, err := ParseZIP(buf.Bytes()); err == nil || !strings.Contains(err.Error(), tc.want) {
+			t.Errorf("%s: ParseZIP err=%v, want %q", tc.name, err, tc.want)
+		}
 	}
 }
 

@@ -200,9 +200,13 @@ Status API では、現在の HTTP/2 / h2c 関連設定を次の field で確認
   HTTP/1 の upstream には空の chunked body を送らず、HTTP/2 の upstream には
   空の DATA frame を送らない。body の無い `POST`、`PUT`、`PATCH` には
   `Content-Length: 0` を付ける
-- HTTP/2 または HTTP/3 の client から届いた、trailer だけで body のデータが
-  無い request は、HTTP/2 と HTTP/1 のどちらの upstream にも、trailer を
-  付けたまま転送する
+- HTTP/2 または HTTP/3 の client から届いた request は、body のデータの有無に
+  かかわらず、HTTP/2 と HTTP/1 のどちらの upstream にも、trailer を付けたまま
+  転送する。trailer は body の終わりで読むので、client が最後にしか分からない
+  値（チェックサムや最終ステータスなど）も届く。trailer を予告した request は、
+  HTTP/1 の upstream へは chunked body で、HTTP/2 の upstream へは
+  `content-length` 無しで送る。trailer の無い request は、client が送った
+  framing のまま送る。HTTP/1 の client の trailer は転送しない
 
 ## 6.5　次章への橋渡し
 

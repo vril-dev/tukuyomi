@@ -251,6 +251,16 @@ func proxyRequestContextStateFromContext(ctx context.Context) (*proxyRequestCont
 	return state, ok && state != nil
 }
 
+// proxyRequestTrailer returns the trailer fields of the client request. A
+// transport asks for them after it has read the body: the server fills them in
+// then, and a copy of the map made before shows none.
+func proxyRequestTrailer(req *http.Request) http.Header {
+	if state, ok := proxyRequestContextStateFromContext(req.Context()); ok && state.RequestTrailer != nil {
+		return *state.RequestTrailer
+	}
+	return req.Trailer
+}
+
 func proxyContextRequestID(ctx context.Context) string {
 	if state, ok := proxyRequestContextStateFromContext(ctx); ok {
 		if state.RequestID != "" {

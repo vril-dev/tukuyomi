@@ -1207,6 +1207,41 @@ func TestNativeHTTP1ResponseAfterWriteFailure(t *testing.T) {
 	}
 }
 
+// The client's trailers are read when its body ends. A value that cannot be
+// written is found after the rest of the request is on the wire: the upstream
+// is closed so that it does not wait for the end of the chunked body, and the
+// error is the client's, not the upstream's.
+func TestNativeHTTP1RequestTrailerRejectedAtEndOfBody(t *testing.T) {
+	conn, peer := net.Pipe()
+	defer conn.Close()
+	defer peer.Close()
+	rt := nativeHTTP1PipeTransport(t, conn)
+	upstreamSawEnd := make(chan struct{})
+	go func() {
+		_, _ = io.Copy(io.Discard, peer)
+		close(upstreamSawEnd)
+	}()
+	req, _ := http.NewRequest(http.MethodPost, "http://example.com/", nil)
+	req.Trailer = http.Header{"X-End": nil}
+	late := http.Header{"X-End": {"done\r\nX-Injected: yes"}}
+	ctx, state := withNewProxyRequestContextState(req.Context())
+	state.RequestTrailer = &late
+	ctx, cancel := context.WithTimeout(ctx, 3*time.Second)
+	defer cancel()
+	req = req.WithContext(ctx)
+	req.Body = io.NopCloser(strings.NewReader("abc"))
+	req.ContentLength = -1
+	started := time.Now()
+	if _, err := rt.RoundTrip(req); !isNativeRequestBuildError(err) {
+		t.Fatalf("error = %v, want a request build error", err)
+	}
+	// Without the close, the transport waits for an answer that cannot come.
+	if elapsed := time.Since(started); elapsed >= nativeHTTP1ResponseAfterWriteErrorWait {
+		t.Fatalf("the error took %v, the transport waited for the upstream", elapsed)
+	}
+	<-upstreamSawEnd
+}
+
 func TestNativeHTTP1UploadReadFailure(t *testing.T) {
 	for _, length := range []int64{1, -1} {
 		conn, peer := net.Pipe()

@@ -1227,13 +1227,14 @@ func (s *nativeHTTP2Session) sendRequestBody(ctx context.Context, st *nativeHTTP
 		}
 	}
 	proxybuffer.PutCopyBuffer(buf)
-	trailer, err := nativeHTTP2RequestTrailerFields(req.Trailer)
+	// The client sent these, so a failure is not the upstream's.
+	trailer, err := nativeHTTP2RequestTrailerFields(proxyRequestTrailer(req))
 	if err != nil {
-		return err
+		return nativeRequestBuildError{Err: err}
 	}
 	if len(trailer) > 0 {
 		if err := s.validateOutboundHeaderList(trailer); err != nil {
-			return err
+			return nativeRequestBuildError{Err: err}
 		}
 		if err := s.writeFrame(ctx, s.headerBlockWriter(st.id, trailer, true)); err != nil {
 			return err

@@ -228,7 +228,9 @@ func (u *nativeHTTP1Upload) write(pc *nativeHTTP1PooledConn, plan nativeHTTP1Req
 	u.mu.Lock()
 	defer u.mu.Unlock()
 	u.err = err
-	if _, failedRead := err.(nativeHTTP1RequestBodyError); failedRead {
+	if _, failedRead := err.(nativeHTTP1RequestBodyError); failedRead || isNativeRequestBuildError(err) {
+		// The chunked body cannot be completed, so the upstream must not
+		// wait for the rest.
 		_ = pc.conn.Close()
 	} else if !u.headersRead {
 		if err != nil {
@@ -760,7 +762,7 @@ type nativeHTTP1RequestWritePlan struct {
 	uri           string
 	host          string
 	headers       []nativeHTTP1HeaderLine
-	trailers      http.Header
+	trailer       func() http.Header
 	hasBody       bool
 	useChunked    bool
 	writeClose    bool
@@ -848,11 +850,10 @@ func nativeHTTP1PrepareRequestWrite(req *http.Request) (nativeHTTP1RequestWriteP
 			plan.headers = append(plan.headers, nativeHTTP1HeaderLine{name: canonical, value: value})
 		}
 	}
-	trailers, err := nativeHTTP1ValidateTrailers(req.Trailer)
-	if err != nil {
+	if _, err := nativeHTTP1ValidateTrailers(req.Trailer); err != nil {
 		return nativeHTTP1RequestWritePlan{}, err
 	}
-	plan.trailers = trailers
+	plan.trailer = func() http.Header { return proxyRequestTrailer(req) }
 	return plan, nil
 }
 
@@ -922,14 +923,18 @@ func nativeHTTP1WriteRequestBody(w *bufio.Writer, body io.Reader, plan nativeHTT
 	if _, err := io.WriteString(w, "0\r\n"); err != nil {
 		return err
 	}
-	for name, values := range plan.trailers {
+	trailers, err := nativeHTTP1ValidateTrailers(plan.trailer())
+	if err != nil {
+		return nativeRequestBuildError{Err: err}
+	}
+	for name, values := range trailers {
 		for _, value := range values {
 			if err := nativeHTTP1WriteHeaderField(w, name, value); err != nil {
 				return err
 			}
 		}
 	}
-	_, err := io.WriteString(w, "\r\n")
+	_, err = io.WriteString(w, "\r\n")
 	return err
 }
 

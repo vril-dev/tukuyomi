@@ -168,6 +168,9 @@ func prepareTukuyomiProxyRequest(r *http.Request) (*http.Request, string, error)
 			}
 			outReq.ContentLength = -1
 		}
+	} else if len(outReq.Trailer) > 0 {
+		// HTTP/1 sends trailers only after a chunked body.
+		outReq.ContentLength = -1
 	}
 	removeProxyHopByHopHeaders(outReq.Header)
 	outReq = rewriteTukuyomiProxyRequest(r, outReq)

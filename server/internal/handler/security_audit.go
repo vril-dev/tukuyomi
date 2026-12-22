@@ -896,14 +896,16 @@ func (t *securityAuditTrail) setTerminal(policy, event, action string, status in
 }
 
 func (t *securityAuditTrail) Finalize(c *gin.Context) {
+	var req *http.Request
 	var w http.ResponseWriter
 	if c != nil {
+		req = c.Request
 		w = c.Writer
 	}
-	t.FinalizeHTTP(w)
+	t.FinalizeHTTP(req, w)
 }
 
-func (t *securityAuditTrail) FinalizeHTTP(w http.ResponseWriter) {
+func (t *securityAuditTrail) FinalizeHTTP(req *http.Request, w http.ResponseWriter) {
 	if t == nil || t.Emitted {
 		return
 	}
@@ -914,7 +916,9 @@ func (t *securityAuditTrail) FinalizeHTTP(w http.ResponseWriter) {
 
 	finalStatus := t.FinalStatus
 	if finalStatus == 0 && w != nil {
-		finalStatus = proxyResponseStatus(w, 0)
+		// As the access log records it: 499 for a client that left before
+		// the answer, 101 for an upgraded connection.
+		finalStatus = proxyAccessLogStatus(req, w)
 	}
 	finalAction := strings.TrimSpace(t.FinalAction)
 	if finalAction == "" {

@@ -1264,7 +1264,9 @@ func serveProxyRequest(c *proxyServeContext) {
 		auditTrail.CountrySource = countrySource
 	}
 	if auditTrail != nil {
-		defer auditTrail.FinalizeHTTP(c.Writer)
+		defer func() {
+			auditTrail.FinalizeHTTP(c.Request, c.Writer)
+		}()
 	}
 	proxyServed := false
 	defer func() {

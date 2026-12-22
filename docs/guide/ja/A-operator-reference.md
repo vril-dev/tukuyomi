@@ -559,6 +559,8 @@ request body の検査（1.6.0 から。再起動後に反映）:
 - Runtime App generated target は runtime 操作対象外
 - `draining` / `disabled` / `unhealthy` backend は新規 target selection
   から外れる
+- `health_check_path` が未設定の場合、passive health が `unhealthy` にした
+  backend は、待ち時間の後に 1 request で再び試す（5.3.1 節を参照）
 - `proxy_access` log の selected backend 系 field（5.3.1 節を参照）
 
 通常 `http://` / `https://` upstream proxy では次の header を自動付与:

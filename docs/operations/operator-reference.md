@@ -544,6 +544,7 @@ DB `app_config` controls how request bodies reach the WAF under `waf.request_bod
 - Runtime App-generated targets stay on the `Runtime Apps` surface and are not listed in `Backends`.
 - Runtime App-generated targets are not runtime operation targets.
 - `draining`, `disabled`, and `unhealthy` backends are excluded from new target selection.
+- Without `health_check_path`, a backend that passive health checks marked `unhealthy` is tried again. After `circuit_breaker_open_sec` (30 seconds when unset, 3600 at most; used with the circuit breaker off too), one client request at a time is sent to it. Success brings the backend back, and failure starts another wait. While the backend is still down, that request gets an error unless retries send it to another backend.
 - `proxy_access` logs now expose the selected backend runtime state via:
   - `selected_upstream_admin_state`
   - `selected_upstream_health_state`

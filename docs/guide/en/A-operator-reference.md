@@ -609,6 +609,9 @@ Request body inspection (since 1.6.0, applied after a restart):
 - Runtime App generated targets are **not operable** at runtime.
 - Backends in `draining` / `disabled` / `unhealthy` are excluded
   from new target selection.
+- Without `health_check_path`, a backend that passive health checks
+  marked `unhealthy` is tried again with one request after a wait (see
+  Chapter 5 §5.3.1).
 - The `proxy_access` log records the selected backend (see Chapter
   5 §5.3.1).
 

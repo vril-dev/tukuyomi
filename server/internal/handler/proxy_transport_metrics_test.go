@@ -61,7 +61,7 @@ func TestUpstreamHealthMonitorCircuitTransitionMetrics(t *testing.T) {
 	}
 	tracker.mu.Unlock()
 
-	if !tracker.AcquireTarget(key) {
+	if _, ok := tracker.AcquireTarget(key); !ok {
 		t.Fatal("AcquireTarget returned false after reopen window")
 	}
 	tracker.ReleaseTarget(key)

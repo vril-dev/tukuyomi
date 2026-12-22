@@ -440,6 +440,7 @@ DB `app_config` の `waf.request_body` で、リクエストボディを WAF に
 - Runtime App が生成したターゲットは `Runtime Apps` 側で扱い、`Backends` には表示されません
 - Runtime App が生成したターゲットは、ランタイム操作の対象外です
 - `draining` ／ `disabled` ／ `unhealthy` のバックエンドは、新規ターゲット選定から外されます
+- `health_check_path` が未設定の場合、パッシブヘルスチェックが `unhealthy` にしたバックエンドは、時間をおいて再び試します。`circuit_breaker_open_sec`（未設定なら 30 秒、上限は 3600 秒。サーキットブレーカーが無効でも使います）が過ぎると、クライアントのリクエストを 1 件ずつ送ります。成功すればバックエンドは戻り、失敗すれば次の待ち時間に入ります。バックエンドがまだ停止していると、そのリクエストは、リトライで別のバックエンドに回らない限りエラーになります
 - `proxy_access` ログには、選択されたバックエンドのランタイム状態として次が出力されます
   - `selected_upstream_admin_state`
   - `selected_upstream_health_state`

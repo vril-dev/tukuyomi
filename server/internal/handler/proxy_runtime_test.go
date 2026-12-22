@@ -4,7 +4,9 @@ import (
 	"bytes"
 	"context"
 	"crypto/tls"
+	"errors"
 	"fmt"
+	"io"
 	"net"
 	"net/http"
 	"net/http/httptest"
@@ -13,7 +15,9 @@ import (
 	"runtime"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"tukuyomi/internal/proxyaccesslog"
@@ -1389,7 +1393,7 @@ func TestUpstreamHealthMonitorStatusFollowsRequests(t *testing.T) {
 		return status
 	}
 
-	if !tracker.AcquireTarget(keyA) {
+	if _, ok := tracker.AcquireTarget(keyA); !ok {
 		t.Fatal("AcquireTarget refused a healthy backend")
 	}
 	if got := byKey("acquire"); got.InFlight != 1 || !got.EffectiveSelectable {
@@ -1536,7 +1540,7 @@ func TestUpstreamHealthMonitorConcurrentRequestsAndSnapshots(t *testing.T) {
 		go func() {
 			defer wg.Done()
 			for i := range 200 {
-				if !tracker.AcquireTarget(key) {
+				if _, ok := tracker.AcquireTarget(key); !ok {
 					continue
 				}
 				if i%3 == 0 {
@@ -1601,4 +1605,318 @@ func TestUpstreamHealthMonitorConcurrentUpdateAndStatusReads(t *testing.T) {
 		}
 	}()
 	wg.Wait()
+}
+
+// passiveRetryUpstreamForTest answers in the place of the upstream, so that a
+// test can run in a synctest bubble.
+type passiveRetryUpstreamForTest struct {
+	down  atomic.Bool
+	calls atomic.Int32
+	// hold, when set, delays every answer until it is closed.
+	hold chan struct{}
+}
+
+func (u *passiveRetryUpstreamForTest) RoundTrip(req *http.Request) (*http.Response, error) {
+	u.calls.Add(1)
+	if u.hold != nil {
+		select {
+		case <-u.hold:
+		case <-req.Context().Done():
+			return nil, req.Context().Err()
+		}
+	}
+	if u.down.Load() {
+		return nil, errors.New("connection refused")
+	}
+	return &http.Response{StatusCode: http.StatusOK, Header: http.Header{}, Body: io.NopCloser(strings.NewReader("ok")), Request: req}, nil
+}
+
+type passiveRetryProxyForTest struct {
+	cfg       ProxyRulesConfig
+	tracker   *upstreamHealthMonitor
+	transport *dynamicProxyTransport
+	upstream  *passiveRetryUpstreamForTest
+	key       string
+	// prepared sends the request as the proxy engine has rewritten it, which
+	// takes the path for a single target without retries.
+	prepared bool
+}
+
+// newPassiveRetryProxyForTest builds a proxy with one backend, which passive
+// health checks eject after one failure.
+func newPassiveRetryProxyForTest(t *testing.T, settings string) *passiveRetryProxyForTest {
+	t.Helper()
+	cfg := mustValidateProxyRulesRaw(t, `{
+  "passive_health_enabled": true,
+  "passive_failure_threshold": 1,
+  `+settings+`
+  "upstreams": [
+    { "name": "primary", "url": "http://127.0.0.1:18081", "weight": 1, "enabled": true }
+  ],
+  "default_route": { "name": "all", "action": { "upstream": "primary" } }
+}`)
+	tracker := newUpstreamHealthMonitorForTest(t, cfg)
+	upstream := &passiveRetryUpstreamForTest{}
+	return &passiveRetryProxyForTest{
+		cfg:       cfg,
+		tracker:   tracker,
+		transport: &dynamicProxyTransport{transports: map[string]http.RoundTripper{"test": upstream}, tracker: tracker},
+		upstream:  upstream,
+		key:       proxyBackendLookupKey("primary", "http://127.0.0.1:18081"),
+	}
+}
+
+// route selects the targets, as the proxy does before it sends a request.
+func (p *passiveRetryProxyForTest) route(ctx context.Context) (*http.Request, error) {
+	req := httptest.NewRequestWithContext(ctx, http.MethodGet, "http://proxy.local/p", nil)
+	decision, err := resolveProxyRouteDecision(req, p.cfg, p.tracker)
+	if err != nil {
+		return nil, err
+	}
+	req = req.WithContext(withProxyRouteDecision(req.Context(), decision))
+	if p.prepared {
+		req = rewriteTukuyomiProxyRequest(req, req.Clone(req.Context()))
+	}
+	return req, nil
+}
+
+func (p *passiveRetryProxyForTest) roundTrip(req *http.Request) error {
+	resp, err := p.transport.RoundTrip(req)
+	if err != nil {
+		return err
+	}
+	return resp.Body.Close()
+}
+
+func (p *passiveRetryProxyForTest) send() error {
+	req, err := p.route(context.Background())
+	if err != nil {
+		return err
+	}
+	return p.roundTrip(req)
+}
+
+// eject makes one request fail, which ejects the backend.
+func (p *passiveRetryProxyForTest) eject(t *testing.T) {
+	t.Helper()
+	p.upstream.down.Store(true)
+	if err := p.send(); err == nil {
+		t.Fatal("request to a stopped upstream succeeded")
+	}
+	p.expectCalls(t, "eject", 1)
+}
+
+func (p *passiveRetryProxyForTest) expectCalls(t *testing.T, step string, want int32) {
+	t.Helper()
+	if got := p.upstream.calls.Load(); got != want {
+		t.Fatalf("%s: upstream calls=%d want=%d", step, got, want)
+	}
+}
+
+// expectWait fails unless the backend stays ejected for the whole wait and no
+// request reaches the upstream in that time.
+func (p *passiveRetryProxyForTest) expectWait(t *testing.T, step string, wait time.Duration) {
+	t.Helper()
+	calls := p.upstream.calls.Load()
+	for _, sleep := range []time.Duration{0, wait - time.Nanosecond} {
+		time.Sleep(sleep)
+		if err := p.send(); err == nil {
+			t.Fatalf("%s: request succeeded while the backend is ejected", step)
+		}
+		p.expectCalls(t, step, calls)
+	}
+	time.Sleep(time.Nanosecond)
+}
+
+func TestProxyPassiveHealthRetriesEjectedBackend(t *testing.T) {
+	for _, tc := range []struct {
+		name     string
+		prepared bool
+	}{
+		{"retry loop", false},
+		{"single target", true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				p := newPassiveRetryProxyForTest(t, "")
+				p.prepared = tc.prepared
+				p.eject(t)
+				p.expectWait(t, "first wait", 30*time.Second)
+
+				// A failed retry starts the next wait.
+				if err := p.send(); err == nil {
+					t.Fatal("retry of a stopped upstream succeeded")
+				}
+				p.expectCalls(t, "failed retry", 2)
+				p.expectWait(t, "second wait", 30*time.Second)
+
+				p.upstream.down.Store(false)
+				for range 3 {
+					if err := p.send(); err != nil {
+						t.Fatalf("request after the upstream recovered: %v", err)
+					}
+				}
+				p.expectCalls(t, "recovered", 5)
+				status, ok := p.tracker.BackendStatusByKey(p.key)
+				if !ok || !status.Healthy || status.PassiveFailures != 0 || status.InFlight != 0 {
+					t.Fatalf("recovered status=%+v ok=%v", status, ok)
+				}
+			})
+		})
+	}
+}
+
+func TestProxyPassiveHealthRetriesWithOneRequestAtATime(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		p := newPassiveRetryProxyForTest(t, "")
+		p.eject(t)
+		time.Sleep(30 * time.Second)
+
+		// Every request selects the backend before the first one is sent.
+		const requests = 8
+		var routed []*http.Request
+		for range requests {
+			req, err := p.route(context.Background())
+			if err != nil {
+				t.Fatalf("route after the wait: %v", err)
+			}
+			routed = append(routed, req)
+		}
+		p.upstream.down.Store(false)
+		p.upstream.hold = make(chan struct{})
+		var wg sync.WaitGroup
+		var refused atomic.Int32
+		for _, req := range routed {
+			wg.Add(1)
+			go func() {
+				defer wg.Done()
+				if err := p.roundTrip(req); err != nil {
+					refused.Add(1)
+				}
+			}()
+		}
+		synctest.Wait()
+		p.expectCalls(t, "concurrent requests", 2)
+
+		// A retry without an answer yet blocks the next one, however long it takes.
+		time.Sleep(time.Hour)
+		if _, err := p.route(context.Background()); err == nil {
+			t.Fatal("the backend was selected while a retry is in flight")
+		}
+
+		close(p.upstream.hold)
+		wg.Wait()
+		if got := refused.Load(); got != requests-1 {
+			t.Fatalf("refused requests=%d want=%d", got, requests-1)
+		}
+		if err := p.send(); err != nil {
+			t.Fatalf("request after the retry succeeded: %v", err)
+		}
+		p.expectCalls(t, "restored", 3)
+	})
+}
+
+// A retry that ends without saying anything about the upstream leaves the
+// next request to retry.
+func TestProxyPassiveHealthRetryCanceledByClient(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		p := newPassiveRetryProxyForTest(t, "")
+		p.eject(t)
+		time.Sleep(30 * time.Second)
+
+		p.upstream.down.Store(false)
+		p.upstream.hold = make(chan struct{})
+		ctx, cancel := context.WithCancel(context.Background())
+		req, err := p.route(ctx)
+		if err != nil {
+			t.Fatalf("route after the wait: %v", err)
+		}
+		done := make(chan error)
+		go func() { done <- p.roundTrip(req) }()
+		synctest.Wait()
+		cancel()
+		if err := <-done; !errors.Is(err, context.Canceled) {
+			t.Fatalf("canceled retry: %v", err)
+		}
+
+		close(p.upstream.hold)
+		if err := p.send(); err != nil {
+			t.Fatalf("request after a canceled retry: %v", err)
+		}
+		p.expectCalls(t, "retry after cancel", 3)
+	})
+}
+
+// A request sent before the backend was ejected does not end the retry when it
+// is released, and neither does a configuration update.
+func TestProxyPassiveHealthRetryStaysInFlight(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		p := newPassiveRetryProxyForTest(t, "")
+		if retry, ok := p.tracker.AcquireTarget(p.key); retry || !ok {
+			t.Fatalf("request to a healthy backend: retry=%v ok=%v", retry, ok)
+		}
+		p.tracker.RecordPassiveFailure(p.key, http.StatusBadGateway, nil)
+		time.Sleep(30 * time.Second)
+		if retry, ok := p.tracker.AcquireTarget(p.key); !retry || !ok {
+			t.Fatalf("request after the wait: retry=%v ok=%v", retry, ok)
+		}
+		p.tracker.ReleaseTarget(p.key) // the older request
+		if _, ok := p.tracker.AcquireTarget(p.key); ok {
+			t.Fatal("a second retry was allowed after an older request ended")
+		}
+		if err := p.tracker.Update(p.cfg); err != nil {
+			t.Fatalf("Update: %v", err)
+		}
+		if _, ok := p.tracker.AcquireTarget(p.key); ok {
+			t.Fatal("a second retry was allowed after a configuration update")
+		}
+		p.tracker.EndPassiveRetry(p.key)
+		if retry, ok := p.tracker.AcquireTarget(p.key); !retry || !ok {
+			t.Fatalf("request after the retry ended: retry=%v ok=%v", retry, ok)
+		}
+	})
+}
+
+// The wait is circuit_breaker_open_sec, with the circuit breaker on or off.
+func TestProxyPassiveHealthRetryWait(t *testing.T) {
+	for _, tc := range []struct {
+		name     string
+		settings string
+		wait     time.Duration
+	}{
+		{"configured", `"circuit_breaker_open_sec": 5,`, 5 * time.Second},
+		{"with the circuit breaker", `"circuit_breaker_enabled": true, "circuit_breaker_open_sec": 5,`, 5 * time.Second},
+		{"circuit breaker default", `"circuit_breaker_enabled": true,`, 30 * time.Second},
+		{"above the limit", `"circuit_breaker_open_sec": 10000000000,`, time.Hour},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				p := newPassiveRetryProxyForTest(t, tc.settings)
+				p.eject(t)
+				p.expectWait(t, "wait", tc.wait)
+				p.upstream.down.Store(false)
+				if err := p.send(); err != nil {
+					t.Fatalf("retry: %v", err)
+				}
+				status, ok := p.tracker.BackendStatusByKey(p.key)
+				if !ok || !status.Healthy || status.CircuitState != "" {
+					t.Fatalf("recovered status=%+v ok=%v", status, ok)
+				}
+			})
+		})
+	}
+}
+
+// With an active health check, only the check brings an ejected backend back.
+func TestProxyPassiveHealthRetryLeavesActiveHealthChecks(t *testing.T) {
+	backend := &proxyBackendState{Enabled: true, AdminState: upstreamAdminStateEnabled}
+	now := time.Now().UTC()
+	cfg := ProxyRulesConfig{PassiveHealthEnabled: true}
+	if !proxyBackendSelectableLocked(cfg, backend, now) {
+		t.Fatal("ejected backend without an active health check is not retried")
+	}
+	cfg.HealthCheckPath = "/healthz"
+	if proxyBackendSelectableLocked(cfg, backend, now) {
+		t.Fatal("ejected backend with an active health check was selected")
+	}
 }

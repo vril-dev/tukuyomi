@@ -266,7 +266,28 @@ in `Runtime Apps`.
 
 A backend in any of `draining` / `disabled` / `unhealthy` is **dropped
 from new target selection**. In-flight connections continue, while only
-new ones are rerouted.
+new ones are rerouted. The one exception is described below.
+
+A backend that passive health checks (`passive_health_enabled`) marked
+`unhealthy` comes back as follows:
+
+- Without an active health check (`health_check_path` unset), one request
+  is sent to the backend after a wait. If it succeeds, the backend is used
+  again. If it fails, the backend stays `unhealthy` for another wait. No
+  other request is sent to the backend until the answer arrives. A request
+  that the client cancels counts as neither, and the next one tries the
+  backend.
+- The wait is `circuit_breaker_open_sec` (30 seconds when unset, 3600 at
+  most), whether or not the circuit breaker is enabled. One request is
+  sent even when `circuit_breaker_half_open_requests` is above 1.
+- The request that tries the backend is an ordinary client request. While
+  the backend is still down, that request gets an error unless retries
+  send it to another backend.
+- With `health_check_path` set, the active health check brings the backend
+  back instead.
+
+Once the wait is over, `Backends` shows the backend as `unhealthy` and
+selectable until a request tries it.
 
 `proxy_access` logs include the following fields about the selected
 backend's runtime state:

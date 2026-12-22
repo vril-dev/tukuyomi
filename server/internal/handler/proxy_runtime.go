@@ -2618,18 +2618,25 @@ func (d *dynamicProxyTransport) RoundTrip(req *http.Request) (*http.Response, er
 			lastErr = err
 			break
 		}
-		if tracker != nil && candidate.Key != "" && !tracker.AcquireTarget(candidate.Key) {
-			if cancel != nil {
-				cancel()
-			}
-			if metrics != nil {
-				metrics.RecordError(candidate.Name, candidate.Target, candidate.Managed, proxyTransportErrorKindUnavailable)
-				if attempt+1 < maxAttempts {
-					metrics.RecordRetry(candidate.Name, candidate.Target, candidate.Managed, proxyTransportRetryReasonUnavailable)
+		if tracker != nil && candidate.Key != "" {
+			passiveRetry, ok := tracker.AcquireTarget(candidate.Key)
+			if !ok {
+				if cancel != nil {
+					cancel()
 				}
+				if metrics != nil {
+					metrics.RecordError(candidate.Name, candidate.Target, candidate.Managed, proxyTransportErrorKindUnavailable)
+					if attempt+1 < maxAttempts {
+						metrics.RecordRetry(candidate.Name, candidate.Target, candidate.Managed, proxyTransportRetryReasonUnavailable)
+					}
+				}
+				lastErr = fmt.Errorf("backend unavailable for retry target %q", candidate.Name)
+				continue
 			}
-			lastErr = fmt.Errorf("backend unavailable for retry target %q", candidate.Name)
-			continue
+			if passiveRetry {
+				// The answer is recorded before RoundTrip returns.
+				defer tracker.EndPassiveRetry(candidate.Key)
+			}
 		}
 
 		otel.GetTextMapPropagator().Inject(ctx, propagation.HeaderCarrier(attemptReq.Header))
@@ -2793,11 +2800,18 @@ func roundTripSingleProxyTargetFast(req *http.Request, candidate proxyRouteTarge
 	if normalizeProxyHTTP2Mode(candidate.HTTP2Mode) == proxyHTTP2ModeDefault && selection.SelectedHTTP2Mode != "" {
 		candidate.HTTP2Mode = selection.SelectedHTTP2Mode
 	}
-	if tracker != nil && candidate.Key != "" && !tracker.AcquireTarget(candidate.Key) {
-		if metrics != nil {
-			metrics.RecordError(candidate.Name, candidate.Target, candidate.Managed, proxyTransportErrorKindUnavailable)
+	if tracker != nil && candidate.Key != "" {
+		passiveRetry, ok := tracker.AcquireTarget(candidate.Key)
+		if !ok {
+			if metrics != nil {
+				metrics.RecordError(candidate.Name, candidate.Target, candidate.Managed, proxyTransportErrorKindUnavailable)
+			}
+			return nil, fmt.Errorf("backend unavailable for retry target %q", candidate.Name)
 		}
-		return nil, fmt.Errorf("backend unavailable for retry target %q", candidate.Name)
+		if passiveRetry {
+			// The answer is recorded before this function returns.
+			defer tracker.EndPassiveRetry(candidate.Key)
+		}
 	}
 
 	attemptStarted := time.Now()
@@ -3525,6 +3539,12 @@ type proxyBackendState struct {
 	LastError              string
 	LastStatusCode         int
 	LastLatencyMS          int64
+	// PassiveRetryAt and PassiveRetrying bring back a backend that passive
+	// health ejected when no active health check can do it: after PassiveRetryAt
+	// one request is sent to it, and PassiveRetrying holds the others until
+	// that request has its answer.
+	PassiveRetryAt  time.Time
+	PassiveRetrying bool
 }
 
 type monitorDNSLookup struct {
@@ -3690,6 +3710,7 @@ func (m *upstreamHealthMonitor) Update(next ProxyRulesConfig) error {
 	}
 	m.cfg = next
 	prevLiveBackends := m.backends
+	carryProxyPassiveRetries(prevLiveBackends, nextBackends)
 	m.backends = nextBackends
 	m.discovery = nextDiscovery
 	if proxyBackendSetChanged(prevLiveBackends, m.backends) {
@@ -3787,9 +3808,12 @@ func (m *upstreamHealthMonitor) RouteCandidatesForUpstream(cfg ProxyRulesConfig,
 	return out
 }
 
-func (m *upstreamHealthMonitor) AcquireTarget(key string) bool {
+// AcquireTarget reports whether a request may be sent to the target. With
+// passiveRetry the request is the one that tries an ejected backend again, and
+// the caller calls EndPassiveRetry when it has the answer or gives up.
+func (m *upstreamHealthMonitor) AcquireTarget(key string) (passiveRetry bool, ok bool) {
 	if m == nil || strings.TrimSpace(key) == "" {
-		return true
+		return false, true
 	}
 	m.mu.Lock()
 	defer m.mu.Unlock()
@@ -3799,7 +3823,7 @@ func (m *upstreamHealthMonitor) AcquireTarget(key string) bool {
 			continue
 		}
 		if !proxyBackendSelectableLocked(m.cfg, backend, now) {
-			return false
+			return false, false
 		}
 		if m.cfg.CircuitBreakerEnabled && backend.CircuitState == "open" && !backend.CircuitReopenAt.IsZero() && !now.Before(backend.CircuitReopenAt) {
 			backend.CircuitState = "half_open"
@@ -3809,9 +3833,30 @@ func (m *upstreamHealthMonitor) AcquireTarget(key string) bool {
 		if backend.CircuitState == "half_open" {
 			backend.HalfOpenRequests++
 		}
-		return true
+		if proxyBackendAwaitsPassiveRetry(m.cfg, backend) {
+			backend.PassiveRetrying = true
+			return true, true
+		}
+		return false, true
 	}
-	return true
+	return false, true
+}
+
+// EndPassiveRetry lets the backend be tried again, unless the answer to the
+// retry restored it or started the next wait.
+func (m *upstreamHealthMonitor) EndPassiveRetry(key string) {
+	if m == nil || strings.TrimSpace(key) == "" {
+		return
+	}
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	for _, backend := range m.backends {
+		if backend == nil || backend.Key != key {
+			continue
+		}
+		backend.PassiveRetrying = false
+		return
+	}
 }
 
 func (m *upstreamHealthMonitor) RecordPassiveFailure(key string, statusCode int, err error) {
@@ -3837,6 +3882,7 @@ func (m *upstreamHealthMonitor) RecordPassiveFailure(key string, statusCode int,
 		backend.PassiveFailures++
 		if m.cfg.PassiveHealthEnabled && backend.PassiveFailures >= proxyPassiveFailureThreshold(m.cfg) {
 			backend.Healthy = false
+			backend.PassiveRetryAt = now.Add(proxyCircuitOpenDuration(m.cfg))
 		}
 		if m.cfg.CircuitBreakerEnabled && backend.PassiveFailures >= proxyPassiveFailureThreshold(m.cfg) && backend.CircuitState != "open" {
 			backend.CircuitState = "open"
@@ -3864,6 +3910,7 @@ func (m *upstreamHealthMonitor) RecordPassiveSuccess(key string, statusCode int)
 		backend.LastError = ""
 		backend.PassiveFailures = 0
 		backend.Healthy = true
+		backend.PassiveRetryAt = time.Time{}
 		if backend.CircuitState != "" {
 			m.metrics.RecordCircuitTransition(backend.Name, backend.Target, true, proxyTransportCircuitStateClosed)
 		}
@@ -3944,6 +3991,7 @@ func (m *upstreamHealthMonitor) refreshDiscoveryIfDue(force bool) time.Duration 
 	m.mu.Lock()
 	m.cfg = cfg
 	prevBackends := m.backends
+	carryProxyPassiveRetries(prevBackends, nextBackends)
 	m.backends = nextBackends
 	m.discovery = next
 	if proxyBackendSetChanged(prevBackends, m.backends) {
@@ -4000,6 +4048,7 @@ func (m *upstreamHealthMonitor) recordResult(key string, checkedAt time.Time, st
 			backend.ConsecutiveFailures = 0
 			backend.LastError = ""
 			backend.PassiveFailures = 0
+			backend.PassiveRetryAt = time.Time{}
 			if backend.CircuitState != "" {
 				m.metrics.RecordCircuitTransition(backend.Name, backend.Target, true, proxyTransportCircuitStateClosed)
 			}
@@ -4264,9 +4313,12 @@ func proxyPassiveFailureThreshold(cfg ProxyRulesConfig) int {
 	return 3
 }
 
+// proxyCircuitOpenDuration is also the wait before a passive health retry. The
+// limit of 3600 is validated only with the circuit breaker enabled, so it is
+// applied here too.
 func proxyCircuitOpenDuration(cfg ProxyRulesConfig) time.Duration {
 	if cfg.CircuitBreakerOpenSec > 0 {
-		return time.Duration(cfg.CircuitBreakerOpenSec) * time.Second
+		return time.Duration(min(cfg.CircuitBreakerOpenSec, 3600)) * time.Second
 	}
 	return 30 * time.Second
 }
@@ -4297,10 +4349,36 @@ func proxyBackendSelectableLocked(cfg ProxyRulesConfig, backend *proxyBackendSta
 			}
 		}
 	}
+	if proxyBackendAwaitsPassiveRetry(cfg, backend) {
+		return !backend.PassiveRetrying && !now.Before(backend.PassiveRetryAt)
+	}
 	if proxyHealthCheckEnabled(cfg) || cfg.PassiveHealthEnabled {
 		return backend.Healthy
 	}
 	return true
+}
+
+// proxyBackendAwaitsPassiveRetry reports whether only a request can bring the
+// backend back: passive health ejected it and there is no active health check.
+func proxyBackendAwaitsPassiveRetry(cfg ProxyRulesConfig, backend *proxyBackendState) bool {
+	return cfg.PassiveHealthEnabled && !proxyHealthCheckEnabled(cfg) && !backend.Healthy
+}
+
+// carryProxyPassiveRetries keeps the retries in flight across new backend
+// states. It runs under the write lock: a retry that ended after the previous
+// states were copied would otherwise stay in flight and block every later one.
+func carryProxyPassiveRetries(prev []*proxyBackendState, next []*proxyBackendState) {
+	retrying := make(map[string]bool, len(prev))
+	for _, backend := range prev {
+		if backend != nil && backend.PassiveRetrying {
+			retrying[backend.Key] = true
+		}
+	}
+	for _, backend := range next {
+		if backend != nil {
+			backend.PassiveRetrying = retrying[backend.Key]
+		}
+	}
 }
 
 func proxyBackendEffectiveWeight(backend *proxyBackendState) int {
@@ -4491,6 +4569,7 @@ func buildProxyBackendStatesWithDiscovery(cfg ProxyRulesConfig, prev []*proxyBac
 			state.CircuitOpenedAt = prevState.CircuitOpenedAt
 			state.CircuitReopenAt = prevState.CircuitReopenAt
 			state.HalfOpenRequests = prevState.HalfOpenRequests
+			state.PassiveRetryAt = prevState.PassiveRetryAt
 		}
 		if endpoint, err := proxyHealthEndpoint(cfg, target); err == nil {
 			state.Endpoint = endpoint

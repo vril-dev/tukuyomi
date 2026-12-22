@@ -264,6 +264,29 @@ override が無い backend は、DB `proxy_rules` の設定どおりに動きま
 `draining` / `disabled` / `unhealthy` のどれかに該当する backend は、
 **新規 target selection から外れます**。すでに張られている inflight な
 connection はそのまま流れ、新規だけが他 backend に振り分けられます。
+例外は、次に説明する試行の 1 request だけです。
+
+passive health（`passive_health_enabled`）が `unhealthy` にした backend は、
+次のように戻ります。
+
+- active health check がない（`health_check_path` が未設定の）場合は、
+  待ち時間の後に 1 request だけをその backend に送ります。成功すれば
+  backend は再び使われ、失敗すれば `unhealthy` のまま次の待ち時間に
+  入ります。応答が返るまで、ほかの request は送りません。client が途中で
+  cancel した request は成功にも失敗にも数えず、次の request が改めて
+  試します。
+- 待ち時間は `circuit_breaker_open_sec` です（未設定なら 30 秒、上限は
+  3600 秒）。circuit breaker の有効・無効にかかわらず使います。
+  `circuit_breaker_half_open_requests` が 2 以上でも、送るのは
+  1 request です。
+- 試行に使うのは、通常の client request です。backend がまだ停止して
+  いると、retry で別の backend に回らない限り、その request はエラーに
+  なります。
+- `health_check_path` を設定している場合は、active health check が
+  backend を戻します。
+
+待ち時間を過ぎると、次の request が試すまでの間、`Backends` ではその
+backend が `unhealthy` かつ selectable と表示されます。
 
 `proxy_access` log には、selected backend の runtime state として次の field
 が出ます。

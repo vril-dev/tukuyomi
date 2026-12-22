@@ -108,7 +108,11 @@ as a **platform rollout**:
 - Stop new connections to the old task / pod at the ingress / load
   balancer.
 - Keep the old task / pod alive for at least
-  `server.graceful_shutdown_timeout_sec`.
+  `server.graceful_shutdown_timeout_sec`, plus 5 seconds when the
+  supervisor runs in the container (`runtime.process_model`
+  `supervised`). Raise the platform's stop timeout (for example
+  `stop_grace_period` in Compose) to match: the platform ends the
+  container when that timeout runs out, whatever the setting says.
 - Within plain Docker / Kubernetes, **do not rely on systemd socket
   activation**.
 - HTTP/3 does not guarantee QUIC connection continuity across process

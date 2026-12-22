@@ -790,6 +790,10 @@ func parseProxyRollbackHistorySize(v string) int {
 	return n
 }
 
+// MaxServerTimeoutSec is the ceiling, in seconds, for the server read, write,
+// idle and graceful shutdown timeouts.
+const MaxServerTimeoutSec = 3600
+
 func parseServerTimeoutSec(v string, def int, allowZero bool) int {
 	n := parseIntDefault(v, def)
 	if n < 0 {
@@ -798,8 +802,8 @@ func parseServerTimeoutSec(v string, def int, allowZero bool) int {
 	if n == 0 && !allowZero {
 		return def
 	}
-	if n > 3600 {
-		return 3600
+	if n > MaxServerTimeoutSec {
+		return MaxServerTimeoutSec
 	}
 	return n
 }

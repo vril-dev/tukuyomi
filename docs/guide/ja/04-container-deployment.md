@@ -103,7 +103,11 @@ operator contract は次のとおりです。
   new task / pod を起動する。single-instance（Tier 1）では revision を
   重ねられないので、old task / pod を先に止める（4.2 節）
 - ingress / load balancer から old task / pod への新規 connection を止める
-- old task / pod は少なくとも `server.graceful_shutdown_timeout_sec` 以上残す
+- old task / pod は少なくとも `server.graceful_shutdown_timeout_sec` 以上残す。
+  container 内で supervisor を動かす場合（`runtime.process_model` が
+  `supervised`）は、さらに 5 秒を足す。platform の停止 timeout（Compose の
+  `stop_grace_period` など）もこれに合わせて長くする。この timeout が尽きると、
+  設定値にかかわらず platform が container を終了させる
 - 通常の Docker / Kubernetes 内では **systemd socket activation には依存
   しない**
 - HTTP/3 は process replacement をまたいだ QUIC connection continuity を

@@ -104,7 +104,7 @@ rollout, not as in-container reexec.
   must not overlap
 - let the ingress or load balancer stop sending new connections to the old
   task/pod
-- keep the old task/pod alive for at least `server.graceful_shutdown_timeout_sec`
+- keep the old task/pod alive for at least `server.graceful_shutdown_timeout_sec`, plus 5 seconds when the supervisor runs in the container (`runtime.process_model` `supervised`), and raise the platform stop timeout (for example `stop_grace_period` in Compose) to match, because the platform ends the container when that timeout runs out
 - do not rely on systemd socket activation inside ordinary Docker/Kubernetes
   containers
 - HTTP/3 clients may reconnect during a task/pod replacement because QUIC

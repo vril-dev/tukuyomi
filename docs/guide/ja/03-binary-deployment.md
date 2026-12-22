@@ -740,6 +740,17 @@ process replacement をまたいでは維持されません。
   / `audit/` / `data/tmp/` は deployment root 内に収まります。
 - `server.graceful_shutdown_timeout_sec` の既定値は `30` です。deploy 中も
   WebSocket を長時間維持する運用なら、値を引き上げてください。
+  `runtime.process_model` が `supervised` のとき、supervisor は worker が drain
+  し終わるまで、この時間に 5 秒を足した時間（最短 10 秒）だけ待ち、それを過ぎると
+  worker を kill します。supervisor は、worker が終わった後に Runtime App を
+  1 つずつ止めます。service ユニットの `TimeoutStopSec` には、この時間に
+  Runtime App の停止にかかる時間（daemon では最長で `graceful_stop_sec`）を
+  足した値を設定してください。Gateway の sample ユニットは `45` で、Runtime App
+  の停止に 10 秒を見込んでいます。`tukuyomi release-activate` は worker を入れ替える
+  コマンドで、最長 90 秒で終わるため、graceful shutdown の時間がそれより長い
+  ときは、収まるように短くします。supervisor は入れ替わりません。1.7.3 以前から
+  更新したときは、service を一度再起動してください。古い supervisor は、設定に
+  かかわらず 10 秒しか待たないためです。
 - scheduled-task service も同じ working directory と env file を使うため、
   `run-scheduled-tasks` から main service と同じ `conf/` / `data/scheduled-tasks/`
   を参照できます。

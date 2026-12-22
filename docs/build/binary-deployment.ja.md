@@ -646,7 +646,7 @@ Gateway 上でインポートせず、Center でルールバンドルを更新�
 ## 補足
 
 - サンプルユニットは `WorkingDirectory=/opt/tukuyomi` を使用するため、相対パスの `conf/`、`audit/`、`data/tmp/` は配備ルート内に収まります
-- `server.graceful_shutdown_timeout_sec` の既定値は `30` です。デプロイ中も WebSocket を長く維持する運用であれば、値を引き上げてください
+- `server.graceful_shutdown_timeout_sec` の既定値は `30` です。デプロイ中も WebSocket を長く維持する運用であれば、値を引き上げてください。`runtime.process_model` が `supervised` のとき、supervisor は worker のドレインを、この時間に 5 秒を足した時間（最短 10 秒）だけ待ち、過ぎると worker を kill します。supervisor は、worker が終わった後に Runtime App を 1 つずつ止めます。サービスユニットの `TimeoutStopSec` には、この時間に Runtime App の停止にかかる時間（daemon では最長で `graceful_stop_sec`）を足した値を設定してください。Gateway のサンプルユニットは `45` で、Runtime App の停止に 10 秒を見込んでいます。`tukuyomi release-activate` は worker を入れ替えるコマンドで、最長 90 秒で終わるため、graceful shutdown の時間がそれより長いときは、収まるように短くします。supervisor は入れ替わりません。1.7.3 以前から更新したときは、サービスを一度再起動してください。古い supervisor は、設定にかかわらず 10 秒しか待たないためです
 - スケジュールタスク用サービスも同じ作業ディレクトリと env ファイルを使用するため、`run-scheduled-tasks` から本体サービスと同じ `conf/` ／ `data/scheduled-tasks/` を参照できます
 - サンプルユニットは `CAP_NET_BIND_SERVICE` を付与しているため、`server.listen_addr=:443` や `server.tls.http_redirect_addr=:80` の直接バインドに対応します
 - リスナー分離配備では `admin.listen_addr=:9091` のような高位ポートを使うのが一般的なため、管理リスナー用に追加のケーパビリティは不要です

@@ -29,6 +29,8 @@ type workerReadyMessage struct {
 	AdminListenAddr string `json:"admin_listen_addr,omitempty"`
 	TLSEnabled      bool   `json:"tls_enabled"`
 	HTTP3Enabled    bool   `json:"http3_enabled"`
+	// GracefulShutdownSec is how long the worker may take to drain once told to stop.
+	GracefulShutdownSec int `json:"graceful_shutdown_timeout_sec,omitempty"`
 }
 
 type workerReadyNotifier struct {
@@ -74,15 +76,16 @@ func notifyWorkerReady(notifier *workerReadyNotifier) error {
 
 func currentWorkerReadyMessage() workerReadyMessage {
 	return workerReadyMessage{
-		Protocol:        workerReadinessProtocol,
-		PID:             os.Getpid(),
-		Version:         strings.TrimSpace(buildinfo.Version),
-		GoVersion:       runtime.Version(),
-		ReadyAt:         time.Now().UTC().Format(time.RFC3339Nano),
-		ListenAddr:      strings.TrimSpace(config.ListenAddr),
-		AdminListenAddr: strings.TrimSpace(config.AdminListenAddr),
-		TLSEnabled:      config.ServerTLSEnabled,
-		HTTP3Enabled:    config.ServerHTTP3Enabled,
+		Protocol:            workerReadinessProtocol,
+		PID:                 os.Getpid(),
+		Version:             strings.TrimSpace(buildinfo.Version),
+		GoVersion:           runtime.Version(),
+		ReadyAt:             time.Now().UTC().Format(time.RFC3339Nano),
+		ListenAddr:          strings.TrimSpace(config.ListenAddr),
+		AdminListenAddr:     strings.TrimSpace(config.AdminListenAddr),
+		TLSEnabled:          config.ServerTLSEnabled,
+		HTTP3Enabled:        config.ServerHTTP3Enabled,
+		GracefulShutdownSec: int(config.ServerGracefulShutdownTimeout / time.Second),
 	}
 }
 

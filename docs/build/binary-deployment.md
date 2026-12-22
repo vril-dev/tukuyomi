@@ -835,7 +835,7 @@ edits in the same way.
 ## Notes
 
 - the sample unit uses `WorkingDirectory=/opt/tukuyomi`; relative `conf/`, `audit/`, and `data/tmp/` paths stay inside the deployment root
-- `server.graceful_shutdown_timeout_sec` defaults to `30`; set it higher if you intentionally keep long-lived WebSocket sessions during deploys
+- `server.graceful_shutdown_timeout_sec` defaults to `30`; set it higher if you intentionally keep long-lived WebSocket sessions during deploys. With `runtime.process_model` `supervised`, the supervisor waits for the worker to drain for that time plus 5 seconds (10 seconds at least) and then kills the worker. After the worker, the supervisor stops the Runtime Apps one after another, so set `TimeoutStopSec` in the service unit to that time plus the time your Runtime Apps need to stop (for a daemon app, up to its `graceful_stop_sec`); the Gateway sample unit uses `45`, which leaves 10 seconds for them. `tukuyomi release-activate` replaces the worker and ends after 90 seconds at most, so a longer graceful shutdown time is cut to fit. It does not replace the supervisor: after an update from 1.7.3 or earlier, restart the service once, because the old supervisor waits 10 seconds whatever the setting says
 - the scheduled-task service uses the same working directory and env file, so `run-scheduled-tasks` sees the same `conf/` and `data/scheduled-tasks/` tree as the main service
 - the sample unit includes `CAP_NET_BIND_SERVICE`, so direct binds such as `server.listen_addr=:443` and `server.tls.http_redirect_addr=:80` work under `User=tukuyomi`
 - split-listener deployments normally keep `admin.listen_addr` on a high port

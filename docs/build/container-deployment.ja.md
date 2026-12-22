@@ -91,7 +91,7 @@
 - レディネスは公開リスナーで判定する
 - フロントエンドを複製する構成では、旧タスク／Pod を外す前に新タスク／Pod を起動する。シングルインスタンス構成ではリビジョンを重ねられないので、旧タスク／Pod を先に止める
 - ingress ／ロードバランサから旧タスク／Pod への新規コネクションを止める
-- 旧タスク／Pod は少なくとも `server.graceful_shutdown_timeout_sec` 以上は残す
+- 旧タスク／Pod は少なくとも `server.graceful_shutdown_timeout_sec` 以上は残す。コンテナ内で supervisor を動かす場合（`runtime.process_model` が `supervised`）は、さらに 5 秒を足す。プラットフォームの停止タイムアウト（Compose の `stop_grace_period` など）もこれに合わせて長くする。このタイムアウトが尽きると、設定値にかかわらずプラットフォームがコンテナを終了させる
 - 通常の Docker ／ Kubernetes コンテナでは、systemd のソケットアクティベーションには依存しない
 - HTTP/3 はプロセス入れ替えをまたいだ QUIC コネクションの継続性を保証しないため、タスク／Pod 入れ替え中にクライアント側で再接続が発生し得ます
 

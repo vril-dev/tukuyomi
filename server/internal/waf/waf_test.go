@@ -1,8 +1,10 @@
 package waf
 
 import (
+	"bytes"
 	"errors"
 	"io"
+	"log"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -12,6 +14,8 @@ import (
 	"strings"
 	"testing"
 	"testing/iotest"
+
+	"github.com/corazawaf/coraza/v3"
 
 	"tukuyomi/internal/config"
 )
@@ -432,6 +436,51 @@ func TestEngineSelectionRejectsCorazaExtraRulesForNonCorazaMode(t *testing.T) {
 	}
 	if _, err := GetEngineForExtraRule("custom.conf"); err == nil || !strings.Contains(err.Error(), "mod_security") {
 		t.Fatalf("GetEngineForExtraRule() error=%v, want mod_security availability error", err)
+	}
+}
+
+func TestBlockedLogLineIsReadableAndStaysOnOneLine(t *testing.T) {
+	const rules = "SecRuleEngine On\n" +
+		"SecRule ARGS \"@contains attack\" \"id:1,phase:1,deny,status:403,log,msg:'test attack'\""
+
+	path := filepath.Join(t.TempDir(), "rules.conf")
+	mustWrite(t, path, rules)
+
+	builders := map[string]func() (coraza.WAF, error){
+		"files":      func() (coraza.WAF, error) { return buildWAF([]string{path}) },
+		"directives": func() (coraza.WAF, error) { return buildWAFWithDirectives([]byte(rules)) },
+	}
+	for name, build := range builders {
+		t.Run(name, func(t *testing.T) {
+			w, err := build()
+			if err != nil {
+				t.Fatalf("build waf: %v", err)
+			}
+
+			var buf bytes.Buffer
+			prev := log.Writer()
+			log.SetOutput(&buf)
+			defer log.SetOutput(prev)
+
+			tx := w.NewTransaction()
+			defer tx.Close()
+			tx.ProcessURI("/search?q=attack%0asecond", http.MethodGet, "HTTP/1.1")
+			tx.ProcessRequestHeaders()
+
+			got := buf.String()
+			for _, want := range []string{
+				"URI=/search?q=attack%0asecond",
+				`MSG="test attack"`,
+				`"ARGS" "q" "attack\nsecond"`,
+			} {
+				if !strings.Contains(got, want) {
+					t.Fatalf("log %q does not contain %q", got, want)
+				}
+			}
+			if strings.Contains(got, "%!") || strings.Count(got, "\n") != 1 {
+				t.Fatalf("log is not one readable line: %q", got)
+			}
+		})
 	}
 }
 

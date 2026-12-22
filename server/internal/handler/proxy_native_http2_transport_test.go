@@ -507,6 +507,64 @@ func TestNativeHTTP2RapidResetBurstClosesSession(t *testing.T) {
 	}
 }
 
+// REFUSED_STREAM says that the upstream did not process a request, which is
+// why it does not count toward the rapid-reset limit. After the response has
+// begun it is a plain reset and counts like any other.
+func TestNativeHTTP2RefusedStreamAfterResponseCountsAsReset(t *testing.T) {
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = ln.Close() })
+	var conns atomic.Int32
+	go func() {
+		for {
+			conn, err := ln.Accept()
+			if err != nil {
+				return
+			}
+			conns.Add(1)
+			go func() {
+				defer conn.Close()
+				fr := nativeHTTP2RawHandshake(t, conn)
+				for {
+					frame, err := fr.ReadFrame()
+					if err != nil {
+						return
+					}
+					headers, ok := frame.(*http2.HeadersFrame)
+					if !ok {
+						continue
+					}
+					nativeHTTP2RawWriteHeaders(t, fr, headers.StreamID, false, hpack.HeaderField{Name: ":status", Value: "200"})
+					if err := fr.WriteRSTStream(headers.StreamID, http2.ErrCodeRefusedStream); err != nil {
+						return
+					}
+				}
+			}()
+		}
+	}()
+	rt, err := buildProxyNativeHTTP2Transport(normalizeProxyRulesConfig(ProxyRulesConfig{}), proxyTransportProfile{}, proxyHTTP2ModeH2C)
+	if err != nil {
+		t.Fatalf("buildProxyNativeHTTP2Transport: %v", err)
+	}
+	defer rt.CloseIdleConnections()
+	rawURL := "http://" + ln.Addr().String() + "/"
+	for i := 0; i < 2*nativeHTTP2RapidResetLimit; i++ {
+		ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+		req, _ := http.NewRequestWithContext(ctx, http.MethodGet, rawURL+"?n="+strconv.Itoa(i), nil)
+		resp, err := rt.RoundTrip(req)
+		if err == nil {
+			_, _ = io.Copy(io.Discard, resp.Body)
+			_ = resp.Body.Close()
+		}
+		cancel()
+	}
+	if got := conns.Load(); got < 2 {
+		t.Fatalf("upstream connections=%d: resets after the response did not close the connection", got)
+	}
+}
+
 // Refusals of more requests than the rapid-reset limit allows resets do not
 // close the connection, on which the upstream still works on another request.
 func TestNativeHTTP2RefusedStreamsKeepSession(t *testing.T) {

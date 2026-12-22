@@ -786,7 +786,10 @@ func (s *nativeHTTP2Session) handleFrame(frame http2.Frame) error {
 		// one that does not take a request now sends REFUSED_STREAM (section
 		// 8.7). The Gateway sends a refused request again, so counting those
 		// would close the connection on the requests that are in progress.
-		if !st.remoteClosedSeen() && f.ErrCode != http2.ErrCodeRefusedStream {
+		// Once the response has begun, a refusal is not one: the request is
+		// not sent again and the reset counts.
+		refused := f.ErrCode == http2.ErrCodeRefusedStream && !st.responseStarted()
+		if !st.remoteClosedSeen() && !refused {
 			if err := s.recordInboundRSTStream(time.Now()); err != nil {
 				return err
 			}

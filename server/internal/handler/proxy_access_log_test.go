@@ -397,6 +397,79 @@ func TestProxyAccessLogStatusAfterClientClosesOnNativeHTTP1(t *testing.T) {
 	}
 }
 
+// A 101 goes out on the connection that the proxy takes over, past the response
+// writer. The public listener serves the proxy without gin, whose writer would
+// count such a connection as answered.
+func TestProxyHandlerAccessLogRecordsUpgradeAs101(t *testing.T) {
+	setProxyEngineModeForTest(t, config.ProxyEngineModeTukuyomiProxy)
+	for _, tc := range []struct {
+		name        string
+		afterSwitch func(net.Conn)
+	}{
+		{"upstream closes first", func(conn net.Conn) {
+			defer conn.Close()
+			_, _ = io.WriteString(conn, "ping")
+		}},
+		{"client closes first", func(conn net.Conn) {
+			defer conn.Close()
+			_, _ = io.WriteString(conn, "ping")
+			_, _ = io.Copy(io.Discard, conn)
+		}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			initConfigDBStoreForTest(t)
+			upstream := newRawUpgradeServer(t, "websocket", tc.afterSwitch)
+			defer upstream.Close()
+
+			proxyCfgPath := filepath.Join(t.TempDir(), "proxy.json")
+			raw := `{
+  "upstreams": [
+    { "name": "primary", "url": ` + strconv.Quote(upstream.URL) + `, "weight": 1, "enabled": true }
+  ],
+  "default_route": {"name":"fallback","action":{"upstream":"primary"}}
+}`
+			if err := os.WriteFile(proxyCfgPath, []byte(raw), 0o600); err != nil {
+				t.Fatalf("write proxy config: %v", err)
+			}
+			importProxyRuntimeDBForTest(t, raw)
+			if err := InitProxyRuntime(proxyCfgPath, 2); err != nil {
+				t.Fatalf("InitProxyRuntime: %v", err)
+			}
+
+			srv, addr := nativeHTTP1StartTestServer(t, httpHandlerFunc(ServeProxyHTTP))
+			defer srv.Close()
+
+			res := doUpgradeRequestWithClient(t, "http://"+addr+"/ws", "websocket", &http.Client{})
+			defer res.Body.Close()
+			if res.StatusCode != http.StatusSwitchingProtocols {
+				t.Fatalf("status=%d want=101", res.StatusCode)
+			}
+			if _, err := io.ReadFull(res.Body, make([]byte, len("ping"))); err != nil {
+				t.Fatalf("read tunnel: %v", err)
+			}
+			if err := res.Body.Close(); err != nil {
+				t.Fatalf("close tunnel: %v", err)
+			}
+
+			// The handler logs the request when the tunnel has ended.
+			var evt map[string]any
+			for deadline := time.Now().Add(5 * time.Second); ; time.Sleep(10 * time.Millisecond) {
+				events := readProxyLogEvents(t)
+				if countProxyLogEvents(events, "proxy_access") > 0 {
+					evt = findLastProxyLogEvent(t, events, "proxy_access")
+					break
+				}
+				if time.Now().After(deadline) {
+					t.Fatal("no proxy_access event")
+				}
+			}
+			if got := intValue(evt["status"]); got != http.StatusSwitchingProtocols {
+				t.Fatalf("proxy_access status=%d want=101", got)
+			}
+		})
+	}
+}
+
 func TestEmitProxyAccessLogOffSkipsAccessEvent(t *testing.T) {
 	initConfigDBStoreForTest(t)
 

@@ -321,6 +321,8 @@ func (e *tukuyomiProxyEngine) serveUpgradeResponse(w http.ResponseWriter, r *htt
 		logTukuyomiProxyTunnelError(r, "write upgrade response", err)
 		return
 	}
+	// The 101 does not pass through the response writer.
+	recordProxyResponseStatus(r.Context(), res.StatusCode)
 	if err := brw.Flush(); err != nil {
 		logTukuyomiProxyTunnelError(r, "flush upgrade response", err)
 		return

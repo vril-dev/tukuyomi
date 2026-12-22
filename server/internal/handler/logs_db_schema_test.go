@@ -2,8 +2,10 @@ package handler
 
 import (
 	"database/sql"
+	"net"
 	"path"
 	"path/filepath"
+	"strings"
 	"testing"
 
 	gomysql "github.com/go-sql-driver/mysql"
@@ -504,6 +506,26 @@ func TestMySQLStoreDSNAddsFoundRowsAndMultiStatements(t *testing.T) {
 	}
 	if _, err := mysqlStoreDSN("  "); err == nil {
 		t.Fatal("an empty DSN was accepted")
+	}
+}
+
+// The error for a MySQL server that cannot be reached has to name the cause.
+func TestOpenMySQLStoreReportsWhyItCannotConnect(t *testing.T) {
+	listener, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	address := listener.Addr().String()
+	if err := listener.Close(); err != nil {
+		t.Fatal(err)
+	}
+	store, err := openWAFEventStoreMySQL("user:secret@tcp("+address+")/tukuyomi", 0)
+	if err == nil {
+		_ = store.Close()
+		t.Fatal("a store was opened without a server")
+	}
+	if !strings.Contains(err.Error(), "connection refused") {
+		t.Fatalf("error=%q, want the reason the connection failed", err)
 	}
 }
 

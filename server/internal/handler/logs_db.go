@@ -264,7 +264,8 @@ func openGORMDatabase(driver, dbPath, dbDSN string) (*gorm.DB, *sql.DB, error) {
 		}
 		gormDB, err = gorm.Open(gormsqlite.Open(p), gormConfig)
 	case logStatsDBDriverMySQL:
-		dsn, err := mysqlStoreDSN(dbDSN)
+		var dsn string
+		dsn, err = mysqlStoreDSN(dbDSN)
 		if err != nil {
 			return nil, nil, err
 		}

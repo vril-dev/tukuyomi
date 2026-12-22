@@ -196,6 +196,17 @@ Status API では、現在の HTTP/2 / h2c 関連設定を次の field で確認
   request（browser の `GET` など）に body が無ければ、その path を WAF が
   検査するかどうかにかかわらず、body の無い request として扱う。送り直す
   ことも、response cache を使うこともできる
+- HTTP/2 の upstream が GOAWAY または `REFUSED_STREAM` で「処理していない」と
+  知らせた request は、`retry_attempts` の設定が無くても送り直す。
+  1 回目はすぐに、その後は 10 ミリ秒、20 ミリ秒、40 ミリ秒…の間隔を空けて、
+  最大 7 回。間隔の合計は 1 秒に満たない。upstream が処理したかもしれない request は、`net/http`
+  と同じく、response が 1 バイトも届く前に connection が終わり、body が無く、method が
+  `GET`・`HEAD`・`OPTIONS`・`TRACE` のどれかか `Idempotency-Key` header が
+  付いている場合だけ、1 回送り直す。新しい request は、開いている HTTP/2 の
+  connection を古いものから順に試す。送り直す request は、そのたびに別の
+  connection から試す。nginx の `keepalive_requests` のように一定数の request
+  で connection を閉じる upstream でも、断られた request が、次に閉じられる
+  connection へ集中しないようにするため
 - body の無い request は、body の framing を付けずに upstream へ送る。
   HTTP/1 の upstream には空の chunked body を送らず、HTTP/2 の upstream には
   空の DATA frame を送らない。body の無い `POST`、`PUT`、`PATCH` には

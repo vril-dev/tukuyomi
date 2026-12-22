@@ -17,7 +17,7 @@ It is intentionally operator-facing: the goal is to make benchmark runs comparab
 `make bench` and `make bench-proxy` are wrappers around `./scripts/benchmark_proxy_tuning.sh`.
 The script:
 
-- prepares an isolated benchmark config and SQLite DB by default
+- prepares an isolated benchmark config and SQLite DB by default, also when `storage.db_driver` in the config is `mysql` or `pgsql`
 - starts the local `tukuyomi` compose stack
 - launches a temporary concurrent Go upstream mock from `scripts/benchmark_upstream.go`
 - removes the compose stack with `docker compose down` at the end; a stack already running from the same checkout is recreated and removed as well. With `BENCH_RUNNER=local`, starts the built `tukuyomi` directly instead, without Docker
@@ -35,7 +35,7 @@ Use it to compare proxy tuning presets and to catch large regressions before rel
 `make bench-waf` is a wrapper around `./scripts/benchmark_waf.sh`.
 The script:
 
-- prepares an isolated benchmark config and SQLite DB by default
+- prepares an isolated benchmark config and SQLite DB by default, also when `storage.db_driver` in the config is `mysql` or `pgsql`
 - starts the local `tukuyomi` compose stack
 - launches a temporary concurrent Go upstream mock from `scripts/benchmark_upstream.go`
 - removes the compose stack with `docker compose down` at the end; a stack already running from the same checkout is recreated and removed as well
@@ -106,7 +106,6 @@ make bench-full
 - `ab` is installed locally
 - `curl`, `jq`, and Go are available
 - GitHub is reachable, to download the CRS
-- `storage.db_driver` in the config is `sqlite`; with `mysql` or `pgsql` the run connects to that DB and changes its settings, so set `WAF_STORAGE_DB_DRIVER=sqlite`
 - the machine is quiet enough that repeated runs are comparable
 
 If you want to compare two branches, use the same host, concurrency levels, and request count for both runs.

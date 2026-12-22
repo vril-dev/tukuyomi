@@ -76,15 +76,17 @@ corpora and false-positive regressions remain the responsibility of
 GoTestWAF.** This command is for **"throughput / latency on a path
 that includes WAF inspection has not regressed"**.
 
-Check two things before you run it:
+Check this before you run it:
 
 - A compose stack already running from the same checkout is recreated, and
   removed at the end. `make smoke` also removes the stack at the end. With `BENCH_RUNNER=local`,
   `make bench-proxy` starts the built `tukuyomi` directly and does not use
   Docker.
-- When `storage.db_driver` in the config is `mysql` or `pgsql`, the run connects
-  to that DB, not to a temporary SQLite DB, and changes its settings. Run it
-  with `WAF_STORAGE_DB_DRIVER=sqlite`.
+
+The temporary DB is SQLite even when `storage.db_driver` in the config is
+`mysql` or `pgsql`, so the run leaves that DB as it is. With
+`BENCH_ISOLATED_RUNTIME=0`, the run uses the configured DB and changes its
+settings.
 
 ### 18.1.3 When to run
 

@@ -17,7 +17,7 @@
 `make bench` と `make bench-proxy` は `./scripts/benchmark_proxy_tuning.sh` のラッパーです。
 このスクリプトは次を自動実行します。
 
-- 既定では、ベンチマーク専用の一時設定 ／ SQLite DB を準備
+- 既定では、ベンチマーク専用の一時設定 ／ SQLite DB を準備（設定の `storage.db_driver` が `mysql` ／ `pgsql` でも SQLite を使う）
 - ローカルの `tukuyomi` compose スタックを起動
 - `scripts/benchmark_upstream.go` の並行処理対応 Go アップストリームモックを一時起動
 - 終了時に `docker compose down` で compose スタックを削除（同じチェックアウトで動いているスタックも、作り直して削除します）。`BENCH_RUNNER=local` では Docker を使わず、ビルドした `tukuyomi` を直接起動
@@ -35,7 +35,7 @@
 `make bench-waf` は `./scripts/benchmark_waf.sh` のラッパーです。
 このスクリプトは次を自動実行します。
 
-- 既定では、ベンチマーク専用の一時設定 ／ SQLite DB を準備
+- 既定では、ベンチマーク専用の一時設定 ／ SQLite DB を準備（設定の `storage.db_driver` が `mysql` ／ `pgsql` でも SQLite を使う）
 - ローカルの `tukuyomi` compose スタックを起動
 - `scripts/benchmark_upstream.go` の並行処理対応 Go アップストリームモックを一時起動
 - 終了時に `docker compose down` で compose スタックを削除（同じチェックアウトで動いているスタックも、作り直して削除します）
@@ -107,7 +107,6 @@ make bench
 - ローカルに `ab` がインストール済み
 - `curl`、`jq`、Go が利用可能
 - CRS の取得のために GitHub へ接続できる
-- 設定の `storage.db_driver` が `sqlite` である。`mysql` ／ `pgsql` のときはその DB に接続して設定を書き換えるので、`WAF_STORAGE_DB_DRIVER=sqlite` を付けて実行する
 - 比較が成立する程度に、マシン側の負荷が落ち着いている
 
 ブランチ間で比較する場合は、同じホスト、同じ並行度、同じリクエスト数で実行してください。

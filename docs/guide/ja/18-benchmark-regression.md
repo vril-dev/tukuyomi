@@ -75,14 +75,15 @@ ApacheBench で負荷をかけます。
 含めた path で throughput / latency が劣化していないか」を見るためのもの
 です。
 
-実行の前に、次の 2 点を確認してください。
+実行の前に、次の点を確認してください。
 
 - 同じ checkout で compose stack が動いていると、作り直され、終了時に消えます。
   `make smoke` も、終了時に stack を消します。`make bench-proxy` は、`BENCH_RUNNER=local` を付けると
   Docker を使わず、build した `tukuyomi` を直接起動します。
-- config の `storage.db_driver` が `mysql` / `pgsql` のときは、一時の SQLite ではなく、
-  その DB に接続して設定を書き換えます。`WAF_STORAGE_DB_DRIVER=sqlite` を付けて実行
-  してください。
+
+config の `storage.db_driver` が `mysql` / `pgsql` でも、一時の DB には SQLite を
+使うので、その DB は変わりません。`BENCH_ISOLATED_RUNTIME=0` を指定すると、config の
+DB を使い、その設定を書き換えます。
 
 ### 18.1.3　いつ回すか
 

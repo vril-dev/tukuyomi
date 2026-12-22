@@ -54,6 +54,10 @@ benchmark_runtime_init() {
   ' "${base_config}" > "${BENCH_CONFIG_HOST_FILE}"
 
   export WAF_CONFIG_FILE="${BENCH_CONFIG_HOST_REF}"
+  # A MySQL or PostgreSQL storage setting in the config or the environment would
+  # make the seed import replace the settings in that DB.
+  export WAF_STORAGE_DB_DRIVER="sqlite"
+  export WAF_STORAGE_DB_DSN=""
 }
 
 benchmark_runtime_seed_db() {

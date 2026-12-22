@@ -100,9 +100,8 @@ Notes:
 
 Use `/runtime-apps` when you need to define managed application ownership.
 
-The `/runtime-apps` entry in the sidebar appears only when at least one built
-PHP-FPM runtime exists. If you use only PSGI or daemon apps, open
-`/runtime-apps` directly by its URL.
+The `/runtime-apps` entry is always in the sidebar, also when you use only PSGI
+or daemon apps.
 
 Each PHP-FPM runtime app requires:
 

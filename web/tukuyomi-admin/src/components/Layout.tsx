@@ -26,14 +26,6 @@ type NavGroup = {
   sections?: NavSection[];
 };
 
-type PHPRuntimeNavResponse = {
-  runtimes?: {
-    runtimes?: Array<{
-      available?: boolean;
-    }>;
-  };
-};
-
 type WAFEngineCapability = {
   mode?: string;
   label?: string;
@@ -104,6 +96,7 @@ const baseNavGroups: NavGroup[] = [
     items: [
       { to: "/scheduled-tasks", label: "Scheduled Tasks", hint: "php cli jobs managed outside the request path" },
       { to: "/options", label: "Options", hint: "runtime inventory and lifecycle state" },
+      { to: "/runtime-apps", label: "Runtime Apps", hint: "runtime listener, port, and docroot bindings" },
     ],
   },
 ];
@@ -161,33 +154,11 @@ export default function Layout() {
   const { pathname } = useLocation();
   const { logout, session, loading } = useAuth();
   const { readOnly } = useAdminRuntime();
-  const [hasBuiltRuntime, setHasBuiltRuntime] = useState(false);
   const [wafEngineMode, setWAFEngineMode] = useState("coraza");
   const [wafEngineModes, setWAFEngineModes] = useState<WAFEngineCapability[]>([]);
   const [appVersion, setAppVersion] = useState("");
   const [edgeEnabled, setEdgeEnabled] = useState(false);
   const formattedAppVersion = formatAppVersion(appVersion);
-
-  useEffect(() => {
-    let active = true;
-    void apiGetJson<PHPRuntimeNavResponse>("/php-runtimes")
-      .then((data) => {
-        if (!active) {
-          return;
-        }
-        const runtimes = Array.isArray(data.runtimes?.runtimes) ? data.runtimes.runtimes : [];
-        setHasBuiltRuntime(runtimes.some((runtime) => runtime.available === true));
-      })
-      .catch(() => {
-        if (!active) {
-          return;
-        }
-        setHasBuiltRuntime(false);
-      });
-    return () => {
-      active = false;
-    };
-  }, []);
 
   useEffect(() => {
     let active = true;
@@ -225,20 +196,9 @@ export default function Layout() {
             sections: group.sections.filter((section) => section.id !== "coraza" || showCoraza),
           };
         }
-        if (group.id === "operations") {
-          return {
-            ...group,
-            items: hasBuiltRuntime
-              ? [
-                  ...groupItems(group),
-                  { to: "/runtime-apps", label: "Runtime Apps", hint: "runtime listener, port, and docroot bindings" },
-                ]
-              : groupItems(group),
-          };
-        }
         return group;
       }),
-    [hasBuiltRuntime, wafEngineMode, wafEngineModes],
+    [wafEngineMode, wafEngineModes],
   );
   const utilityNavItems = [notificationsNavItem, userNavItem, settingsNavItem];
   const navItems = [...navGroups.flatMap(groupItems), ...utilityNavItems];

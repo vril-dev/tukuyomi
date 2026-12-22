@@ -100,7 +100,7 @@ sudo make php-fpm-prune RUNTIME=php83
 
 管理対象のアプリケーション定義は `/runtime-apps` で管理します。
 
-サイドバーの `/runtime-apps` は、ビルド済みの PHP-FPM ランタイムが 1 つ以上ある場合にだけ表示されます。PSGI や daemon だけを使う場合は、URL で `/runtime-apps` を直接開いてください。
+サイドバーには `/runtime-apps` が常に表示されます。PSGI や daemon だけを使う場合も同じです。
 
 PHP-FPM Runtime App の必須項目は次のとおりです。
 

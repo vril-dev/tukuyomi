@@ -155,8 +155,8 @@ Gateway UI には、運用上よく使う画面がひととおり揃っていま
    - 各種リクエスト境界の制御を扱う画面です。設定項目は付録A の A.5、
      cache rule は A.6 にまとめています。
 9. **Runtime Apps**
-   - PHP-FPM / PSGI の Runtime Apps を編集する画面です（第10〜11章）。PHP-FPM の
-     runtime を build するとメニューに表示されます。
+   - PHP-FPM / PSGI の Runtime Apps と daemon app を編集する画面です
+     （第10〜11章）。
 10. **Scheduled Tasks**
     - scheduled jobs を編集・実行する画面です（第12章）。
 11. **Options / Settings**

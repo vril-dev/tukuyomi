@@ -148,9 +148,8 @@ If you delete `data/php-fpm/binaries/<runtime_id>/`, the runtime
 ## 10.4 Runtime App flow
 
 Managed PHP-FPM application definitions are managed at
-`/runtime-apps`. **The `/runtime-apps` entry in the sidebar appears only
-when at least one built PHP-FPM runtime exists.** If you use only PSGI
-or daemon apps, open `/runtime-apps` directly by its URL.
+`/runtime-apps`. The `/runtime-apps` entry is always in the sidebar, also
+when you use only PSGI or daemon apps.
 
 ### 10.4.1 Runtime App fields
 

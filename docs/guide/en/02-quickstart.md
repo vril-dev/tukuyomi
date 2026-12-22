@@ -163,8 +163,7 @@ easier to follow.
    - Per-policy request-boundary controls. Their settings are in Appendix
      A.5, and the cache rules in A.6.
 9. **Runtime Apps**
-   - Editor for PHP-FPM / PSGI Runtime Apps (Chapters 10–11). The menu shows
-     it once a PHP-FPM runtime has been built.
+   - Editor for PHP-FPM / PSGI Runtime Apps (Chapters 10–11) and daemon apps.
 10. **Scheduled Tasks**
     - Editor and runner for scheduled jobs (Chapter 12).
 11. **Options / Settings**

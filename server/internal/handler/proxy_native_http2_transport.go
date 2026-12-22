@@ -772,8 +772,11 @@ func (s *nativeHTTP2Session) handleFrame(frame http2.Frame) error {
 			return nil
 		}
 		// An upstream that answered without reading the whole request sends
-		// NO_ERROR after its complete response (RFC 9113 section 8.1).
-		if !st.remoteClosedSeen() {
+		// NO_ERROR after its complete response (RFC 9113 section 8.1), and
+		// one that does not take a request now sends REFUSED_STREAM (section
+		// 8.7). The Gateway sends a refused request again, so counting those
+		// would close the connection on the requests that are in progress.
+		if !st.remoteClosedSeen() && f.ErrCode != http2.ErrCodeRefusedStream {
 			if err := s.recordInboundRSTStream(time.Now()); err != nil {
 				return err
 			}

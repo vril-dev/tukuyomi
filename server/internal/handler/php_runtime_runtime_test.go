@@ -677,6 +677,7 @@ func TestPSGIExplicitStartupWaitReturnsFastFailure(t *testing.T) {
 		statuses: map[string]PSGIRuntimeProcessStatus{
 			"vhost-1": {LastAction: "start_failed", LastError: "Bad CGIPath config"},
 		},
+		restarts:        map[string]phpRuntimeRestartState{},
 		manuallyStopped: map[string]bool{},
 	}
 	err := sup.waitForExplicitStartup(PSGIRuntimeMaterializedStatus{ProcessID: "vhost-1"})
@@ -704,6 +705,7 @@ func TestPSGIHandleExitTreatsUnreadyExitAsStartFailure(t *testing.T) {
 	sup := &psgiRuntimeSupervisor{
 		processes:       map[string]*psgiRuntimeManagedProcess{"vhost-1": proc},
 		statuses:        map[string]PSGIRuntimeProcessStatus{},
+		restarts:        map[string]phpRuntimeRestartState{},
 		manuallyStopped: map[string]bool{},
 	}
 	sup.handleExit(mat, proc, os.ErrInvalid)

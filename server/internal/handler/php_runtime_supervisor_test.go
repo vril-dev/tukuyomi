@@ -339,6 +339,91 @@ func TestPHPRuntimeSupervisorDelaysAndLimitsRestartsOfExitedRuntime(t *testing.T
 	})
 }
 
+type psgiReconcileCountingController struct {
+	localRuntimeAppProcessController
+	reconciles atomic.Int32
+}
+
+func (c *psgiReconcileCountingController) ReconcilePSGIRuntimeSupervisor() error {
+	c.reconciles.Add(1)
+	return nil
+}
+
+func TestPSGIRuntimeSupervisorDelaysAndLimitsRestartsOfExitedProcess(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		controller := &psgiReconcileCountingController{}
+		SetRuntimeAppProcessController(controller)
+		t.Cleanup(ResetRuntimeAppProcessController)
+
+		sup := &psgiRuntimeSupervisor{
+			processes:       map[string]*psgiRuntimeManagedProcess{},
+			statuses:        map[string]PSGIRuntimeProcessStatus{},
+			restarts:        map[string]phpRuntimeRestartState{},
+			manuallyStopped: map[string]bool{},
+		}
+		mat := PSGIRuntimeMaterializedStatus{ProcessID: "app"}
+		// The process had accepted connections before it exited.
+		exit := func() {
+			proc := &psgiRuntimeManagedProcess{processID: mat.ProcessID, desired: true, ready: true}
+			sup.mu.Lock()
+			sup.processes[mat.ProcessID] = proc
+			sup.mu.Unlock()
+			sup.handleExit(mat, proc, errors.New("exit status 2"))
+		}
+		lastAction := func() string {
+			sup.mu.Lock()
+			defer sup.mu.Unlock()
+			return sup.statuses[mat.ProcessID].LastAction
+		}
+
+		for i := 1; i <= phpRuntimeMaxRestart; i++ {
+			exit()
+			synctest.Wait()
+			if got := int(controller.reconciles.Load()); got != i-1 {
+				t.Fatalf("exit %d: reconciles=%d before the delay, want %d", i, got, i-1)
+			}
+			time.Sleep(phpRuntimeRestartDelay)
+			synctest.Wait()
+			if got := int(controller.reconciles.Load()); got != i {
+				t.Fatalf("exit %d: reconciles=%d after the delay, want %d", i, got, i)
+			}
+		}
+
+		exit()
+		time.Sleep(phpRuntimeRestartDelay)
+		synctest.Wait()
+		if got := int(controller.reconciles.Load()); got != phpRuntimeMaxRestart {
+			t.Fatalf("reconciles=%d after the limit, want %d", got, phpRuntimeMaxRestart)
+		}
+		if got := lastAction(); got != "restart_limited" {
+			t.Fatalf("last_action=%q want restart_limited", got)
+		}
+
+		// It tries again by itself once the window has passed.
+		time.Sleep(phpRuntimeRestartWindow)
+		synctest.Wait()
+		if got := int(controller.reconciles.Load()); got != phpRuntimeMaxRestart+1 {
+			t.Fatalf("reconciles=%d after the window, want %d", got, phpRuntimeMaxRestart+1)
+		}
+
+		for i := 0; i <= phpRuntimeMaxRestart; i++ {
+			exit()
+		}
+		if got := lastAction(); got != "restart_limited" {
+			t.Fatalf("last_action=%q want restart_limited", got)
+		}
+		if err := sup.stop(mat.ProcessID, true); err != nil {
+			t.Fatalf("stop: %v", err)
+		}
+		exit()
+		synctest.Wait()
+		if got := lastAction(); got == "restart_limited" {
+			t.Fatalf("removing the process should clear the restart count, last_action=%q", got)
+		}
+		time.Sleep(phpRuntimeRestartWindow) // let the pending attempts end
+	})
+}
+
 // A runtime that is removed from the configuration while it is down must not
 // leave its status behind.
 func TestRuntimeSupervisorsForgetExitedRuntimeThatIsRemoved(t *testing.T) {
@@ -366,6 +451,7 @@ func TestRuntimeSupervisorsForgetExitedRuntimeThatIsRemoved(t *testing.T) {
 		psgiSup := &psgiRuntimeSupervisor{
 			processes:       map[string]*psgiRuntimeManagedProcess{},
 			statuses:        map[string]PSGIRuntimeProcessStatus{},
+			restarts:        map[string]phpRuntimeRestartState{},
 			manuallyStopped: map[string]bool{},
 		}
 		psgiMat := PSGIRuntimeMaterializedStatus{ProcessID: "app"}
@@ -577,6 +663,7 @@ func installSleepingPSGIRuntimeForTest(t *testing.T) (*psgiRuntimeSupervisor, PS
 	sup := &psgiRuntimeSupervisor{
 		processes:       map[string]*psgiRuntimeManagedProcess{},
 		statuses:        map[string]PSGIRuntimeProcessStatus{},
+		restarts:        map[string]phpRuntimeRestartState{},
 		manuallyStopped: map[string]bool{},
 	}
 	psgiRuntimeSupervisorMu.Lock()
@@ -956,6 +1043,7 @@ func TestPSGIRuntimeSupervisorStartDropsSupplementaryGroupsOfRoot(t *testing.T) 
 	sup := &psgiRuntimeSupervisor{
 		processes:       map[string]*psgiRuntimeManagedProcess{},
 		statuses:        map[string]PSGIRuntimeProcessStatus{},
+		restarts:        map[string]phpRuntimeRestartState{},
 		manuallyStopped: map[string]bool{},
 	}
 	mat := PSGIRuntimeMaterializedStatus{ProcessID: "app", StarmanPath: starmanPath, RuntimeDir: tmp, AppRoot: tmp, ListenHost: "127.0.0.1"}
@@ -1018,6 +1106,7 @@ func TestRuntimeSupervisorLogDoesNotFollowLinkOutOfRuntimeDirectory(t *testing.T
 	psgiSup := &psgiRuntimeSupervisor{
 		processes:       map[string]*psgiRuntimeManagedProcess{},
 		statuses:        map[string]PSGIRuntimeProcessStatus{},
+		restarts:        map[string]phpRuntimeRestartState{},
 		manuallyStopped: map[string]bool{},
 	}
 	psgiMat := PSGIRuntimeMaterializedStatus{ProcessID: "app", StarmanPath: starman, RuntimeDir: psgiDir, AppRoot: tmp, ListenHost: "127.0.0.1"}
@@ -1371,6 +1460,7 @@ func TestRuntimeSupervisorsGoOnWhenOneStopFails(t *testing.T) {
 		psgiSup := &psgiRuntimeSupervisor{
 			processes:       map[string]*psgiRuntimeManagedProcess{},
 			statuses:        map[string]PSGIRuntimeProcessStatus{},
+			restarts:        map[string]phpRuntimeRestartState{},
 			manuallyStopped: map[string]bool{},
 		}
 		addPSGI := func() {

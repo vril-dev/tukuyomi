@@ -107,6 +107,17 @@ Gateway in the foreground reaches the Gateway only; the Gateway then stops
 Starman while it shuts down. For a Gateway that is process 1 of a container,
 see the note on defunct entries in section 10.7.
 
+If the Starman master exits on its own after it has started to accept
+connections, tukuyomi starts it again after a 2-second pause. After 5
+restarts within one minute the process state shows `restart_limited`, and
+the next attempt follows when that minute is over. A process that exits
+before it accepts connections shows `start_failed`, and no restart is
+scheduled for it. After you fix the cause, `make psgi-up` starts the
+process at once. `make psgi-reload` does the same for a process that waits
+for its next start, but it does not start a process that you stopped with
+`make psgi-down`. Starman's output is in `starman-supervisor.log` in the
+runtime directory.
+
 ## 11.4 Build
 
 The PSGI runtime bundle build commands:

@@ -1263,6 +1263,7 @@ type psgiRuntimeSupervisor struct {
 	mu              sync.Mutex
 	processes       map[string]*psgiRuntimeManagedProcess
 	statuses        map[string]PSGIRuntimeProcessStatus
+	restarts        map[string]phpRuntimeRestartState
 	manuallyStopped map[string]bool
 }
 
@@ -1275,6 +1276,7 @@ func InitPSGIRuntimeSupervisor() error {
 	sup := &psgiRuntimeSupervisor{
 		processes:       map[string]*psgiRuntimeManagedProcess{},
 		statuses:        map[string]PSGIRuntimeProcessStatus{},
+		restarts:        map[string]phpRuntimeRestartState{},
 		manuallyStopped: map[string]bool{},
 	}
 	psgiRuntimeSupervisorMu.Lock()
@@ -1712,6 +1714,7 @@ func (s *psgiRuntimeSupervisor) stop(processID string, deleteStatus bool) error 
 	if proc == nil {
 		if deleteStatus {
 			delete(s.statuses, processID)
+			delete(s.restarts, processID)
 			delete(s.manuallyStopped, processID)
 		}
 		s.mu.Unlock()
@@ -1752,6 +1755,7 @@ func (s *psgiRuntimeSupervisor) stop(processID string, deleteStatus bool) error 
 	if deleteStatus {
 		s.mu.Lock()
 		delete(s.statuses, processID)
+		delete(s.restarts, processID)
 		delete(s.manuallyStopped, processID)
 		s.mu.Unlock()
 	} else {
@@ -1797,11 +1801,40 @@ func (s *psgiRuntimeSupervisor) handleExit(mat PSGIRuntimeMaterializedStatus, pr
 		s.statuses[mat.ProcessID] = status
 	}
 	delete(s.processes, mat.ProcessID)
+	var delay time.Duration
+	if restart {
+		var limited bool
+		if delay, limited = s.restartDelayLocked(mat.ProcessID); limited {
+			status := s.statuses[mat.ProcessID]
+			status.LastAction = "restart_limited"
+			status.LastError = fmt.Sprintf("psgi process restart limit reached, next start in %s", delay.Round(time.Second))
+			s.statuses[mat.ProcessID] = status
+		}
+	}
 	s.mu.Unlock()
 
 	if restart {
-		_ = ReconcilePSGIRuntimeSupervisor()
+		go func() {
+			time.Sleep(delay)
+			_ = ReconcilePSGIRuntimeSupervisor()
+		}()
 	}
+}
+
+// restartDelayLocked returns how long to wait before the next start, with the
+// same limit as for php-fpm.
+func (s *psgiRuntimeSupervisor) restartDelayLocked(processID string) (time.Duration, bool) {
+	now := time.Now()
+	state := s.restarts[processID]
+	if now.Sub(state.windowStart) >= phpRuntimeRestartWindow {
+		state = phpRuntimeRestartState{windowStart: now}
+	}
+	state.count++
+	s.restarts[processID] = state
+	if state.count <= phpRuntimeMaxRestart {
+		return phpRuntimeRestartDelay, false
+	}
+	return max(phpRuntimeRestartWindow-now.Sub(state.windowStart), phpRuntimeRestartDelay), true
 }
 
 func psgiRuntimeLogErrorSummary(runtimeDir string, fallback string) string {

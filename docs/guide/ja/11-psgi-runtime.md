@@ -105,6 +105,15 @@ worker だけが残ると、worker が待ち受けポートを持ったままに
 止めます。Gateway がコンテナーの PID 1 の場合の defunct（ゾンビ）については、
 10.7 節の注記を参照してください。
 
+Starman master が接続を受け付け始めた後に自分で終了した場合、tukuyomi は
+2 秒待ってから起動し直します。1 分間に 5 回起動し直しても終了するときは、
+process の状態が `restart_limited` になり、その 1 分が過ぎてから次の起動を
+試みます。接続を受け付ける前に終了した場合は `start_failed` になり、起動し
+直しは予約しません。原因を直した後は、`make psgi-up` ですぐに起動できます。
+次の起動を待っている process には `make psgi-reload` も同じように働きますが、
+`make psgi-down` で止めた process は起動しません。Starman の出力は、runtime の
+ディレクトリにある `starman-supervisor.log` に残ります。
+
 ## 11.4　Build
 
 PSGI runtime bundle の build コマンドは次のとおりです。

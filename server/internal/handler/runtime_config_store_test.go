@@ -2,11 +2,18 @@ package handler
 
 import (
 	"database/sql"
+	"fmt"
+	"net/http"
+	"net/http/httptest"
+	"os"
 	"path/filepath"
 	"strings"
 	"testing"
 
+	"github.com/gin-gonic/gin"
+
 	"tukuyomi/internal/config"
+	"tukuyomi/internal/pgtest"
 )
 
 func TestNormalizedRuntimeConfigStoresVersionedTypedRows(t *testing.T) {
@@ -305,6 +312,85 @@ func countRowsForRuntimeConfigPathTest(t *testing.T, db *sql.DB, table string, p
 		t.Fatalf("count %s path %s: %v", table, path, err)
 	}
 	return count
+}
+
+// The process of a PSGI or daemon app is named after the app in lower case, so
+// of two names that differ only in case one app would run.
+func TestSaveRejectsRuntimeAppNamesThatDifferOnlyInCase(t *testing.T) {
+	restore := resetPHPProxyFoundationForTest(t)
+	defer restore()
+	t.Chdir(t.TempDir())
+
+	inventoryPath := filepath.Join("data", "php-fpm", "inventory.json")
+	psgiInventoryPath := filepath.Join("data", "psgi", "inventory.json")
+	initConfigDBStoreForTest(t)
+	inventoryCfg := importPHPRuntimeInventoryDBForTest(t, defaultPHPRuntimeInventoryRaw, inventoryPath)
+	daemon := func(name, target string) string {
+		return `{"name":"` + name + `","mode":"daemon","app_root":"data/apps/` + target + `","command":"bin/server","generated_target":"` + target + `"}`
+	}
+	daemons := `{"vhosts":[` + daemon("App", "one") + `,` + daemon("app", "two") + `]}`
+	// The stored configuration has both names, so that loading it below shows
+	// that one saved before still loads. MySQL compares names without regard to
+	// case and never held one.
+	stored := daemons
+	if pgtest.MySQLEnabled() {
+		stored = defaultVhostConfigRaw
+	}
+	importVhostRuntimeDBForTest(t, stored, inventoryCfg)
+	if err := InitPHPRuntimeInventoryRuntime(inventoryPath, 2); err != nil {
+		t.Fatalf("InitPHPRuntimeInventoryRuntime: %v", err)
+	}
+	writeTestPSGIRuntimeArtifact(t, psgiInventoryPath, "perl538")
+	psgiInventory, err := preparePSGIRuntimeInventoryRaw(defaultPSGIRuntimeInventoryRaw, psgiInventoryPath)
+	if err != nil {
+		t.Fatalf("prepare psgi runtime inventory: %v", err)
+	}
+	if _, err := getLogsStatsStore().writePSGIRuntimeInventoryPreparedConfigVersion("", psgiInventory, configVersionSourceImport, "", "test psgi runtime inventory import", 0); err != nil {
+		t.Fatalf("write psgi runtime inventory: %v", err)
+	}
+	if err := InitPSGIRuntimeInventoryRuntime(psgiInventoryPath, 2); err != nil {
+		t.Fatalf("InitPSGIRuntimeInventoryRuntime: %v", err)
+	}
+	if err := InitVhostRuntime(filepath.Join("data", "php-fpm", "vhosts.json"), 2); err != nil {
+		t.Fatalf("InitVhostRuntime: %v", err)
+	}
+
+	validate := func(raw string) (int, string) {
+		rec := httptest.NewRecorder()
+		c, _ := gin.CreateTestContext(rec)
+		c.Request = httptest.NewRequest(http.MethodPost, "/runtime-apps/validate", strings.NewReader(mustJSON(vhostConfigPutBody{Raw: raw})))
+		c.Request.Header.Set("Content-Type", "application/json")
+		ValidateRuntimeApps(c)
+		return rec.Code, rec.Body.String()
+	}
+	psgi := func(name, target string, port int) string {
+		root := filepath.ToSlash(filepath.Join("data", "apps", target))
+		if err := os.MkdirAll(filepath.Join(root, "public"), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(root, "app.psgi"), []byte("sub { }\n"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		return fmt.Sprintf(`{"name":%q,"mode":"psgi","hostname":"127.0.0.1","listen_port":%d,"runtime_id":"perl538","app_root":%q,"document_root":%q,"psgi_file":"app.psgi","generated_target":%q}`,
+			name, port, root, root+"/public", target)
+	}
+	psgis := `{"vhosts":[` + psgi("Site", "three", 9501) + `,` + psgi("site", "four", 9502) + `]}`
+
+	_, etag, _, _ := VhostConfigSnapshot()
+	for what, raw := range map[string]string{"daemon": daemons, "psgi": psgis} {
+		if code, body := validate(raw); code != http.StatusUnprocessableEntity || !strings.Contains(body, "name differs only in case") {
+			t.Errorf("validate %s: status=%d body=%s", what, code, body)
+		}
+		if _, _, err := ApplyVhostConfigRaw(etag, raw); err == nil || !strings.Contains(err.Error(), "name differs only in case") {
+			t.Errorf("apply %s: err=%v", what, err)
+			_, etag, _, _ = VhostConfigSnapshot()
+		}
+	}
+	// The same name in another mode runs beside it.
+	mixed := `{"vhosts":[` + daemon("Site", "one") + `,` + psgi("site", "four", 9502) + `]}`
+	if code, body := validate(mixed); code != http.StatusOK {
+		t.Errorf("validate names in different modes: status=%d body=%s", code, body)
+	}
 }
 
 func TestVhostConfigKeepsSeveralDaemonApps(t *testing.T) {

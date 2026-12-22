@@ -35,6 +35,11 @@ and Starman process**. This split exists because Perl / Starman tends
 to use significant memory and worker tuning is best done at the vhost
 level.
 
+Because the process is named after the app in lower case, two PSGI apps
+cannot have names that differ only in case. Validate and save refuse such
+names. A stored configuration that already has them still loads, but cannot
+be saved until one of them is renamed.
+
 ## 11.2 The Movable Type shape
 
 A typical PSGI Runtime App for Movable Type looks like:

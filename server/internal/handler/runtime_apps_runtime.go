@@ -56,6 +56,13 @@ func ValidateRuntimeApps(c *gin.Context) {
 		})
 		return
 	}
+	if err := validateVhostProcessNames(cfg); err != nil {
+		c.JSON(http.StatusUnprocessableEntity, gin.H{
+			"ok":       false,
+			"messages": []string{err.Error()},
+		})
+		return
+	}
 	if err := validatePSGIVhostRuntimePreflight(cfg, currentPSGIRuntimeInventoryConfig()); err != nil {
 		c.JSON(http.StatusUnprocessableEntity, gin.H{
 			"ok":       false,
@@ -421,6 +428,26 @@ func ValidateVhostConfigRawWithInventories(raw string, phpInventory PHPRuntimeIn
 	return cloneVhostConfigFile(prepared.cfg), nil
 }
 
+// validateVhostProcessNames rejects PSGI apps, or daemon apps, whose names
+// differ only in case: their process is named after the name in lower case, so
+// only one of them would run. It is checked when a configuration is saved and
+// not when it is loaded, so that the Gateway still starts with one that was
+// saved before.
+func validateVhostProcessNames(cfg VhostConfigFile) error {
+	seen := make(map[[2]string]string, len(cfg.Vhosts))
+	for i, vhost := range cfg.Vhosts {
+		if vhost.Mode != "psgi" && vhost.Mode != "daemon" {
+			continue
+		}
+		key := [2]string{vhost.Mode, normalizeConfigToken(vhost.Name)}
+		if first, exists := seen[key]; exists {
+			return fmt.Errorf("vhosts[%d].name duplicates %q: the name differs only in case", i, first)
+		}
+		seen[key] = vhost.Name
+	}
+	return nil
+}
+
 func validatePSGIVhostRuntimePreflight(cfg VhostConfigFile, psgiInventory PSGIRuntimeInventoryFile) error {
 	materialized, _, err := buildPSGIRuntimeMaterializations(psgiInventory, cfg)
 	if err != nil {
@@ -468,6 +495,9 @@ func ApplyVhostConfigRaw(ifMatch string, raw string) (string, VhostConfigFile, e
 	prevCfg := cloneVhostConfigFile(rt.cfg)
 	prevLoadError := rt.loadError
 	if _, err := prepareProxyRulesRawWithSitesAndVhosts(currentProxyRawConfigRaw(), currentSiteConfig(), prepared.cfg); err != nil {
+		return "", VhostConfigFile{}, err
+	}
+	if err := validateVhostProcessNames(prepared.cfg); err != nil {
 		return "", VhostConfigFile{}, err
 	}
 	if err := validatePSGIVhostRuntimePreflight(prepared.cfg, currentPSGIRuntimeInventoryConfig()); err != nil {

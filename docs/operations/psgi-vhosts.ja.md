@@ -10,6 +10,7 @@ PSGI 対応は、Movable Type などの Perl PSGI アプリケーションを、
 - ランタイム一覧は `/options` に表示され、DB では `psgi_runtime_inventory` として保持されます。
 - PSGI Runtime App はランタイムを 1 つ選択し、`app_root`、`psgi_file`、静的 `document_root`、ランタイムの待ち受け `hostname` / `listen_port`、worker 数、max requests、`extlib` 利用有無、環境変数を定義します。
 - `tukuyomi` は PSGI Runtime App ごとに Starman process を 1 つ監視します。複数 pool を 1 つの master にまとめられる PHP-FPM とは、意図的に別のモデルにしています。
+- プロセス名には app の名前を小文字にしたものを使うため、大文字と小文字の違いだけの名前を持つ PSGI app は 2 つ登録できません。検証と保存で拒否します。保存済みの設定にすでにある場合、読み込みはできますが、どちらかの名前を変えるまで保存できません。
 
 ## Movable Type の構成
 

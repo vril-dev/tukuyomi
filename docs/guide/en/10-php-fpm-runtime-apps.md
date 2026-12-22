@@ -473,6 +473,11 @@ shell. Absolute commands and `..` escapes are rejected. If `run_user` or
 `run_group` is configured, tukuyomi can switch identity only when the
 process has the required OS privilege.
 
+Two daemon apps cannot have names that differ only in case, because their
+process is named after the app in lower case. Validate and save refuse such
+names. A stored configuration that already has them still loads, but cannot
+be saved until one of them is renamed.
+
 The daemon must stay in the foreground: when the started process exits,
 the app counts as stopped. It runs in its own process group. After it has
 exited or was stopped, tukuyomi kills (`SIGKILL`) the child processes that

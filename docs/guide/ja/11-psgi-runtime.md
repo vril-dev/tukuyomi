@@ -32,6 +32,11 @@ PHP-FPM が `runtime_id` 単位で master を持ち、その下に複数 vhost �
 これは Perl/Starman 系の memory 利用が大きいことと、worker tuning を vhost
 ごとに行いたいことを考えての設計差分です。
 
+process の名前には app の名前を小文字にしたものを使うため、大文字と小文字の
+違いだけの名前を持つ PSGI app は 2 つ登録できません。検証と保存で拒否します。
+保存済みの設定にすでにある場合、読み込みはできますが、どちらかの名前を変える
+まで保存できません。
+
 ## 11.2　Movable Type の形
 
 Movable Type を tukuyomi の PSGI Runtime App に乗せるときの典型形は次の

@@ -10,6 +10,7 @@ PSGI support is intended for Movable Type and other Perl PSGI apps that should b
 - The runtime inventory is exposed on `/options` and persisted in DB as `psgi_runtime_inventory`.
 - A PSGI Runtime App selects one runtime and defines `app_root`, `psgi_file`, static `document_root`, runtime listen `hostname`/`listen_port`, worker count, max requests, optional `extlib`, and environment variables.
 - tukuyomi supervises one Starman process per PSGI Runtime App. This is intentionally different from PHP-FPM, where one PHP-FPM master can own multiple pools.
+- Because the process is named after the app in lower case, two PSGI apps cannot have names that differ only in case. Validate and save refuse such names; a stored configuration that already has them still loads, but cannot be saved until one of them is renamed.
 
 ## Movable Type Shape
 

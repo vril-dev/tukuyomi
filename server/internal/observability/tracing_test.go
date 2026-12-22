@@ -43,3 +43,14 @@ func TestGinTracingMiddlewareNoopsWhenTracingDisabled(t *testing.T) {
 		t.Fatalf("X-Trace-ID=%q want empty", got)
 	}
 }
+
+// The access log looks through the writers that wrap the connection's writer to
+// find out whether the response has been sent.
+func TestHTTPTracingStatusWriterUnwraps(t *testing.T) {
+	rec := httptest.NewRecorder()
+	var w http.ResponseWriter = &httpTracingStatusWriter{ResponseWriter: rec}
+	unwrapper, ok := w.(interface{ Unwrap() http.ResponseWriter })
+	if !ok || unwrapper.Unwrap() != http.ResponseWriter(rec) {
+		t.Fatal("the writer does not unwrap to the writer it wraps")
+	}
+}

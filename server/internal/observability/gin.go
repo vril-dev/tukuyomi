@@ -96,6 +96,12 @@ type httpTracingStatusWriter struct {
 	status int
 }
 
+// Unwrap lets the proxy and http.ResponseController reach the wrapped writer,
+// which knows whether the response has been sent.
+func (w *httpTracingStatusWriter) Unwrap() http.ResponseWriter {
+	return w.ResponseWriter
+}
+
 func (w *httpTracingStatusWriter) WriteHeader(status int) {
 	if w.status != 0 {
 		return

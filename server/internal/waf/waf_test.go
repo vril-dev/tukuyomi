@@ -371,6 +371,55 @@ SecRule ARGS "@contains attack" "id:100006,phase:2,deny,status:403,log,msg:'atta
 	}
 }
 
+func TestSeedBaseRules(t *testing.T) {
+	w, err := buildWAF([]string{filepath.Join("..", "..", "..", "seeds", "waf", "rules", "tukuyomi.conf")})
+	if err != nil {
+		t.Fatalf("buildWAF() error = %v", err)
+	}
+	tests := []struct {
+		method string
+		target string
+		ruleID int
+	}{
+		{"TRACE", "/", 100001},
+		{"GET", "/.env", 100002},
+		{"GET", "/app/.env?x=1", 100002},
+		{"GET", "/%2eenv", 100002},
+		{"GET", "/.git/config", 100002},
+		{"GET", "/a/../../etc/passwd", 100003},
+		{"GET", "/a?f=../../etc/passwd", 100003},
+		{"GET", "/a?f=..%5C..%5Cwindows", 100003},
+		{"GET", "/a?f=%252e%252e%252fx", 100003},
+		{"GET", "/a?q=1+union+select+1", 100004},
+		{"GET", "/a?q=%3Cscript%3Ealert(1)%3C/script%3E", 100005},
+		{"GET", "/a?q=javascript:x", 100006},
+		{"GET", "/a?q=onload+=", 100006},
+		{"GET", "/wp-login.php", 0},
+		{"GET", "/xmlrpc.php", 0},
+		{"GET", "/environment/.well-known/x", 0},
+		{"GET", "/docs/a.git", 0},
+		{"GET", "/a?next=/.env", 0},
+		{"GET", "/a?q=select+a+seat+from+the+list", 0},
+		{"GET", "/a?q=1...2", 0},
+	}
+	for _, tt := range tests {
+		t.Run(tt.method+" "+tt.target, func(t *testing.T) {
+			req := httptest.NewRequest(tt.method, tt.target, nil)
+			decision, err := corazaEngine{w: w}.InspectRequest(req)
+			if err != nil {
+				t.Fatalf("InspectRequest() error = %v", err)
+			}
+			got := 0
+			if decision.Interruption != nil {
+				got = decision.Interruption.RuleID
+			}
+			if got != tt.ruleID {
+				t.Fatalf("interruption rule=%d want=%d", got, tt.ruleID)
+			}
+		})
+	}
+}
+
 func TestEngineSelectionRejectsCorazaExtraRulesForNonCorazaMode(t *testing.T) {
 	oldMode := config.WAFEngineMode
 	config.WAFEngineMode = "mod_security"

@@ -40,6 +40,8 @@ make psgi-down RUNTIME_APP=mt-site
 
 The same controls are available from `/options` under PSGI Processes.
 
+Each Starman process runs in its own process group. When the Starman master has exited, tukuyomi kills (`SIGKILL`) the workers that are still running, because a worker that outlives its master keeps the listen port and the process could not start again. Pressing Ctrl-C in a terminal that runs the Gateway in the foreground reaches the Gateway only; the Gateway then stops Starman while it shuts down. If the Gateway is process 1 of a container, the killed workers stay in the process table as defunct entries until the container stops; start the container with an init process (`docker run --init`, or `init: true` in Compose).
+
 These `make` targets sign in to the admin API as `WAF_ADMIN_USERNAME` with `WAF_ADMIN_PASSWORD`. While that administrator still has the initial password they stop and tell you to change it in the admin UI first, then set `WAF_ADMIN_PASSWORD` to the new password.
 
 ## Build

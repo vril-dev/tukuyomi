@@ -39,6 +39,8 @@ make psgi-down RUNTIME_APP=mt-site
 
 同じ操作は、`/options` の PSGI Processes からも実行できます。
 
+Starman プロセスは、それぞれ独立したプロセスグループで起動します。Starman master が終了した後にまだ動いている worker は、tukuyomi が `SIGKILL` で終了させます。worker だけが残ると、worker が待ち受けポートを持ったままになり、プロセスを起動し直せなくなるためです。ターミナルで Gateway をフォアグラウンドで動かしているときの Ctrl-C は Gateway にだけ届き、Gateway が終了処理の中で Starman を止めます。Gateway がコンテナーの PID 1 の場合、終了させた worker は、コンテナーが止まるまで defunct（ゾンビ）としてプロセステーブルに残ります。init プロセスを付けてコンテナーを起動してください（`docker run --init`、Compose では `init: true`）。
+
 これらの `make` ターゲットは、`WAF_ADMIN_USERNAME` と `WAF_ADMIN_PASSWORD` で管理 API にサインインします。その管理者がまだ初期パスワードのときは、そこで停止し、先に管理画面でパスワードを変更するよう表示します。変更後は `WAF_ADMIN_PASSWORD` を新しいパスワードに設定してください。
 
 ## ビルド

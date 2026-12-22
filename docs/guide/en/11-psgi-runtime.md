@@ -97,6 +97,14 @@ PHP-FPM controls are at the **runtime (language version) level** with
 site, when you co-host multiple sites you operate each one with its
 own `RUNTIME_APP=...`.
 
+Each Starman process runs in its own process group. When the Starman master
+has exited, tukuyomi kills (`SIGKILL`) the workers that are still running,
+because a worker that outlives its master keeps the listen port and the
+process could not start again. Pressing Ctrl-C in a terminal that runs the
+Gateway in the foreground reaches the Gateway only; the Gateway then stops
+Starman while it shuts down. For a Gateway that is process 1 of a container,
+see the note on defunct entries in section 10.7.
+
 ## 11.4 Build
 
 The PSGI runtime bundle build commands:

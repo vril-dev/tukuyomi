@@ -287,6 +287,7 @@ PHP ランタイムの詳細は `/runtime-apps` で管理し、公開トラフ�
 - ランタイムの状態は `/options` で確認できる
 - slow request logging が有効な場合、生成された slowlog path も runtime state から確認できる
 - `php-fpm` master が自分で終了した場合、tukuyomi は 2 秒待ってから起動し直す。1 分間に 5 回起動し直しても終了するときは、ランタイムの状態が `restart_limited` になり、その 1 分が過ぎてから次の起動を試みる。原因を直した後は、`make php-fpm-up` ですぐに起動できる。次の起動を待っているランタイムには `make php-fpm-reload` も同じように働くが、`make php-fpm-down` で止めたランタイムは起動しない。master 自身の出力は、ランタイムのディレクトリにある `php-fpm-supervisor.log` に残る
+- `php-fpm` master は、それぞれ独立したプロセスグループで起動する。master が終了した後にまだ動いている worker は、tukuyomi が `SIGKILL` で終了させる。worker だけが残ると、worker が待ち受けポートを持ったままになり、ランタイムを起動し直せなくなるため。`make php-fpm-down` や reload のときは、master 自身が worker を終了させるので、終了させるものは残っていない。Gateway がコンテナーの PID 1 の場合、終了させた worker は、コンテナーが止まるまで defunct（ゾンビ）としてプロセステーブルに残る。Gateway は、自分で起動していないプロセスを回収しないため。init プロセスを付けてコンテナーを起動する（`docker run --init`、Compose では `init: true`）
 
 必要なら明示的に制御できます。
 
@@ -309,6 +310,8 @@ make php-fpm-remove RUNTIME=php83
 このとき Gateway は、ランタイムの起動時に、生成したランタイムのディレクトリ（`data/.../runtime/<id>`）もそのユーザーに渡し、ディレクトリの外へ出られないパスだけで中を読み書きします。ランタイムのユーザーが置いたシンボリックリンクは、生成ファイルを書き直すときに置き換えられます。`php-fpm-supervisor.log` や `starman-supervisor.log` がディレクトリ外のファイルへのリンクになっているランタイムは起動しません。ディレクトリの外は何も変更されません。
 
 daemon Runtime App は `name` 単位で監視されます。`/runtime-apps` から `Start`、`Restart`、`Stop` を実行できます。App Deploy の restart behavior から、package 切り替え後に daemon を reload / restart することもできます。
+
+daemon はフォアグラウンドで動き続ける必要があります。起動したプロセスが終了すると、app は停止したものとして扱われます。daemon は独立したプロセスグループで動き、終了または停止した後にそのグループでまだ動いている子プロセスは、tukuyomi が `SIGKILL` で終了させます。停止のときの `SIGTERM` は、起動したプロセスにだけ送られます。ラッパースクリプトを使う場合は、`exec` でプログラムを起動するか、シグナルをプログラムに渡してください。そうしないと、プログラムは graceful stop なしで終了します。
 
 ## テスト / スモークテスト
 

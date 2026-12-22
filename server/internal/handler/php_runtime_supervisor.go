@@ -20,6 +20,7 @@ import (
 	"time"
 
 	"tukuyomi/internal/daemonruntime"
+	"tukuyomi/internal/procgroup"
 	"tukuyomi/internal/runtimefiles"
 )
 
@@ -896,6 +897,8 @@ func (s *phpRuntimeSupervisor) start(mat PHPRuntimeMaterializedStatus, signature
 			},
 		}
 	}
+	// Its own process group, so that workers cannot outlive a master that was killed.
+	procgroup.Own(cmd)
 	if err := cmd.Start(); err != nil {
 		_ = logFile.Close()
 		return err
@@ -916,7 +919,7 @@ func (s *phpRuntimeSupervisor) start(mat PHPRuntimeMaterializedStatus, signature
 	s.mu.Unlock()
 
 	go func() {
-		err := cmd.Wait()
+		err := procgroup.Wait(cmd)
 		proc.done <- err
 		close(proc.done)
 		s.handleExit(mat, proc, err)
@@ -1523,6 +1526,8 @@ func (s *psgiRuntimeSupervisor) start(mat PSGIRuntimeMaterializedStatus, signatu
 			},
 		}
 	}
+	// Its own process group, so that workers cannot outlive a master that was killed.
+	procgroup.Own(cmd)
 	if err := cmd.Start(); err != nil {
 		_ = logFile.Close()
 		return err
@@ -1546,7 +1551,7 @@ func (s *psgiRuntimeSupervisor) start(mat PSGIRuntimeMaterializedStatus, signatu
 	go s.monitorStartupReadiness(mat, identity, proc)
 
 	go func() {
-		err := cmd.Wait()
+		err := procgroup.Wait(cmd)
 		proc.done <- err
 		close(proc.done)
 		s.handleExit(mat, proc, err)

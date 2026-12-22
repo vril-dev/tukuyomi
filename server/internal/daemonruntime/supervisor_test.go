@@ -2,11 +2,14 @@ package daemonruntime
 
 import (
 	"compress/gzip"
+	"errors"
 	"io"
 	"os"
 	"path/filepath"
 	"strconv"
 	"strings"
+	"sync"
+	"syscall"
 	"testing"
 	"time"
 )
@@ -287,4 +290,275 @@ func waitUntil(t *testing.T, accept func() bool) {
 		time.Sleep(20 * time.Millisecond)
 	}
 	t.Fatal("condition was not met before timeout")
+}
+
+// writeSleepingDaemonApp writes a daemon that only waits.
+func writeSleepingDaemonApp(t *testing.T) string {
+	t.Helper()
+	root := t.TempDir()
+	if err := os.MkdirAll(filepath.Join(root, "bin"), 0o755); err != nil {
+		t.Fatalf("mkdir daemon bin: %v", err)
+	}
+	if err := os.WriteFile(filepath.Join(root, "bin", "daemon"), []byte("#!/bin/sh\nexec sleep 30\n"), 0o755); err != nil {
+		t.Fatalf("write daemon script: %v", err)
+	}
+	return root
+}
+
+// liveChildrenForTest returns the pids of the running child processes of the test binary.
+func liveChildrenForTest(t *testing.T) map[int]bool {
+	t.Helper()
+	entries, err := os.ReadDir("/proc")
+	if err != nil {
+		t.Skipf("needs /proc: %v", err)
+	}
+	children := map[int]bool{}
+	for _, entry := range entries {
+		pid, err := strconv.Atoi(entry.Name())
+		if err != nil {
+			continue
+		}
+		raw, err := os.ReadFile("/proc/" + entry.Name() + "/stat")
+		if err != nil {
+			continue
+		}
+		// pid (comm) state ppid ...
+		stat := string(raw)
+		fields := strings.Fields(stat[strings.LastIndex(stat, ")")+1:])
+		if len(fields) > 1 && fields[0] != "Z" && fields[1] == strconv.Itoa(os.Getpid()) {
+			children[pid] = true
+		}
+	}
+	return children
+}
+
+// newChildrenForTest returns the children that are not in before.
+func newChildrenForTest(t *testing.T, before map[int]bool) []int {
+	t.Helper()
+	var out []int
+	for pid := range liveChildrenForTest(t) {
+		if !before[pid] {
+			out = append(out, pid)
+		}
+	}
+	return out
+}
+
+// newSleepingSupervisorForTest returns a supervisor and a spec whose daemon just
+// waits. Processes that the supervisor lost track of are killed at the end.
+func newSleepingSupervisorForTest(t *testing.T) (*Supervisor, Spec) {
+	t.Helper()
+	withTempCWD(t)
+	root := writeSleepingDaemonApp(t)
+	sup := New(Options{})
+	before := liveChildrenForTest(t)
+	t.Cleanup(func() {
+		_ = sup.Shutdown()
+		for _, pid := range newChildrenForTest(t, before) {
+			_ = syscall.Kill(pid, syscall.SIGKILL)
+		}
+	})
+	return sup, Spec{AppID: "sleeper", ProcessID: "sleeper", Enabled: true, AppRoot: root, Command: "bin/daemon", RestartPolicy: "on-failure"}
+}
+
+// Two requests to start the same app can arrive at the same moment, for
+// example the delayed start after a crash and an operator pressing Start.
+func TestSupervisorStartsOneProcessWhenAskedTwiceAtOnce(t *testing.T) {
+	sup, spec := newSleepingSupervisorForTest(t)
+	changed := spec
+	changed.Args = []string{"changed"}
+	for name, asks := range map[string][2]func() error{
+		"reconcile and start": {
+			func() error { return sup.Reconcile([]Spec{spec}) },
+			func() error { return sup.StartProcess(spec.AppID, []Spec{spec}) },
+		},
+		"start and start": {
+			func() error { return sup.StartProcess(spec.AppID, []Spec{spec}) },
+			func() error { return sup.StartProcess(spec.AppID, []Spec{spec}) },
+		},
+		"reconcile with a changed configuration": {
+			func() error { return sup.Reconcile([]Spec{spec}) },
+			func() error { return sup.Reconcile([]Spec{changed}) },
+		},
+		"start and reload": {
+			func() error { return sup.StartProcess(spec.AppID, []Spec{spec}) },
+			func() error { return sup.ReloadProcess(spec.AppID, []Spec{spec}) },
+		},
+	} {
+		for round := 1; round <= 10; round++ {
+			before := liveChildrenForTest(t)
+			begin := make(chan struct{})
+			var wg sync.WaitGroup
+			for _, ask := range asks {
+				wg.Add(1)
+				go func() {
+					defer wg.Done()
+					<-begin
+					if err := ask(); err != nil {
+						t.Errorf("%s, round %d: %v", name, round, err)
+					}
+				}()
+			}
+			close(begin)
+			wg.Wait()
+			alive := newChildrenForTest(t, before)
+			sup.mu.Lock()
+			managed := sup.processes[spec.AppID]
+			sup.mu.Unlock()
+			if len(alive) != 1 || managed == nil || managed.cmd.Process.Pid != alive[0] {
+				t.Fatalf("%s, round %d: live processes %v, managed process %v, want exactly the managed one", name, round, alive, managed != nil)
+			}
+			if err := sup.stop(spec.AppID, false); err != nil {
+				t.Fatalf("stop: %v", err)
+			}
+		}
+	}
+}
+
+// A stop or a removal that arrives while the app is being started must wait for
+// the start: otherwise it finds no process, returns, and the app runs after it.
+func TestSupervisorStopAndRemovalWaitForStartInProgress(t *testing.T) {
+	for name, act := range map[string]func(sup *Supervisor, spec Spec) error{
+		"stop":    func(sup *Supervisor, spec Spec) error { return sup.StopProcess(spec.AppID, []Spec{spec}) },
+		"removal": func(sup *Supervisor, _ Spec) error { return sup.Reconcile(nil) },
+	} {
+		t.Run(name, func(t *testing.T) {
+			withTempCWD(t)
+			root := writeSleepingDaemonApp(t)
+			// The fourth path resolution of the first start is made by start itself,
+			// after the check that no process exists and before the process is registered.
+			var calls int
+			entered := make(chan struct{})
+			release := make(chan struct{})
+			sup := New(Options{ResolvePath: func(path string) string {
+				calls++
+				if calls == 4 {
+					close(entered)
+					<-release
+				}
+				return filepath.Clean(path)
+			}})
+			spec := Spec{AppID: "sleeper", ProcessID: "sleeper", Enabled: true, AppRoot: root, Command: "bin/daemon"}
+			before := liveChildrenForTest(t)
+			t.Cleanup(func() {
+				_ = sup.Shutdown()
+				for _, pid := range newChildrenForTest(t, before) {
+					_ = syscall.Kill(pid, syscall.SIGKILL)
+				}
+			})
+
+			started := make(chan error, 1)
+			go func() { started <- sup.StartProcess(spec.AppID, []Spec{spec}) }()
+			<-entered
+			acted := make(chan error, 1)
+			go func() { acted <- act(sup, spec) }()
+			select {
+			case err := <-acted:
+				t.Fatalf("the %s ended (%v) while the start was in progress", name, err)
+			case <-time.After(100 * time.Millisecond): // it must still be waiting for the start
+			}
+			close(release)
+			if err := <-started; err != nil {
+				t.Fatalf("start: %v", err)
+			}
+			if err := <-acted; err != nil {
+				t.Fatalf("%s: %v", name, err)
+			}
+			if alive := newChildrenForTest(t, before); len(alive) != 0 {
+				t.Fatalf("%d processes are running after the %s that followed the start, want none", len(alive), name)
+			}
+		})
+	}
+}
+
+// A child that outlives its daemon holds the daemon's output open. The exit must
+// be noticed all the same, the child must be gone, and the restart must follow.
+func TestSupervisorNoticesExitOfDaemonThatLeavesChild(t *testing.T) {
+	withTempCWD(t)
+	root := t.TempDir()
+	if err := os.MkdirAll(filepath.Join(root, "bin"), 0o755); err != nil {
+		t.Fatalf("mkdir daemon bin: %v", err)
+	}
+	// The daemon reports the pid of its child on its output, which is the log.
+	if err := os.WriteFile(filepath.Join(root, "bin", "daemon"), []byte("#!/bin/sh\nsleep 60 &\necho \"child $!\"\nexec sleep 60\n"), 0o755); err != nil {
+		t.Fatalf("write daemon script: %v", err)
+	}
+	restart := make(chan struct{}, 1)
+	sup := New(Options{OnRestart: func() { restart <- struct{}{} }})
+	spec := Spec{AppID: "forking", ProcessID: "forking", Enabled: true, AppRoot: root, Command: "bin/daemon", RestartPolicy: "on-failure"}
+	childPID := 0
+	t.Cleanup(func() {
+		if childPID > 0 {
+			_ = syscall.Kill(childPID, syscall.SIGKILL)
+		}
+		_ = sup.Shutdown()
+	})
+	if err := sup.Reconcile([]Spec{spec}); err != nil {
+		t.Fatalf("reconcile: %v", err)
+	}
+	waitUntil(t, func() bool {
+		log, err := sup.LogTail(spec.AppID, 0)
+		if err != nil {
+			t.Fatalf("log tail: %v", err)
+		}
+		line, _, complete := strings.Cut(strings.TrimPrefix(log.Tail, "child "), "\n")
+		if !complete {
+			return false
+		}
+		childPID, err = strconv.Atoi(line)
+		if err != nil {
+			t.Fatalf("pid of the child: %v (log %q)", err, log.Tail)
+		}
+		return true
+	})
+	pid := sup.Snapshot()[0].PID
+	if err := syscall.Kill(pid, syscall.SIGKILL); err != nil {
+		t.Fatalf("kill daemon: %v", err)
+	}
+
+	waitDaemonStatus(t, sup, spec.AppID, func(status ProcessStatus) bool {
+		return !status.Running && status.PID == 0 && status.LastAction == "exited"
+	})
+	if liveProcessForTest(childPID) {
+		t.Fatalf("the child %d outlived its daemon", childPID)
+	}
+	select {
+	case <-restart:
+	case <-time.After(10 * time.Second):
+		t.Fatal("the daemon was not scheduled to start again")
+	}
+}
+
+// liveProcessForTest reports whether the process exists and is not a zombie.
+func liveProcessForTest(pid int) bool {
+	raw, err := os.ReadFile("/proc/" + strconv.Itoa(pid) + "/stat")
+	if err != nil {
+		return false
+	}
+	// pid (comm) state ...
+	stat := string(raw)
+	fields := strings.Fields(stat[strings.LastIndex(stat, ")")+1:])
+	return len(fields) > 0 && fields[0] != "Z"
+}
+
+// An app that is removed while it is down has a status but no process.
+func TestSupervisorForgetsExitedAppThatIsRemoved(t *testing.T) {
+	sup := New(Options{})
+	kept := Spec{AppID: "kept", ProcessID: "kept"}
+	for _, spec := range []Spec{{AppID: "gone", ProcessID: "gone"}, kept} {
+		proc := &managedProcess{spec: spec, desired: true}
+		sup.processes[spec.AppID] = proc
+		sup.handleExit(proc, errors.New("signal: killed"))
+		sup.setManualStop(spec.AppID)
+	}
+	// The app that is still configured is disabled, so nothing is started.
+	if err := sup.Reconcile([]Spec{kept}); err != nil {
+		t.Fatalf("reconcile: %v", err)
+	}
+	if _, ok := sup.statuses["gone"]; ok || len(sup.statuses) != 1 {
+		t.Errorf("statuses=%v, want only that of the app that is still configured", sup.statuses)
+	}
+	if _, ok := sup.restarts["gone"]; ok || sup.manual["gone"] {
+		t.Errorf("kept state of a removed app: restarts=%v manual=%v", sup.restarts, sup.manual)
+	}
 }

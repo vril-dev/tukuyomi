@@ -303,6 +303,16 @@ PHP runtime の詳細は `/runtime-apps` に置き、公開 traffic の選択は
   `make php-fpm-reload` も同じように働きますが、`make php-fpm-down` で止めた runtime は
   起動しません。master 自身の出力は、runtime ディレクトリの
   `php-fpm-supervisor.log` に残ります。
+- `php-fpm` master は、それぞれ独立したプロセスグループで起動します。master が
+  終了した後にまだ動いている worker は、tukuyomi が `SIGKILL` で終了させます。
+  master が強制終了されたときなどに worker だけが残ると、worker が待ち受けポートを
+  持ったままになり、runtime を起動し直せなくなるためです。`make php-fpm-down` や
+  reload のときは、master 自身が worker を終了させるので、終了させるものは
+  残っていません。Gateway がコンテナーの PID 1 の場合、終了させた worker は、
+  コンテナーが止まるまで defunct（ゾンビ）としてプロセステーブルに残ります。
+  Gateway は、自分で起動していないプロセスを回収しないためです。init プロセスを
+  付けてコンテナーを起動してください（`docker run --init`、Compose では
+  `init: true`）。
 
 必要なら明示的に制御できます。
 
@@ -371,6 +381,14 @@ daemon の必須項目は次のとおりです。
 されます。絶対パスや `..` による脱出は拒否されます。`run_user` / `run_group`
 を指定した場合、tukuyomi がその OS user / group へ切り替えられる権限を持つ
 ときだけ起動できます。
+
+daemon はフォアグラウンドで動き続ける必要があります。起動した process が終了
+すると、app は停止したものとして扱われます。daemon は独立したプロセスグループで
+動き、終了または停止した後にそのグループでまだ動いている子 process は、tukuyomi が
+`SIGKILL` で終了させます。停止のときの `SIGTERM` は、起動した process にだけ
+送られます。ラッパースクリプトを使う場合は、`exec` でプログラムを起動するか、
+signal をプログラムに渡してください。そうしないと、プログラムは graceful stop
+なしで終了します。
 
 Center Runtime App Deploy では、daemon の app root は次の配備先に切り替わり
 ます。

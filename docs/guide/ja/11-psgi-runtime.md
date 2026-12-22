@@ -94,6 +94,14 @@ PHP-FPM では `make php-fpm-up RUNTIME=php83` のように **runtime（言語�
 違いです。Movable Type 1 サイトに対して 1 Starman process が紐づくので、
 複数サイトを同居させる場合はそれぞれの `RUNTIME_APP=...` で個別に動かします。
 
+Starman process は、それぞれ独立したプロセスグループで起動します。Starman master が
+終了した後にまだ動いている worker は、tukuyomi が `SIGKILL` で終了させます。
+worker だけが残ると、worker が待ち受けポートを持ったままになり、process を
+起動し直せなくなるためです。ターミナルで Gateway をフォアグラウンドで動かして
+いるときの Ctrl-C は Gateway にだけ届き、Gateway が終了処理の中で Starman を
+止めます。Gateway がコンテナーの PID 1 の場合の defunct（ゾンビ）については、
+10.7 節の注記を参照してください。
+
 ## 11.4　Build
 
 PSGI runtime bundle の build コマンドは次のとおりです。

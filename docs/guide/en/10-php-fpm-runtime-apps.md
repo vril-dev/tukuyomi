@@ -322,6 +322,16 @@ When at least one `php-fpm` Runtime App is enabled, tukuyomi
   next start, but it does not start a runtime that you stopped with
   `make php-fpm-down`. The master's own output is in
   `php-fpm-supervisor.log` in the runtime directory.
+- Each `php-fpm` master runs in its own process group. When the master has
+  exited, tukuyomi kills (`SIGKILL`) the workers that are still running. A
+  worker that outlives its master, for example after the master was killed,
+  keeps the listen port, and the runtime could not start again. After
+  `make php-fpm-down` or a reload the master has ended its workers itself, so
+  nothing is left to kill. If the Gateway is process 1 of a container, the
+  killed workers stay in the process table as defunct entries until the
+  container stops, because the Gateway does not reap processes that it did not
+  start itself. Start the container with an init process (`docker run --init`,
+  or `init: true` in Compose) to avoid that.
 
 You can also drive lifecycle explicitly:
 
@@ -390,6 +400,13 @@ The command is resolved under `app_root` and is executed without a
 shell. Absolute commands and `..` escapes are rejected. If `run_user` or
 `run_group` is configured, tukuyomi can switch identity only when the
 process has the required OS privilege.
+
+The daemon must stay in the foreground: when the started process exits,
+the app counts as stopped. It runs in its own process group. After it has
+exited or was stopped, tukuyomi kills (`SIGKILL`) the child processes that
+are still running in that group. A stop sends `SIGTERM` to the started
+process only, so a wrapper script should start the program with `exec` or
+pass the signal on; otherwise the program ends without a graceful stop.
 
 Center Runtime App Deploy maps a daemon app root to:
 

@@ -15,6 +15,8 @@ import (
 	"sync"
 	"syscall"
 	"time"
+
+	"tukuyomi/internal/procgroup"
 )
 
 const (
@@ -123,6 +125,9 @@ type Options struct {
 }
 
 type Supervisor struct {
+	// opMu lets one start, stop or reconcile run at a time; mu guards the maps
+	// and is never held while waiting for a process.
+	opMu      sync.Mutex
 	mu        sync.Mutex
 	options   Options
 	processes map[string]*managedProcess
@@ -165,14 +170,24 @@ func (s *Supervisor) Reconcile(desired []Spec) error {
 	if s == nil {
 		return nil
 	}
+	s.opMu.Lock()
+	defer s.opMu.Unlock()
 	desiredMap := make(map[string]Spec, len(desired))
 	for _, spec := range desired {
 		desiredMap[spec.AppID] = spec
 	}
 
+	// An app that exited has a status but no process until it is started again.
 	s.mu.Lock()
-	existingIDs := make([]string, 0, len(s.processes))
+	known := make(map[string]struct{}, len(s.processes)+len(s.statuses))
 	for appID := range s.processes {
+		known[appID] = struct{}{}
+	}
+	for appID := range s.statuses {
+		known[appID] = struct{}{}
+	}
+	existingIDs := make([]string, 0, len(known))
+	for appID := range known {
 		existingIDs = append(existingIDs, appID)
 	}
 	s.mu.Unlock()
@@ -198,6 +213,8 @@ func (s *Supervisor) Shutdown() error {
 	if s == nil {
 		return nil
 	}
+	s.opMu.Lock()
+	defer s.opMu.Unlock()
 	s.mu.Lock()
 	appIDs := make([]string, 0, len(s.processes))
 	for appID := range s.processes {
@@ -272,6 +289,8 @@ func (s *Supervisor) StartProcess(appID string, desired []Spec) error {
 		return fmt.Errorf("daemon app %q is not configured", appID)
 	}
 	spec.Enabled = true
+	s.opMu.Lock()
+	defer s.opMu.Unlock()
 	s.clearManualStop(spec.AppID)
 	return s.ensureProcess(spec, true)
 }
@@ -281,6 +300,8 @@ func (s *Supervisor) StopProcess(appID string, desired []Spec) error {
 	if !ok {
 		return fmt.Errorf("daemon app %q is not configured", appID)
 	}
+	s.opMu.Lock()
+	defer s.opMu.Unlock()
 	if err := s.stop(spec.AppID, false); err != nil {
 		return err
 	}
@@ -295,6 +316,8 @@ func (s *Supervisor) ReloadProcess(appID string, desired []Spec) error {
 	if !ok {
 		return fmt.Errorf("daemon app %q is not configured", appID)
 	}
+	s.opMu.Lock()
+	defer s.opMu.Unlock()
 	s.clearManualStop(spec.AppID)
 	if err := s.stop(spec.AppID, false); err != nil {
 		return err
@@ -338,6 +361,9 @@ func (s *Supervisor) start(spec Spec, signature string, identity Identity) error
 			},
 		}
 	}
+	// Its own process group, so that children cannot outlive a daemon that was
+	// killed. They hold its output open, and the exit would never be noticed.
+	procgroup.Own(cmd)
 	if err := cmd.Start(); err != nil {
 		_ = logFile.Close()
 		return err
@@ -357,7 +383,7 @@ func (s *Supervisor) start(spec Spec, signature string, identity Identity) error
 	s.mu.Unlock()
 
 	go func() {
-		err := cmd.Wait()
+		err := procgroup.Wait(cmd)
 		proc.done <- err
 		close(proc.done)
 		s.handleExit(proc, err)

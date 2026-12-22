@@ -3,6 +3,7 @@ package handler
 import (
 	"encoding/json"
 	"errors"
+	"io"
 	"net"
 	"net/http"
 	"os"
@@ -972,4 +973,151 @@ func waitForTCPState(t *testing.T, address string, wantOpen bool) {
 		t.Fatalf("timed out waiting for %s to open", address)
 	}
 	t.Fatalf("timed out waiting for %s to close", address)
+}
+
+// reconcileSignalController reports the reconcile that follows an exit, so that
+// a test can wait for it instead of for a fixed time.
+type reconcileSignalController struct {
+	localRuntimeAppProcessController
+	php, psgi chan struct{}
+}
+
+func newReconcileSignalController() *reconcileSignalController {
+	return &reconcileSignalController{php: make(chan struct{}, 1), psgi: make(chan struct{}, 1)}
+}
+
+func (c *reconcileSignalController) ReconcilePHPRuntimeSupervisor() error {
+	select {
+	case c.php <- struct{}{}:
+	default:
+	}
+	return nil
+}
+
+func (c *reconcileSignalController) ReconcilePSGIRuntimeSupervisor() error {
+	select {
+	case c.psgi <- struct{}{}:
+	default:
+	}
+	return nil
+}
+
+// installPreforkingStandInForTest makes the binary a master that starts one
+// worker and then waits, as php-fpm and starman do. The worker holds the write
+// end of a FIFO, so the second channel closes when no process holds it any more.
+func installPreforkingStandInForTest(t *testing.T, binaryPath string) (workerStarted, workerGone <-chan struct{}) {
+	t.Helper()
+	dir := t.TempDir()
+	fifo := filepath.Join(dir, "worker.fifo")
+	pidPath := filepath.Join(dir, "worker.pid")
+	if err := syscall.Mkfifo(fifo, 0o600); err != nil {
+		t.Fatalf("mkfifo: %v", err)
+	}
+	script := "#!/bin/sh\nsleep 60 > " + shellQuoteCommandPart(fifo) + " &\necho $! > " + shellQuoteCommandPart(pidPath) + "\nexec sleep 30\n"
+	if err := os.WriteFile(binaryPath, []byte(script), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	started := make(chan struct{})
+	gone := make(chan struct{})
+	go func() {
+		defer close(gone)
+		f, err := os.Open(fifo) // returns when the worker has opened its end
+		if err != nil {
+			return
+		}
+		defer f.Close()
+		close(started)
+		_, _ = io.Copy(io.Discard, f)
+	}()
+	t.Cleanup(func() {
+		// A worker that the supervisor did not kill must not outlive the test.
+		if raw, err := os.ReadFile(pidPath); err == nil {
+			if pid, err := strconv.Atoi(strings.TrimSpace(string(raw))); err == nil && pid > 1 {
+				_ = syscall.Kill(pid, syscall.SIGKILL)
+			}
+		}
+		// Lets the reader go if the worker never started.
+		if f, err := os.OpenFile(fifo, os.O_WRONLY|syscall.O_NONBLOCK, 0); err == nil {
+			_ = f.Close()
+		}
+	})
+	return started, gone
+}
+
+func waitForSignalForTest(t *testing.T, ch <-chan struct{}, what string) {
+	t.Helper()
+	select {
+	case <-ch:
+	case <-time.After(10 * time.Second):
+		t.Fatal(what)
+	}
+}
+
+// The workers of a master that was killed keep the listening socket, and the
+// runtime cannot be started again until they are gone.
+func TestPHPRuntimeSupervisorKillsWorkersOfKilledMaster(t *testing.T) {
+	controller := newReconcileSignalController()
+	SetRuntimeAppProcessController(controller)
+	t.Cleanup(ResetRuntimeAppProcessController)
+	sup, mat := installSleepingPHPRuntimeForTest(t)
+
+	for _, how := range []string{"the master is killed", "the runtime is stopped"} {
+		workerStarted, workerGone := installPreforkingStandInForTest(t, mat.BinaryPath)
+		if err := sup.startRuntime(mat.RuntimeID); err != nil {
+			t.Fatalf("%s: start: %v", how, err)
+		}
+		waitForSignalForTest(t, workerStarted, how+": the worker did not start")
+		sup.mu.Lock()
+		master := sup.statuses[mat.RuntimeID].PID
+		sup.mu.Unlock()
+		if how == "the master is killed" {
+			if master <= 1 { // kill(0, ...) would signal the test process group
+				t.Fatalf("%s: no pid for the master: %d", how, master)
+			}
+			if err := syscall.Kill(master, syscall.SIGKILL); err != nil {
+				t.Fatalf("kill master: %v", err)
+			}
+			waitForSignalForTest(t, controller.php, how+": the runtime is not started again")
+		} else if err := sup.stopRuntime(mat.RuntimeID); err != nil {
+			t.Fatalf("%s: stop: %v", how, err)
+		}
+		waitForSignalForTest(t, workerGone, how+": the worker still runs")
+		if err := sup.stopRuntime(mat.RuntimeID); err != nil {
+			t.Fatalf("%s: stop: %v", how, err)
+		}
+	}
+}
+
+func TestPSGIRuntimeSupervisorKillsWorkersOfKilledMaster(t *testing.T) {
+	controller := newReconcileSignalController()
+	SetRuntimeAppProcessController(controller)
+	t.Cleanup(ResetRuntimeAppProcessController)
+	sup, mat := installSleepingPSGIRuntimeForTest(t)
+
+	for _, how := range []string{"the master is killed", "the process is stopped"} {
+		workerStarted, workerGone := installPreforkingStandInForTest(t, mat.StarmanPath)
+		if err := sup.startProcess(mat.ProcessID); err != nil {
+			t.Fatalf("%s: start: %v", how, err)
+		}
+		waitForSignalForTest(t, workerStarted, how+": the worker did not start")
+		sup.mu.Lock()
+		master := sup.statuses[mat.ProcessID].PID
+		sup.mu.Unlock()
+		if how == "the master is killed" {
+			if master <= 1 { // kill(0, ...) would signal the test process group
+				t.Fatalf("%s: no pid for the master: %d", how, master)
+			}
+			if err := syscall.Kill(master, syscall.SIGKILL); err != nil {
+				t.Fatalf("kill master: %v", err)
+			}
+			waitForSignalForTest(t, controller.psgi, how+": the process is not started again")
+		} else if err := sup.stopProcess(mat.ProcessID); err != nil {
+			t.Fatalf("%s: stop: %v", how, err)
+		}
+		waitForSignalForTest(t, workerGone, how+": the worker still runs")
+		if err := sup.stopProcess(mat.ProcessID); err != nil {
+			t.Fatalf("%s: stop: %v", how, err)
+		}
+		// Starts again for the next round: an operator stop is cleared by Start.
+	}
 }

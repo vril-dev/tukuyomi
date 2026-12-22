@@ -305,6 +305,7 @@ For active `php-fpm` Runtime Apps, tukuyomi supervises one `php-fpm` master per 
 - runtime status is visible from `/options`
 - generated slowlog paths are visible in runtime state when slow request logging is enabled
 - if the `php-fpm` master exits on its own, tukuyomi starts it again after a 2-second pause; after 5 restarts within one minute the runtime state shows `restart_limited`, and the next attempt follows when that minute is over. After you fix the cause, `make php-fpm-up` starts the runtime at once; `make php-fpm-reload` does the same for a runtime that waits for its next start, but does not start one that was stopped with `make php-fpm-down`. The master's own output is in `php-fpm-supervisor.log` in the runtime directory
+- each `php-fpm` master runs in its own process group. When the master has exited, tukuyomi kills (`SIGKILL`) the workers that are still running, because a worker that outlives its master keeps the listen port and the runtime could not start again. After `make php-fpm-down` or a reload the master has ended its workers itself, so nothing is left to kill. If the Gateway is process 1 of a container, the killed workers stay in the process table as defunct entries until the container stops, because the Gateway does not reap processes it did not start itself; start the container with an init process (`docker run --init`, or `init: true` in Compose)
 
 You can also control a built runtime explicitly:
 
@@ -329,6 +330,13 @@ In that case the Gateway also hands the generated runtime directory (`data/.../r
 Daemon Runtime Apps are supervised per `name`. `Start`, `Restart`, and `Stop`
 controls are available from `/runtime-apps`, and App Deploy restart behavior
 can reload or restart the daemon after a package switch.
+
+A daemon must stay in the foreground: when the started process exits, the app
+counts as stopped. It runs in its own process group. After it has exited or was
+stopped, tukuyomi kills (`SIGKILL`) the child processes that are still running in
+that group. A stop sends `SIGTERM` to the started process only, so a wrapper
+script should start the program with `exec` or pass the signal on; otherwise the
+program ends without a graceful stop.
 
 ## Tests and Smoke
 

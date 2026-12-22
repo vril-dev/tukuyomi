@@ -1356,3 +1356,27 @@ func TestProxyHandlerRetriesAndCachesBodylessHTTP3WithoutWAF(t *testing.T) {
 		}
 	}
 }
+
+// A response to HEAD has no body, even when the handler writes one, as the
+// proxy error response does. HTTP/2 and HTTP/3 drop what is written, and the
+// access log must not count it.
+func TestProxyObservedResponseWriterCountsNoBodyForHead(t *testing.T) {
+	for _, method := range []string{http.MethodGet, http.MethodHead} {
+		ctx, _ := withNewProxyRequestContextState(context.Background())
+		w := newProxyObservedResponseWriter(httptest.NewRecorder(), ctx, method)
+		http.Error(w, "Bad Gateway", http.StatusBadGateway)
+		if _, err := w.ReadFrom(strings.NewReader("more")); err != nil {
+			t.Fatalf("%s ReadFrom: %v", method, err)
+		}
+		want := int64(len("Bad Gateway\n") + len("more"))
+		if method == http.MethodHead {
+			want = 0
+		}
+		if got := proxyContextResponseBytes(ctx); got != want {
+			t.Fatalf("%s logged bytes=%d want %d", method, got, want)
+		}
+		if got := int64(w.Size()); got != want {
+			t.Fatalf("%s size=%d want %d", method, got, want)
+		}
+	}
+}

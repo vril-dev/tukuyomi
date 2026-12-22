@@ -431,7 +431,7 @@ func (s *nativeHTTP1Server) serveHTTP2Conn(ctx context.Context, conn net.Conn) {
 		reqCtx, reqState := withNewProxyRequestContextState(r.Context())
 		// x/net fills in the announced trailers when the body ends.
 		reqState.RequestTrailer = &r.Trailer
-		baseHandler.ServeHTTP(newProxyObservedResponseWriter(w, reqCtx), r.WithContext(reqCtx))
+		baseHandler.ServeHTTP(newProxyObservedResponseWriter(w, reqCtx, r.Method), r.WithContext(reqCtx))
 		if reqState.ResponseAborted {
 			// x/net resets the stream instead of ending it.
 			panic(http.ErrAbortHandler)

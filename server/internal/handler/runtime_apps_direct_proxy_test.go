@@ -2620,7 +2620,7 @@ func TestServeProxyStaticVhostRangeIsLoggedAsSent(t *testing.T) {
 	ctx, _ := withNewProxyRequestContextState(req.Context())
 	req = req.WithContext(ctx)
 	rec := httptest.NewRecorder()
-	site.ServeHTTP(newProxyObservedResponseWriter(rec, ctx), req)
+	site.ServeHTTP(newProxyObservedResponseWriter(rec, ctx, req.Method), req)
 	if got := proxyContextResponseStatus(ctx); got != 206 {
 		t.Fatalf("logged status=%d", got)
 	}
@@ -2654,7 +2654,7 @@ func TestServeProxyRuntimeAppWritesNothingAfterTheClientHasGone(t *testing.T) {
 	req = req.WithContext(ctx)
 	cancel()
 	rec := httptest.NewRecorder()
-	w := newProxyObservedResponseWriter(rec, ctx)
+	w := newProxyObservedResponseWriter(rec, ctx, req.Method)
 	site.ServeHTTP(w, req)
 	if got := proxyAccessLogStatus(req, w); got != proxyStatusClientClosedRequest {
 		t.Fatalf("logged status=%d", got)

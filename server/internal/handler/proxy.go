@@ -376,7 +376,7 @@ func WithProxyResponseAbort(next http.Handler) http.Handler {
 		if r.ProtoMajor == 3 {
 			state.RequestTrailer = &r.Trailer
 		}
-		next.ServeHTTP(newProxyObservedResponseWriter(w, ctx), r.WithContext(ctx))
+		next.ServeHTTP(newProxyObservedResponseWriter(w, ctx, r.Method), r.WithContext(ctx))
 		if state.ResponseAborted {
 			panic(http.ErrAbortHandler)
 		}
@@ -390,13 +390,25 @@ const proxyStatusClientClosedRequest = 499
 type proxyObservedResponseWriter struct {
 	http.ResponseWriter
 	ctx         context.Context
+	method      string
 	status      int
 	size        int64
 	wroteHeader bool
 }
 
-func newProxyObservedResponseWriter(w http.ResponseWriter, ctx context.Context) *proxyObservedResponseWriter {
-	return &proxyObservedResponseWriter{ResponseWriter: w, ctx: ctx}
+func newProxyObservedResponseWriter(w http.ResponseWriter, ctx context.Context, method string) *proxyObservedResponseWriter {
+	return &proxyObservedResponseWriter{ResponseWriter: w, ctx: ctx, method: method}
+}
+
+// recordBody counts n bytes of the response body. A response to HEAD, and a
+// status without a body, send nothing of what is written: HTTP/1 does not count
+// it, and HTTP/2 and HTTP/3 drop it, so it is not counted here either.
+func (w *proxyObservedResponseWriter) recordBody(n int64) {
+	if !proxycompression.HasEntityBody(w.method, w.status) {
+		return
+	}
+	w.size += n
+	recordProxyResponseBytes(w.ctx, n)
 }
 
 func (w *proxyObservedResponseWriter) Unwrap() http.ResponseWriter {
@@ -446,8 +458,7 @@ func (w *proxyObservedResponseWriter) Write(p []byte) (int, error) {
 		recordProxyResponseStatus(w.ctx, http.StatusOK)
 	}
 	n, err := w.ResponseWriter.Write(p)
-	w.size += int64(n)
-	recordProxyResponseBytes(w.ctx, int64(n))
+	w.recordBody(int64(n))
 	return n, err
 }
 
@@ -459,13 +470,11 @@ func (w *proxyObservedResponseWriter) ReadFrom(r io.Reader) (int64, error) {
 	}
 	if rf, ok := w.ResponseWriter.(io.ReaderFrom); ok {
 		n, err := rf.ReadFrom(r)
-		w.size += n
-		recordProxyResponseBytes(w.ctx, n)
+		w.recordBody(n)
 		return n, err
 	}
 	n, err := io.Copy(w.ResponseWriter, r)
-	w.size += n
-	recordProxyResponseBytes(w.ctx, n)
+	w.recordBody(n)
 	return n, err
 }
 

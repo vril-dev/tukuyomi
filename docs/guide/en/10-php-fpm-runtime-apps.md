@@ -401,6 +401,10 @@ When at least one `php-fpm` Runtime App is enabled, tukuyomi
   container stops, because the Gateway does not reap processes that it did not
   start itself. Start the container with an init process (`docker run --init`,
   or `init: true` in Compose) to avoid that.
+- If the connection to PHP-FPM closes before PHP-FPM reports the end of a
+  request, for example because the worker died while it was writing the
+  response, the client gets the proxy error response (`502` by default), not
+  the part that had arrived.
 
 You can also drive lifecycle explicitly:
 

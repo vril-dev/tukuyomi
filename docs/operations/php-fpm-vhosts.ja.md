@@ -328,6 +328,7 @@ API で行う場合は、`PUT /tukuyomi-api/runtime-apps` と `PUT /tukuyomi-api
 - slow request logging が有効な場合、生成された slowlog path も runtime state から確認できる
 - `php-fpm` master が自分で終了した場合、tukuyomi は 2 秒待ってから起動し直す。1 分間に 5 回起動し直しても終了するときは、ランタイムの状態が `restart_limited` になり、その 1 分が過ぎてから次の起動を試みる。原因を直した後は、`make php-fpm-up` ですぐに起動できる。次の起動を待っているランタイムには `make php-fpm-reload` も同じように働くが、`make php-fpm-down` で止めたランタイムは起動しない。master 自身の出力は、ランタイムのディレクトリにある `php-fpm-supervisor.log` に残る
 - `php-fpm` master は、それぞれ独立したプロセスグループで起動する。master が終了した後にまだ動いている worker は、tukuyomi が `SIGKILL` で終了させる。worker だけが残ると、worker が待ち受けポートを持ったままになり、ランタイムを起動し直せなくなるため。`make php-fpm-down` や reload のときは、master 自身が worker を終了させるので、終了させるものは残っていない。Gateway がコンテナーの PID 1 の場合、終了させた worker は、コンテナーが止まるまで defunct（ゾンビ）としてプロセステーブルに残る。Gateway は、自分で起動していないプロセスを回収しないため。init プロセスを付けてコンテナーを起動する（`docker run --init`、Compose では `init: true`）
+- 応答を書いている途中で worker が終了したときなど、PHP-FPM がリクエストの終了を知らせる前に接続が閉じた場合、クライアントには、届いた分ではなくプロキシのエラー応答（既定は `502`）を返す
 
 必要なら明示的に制御できます。
 

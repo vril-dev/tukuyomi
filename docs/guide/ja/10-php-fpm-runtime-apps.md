@@ -376,6 +376,9 @@ PHP runtime の詳細は `/runtime-apps` に置き、公開 traffic の選択は
   Gateway は、自分で起動していないプロセスを回収しないためです。init プロセスを
   付けてコンテナーを起動してください（`docker run --init`、Compose では
   `init: true`）。
+- 応答を書いている途中で worker が終了したときなど、PHP-FPM がリクエストの終了を
+  知らせる前に接続が閉じた場合、client には、届いた分ではなく proxy のエラー
+  response（既定は `502`）を返します。
 
 必要なら明示的に制御できます。
 

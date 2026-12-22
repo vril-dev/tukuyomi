@@ -1667,6 +1667,43 @@ func TestServeProxyReturnsGeneric500ForFastCGIStderrOnly(t *testing.T) {
 	}
 }
 
+// Only the end record completes a response. An application that closes the
+// connection before it, as a PHP-FPM worker that dies does, has cut the
+// response short.
+func TestBuildFastCGIVhostResponseRejectsResponseWithoutEndRecord(t *testing.T) {
+	for _, tc := range []struct {
+		name       string
+		recordType uint8
+		content    string
+	}{
+		{"cut body", fcgiStdout, "Content-Type: text/plain\r\n\r\npartial"},
+		{"stderr only", fcgiStderr, "PHP Fatal error"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			listener, address := startTestFastCGIServerFunc(t, "tcp", "127.0.0.1:0", func(conn net.Conn) {
+				defer conn.Close()
+				if _, _, err := readTestFastCGIRequest(conn); err != nil {
+					panic(fmt.Sprintf("readTestFastCGIRequest: %v", err))
+				}
+				if err := writeFastCGIRecord(conn, tc.recordType, fcgiRequestID, []byte(tc.content)); err != nil {
+					panic(fmt.Sprintf("write record: %v", err))
+				}
+			})
+			defer listener.Close()
+
+			req := httptest.NewRequest(http.MethodGet, "http://app.example.com/index.php", nil)
+			resp, err := buildFastCGIVhostResponse(req, &url.URL{Scheme: "fcgi", Host: address}, VhostConfig{Name: "app"}, vhostResolvedRequest{ScriptName: "/index.php"})
+			if !errors.Is(err, io.ErrUnexpectedEOF) {
+				status := 0
+				if resp != nil {
+					status = resp.StatusCode
+				}
+				t.Fatalf("status=%d err=%v, want io.ErrUnexpectedEOF", status, err)
+			}
+		})
+	}
+}
+
 func TestServeProxyRunsFastCGIOverUnixSocket(t *testing.T) {
 	restore := resetPHPProxyFoundationForTest(t)
 	defer restore()

@@ -865,11 +865,12 @@ func buildFastCGIVhostResponse(r *http.Request, target *url.URL, vhost VhostConf
 		return nil, err
 	}
 	stdout, stderr, err := executeFastCGIRequest(r.Context(), target, params, body)
-	if err != nil {
-		return nil, fmt.Errorf("fastcgi execute: %w", err)
-	}
+	// What the app wrote before a failure says why it failed.
 	if len(stderr) > 0 {
 		log.Printf("[RUNTIME_APP][PHP][ERROR] fastcgi stderr app=%q script=%q err=%s", vhost.Name, resolved.ScriptName, vhostLogMessage(string(stderr)))
+	}
+	if err != nil {
+		return nil, fmt.Errorf("fastcgi execute: %w", err)
 	}
 	if len(stdout) == 0 {
 		return buildDirectStatusResponse(r, http.StatusInternalServerError), nil
@@ -1273,10 +1274,12 @@ func readFastCGIResponse(r io.Reader) ([]byte, []byte, error) {
 	header := make([]byte, 8)
 	for {
 		if _, err := io.ReadFull(r, header); err != nil {
-			if (errors.Is(err, io.EOF) || errors.Is(err, io.ErrUnexpectedEOF)) && (stdout.Len() > 0 || stderr.Len() > 0) {
-				return stdout.Bytes(), stderr.Bytes(), nil
+			// Only the end record completes a response. A connection closed
+			// before it has cut the response short.
+			if errors.Is(err, io.EOF) {
+				err = io.ErrUnexpectedEOF
 			}
-			return nil, nil, err
+			return nil, stderr.Bytes(), err
 		}
 		if header[0] != fcgiVersion1 {
 			return nil, nil, fmt.Errorf("unsupported fastcgi version %d", header[0])

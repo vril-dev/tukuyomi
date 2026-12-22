@@ -67,6 +67,7 @@ func getRemoteSSHGatewayStream(c *gin.Context) {
 	}
 	conn, err := hijackRemoteSSHUpgrade(c)
 	if err != nil {
+		_ = CloseRemoteSSHSession(context.Background(), session.SessionID, err.Error(), time.Now().UTC().Unix())
 		return
 	}
 	relayCtx, cancel := remoteSSHRelayContext(c.Request.Context(), session.ExpiresAtUnix)
@@ -95,6 +96,7 @@ func getRemoteSSHOperatorStream(c *gin.Context) {
 	}
 	conn, err := hijackRemoteSSHUpgrade(c)
 	if err != nil {
+		_ = CloseRemoteSSHSession(context.Background(), session.SessionID, err.Error(), time.Now().UTC().Unix())
 		return
 	}
 	relayCtx, cancel := remoteSSHRelayContext(c.Request.Context(), session.ExpiresAtUnix)

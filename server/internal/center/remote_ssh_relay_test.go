@@ -1,8 +1,12 @@
 package center
 
 import (
+	"bufio"
 	"context"
+	"crypto/ed25519"
 	"database/sql"
+	"encoding/base64"
+	"errors"
 	"io"
 	"net"
 	"net/http"
@@ -370,5 +374,90 @@ func TestRevokedDeviceCannotJoinRelayAfterTheDatabaseCheck(t *testing.T) {
 	}
 	if relayCarriesDataForTest(t, gateway, operator) {
 		t.Fatal("the relay of a revoked device carries data")
+	}
+}
+
+// failingHijacker is a ResponseWriter whose connection cannot be taken over.
+type failingHijacker struct{ *httptest.ResponseRecorder }
+
+func (failingHijacker) Hijack() (net.Conn, *bufio.ReadWriter, error) {
+	return nil, nil, errors.New("hijack failed")
+}
+
+// A side of a session can attach only once, so a session whose stream could not
+// be switched over is of no more use and must not keep the slot of the device.
+func TestRemoteSSHStreamClosesSessionWhenUpgradeFails(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+	setupRemoteSSHStoreTest(t)
+	ctx := context.Background()
+	deviceID := "edge-remote-upgrade"
+	fixture := signedEnrollmentFixtureForTest(t, deviceID, "key-1", "nonce-remote-upgrade", time.Now().UTC())
+	publicKeyPEM, err := base64.StdEncoding.DecodeString(fixture.Request.PublicKeyPEMB64)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := BootstrapApprovedDevice(ctx, BootstrapApprovedDeviceInput{
+		DeviceID:                   deviceID,
+		KeyID:                      fixture.Request.KeyID,
+		PublicKeyPEM:               string(publicKeyPEM),
+		PublicKeyFingerprintSHA256: fixture.Fingerprint,
+		Actor:                      "test",
+	}); err != nil {
+		t.Fatalf("BootstrapApprovedDevice: %v", err)
+	}
+	if _, err := UpsertRemoteSSHPolicy(ctx, RemoteSSHPolicyUpdate{DeviceID: deviceID, Enabled: true, MaxTTLSec: 600, RequireReason: true, UpdatedAtUnix: 1000}); err != nil {
+		t.Fatal(err)
+	}
+	hostPub, hostFP := remoteSSHHostPublicKeyForTest(t)
+	// The device allows one session at a time, so the second case can only
+	// create its session when the first one was closed.
+	for _, tc := range []struct {
+		name    string
+		handler gin.HandlerFunc
+		headers func(RemoteSSHSessionRecord) map[string]string
+	}{
+		{"gateway", getRemoteSSHGatewayStream, func(session RemoteSSHSessionRecord) map[string]string {
+			timestamp := time.Now().UTC().Format(time.RFC3339Nano)
+			nonce := "nonce-remote-upgrade-stream"
+			bodyHash := remoteSSHGatewayStreamBodyHash(session.SessionID, hostFP, hostPub)
+			signature := ed25519.Sign(fixture.PrivateKey, []byte(signedEnvelopeMessage(deviceID, fixture.Request.KeyID, timestamp, nonce, bodyHash)))
+			return map[string]string{
+				"X-Tukuyomi-Device-ID":                              deviceID,
+				"X-Tukuyomi-Key-ID":                                 fixture.Request.KeyID,
+				"X-Tukuyomi-Public-Key-Fingerprint-SHA256":          fixture.Fingerprint,
+				"X-Tukuyomi-Remote-SSH-Session-ID":                  session.SessionID,
+				"X-Tukuyomi-Remote-SSH-Host-Key-Fingerprint-SHA256": hostFP,
+				"X-Tukuyomi-Remote-SSH-Host-Public-Key":             hostPub,
+				"X-Tukuyomi-Timestamp":                              timestamp,
+				"X-Tukuyomi-Nonce":                                  nonce,
+				"X-Tukuyomi-Body-Hash":                              bodyHash,
+				"X-Tukuyomi-Signature":                              base64.StdEncoding.EncodeToString(signature),
+			}
+		}},
+		{"operator", getRemoteSSHOperatorStream, func(session RemoteSSHSessionRecord) map[string]string {
+			return map[string]string{
+				"X-Tukuyomi-Remote-SSH-Session-ID":   session.SessionID,
+				"X-Tukuyomi-Remote-SSH-Attach-Token": session.AttachToken,
+			}
+		}},
+	} {
+		session, err := CreateRemoteSSHSession(ctx, RemoteSSHSessionCreate{DeviceID: deviceID, Reason: "maintenance", OperatorPublicKey: remoteSSHPublicKeyForTest(t), CreatedAtUnix: time.Now().UTC().Unix()})
+		if err != nil {
+			t.Fatalf("%s: CreateRemoteSSHSession: %v", tc.name, err)
+		}
+		req := httptest.NewRequest(http.MethodGet, "/v1/remote-ssh/"+tc.name+"-stream", nil)
+		req.Header.Set("Connection", "Upgrade")
+		req.Header.Set("Upgrade", remoteSSHUpgradeProtocol)
+		for name, value := range tc.headers(session) {
+			req.Header.Set(name, value)
+		}
+		c, _ := gin.CreateTestContext(failingHijacker{httptest.NewRecorder()})
+		c.Request = req
+		tc.handler(c)
+
+		record, _, found, err := loadRemoteSSHSessionForTest(ctx, session.SessionID)
+		if err != nil || !found || record.Status != RemoteSSHSessionStatusClosed || record.CloseReason != "hijack failed" {
+			t.Fatalf("%s: session after a failed upgrade: status=%q reason=%q found=%v err=%v", tc.name, record.Status, record.CloseReason, found, err)
+		}
 	}
 }

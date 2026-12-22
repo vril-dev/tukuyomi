@@ -6,8 +6,10 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
+	"log"
 	"net"
 	"net/http"
 	"os"
@@ -223,7 +225,39 @@ func localReconcileDaemonRuntimeSupervisor() error {
 	if sup == nil {
 		return nil
 	}
-	return sup.Reconcile(daemonRuntimeAppSpecsSnapshot())
+	return asRuntimeStartFailure(sup.Reconcile(daemonRuntimeAppSpecsSnapshot()))
+}
+
+// runtimeStartFailure is the error of a reconcile after which some runtimes are
+// down. It lists them, their status says why, and the other runtimes were tried.
+type runtimeStartFailure struct{ err error }
+
+func (e runtimeStartFailure) Error() string { return e.err.Error() }
+
+func (e runtimeStartFailure) Unwrap() error { return e.err }
+
+func asRuntimeStartFailure(err error) error {
+	if err == nil {
+		return nil
+	}
+	return runtimeStartFailure{err: err}
+}
+
+// IsRuntimeStartFailure reports whether err only says that some runtimes are down.
+func IsRuntimeStartFailure(err error) bool {
+	var target runtimeStartFailure
+	return errors.As(err, &target)
+}
+
+// WarnRuntimeStartFailure is for the startup, which goes on without the runtimes
+// that are down: it logs such an error and returns nil, and returns any other
+// error as it is. A save of the configuration does not use it and keeps the error.
+func WarnRuntimeStartFailure(what string, err error) error {
+	if IsRuntimeStartFailure(err) {
+		log.Printf("[RUNTIME_APPS][WARN] %s: some runtimes are down: %v", what, err)
+		return nil
+	}
+	return err
 }
 
 var (
@@ -407,6 +441,15 @@ type runtimeAppProcessActionRequest struct {
 	MaxBytes  int64  `json:"max_bytes,omitempty"`
 }
 
+type runtimeAppProcessControlError struct {
+	status  int
+	message string
+}
+
+func (e runtimeAppProcessControlError) Error() string {
+	return "runtime app process control failed: " + e.message
+}
+
 type runtimeAppProcessErrorResponse struct {
 	Error    string   `json:"error,omitempty"`
 	Messages []string `json:"messages,omitempty"`
@@ -440,7 +483,7 @@ func (c *RuntimeAppProcessHTTPController) PHPRuntimeProcessSnapshot() []PHPRunti
 }
 
 func (c *RuntimeAppProcessHTTPController) ReconcilePHPRuntimeSupervisor() error {
-	return c.doJSON(http.MethodPost, "/v1/php/reconcile", nil, nil, runtimeAppProcessControlMutationTimeout)
+	return c.reconcile("/v1/php/reconcile")
 }
 
 func (c *RuntimeAppProcessHTTPController) StartPHPRuntimeProcess(runtimeID string) error {
@@ -466,7 +509,7 @@ func (c *RuntimeAppProcessHTTPController) PSGIRuntimeProcessSnapshot() []PSGIRun
 }
 
 func (c *RuntimeAppProcessHTTPController) ReconcilePSGIRuntimeSupervisor() error {
-	return c.doJSON(http.MethodPost, "/v1/psgi/reconcile", nil, nil, runtimeAppProcessControlMutationTimeout)
+	return c.reconcile("/v1/psgi/reconcile")
 }
 
 func (c *RuntimeAppProcessHTTPController) StartPSGIProcess(processID string) error {
@@ -501,7 +544,18 @@ func (c *RuntimeAppProcessHTTPController) DaemonRuntimeProcessLog(processID stri
 }
 
 func (c *RuntimeAppProcessHTTPController) ReconcileDaemonRuntimeSupervisor() error {
-	return c.doJSON(http.MethodPost, "/v1/daemon/reconcile", nil, nil, runtimeAppProcessControlMutationTimeout)
+	return c.reconcile("/v1/daemon/reconcile")
+}
+
+// reconcile asks the process owner to reconcile. It answers 422 when it did and
+// some runtimes are down; any other failure is not that.
+func (c *RuntimeAppProcessHTTPController) reconcile(path string) error {
+	err := c.doJSON(http.MethodPost, path, nil, nil, runtimeAppProcessControlMutationTimeout)
+	var controlErr runtimeAppProcessControlError
+	if errors.As(err, &controlErr) && controlErr.status == http.StatusUnprocessableEntity {
+		return runtimeStartFailure{err: err}
+	}
+	return err
 }
 
 func (c *RuntimeAppProcessHTTPController) StartDaemonProcess(processID string) error {
@@ -562,7 +616,7 @@ func (c *RuntimeAppProcessHTTPController) doJSON(method string, path string, in 
 		if msg == "" {
 			msg = resp.Status
 		}
-		return fmt.Errorf("runtime app process control failed: %s", msg)
+		return runtimeAppProcessControlError{status: resp.StatusCode, message: msg}
 	}
 	if out == nil || len(raw) == 0 {
 		return nil
@@ -701,7 +755,7 @@ func localReconcilePHPRuntimeSupervisor() error {
 	if sup == nil {
 		return nil
 	}
-	return sup.reconcile(PHPRuntimeMaterializationSnapshot())
+	return asRuntimeStartFailure(sup.reconcile(PHPRuntimeMaterializationSnapshot()))
 }
 
 func localStartPHPRuntimeProcess(runtimeID string) error {
@@ -766,13 +820,16 @@ func (s *phpRuntimeSupervisor) reconcile(desired []PHPRuntimeMaterializedStatus)
 		}
 	}
 
+	// A runtime that cannot be started does not keep the runtimes after it from
+	// being tried. ensureRuntime has recorded in the status why it is down.
+	var failed []error
 	for _, runtimeID := range runtimeIDs {
 		mat := desiredMap[runtimeID]
 		if err := s.ensureRuntime(mat); err != nil {
-			return err
+			failed = append(failed, fmt.Errorf("php runtime %q: %w", runtimeID, err))
 		}
 	}
-	return nil
+	return errors.Join(failed...)
 }
 
 func (s *phpRuntimeSupervisor) shutdown() error {
@@ -1285,7 +1342,7 @@ func localReconcilePSGIRuntimeSupervisor() error {
 	if sup == nil {
 		return nil
 	}
-	return sup.reconcile(PSGIRuntimeMaterializationSnapshot())
+	return asRuntimeStartFailure(sup.reconcile(PSGIRuntimeMaterializationSnapshot()))
 }
 
 func localStartPSGIProcess(vhostName string) error {
@@ -1350,13 +1407,16 @@ func (s *psgiRuntimeSupervisor) reconcile(desired []PSGIRuntimeMaterializedStatu
 		}
 	}
 
+	// A process that cannot be started does not keep the processes after it from
+	// being tried. ensureProcess has recorded in the status why it is down.
+	var failed []error
 	for _, processID := range processIDs {
 		mat := desiredMap[processID]
 		if err := s.ensureProcess(mat); err != nil {
-			return err
+			failed = append(failed, fmt.Errorf("psgi process %q: %w", processID, err))
 		}
 	}
-	return nil
+	return errors.Join(failed...)
 }
 
 func (s *psgiRuntimeSupervisor) shutdown() error {

@@ -276,16 +276,16 @@ func InitVhostRuntime(path string, rollbackMax int) error {
 			if err := RefreshPHPRuntimeMaterialization(); err != nil {
 				return fmt.Errorf("materialize php runtime config: %w", err)
 			}
-			if err := ReconcilePHPRuntimeSupervisor(); err != nil {
+			if err := WarnRuntimeStartFailure("reconcile php runtime supervisor", ReconcilePHPRuntimeSupervisor()); err != nil {
 				return fmt.Errorf("reconcile php runtime supervisor: %w", err)
 			}
 			if err := RefreshPSGIRuntimeMaterialization(); err != nil {
 				return fmt.Errorf("materialize psgi runtime config: %w", err)
 			}
-			if err := ReconcilePSGIRuntimeSupervisor(); err != nil {
+			if err := WarnRuntimeStartFailure("reconcile psgi runtime supervisor", ReconcilePSGIRuntimeSupervisor()); err != nil {
 				return fmt.Errorf("reconcile psgi runtime supervisor: %w", err)
 			}
-			if err := reconcileDaemonRuntimeSupervisorWithConfig(prepared.cfg); err != nil {
+			if err := WarnRuntimeStartFailure("reconcile daemon runtime supervisor", reconcileDaemonRuntimeSupervisorWithConfig(prepared.cfg)); err != nil {
 				return fmt.Errorf("reconcile daemon runtime supervisor: %w", err)
 			}
 			return nil
@@ -308,16 +308,16 @@ func InitVhostRuntime(path string, rollbackMax int) error {
 		if err := refreshPHPRuntimeMaterializationWithConfig(currentPHPRuntimeInventoryConfig(), VhostConfigFile{}); err != nil {
 			return fmt.Errorf("materialize isolated php runtime config: %w", err)
 		}
-		if err := ReconcilePHPRuntimeSupervisor(); err != nil {
+		if err := WarnRuntimeStartFailure("reconcile isolated php runtime supervisor", ReconcilePHPRuntimeSupervisor()); err != nil {
 			return fmt.Errorf("reconcile isolated php runtime supervisor: %w", err)
 		}
 		if err := refreshPSGIRuntimeMaterializationWithConfig(currentPSGIRuntimeInventoryConfig(), VhostConfigFile{}); err != nil {
 			return fmt.Errorf("materialize isolated psgi runtime config: %w", err)
 		}
-		if err := ReconcilePSGIRuntimeSupervisor(); err != nil {
+		if err := WarnRuntimeStartFailure("reconcile isolated psgi runtime supervisor", ReconcilePSGIRuntimeSupervisor()); err != nil {
 			return fmt.Errorf("reconcile isolated psgi runtime supervisor: %w", err)
 		}
-		if err := reconcileDaemonRuntimeSupervisorWithConfig(VhostConfigFile{}); err != nil {
+		if err := WarnRuntimeStartFailure("reconcile isolated daemon runtime supervisor", reconcileDaemonRuntimeSupervisorWithConfig(VhostConfigFile{})); err != nil {
 			return fmt.Errorf("reconcile isolated daemon runtime supervisor: %w", err)
 		}
 		return startupErr
@@ -337,16 +337,16 @@ func InitVhostRuntime(path string, rollbackMax int) error {
 	if err := RefreshPHPRuntimeMaterialization(); err != nil {
 		return fmt.Errorf("materialize php runtime config: %w", err)
 	}
-	if err := ReconcilePHPRuntimeSupervisor(); err != nil {
+	if err := WarnRuntimeStartFailure("reconcile php runtime supervisor", ReconcilePHPRuntimeSupervisor()); err != nil {
 		return fmt.Errorf("reconcile php runtime supervisor: %w", err)
 	}
 	if err := RefreshPSGIRuntimeMaterialization(); err != nil {
 		return fmt.Errorf("materialize psgi runtime config: %w", err)
 	}
-	if err := ReconcilePSGIRuntimeSupervisor(); err != nil {
+	if err := WarnRuntimeStartFailure("reconcile psgi runtime supervisor", ReconcilePSGIRuntimeSupervisor()); err != nil {
 		return fmt.Errorf("reconcile psgi runtime supervisor: %w", err)
 	}
-	if err := reconcileDaemonRuntimeSupervisorWithConfig(prepared.cfg); err != nil {
+	if err := WarnRuntimeStartFailure("reconcile daemon runtime supervisor", reconcileDaemonRuntimeSupervisorWithConfig(prepared.cfg)); err != nil {
 		return fmt.Errorf("reconcile daemon runtime supervisor: %w", err)
 	}
 	return nil

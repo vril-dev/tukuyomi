@@ -152,13 +152,13 @@ func runServerWithConfig(workerReady *workerReadyNotifier, configLoaded bool) {
 		log.Fatalf(format, args...)
 	}
 	if runtimeAppsLocalOwner {
-		if err := handler.InitPHPRuntimeSupervisor(); err != nil {
+		if err := handler.InitPHPRuntimeSupervisor(); handler.WarnRuntimeStartFailure("php runtime supervisor", err) != nil {
 			if shutdownErr := handler.ShutdownPHPRuntimeSupervisor(); shutdownErr != nil {
 				log.Printf("[RUNTIME_APPS][WARN] shutdown php runtime supervisor after init failure: %v", shutdownErr)
 			}
 			log.Fatalf("[FATAL] failed to initialize php runtime supervisor: %v", err)
 		}
-		if err := handler.InitPSGIRuntimeSupervisor(); err != nil {
+		if err := handler.InitPSGIRuntimeSupervisor(); handler.WarnRuntimeStartFailure("psgi runtime supervisor", err) != nil {
 			if shutdownErr := handler.ShutdownPSGIRuntimeSupervisor(); shutdownErr != nil {
 				log.Printf("[RUNTIME_APPS][WARN] shutdown psgi runtime supervisor after init failure: %v", shutdownErr)
 			}
@@ -167,7 +167,7 @@ func runServerWithConfig(workerReady *workerReadyNotifier, configLoaded bool) {
 			}
 			log.Fatalf("[FATAL] failed to initialize psgi runtime supervisor: %v", err)
 		}
-		if err := handler.InitDaemonRuntimeSupervisor(); err != nil {
+		if err := handler.InitDaemonRuntimeSupervisor(); handler.WarnRuntimeStartFailure("daemon runtime supervisor", err) != nil {
 			if shutdownErr := handler.ShutdownDaemonRuntimeSupervisor(); shutdownErr != nil {
 				log.Printf("[RUNTIME_APPS][WARN] shutdown daemon runtime supervisor after init failure: %v", shutdownErr)
 			}

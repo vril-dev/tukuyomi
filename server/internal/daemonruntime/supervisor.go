@@ -5,6 +5,7 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"os"
@@ -201,12 +202,15 @@ func (s *Supervisor) Reconcile(desired []Spec) error {
 		}
 	}
 
+	// An app that cannot be started does not keep the apps after it from being
+	// tried. ensureProcess has recorded in the status why it is down.
+	var failed []error
 	for _, spec := range desired {
 		if err := s.ensureProcess(spec, false); err != nil {
-			return err
+			failed = append(failed, fmt.Errorf("daemon app %q: %w", spec.AppID, err))
 		}
 	}
-	return nil
+	return errors.Join(failed...)
 }
 
 func (s *Supervisor) Shutdown() error {

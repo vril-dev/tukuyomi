@@ -260,7 +260,7 @@ func refreshPHPRuntimeMaterializationAfterInventoryInit() error {
 	if err := RefreshPHPRuntimeMaterialization(); err != nil {
 		return fmt.Errorf("materialize php runtime config: %w", err)
 	}
-	if err := ReconcilePHPRuntimeSupervisor(); err != nil {
+	if err := WarnRuntimeStartFailure("reconcile php runtime supervisor", ReconcilePHPRuntimeSupervisor()); err != nil {
 		return fmt.Errorf("reconcile php runtime supervisor: %w", err)
 	}
 	return nil
@@ -1307,7 +1307,7 @@ func refreshPSGIRuntimeMaterializationAfterInventoryInit() error {
 	if err := RefreshPSGIRuntimeMaterialization(); err != nil {
 		return fmt.Errorf("materialize psgi runtime config: %w", err)
 	}
-	if err := ReconcilePSGIRuntimeSupervisor(); err != nil {
+	if err := WarnRuntimeStartFailure("reconcile psgi runtime supervisor", ReconcilePSGIRuntimeSupervisor()); err != nil {
 		return fmt.Errorf("reconcile psgi runtime supervisor: %w", err)
 	}
 	return nil

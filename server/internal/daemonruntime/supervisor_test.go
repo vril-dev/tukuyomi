@@ -562,3 +562,36 @@ func TestSupervisorForgetsExitedAppThatIsRemoved(t *testing.T) {
 		t.Errorf("kept state of a removed app: restarts=%v manual=%v", sup.restarts, sup.manual)
 	}
 }
+
+// An app that cannot be started is recorded as down and does not keep the
+// apps after it from being tried. Reconcile returns its error, and so does
+// asking for it by name.
+func TestSupervisorReconcileStartsOtherAppsWhenOneCannotStart(t *testing.T) {
+	withTempCWD(t)
+	root := writeTestDaemonApp(t, "healthy")
+	sup := New(Options{})
+	t.Cleanup(func() {
+		if err := sup.Shutdown(); err != nil {
+			t.Fatalf("shutdown daemon supervisor: %v", err)
+		}
+	})
+
+	broken := Spec{AppID: "broken", ProcessID: "broken", Enabled: true, AppRoot: root, Command: "bin/missing"}
+	healthy := Spec{AppID: "healthy", ProcessID: "healthy", Enabled: true, AppRoot: root, Command: "bin/daemon"}
+	desired := []Spec{broken, healthy}
+	if err := sup.Reconcile(desired); err == nil || !strings.Contains(err.Error(), `"broken"`) {
+		t.Fatalf("reconcile error=%v, want the app that is down", err)
+	}
+	status := waitDaemonStatus(t, sup, "broken", func(status ProcessStatus) bool {
+		return status.LastAction == "preflight_failed"
+	})
+	if status.Running || status.PID != 0 || status.LastError == "" {
+		t.Fatalf("broken app status=%+v, want down with its error", status)
+	}
+	waitDaemonStatus(t, sup, "healthy", func(status ProcessStatus) bool {
+		return status.Running && status.PID > 0
+	})
+	if err := sup.StartProcess("broken", desired); err == nil {
+		t.Fatal("starting the broken app by name should report its error")
+	}
+}

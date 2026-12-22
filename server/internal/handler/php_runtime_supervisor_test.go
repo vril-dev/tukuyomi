@@ -677,6 +677,208 @@ func TestPSGIRuntimeSupervisorReloadKeepsOperatorStop(t *testing.T) {
 	}
 }
 
+// A runtime directory belongs to the runtime's user, who can put a link where
+// the supervisor opens its log. That runtime stays down with its error in the
+// status and the secret behind the link stays untouched. The runtimes after it
+// still start, and so does the Gateway (reconcile returns no error). Asking for
+// the runtime by name still reports why it is down.
+func TestPHPRuntimeSupervisorReconcileStartsOtherRuntimesWhenLogIsLinkedOutside(t *testing.T) {
+	SetRuntimeAppProcessController(&phpReconcileCountingController{}) // no delayed start of its own
+	t.Cleanup(ResetRuntimeAppProcessController)
+	sup, healthy := installSleepingPHPRuntimeForTest(t)
+	broken := healthy
+	broken.RuntimeID = "php80" // sorts before php82, so that the loop meets it first
+	broken.RuntimeDir = filepath.Join("data", "php-fpm", "runtime", broken.RuntimeID)
+	broken.ConfigFile = filepath.Join(broken.RuntimeDir, "php-fpm.conf")
+	broken.PoolFiles = []string{filepath.Join(broken.RuntimeDir, "pools", "app.conf")}
+	for _, path := range append([]string{broken.ConfigFile}, broken.PoolFiles...) {
+		if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(path, []byte("[global]\n"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+	secret := filepath.Join(t.TempDir(), "secret")
+	if err := os.WriteFile(secret, []byte("SECRET\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(secret, filepath.Join(broken.RuntimeDir, "php-fpm-supervisor.log")); err != nil {
+		t.Fatal(err)
+	}
+	phpRuntimeMaterializationMu.Lock()
+	phpRuntimeMaterialized[broken.RuntimeID] = broken
+	phpRuntimeMaterializationMu.Unlock()
+
+	before := liveChildrenForTest(t)
+	if err := sup.reconcile([]PHPRuntimeMaterializedStatus{broken, healthy}); err == nil || !strings.Contains(err.Error(), broken.RuntimeID) {
+		t.Fatalf("reconcile error=%v, want the runtime that is down", err)
+	}
+	sup.mu.Lock()
+	brokenStatus, healthyStatus := sup.statuses[broken.RuntimeID], sup.statuses[healthy.RuntimeID]
+	_, brokenRunning := sup.processes[broken.RuntimeID]
+	sup.mu.Unlock()
+	if brokenRunning || brokenStatus.Running || brokenStatus.LastAction != "start_failed" || brokenStatus.LastError == "" {
+		t.Fatalf("broken runtime status=%+v running=%v, want down with start_failed and its error", brokenStatus, brokenRunning)
+	}
+	if !healthyStatus.Running || healthyStatus.PID == 0 {
+		t.Fatalf("healthy runtime status=%+v, want running", healthyStatus)
+	}
+	if started := newChildrenForTest(t, before); len(started) != 1 {
+		t.Fatalf("%d php-fpm masters are running, want 1", len(started))
+	}
+	if body, err := os.ReadFile(secret); err != nil || string(body) != "SECRET\n" {
+		t.Fatalf("the file behind the link was changed: %q, %v", body, err)
+	}
+	if err := sup.startRuntime(broken.RuntimeID); err == nil {
+		t.Fatal("starting the broken runtime by name should report its error")
+	}
+}
+
+// The same for PSGI: process "aaa-broken" sorts before "app".
+func TestPSGIRuntimeSupervisorReconcileStartsOtherProcessesWhenLogIsLinkedOutside(t *testing.T) {
+	SetRuntimeAppProcessController(&phpReconcileCountingController{})
+	t.Cleanup(ResetRuntimeAppProcessController)
+	sup, healthy := installSleepingPSGIRuntimeForTest(t)
+	broken := healthy
+	broken.ProcessID, broken.VhostName = "aaa-broken", "aaa-broken"
+	broken.RuntimeDir = filepath.Join("data", "psgi", "runtime", broken.ProcessID)
+	broken.ManifestFile = filepath.Join(broken.RuntimeDir, "process.json")
+	if err := os.MkdirAll(broken.RuntimeDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(broken.ManifestFile, []byte("{}\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	secret := filepath.Join(t.TempDir(), "secret")
+	if err := os.WriteFile(secret, []byte("SECRET\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(secret, filepath.Join(broken.RuntimeDir, "starman-supervisor.log")); err != nil {
+		t.Fatal(err)
+	}
+	psgiRuntimeMaterializationMu.Lock()
+	psgiRuntimeMaterialized[broken.ProcessID] = broken
+	psgiRuntimeMaterializationMu.Unlock()
+
+	before := liveChildrenForTest(t)
+	if err := sup.reconcile([]PSGIRuntimeMaterializedStatus{broken, healthy}); err == nil || !strings.Contains(err.Error(), broken.ProcessID) {
+		t.Fatalf("reconcile error=%v, want the process that is down", err)
+	}
+	sup.mu.Lock()
+	brokenStatus, healthyStatus := sup.statuses[broken.ProcessID], sup.statuses[healthy.ProcessID]
+	_, brokenRunning := sup.processes[broken.ProcessID]
+	sup.mu.Unlock()
+	if brokenRunning || brokenStatus.Running || brokenStatus.LastAction != "start_failed" || brokenStatus.LastError == "" {
+		t.Fatalf("broken process status=%+v running=%v, want down with start_failed and its error", brokenStatus, brokenRunning)
+	}
+	if healthyStatus.PID == 0 {
+		t.Fatalf("healthy process status=%+v, want started", healthyStatus)
+	}
+	if started := newChildrenForTest(t, before); len(started) != 1 {
+		t.Fatalf("%d starman masters are running, want 1", len(started))
+	}
+	if body, err := os.ReadFile(secret); err != nil || string(body) != "SECRET\n" {
+		t.Fatalf("the file behind the link was changed: %q, %v", body, err)
+	}
+	if err := sup.startProcess(broken.ProcessID); err == nil {
+		t.Fatal("starting the broken process by name should report its error")
+	}
+}
+
+// The startup goes on when a daemon app cannot be started: the supervisor tells
+// that some runtimes are down, the startup logs it and starts the others. A
+// failure that is not of that kind stays an error.
+func TestStartupGoesOnWhenDaemonAppCannotStart(t *testing.T) {
+	restore := resetPHPProxyFoundationForTest(t)
+	defer restore()
+	t.Chdir(t.TempDir())
+	script := filepath.Join("data", "runtime-sites", "b-healthy", "app", "bin", "server")
+	if err := os.MkdirAll(filepath.Dir(script), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(script, []byte("#!/bin/sh\nexec sleep 30\n"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	vhostPath := filepath.Join(t.TempDir(), "vhosts.json")
+	raw := `{"vhosts":[
+{"name":"a-broken","mode":"daemon","enabled":true,"app_root":"data/runtime-sites/a-broken/app","command":"bin/server"},
+{"name":"b-healthy","mode":"daemon","enabled":true,"app_root":"data/runtime-sites/b-healthy/app","command":"bin/server"}]}`
+	if err := os.WriteFile(vhostPath, []byte(raw), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := InitVhostRuntime(vhostPath, 2); err != nil {
+		t.Fatalf("InitVhostRuntime: %v", err)
+	}
+	err := InitDaemonRuntimeSupervisor()
+	defer func() { _ = ShutdownDaemonRuntimeSupervisor() }()
+	if !IsRuntimeStartFailure(err) || !strings.Contains(err.Error(), "a-broken") {
+		t.Fatalf("InitDaemonRuntimeSupervisor error=%v, want the runtimes that are down", err)
+	}
+	if err := WarnRuntimeStartFailure("daemon runtime supervisor", err); err != nil {
+		t.Fatalf("the startup should go on: %v", err)
+	}
+	if other := errors.New("db is gone"); WarnRuntimeStartFailure("daemon runtime supervisor", other) != other {
+		t.Fatal("an error that is not about runtimes that are down must stay")
+	}
+	for _, status := range DaemonRuntimeProcessSnapshot() {
+		switch status.AppID {
+		case "a-broken":
+			if status.Running || status.LastAction != "preflight_failed" || status.LastError == "" {
+				t.Fatalf("broken daemon app status=%+v", status)
+			}
+		case "b-healthy":
+			if !status.Running {
+				t.Fatalf("healthy daemon app status=%+v, want running", status)
+			}
+		}
+	}
+	// Reading the configuration again, as a process owner does for each request, does not fail either.
+	if err := InitVhostRuntime(vhostPath, 2); err != nil {
+		t.Fatalf("InitVhostRuntime with the supervisor running: %v", err)
+	}
+}
+
+// Over the control socket, the answer 422 of a reconcile says that some runtimes
+// are down. Any other failure is not that: it must stop the startup.
+func TestRuntimeAppProcessHTTPControllerReconcileTellsStartFailureFromOthers(t *testing.T) {
+	socketPath := filepath.Join(t.TempDir(), "control.sock")
+	ln, err := net.Listen("unix", socketPath)
+	if err != nil {
+		t.Fatalf("listen unix: %v", err)
+	}
+	status := http.StatusOK
+	srv := &http.Server{Handler: http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.WriteHeader(status)
+		_, _ = w.Write([]byte(`{"error":"php runtime \"php80\": down"}`))
+	})}
+	go func() { _ = srv.Serve(ln) }()
+	controller, err := NewRuntimeAppProcessHTTPController(socketPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, reconcile := range map[string]func() error{
+		"php": controller.ReconcilePHPRuntimeSupervisor, "psgi": controller.ReconcilePSGIRuntimeSupervisor, "daemon": controller.ReconcileDaemonRuntimeSupervisor,
+	} {
+		status = http.StatusOK
+		if err := reconcile(); err != nil {
+			t.Fatalf("200: %v", err)
+		}
+		status = http.StatusUnprocessableEntity
+		if err := reconcile(); !IsRuntimeStartFailure(err) || !strings.Contains(err.Error(), "php80") {
+			t.Fatalf("422: error=%v, want a start failure that says which runtime", err)
+		}
+		status = http.StatusInternalServerError
+		if err := reconcile(); err == nil || IsRuntimeStartFailure(err) {
+			t.Fatalf("500: error=%v, want an error that is not a start failure", err)
+		}
+	}
+	_ = srv.Close()
+	if err := controller.ReconcilePHPRuntimeSupervisor(); err == nil || IsRuntimeStartFailure(err) {
+		t.Fatalf("no connection: error=%v, want an error that is not a start failure", err)
+	}
+}
+
 // Switching users needs root, and the check only means something when root
 // has supplementary groups (docker run --group-add 1234); otherwise skip.
 func requireRootWithSupplementaryGroups(t *testing.T) {

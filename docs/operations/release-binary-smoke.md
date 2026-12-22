@@ -41,7 +41,7 @@ The extracted public bundle proves:
 - the bundle-local Docker smoke environment builds and boots
 - admin login, session status, and logout invalidation work from the extracted artifact
 - routed protected-host traffic works
-- client-facing gzip still works from the public artifact
+- client-facing gzip works from the public artifact once response compression is turned on
 - the deterministic WAF block still triggers from the public artifact
 
 ## Recommended use

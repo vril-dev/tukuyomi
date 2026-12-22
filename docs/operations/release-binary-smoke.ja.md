@@ -42,7 +42,7 @@ make release-binary-smoke
 - 同梱の Docker smoke 環境を build / 起動できる
 - 展開した配布物から、管理ログイン、セッション状態確認、ログアウトによるセッション無効化が通る
 - protected-host を経由する routed proxy の通信が通る
-- 公開成果物からクライアント向け gzip 圧縮が動く
+- 公開成果物で、レスポンス圧縮を有効にするとクライアント向け gzip 圧縮が動く
 - 公開成果物から、固定 fixture に対する WAF block が再現する
 
 ## 推奨の使い方

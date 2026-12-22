@@ -1614,6 +1614,69 @@ func TestNativeHTTP2ConcurrentRequestTrailers(t *testing.T) {
 	}
 }
 
+// An upstream that answers without reading the request body resets the stream
+// with NO_ERROR. Trailers that the client sends later must not go to the closed
+// stream: the upstream would close the connection with the other requests on it.
+func TestNativeHTTP2DoesNotSendTrailersOnClosedStream(t *testing.T) {
+	holdArrived := make(chan struct{})
+	holdRelease := make(chan struct{})
+	rt, rawURL, conns := nativeHTTP2SharedSessionForTest(t, ProxyRulesConfig{}, func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/hold" {
+			close(holdArrived)
+			<-holdRelease
+			_, _ = io.WriteString(w, "held")
+			return
+		}
+		_, _ = io.WriteString(w, "early")
+	})
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+
+	held := make(chan error, 1)
+	go func() {
+		req, _ := http.NewRequestWithContext(ctx, http.MethodGet, rawURL+"/hold", nil)
+		resp, err := rt.RoundTrip(req)
+		if err == nil {
+			var body []byte
+			body, err = io.ReadAll(resp.Body)
+			_ = resp.Body.Close()
+			if err == nil && string(body) != "held" {
+				err = fmt.Errorf("body=%q want held", body)
+			}
+		}
+		held <- err
+	}()
+	<-holdArrived
+
+	bodyReader, bodyWriter := io.Pipe()
+	req, _ := http.NewRequestWithContext(ctx, http.MethodPost, rawURL+"/early", bodyReader)
+	req.ContentLength = -1
+	req.Trailer = http.Header{"X-Sum": nil}
+	go func() { _, _ = bodyWriter.Write([]byte("abc")) }()
+	resp, err := rt.RoundTrip(req)
+	if err != nil {
+		t.Fatalf("RoundTrip: %v", err)
+	}
+	body, err := io.ReadAll(resp.Body)
+	_ = resp.Body.Close()
+	if err != nil || string(body) != "early" {
+		t.Fatalf("body=%q err=%v want early", body, err)
+	}
+	// Let the reset arrive before the client ends its body with the trailer.
+	time.Sleep(200 * time.Millisecond)
+	req.Trailer.Set("X-Sum", "abc-sum")
+	_ = bodyWriter.Close()
+	time.Sleep(200 * time.Millisecond)
+
+	close(holdRelease)
+	if err := <-held; err != nil {
+		t.Fatalf("the other request on the connection failed: %v", err)
+	}
+	if got := conns.Load(); got != 1 {
+		t.Fatalf("upstream connections=%d want 1", got)
+	}
+}
+
 // Frames that were on their way when a request was cancelled are ignored.
 func TestNativeHTTP2IgnoresFramesForCancelledStream(t *testing.T) {
 	cancelled := make(chan struct{})

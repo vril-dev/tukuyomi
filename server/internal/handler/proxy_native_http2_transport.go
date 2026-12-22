@@ -1316,6 +1316,12 @@ func (s *nativeHTTP2Session) sendRequestBody(ctx context.Context, st *nativeHTTP
 		if err := s.validateOutboundHeaderList(trailer); err != nil {
 			return nativeRequestBuildError{Err: err}
 		}
+		// As for the end of the body in sendData: the upstream may have
+		// answered and reset the stream, and frames on a closed stream end
+		// the connection.
+		if s.stream(st.id) != st {
+			return errNativeHTTP2StreamClosed
+		}
 		if err := s.writeFrame(ctx, s.headerBlockWriter(st.id, trailer, true)); err != nil {
 			return err
 		}

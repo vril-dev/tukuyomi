@@ -206,15 +206,19 @@ defaults:
 - A request that an HTTP/2 upstream reports as not processed (GOAWAY, or
   `REFUSED_STREAM`) is sent again without any `retry_attempts` setting: at
   once the first time, then after 10 ms, 20 ms, 40 ms and so on, at most
-  seven times and for less than a second in total. A request that the upstream may have
-  processed is sent again once, as `net/http` does, only if the connection
-  ended before any byte of the response, the request has no body, and its
-  method is `GET`, `HEAD`, `OPTIONS` or `TRACE` or it carries an
-  `Idempotency-Key` header. A new request tries the open HTTP/2 connections
-  oldest first; a request that is sent again starts at a different
-  connection each time, so that the requests refused by an upstream that ends
-  a connection after a number of requests, such as nginx with
-  `keepalive_requests`, do not all go to the connection that it ends next.
+  seven times and for less than a second in total. A request whose body cannot
+  be read again is not sent again, nor is the first request of a connection
+  that got a GOAWAY with an error code. A request that the upstream may have
+  processed is sent again once, as `net/http` does, only if all of these hold:
+  another request was sent on the connection before it, the connection ended
+  before any byte of the response, the request has no body, and its method is
+  `GET`, `HEAD`, `OPTIONS` or `TRACE` or it carries an `Idempotency-Key` or
+  `X-Idempotency-Key` header. A new request tries the open HTTP/2 connections
+  oldest first. The connection that a resend tries first moves on by one with
+  each resend, those of other requests included, so that the requests refused
+  by an upstream that ends a connection after a number of requests, such as
+  nginx with `keepalive_requests`, do not all go to the connection that it ends
+  next.
 - A request without a body is sent to the upstream without body framing:
   no empty chunked body to an HTTP/1 upstream and no empty DATA frame to
   an HTTP/2 upstream. `POST`, `PUT` and `PATCH` without a body carry

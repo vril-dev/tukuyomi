@@ -366,7 +366,9 @@ func proxyContextResponseAborted(ctx context.Context) bool {
 // panics with http.ErrAbortHandler after next returns when the proxy could
 // not complete the response body, so that an HTTP/2 or HTTP/3 server resets
 // the stream instead of ending it as a complete response. The panic is
-// raised outside the handlers, which recover their own panics.
+// raised outside the handlers, which recover their own panics. The status and
+// the size of the response are kept for the access log, as the HTTP/2 server
+// does: quic-go's writer does not report them.
 func WithProxyResponseAbort(next http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		ctx, state := withNewProxyRequestContextState(r.Context())
@@ -374,7 +376,7 @@ func WithProxyResponseAbort(next http.Handler) http.Handler {
 		if r.ProtoMajor == 3 {
 			state.RequestTrailer = &r.Trailer
 		}
-		next.ServeHTTP(w, r.WithContext(ctx))
+		next.ServeHTTP(newProxyObservedResponseWriter(w, ctx), r.WithContext(ctx))
 		if state.ResponseAborted {
 			panic(http.ErrAbortHandler)
 		}

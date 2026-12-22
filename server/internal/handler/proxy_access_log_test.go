@@ -19,6 +19,7 @@ import (
 	"time"
 
 	"github.com/gin-gonic/gin"
+	"github.com/quic-go/quic-go/http3"
 
 	"tukuyomi/internal/bypassconf"
 	"tukuyomi/internal/config"
@@ -199,6 +200,81 @@ func TestProxyHandlerHTTP2AccessLogUsesActualResponseStatus(t *testing.T) {
 	evt := findLastProxyLogEvent(t, readProxyLogEvents(t), "proxy_access")
 	if got := anyToString(evt["path"]); got != "/robots.txt" {
 		t.Fatalf("proxy_access path=%q want=/robots.txt", got)
+	}
+	if got := intValue(evt["status"]); got != http.StatusNotFound {
+		t.Fatalf("proxy_access status=%d want=%d", got, http.StatusNotFound)
+	}
+	if got := intValue(evt["response_body_bytes"]); got != len(responseBody) {
+		t.Fatalf("proxy_access response_body_bytes=%d want=%d", got, len(responseBody))
+	}
+}
+
+// The public listener serves the proxy without gin, whose writer would know the
+// status by itself.
+func TestProxyHandlerHTTP3AccessLogUsesActualResponseStatus(t *testing.T) {
+	initConfigDBStoreForTest(t)
+
+	const responseBody = "missing"
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.WriteHeader(http.StatusNotFound)
+		_, _ = w.Write([]byte(responseBody))
+	}))
+	defer upstream.Close()
+
+	proxyCfgPath := filepath.Join(t.TempDir(), "proxy.json")
+	raw := `{
+  "upstreams": [
+    { "name": "primary", "url": ` + strconv.Quote(upstream.URL) + `, "weight": 1, "enabled": true }
+  ],
+  "default_route": {"name":"fallback","action":{"upstream":"primary"}}
+}`
+	if err := os.WriteFile(proxyCfgPath, []byte(raw), 0o600); err != nil {
+		t.Fatalf("write proxy config: %v", err)
+	}
+	importProxyRuntimeDBForTest(t, raw)
+	if err := InitProxyRuntime(proxyCfgPath, 2); err != nil {
+		t.Fatalf("InitProxyRuntime: %v", err)
+	}
+
+	pc, err := net.ListenPacket("udp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatalf("ListenPacket: %v", err)
+	}
+	defer pc.Close()
+	srv := &http3.Server{
+		TLSConfig: &tls.Config{Certificates: []tls.Certificate{nativeHTTP1TestCertificate(t)}},
+		Handler:   WithProxyResponseAbort(httpHandlerFunc(ServeProxyHTTP)),
+	}
+	go func() { _ = srv.Serve(pc) }()
+	defer srv.Close()
+
+	tr := &http3.Transport{TLSClientConfig: &tls.Config{InsecureSkipVerify: true}}
+	defer tr.Close()
+	req, err := http.NewRequest(http.MethodGet, "https://"+pc.LocalAddr().String()+"/robots.txt", nil)
+	if err != nil {
+		t.Fatalf("NewRequest: %v", err)
+	}
+	res, err := tr.RoundTrip(req)
+	if err != nil {
+		t.Fatalf("RoundTrip: %v", err)
+	}
+	body, _ := io.ReadAll(res.Body)
+	_ = res.Body.Close()
+	if got := res.StatusCode; got != http.StatusNotFound {
+		t.Fatalf("status=%d want=%d body=%q", got, http.StatusNotFound, string(body))
+	}
+
+	// The handler logs the request after it has written the response.
+	var evt map[string]any
+	for deadline := time.Now().Add(5 * time.Second); ; time.Sleep(10 * time.Millisecond) {
+		events := readProxyLogEvents(t)
+		if countProxyLogEvents(events, "proxy_access") > 0 {
+			evt = findLastProxyLogEvent(t, events, "proxy_access")
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatal("no proxy_access event")
+		}
 	}
 	if got := intValue(evt["status"]); got != http.StatusNotFound {
 		t.Fatalf("proxy_access status=%d want=%d", got, http.StatusNotFound)

@@ -3710,7 +3710,7 @@ func (m *upstreamHealthMonitor) Update(next ProxyRulesConfig) error {
 	}
 	m.cfg = next
 	prevLiveBackends := m.backends
-	carryProxyPassiveRetries(prevLiveBackends, nextBackends)
+	carryProxyBackendHealth(prevLiveBackends, nextBackends)
 	m.backends = nextBackends
 	m.discovery = nextDiscovery
 	if proxyBackendSetChanged(prevLiveBackends, m.backends) {
@@ -3991,7 +3991,7 @@ func (m *upstreamHealthMonitor) refreshDiscoveryIfDue(force bool) time.Duration 
 	m.mu.Lock()
 	m.cfg = cfg
 	prevBackends := m.backends
-	carryProxyPassiveRetries(prevBackends, nextBackends)
+	carryProxyBackendHealth(prevBackends, nextBackends)
 	m.backends = nextBackends
 	m.discovery = next
 	if proxyBackendSetChanged(prevBackends, m.backends) {
@@ -4364,21 +4364,49 @@ func proxyBackendAwaitsPassiveRetry(cfg ProxyRulesConfig, backend *proxyBackendS
 	return cfg.PassiveHealthEnabled && !proxyHealthCheckEnabled(cfg) && !backend.Healthy
 }
 
-// carryProxyPassiveRetries keeps the retries in flight across new backend
-// states. It runs under the write lock: a retry that ended after the previous
-// states were copied would otherwise stay in flight and block every later one.
-func carryProxyPassiveRetries(prev []*proxyBackendState, next []*proxyBackendState) {
-	retrying := make(map[string]bool, len(prev))
+// carryProxyBackendHealth copies the health of the live backend states onto
+// the new ones, with the retries in flight. It runs under the write lock: the
+// new states were built from a copy taken before the lookups, and a request or
+// a retry that ended in between would otherwise be undone. A retry that
+// succeeded would leave the backend out, and one that ended would stay in
+// flight and block every later one.
+func carryProxyBackendHealth(prev []*proxyBackendState, next []*proxyBackendState) {
+	live := make(map[string]*proxyBackendState, len(prev))
 	for _, backend := range prev {
-		if backend != nil && backend.PassiveRetrying {
-			retrying[backend.Key] = true
+		if backend != nil {
+			live[backend.Key] = backend
 		}
 	}
 	for _, backend := range next {
-		if backend != nil {
-			backend.PassiveRetrying = retrying[backend.Key]
+		if backend == nil {
+			continue
+		}
+		backend.PassiveRetrying = false
+		if prevState, ok := live[backend.Key]; ok {
+			copyProxyBackendHealth(backend, prevState)
+			backend.PassiveRetrying = prevState.PassiveRetrying
 		}
 	}
+}
+
+// copyProxyBackendHealth copies what health checks and requests have recorded
+// about a backend.
+func copyProxyBackendHealth(dst *proxyBackendState, src *proxyBackendState) {
+	dst.Healthy = src.Healthy
+	dst.InFlight = src.InFlight
+	dst.CheckedAt = src.CheckedAt
+	dst.LastSuccessAt = src.LastSuccessAt
+	dst.LastFailureAt = src.LastFailureAt
+	dst.ConsecutiveFailures = src.ConsecutiveFailures
+	dst.LastError = src.LastError
+	dst.LastStatusCode = src.LastStatusCode
+	dst.LastLatencyMS = src.LastLatencyMS
+	dst.PassiveFailures = src.PassiveFailures
+	dst.CircuitState = src.CircuitState
+	dst.CircuitOpenedAt = src.CircuitOpenedAt
+	dst.CircuitReopenAt = src.CircuitReopenAt
+	dst.HalfOpenRequests = src.HalfOpenRequests
+	dst.PassiveRetryAt = src.PassiveRetryAt
 }
 
 func proxyBackendEffectiveWeight(backend *proxyBackendState) int {
@@ -4555,21 +4583,7 @@ func buildProxyBackendStatesWithDiscovery(cfg ProxyRulesConfig, prev []*proxyBac
 			}
 		}
 		if prevState, ok := prevMap[key]; ok {
-			state.Healthy = prevState.Healthy
-			state.InFlight = prevState.InFlight
-			state.CheckedAt = prevState.CheckedAt
-			state.LastSuccessAt = prevState.LastSuccessAt
-			state.LastFailureAt = prevState.LastFailureAt
-			state.ConsecutiveFailures = prevState.ConsecutiveFailures
-			state.LastError = prevState.LastError
-			state.LastStatusCode = prevState.LastStatusCode
-			state.LastLatencyMS = prevState.LastLatencyMS
-			state.PassiveFailures = prevState.PassiveFailures
-			state.CircuitState = prevState.CircuitState
-			state.CircuitOpenedAt = prevState.CircuitOpenedAt
-			state.CircuitReopenAt = prevState.CircuitReopenAt
-			state.HalfOpenRequests = prevState.HalfOpenRequests
-			state.PassiveRetryAt = prevState.PassiveRetryAt
+			copyProxyBackendHealth(state, prevState)
 		}
 		if endpoint, err := proxyHealthEndpoint(cfg, target); err == nil {
 			state.Endpoint = endpoint

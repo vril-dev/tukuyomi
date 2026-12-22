@@ -1877,6 +1877,89 @@ func TestProxyPassiveHealthRetryStaysInFlight(t *testing.T) {
 	})
 }
 
+// gatedProxyDNSLookup answers every lookup with one address. While gated it
+// holds a lookup until it is released.
+type gatedProxyDNSLookup struct {
+	gated   atomic.Bool
+	entered chan struct{}
+	release chan struct{}
+}
+
+func (g *gatedProxyDNSLookup) LookupIPAddr(ctx context.Context, host string) ([]net.IPAddr, error) {
+	if g.gated.Load() {
+		g.entered <- struct{}{}
+		select {
+		case <-g.release:
+		case <-ctx.Done():
+			return nil, ctx.Err()
+		}
+	}
+	return []net.IPAddr{{IP: net.ParseIP("127.0.0.10")}}, nil
+}
+
+func (g *gatedProxyDNSLookup) LookupSRV(ctx context.Context, service string, proto string, name string) (string, []*net.SRV, error) {
+	return "", nil, nil
+}
+
+// A configuration update builds the new backend states from a copy that it
+// takes before its lookups. A retry that succeeds in the meantime must not be
+// undone when the update puts the new states in place.
+func TestProxyPassiveHealthRetrySurvivesConcurrentUpdate(t *testing.T) {
+	for name, settings := range map[string]string{
+		"passive only":    ``,
+		"circuit breaker": `"circuit_breaker_enabled": true,`,
+	} {
+		t.Run(name, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				lookup := &gatedProxyDNSLookup{entered: make(chan struct{}), release: make(chan struct{})}
+				withFakeProxyDNSLookup(t, lookup)
+				cfg := mustValidateProxyRulesRaw(t, `{
+  "passive_health_enabled": true,
+  "passive_failure_threshold": 1,
+  `+settings+`
+  "upstreams": [
+    { "name": "app", "enabled": true, "weight": 1,
+      "discovery": { "type": "dns", "hostname": "app.example.test", "scheme": "http", "port": 8080,
+        "record_types": ["A"], "refresh_interval_sec": 3600, "timeout_ms": 1000, "max_targets": 32 } }
+  ],
+  "default_route": { "name": "all", "action": { "upstream": "app" } }
+}`)
+				tracker := newUpstreamHealthMonitorForTest(t, cfg)
+				backends := tracker.Snapshot().Backends
+				if len(backends) != 1 {
+					t.Fatalf("backends=%d want 1", len(backends))
+				}
+				key := backends[0].Key
+				tracker.RecordPassiveFailure(key, http.StatusBadGateway, nil)
+				time.Sleep(30 * time.Second)
+				if retry, ok := tracker.AcquireTarget(key); !retry || !ok {
+					t.Fatalf("request after the wait: retry=%v ok=%v", retry, ok)
+				}
+
+				lookup.gated.Store(true)
+				updated := make(chan error)
+				go func() { updated <- tracker.Update(cfg) }()
+				<-lookup.entered
+				tracker.RecordPassiveSuccess(key, http.StatusOK)
+				tracker.ReleaseTarget(key)
+				tracker.EndPassiveRetry(key)
+				close(lookup.release)
+				if err := <-updated; err != nil {
+					t.Fatalf("Update: %v", err)
+				}
+
+				status, ok := tracker.BackendStatusByKey(key)
+				if !ok || !status.Healthy || status.InFlight != 0 || !status.EffectiveSelectable {
+					t.Fatalf("status after the update=%+v ok=%v", status, ok)
+				}
+				if retry, ok := tracker.AcquireTarget(key); retry || !ok {
+					t.Fatalf("request after the update: retry=%v ok=%v", retry, ok)
+				}
+			})
+		})
+	}
+}
+
 // The wait is circuit_breaker_open_sec, with the circuit breaker on or off.
 func TestProxyPassiveHealthRetryWait(t *testing.T) {
 	for _, tc := range []struct {

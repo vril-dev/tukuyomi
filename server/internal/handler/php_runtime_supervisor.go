@@ -10,6 +10,7 @@ import (
 	"fmt"
 	"io"
 	"log"
+	"math"
 	"net"
 	"net/http"
 	"os"
@@ -1194,7 +1195,9 @@ func phpRuntimeMaterializationSignature(mat PHPRuntimeMaterializedStatus) (strin
 	sum.Write([]byte{0})
 	sum.Write([]byte(mat.RunGroup))
 	sum.Write([]byte{0})
-	configBody, err := os.ReadFile(mat.ConfigFile)
+	// The runtime user can write here. ReadTail with no limit on the length
+	// reads the whole file and does not wait on a pipe left in its place.
+	configBody, err := runtimefiles.ReadTail(mat.RuntimeDir, mat.ConfigFile, math.MaxInt64)
 	if err != nil {
 		return "", err
 	}
@@ -1203,7 +1206,7 @@ func phpRuntimeMaterializationSignature(mat PHPRuntimeMaterializedStatus) (strin
 	for _, poolFile := range mat.PoolFiles {
 		sum.Write([]byte(poolFile))
 		sum.Write([]byte{0})
-		body, err := os.ReadFile(poolFile)
+		body, err := runtimefiles.ReadTail(mat.RuntimeDir, poolFile, math.MaxInt64)
 		if err != nil {
 			return "", err
 		}
@@ -2136,7 +2139,8 @@ func psgiRuntimeMaterializationSignature(mat PSGIRuntimeMaterializedStatus) (str
 		writeHashPart(key)
 		writeHashPart(mat.Env[key])
 	}
-	manifest, err := os.ReadFile(mat.ManifestFile)
+	// Not os.ReadFile: see phpRuntimeMaterializationSignature.
+	manifest, err := runtimefiles.ReadTail(mat.RuntimeDir, mat.ManifestFile, math.MaxInt64)
 	if err != nil {
 		return "", err
 	}

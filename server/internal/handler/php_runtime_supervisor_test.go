@@ -739,6 +739,51 @@ func TestRuntimeSupervisorsStartNothingAfterShutdown(t *testing.T) {
 	})
 }
 
+// The runtime user can replace a generated file with a pipe. The signature is
+// computed under the lock of all starts and stops, so reading it must not wait
+// for a writer.
+func TestRuntimeMaterializationSignaturesDoNotWaitForPipe(t *testing.T) {
+	dir := t.TempDir()
+	regular := filepath.Join(dir, "regular")
+	if err := os.WriteFile(regular, []byte("x"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	pipe := filepath.Join(dir, "pipe")
+	if err := syscall.Mkfifo(pipe, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	for name, sign := range map[string]func() (string, error){
+		"php-fpm config": func() (string, error) {
+			return phpRuntimeMaterializationSignature(PHPRuntimeMaterializedStatus{RuntimeDir: dir, ConfigFile: pipe})
+		},
+		"php-fpm pool": func() (string, error) {
+			return phpRuntimeMaterializationSignature(PHPRuntimeMaterializedStatus{RuntimeDir: dir, ConfigFile: regular, PoolFiles: []string{pipe}})
+		},
+		"psgi manifest": func() (string, error) {
+			return psgiRuntimeMaterializationSignature(PSGIRuntimeMaterializedStatus{RuntimeDir: dir, ManifestFile: pipe})
+		},
+	} {
+		done := make(chan error, 1)
+		go func() {
+			_, err := sign()
+			done <- err
+		}()
+		select {
+		case err := <-done:
+			if err == nil {
+				t.Errorf("%s: a pipe was accepted", name)
+			}
+		case <-time.After(2 * time.Second):
+			t.Errorf("%s: reading a pipe waits for a writer", name)
+			// Let the blocked reader go.
+			if writer, err := os.OpenFile(pipe, os.O_WRONLY|syscall.O_NONBLOCK, 0); err == nil {
+				_ = writer.Close()
+			}
+			<-done
+		}
+	}
+}
+
 // Reload on a runtime that is down because it crashed (and waits for its next
 // start) starts it now. Reload on a runtime that an operator stopped does not
 // undo that stop.

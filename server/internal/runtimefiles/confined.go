@@ -93,7 +93,20 @@ func OpenAppend(dir, path string, perm os.FileMode) (*os.File, error) {
 		return nil, err
 	}
 	defer root.Close()
-	return root.OpenFile(rel, os.O_CREATE|os.O_WRONLY|os.O_APPEND, perm)
+	// As in ReadTail: a pipe left at path must not hold the caller.
+	file, err := root.OpenFile(rel, os.O_CREATE|os.O_WRONLY|os.O_APPEND|syscall.O_NONBLOCK, perm)
+	if err != nil {
+		return nil, err
+	}
+	info, err := file.Stat()
+	if err == nil && !info.Mode().IsRegular() {
+		err = fmt.Errorf("%q is not a regular file", path)
+	}
+	if err != nil {
+		_ = file.Close()
+		return nil, err
+	}
+	return file, nil
 }
 
 // ReadTail returns the last limit bytes of path, which must be inside dir. It

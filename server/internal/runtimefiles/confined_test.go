@@ -310,3 +310,28 @@ func TestReadTailRefusesPipe(t *testing.T) {
 		t.Fatal("ReadTail waits for a writer on a pipe")
 	}
 }
+
+// Nobody reads the pipe: opening it for writing must not wait for a reader.
+func TestOpenAppendRefusesPipe(t *testing.T) {
+	dir := t.TempDir()
+	log := filepath.Join(dir, "supervisor.log")
+	if err := syscall.Mkfifo(log, 0o644); err != nil {
+		t.Skipf("mkfifo: %v", err)
+	}
+	done := make(chan error, 1)
+	go func() {
+		file, err := OpenAppend(dir, log, 0o644)
+		if err == nil {
+			_ = file.Close()
+		}
+		done <- err
+	}()
+	select {
+	case err := <-done:
+		if err == nil {
+			t.Fatal("a pipe was opened as the log")
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("opening the log waits for a reader of the pipe")
+	}
+}

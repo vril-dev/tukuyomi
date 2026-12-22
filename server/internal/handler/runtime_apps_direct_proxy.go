@@ -577,6 +577,10 @@ func buildStaticVhostResponse(r *http.Request, resolved vhostResolvedRequest) (*
 	if !modTime.IsZero() {
 		header.Set("Last-Modified", modTime.Format(http.TimeFormat))
 	}
+	if staticPreconditionFailed(r, etag, modTime) {
+		_ = file.Close()
+		return buildDirectStatusResponse(r, http.StatusPreconditionFailed), nil
+	}
 	if shouldReturnNotModifiedForStatic(r, etag, modTime) {
 		statusCode = http.StatusNotModified
 		contentLength = 0
@@ -640,6 +644,27 @@ func detectStaticVhostContentType(file *os.File, filePath string) (string, error
 
 func buildStaticVhostETag(info os.FileInfo) string {
 	return fmt.Sprintf(`W/"%x-%x"`, info.Size(), info.ModTime().UTC().UnixNano())
+}
+
+// staticPreconditionFailed reports whether If-Match, or without it
+// If-Unmodified-Since, no longer describes the file (RFC 9110 section 13.2.2),
+// as net/http.ServeContent decides it: If-Match compares entity tags strongly,
+// so that the weak tag of a static file matches only "*".
+func staticPreconditionFailed(r *http.Request, etag string, modTime time.Time) bool {
+	if r == nil || (r.Method != http.MethodGet && r.Method != http.MethodHead) {
+		return false
+	}
+	if raw := textproto.TrimString(r.Header.Get("If-Match")); raw != "" {
+		for _, token := range strings.Split(raw, ",") {
+			next := textproto.TrimString(token)
+			if next == "*" || (next == etag && !strings.HasPrefix(etag, "W/")) {
+				return false
+			}
+		}
+		return true
+	}
+	since, err := http.ParseTime(r.Header.Get("If-Unmodified-Since"))
+	return err == nil && !modTime.IsZero() && modTime.After(since)
 }
 
 func shouldReturnNotModifiedForStatic(r *http.Request, etag string, modTime time.Time) bool {
@@ -728,7 +753,9 @@ func staticRequestedRange(r *http.Request, size int64, etag string, modTime time
 // the int64 range is the largest value, so that it is cut to the file size.
 func parseStaticRangeNumber(in string) (int64, bool) {
 	n, err := strconv.ParseUint(in, 10, 63)
-	if errors.Is(err, strconv.ErrRange) {
+	// ParseUint reports the range as soon as the value overflows, before it has
+	// seen the rest of the input.
+	if errors.Is(err, strconv.ErrRange) && strings.Trim(in, "0123456789") == "" {
 		return math.MaxInt64, true
 	}
 	return int64(n), err == nil

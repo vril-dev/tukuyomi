@@ -212,6 +212,9 @@ PHP-FPM app / PSGI app が `try_files` で document root から返すファイ�
 `Accept-Ranges: bytes` を付けます。
 
 - `If-None-Match` と `If-Modified-Since` には 304 を返す
+- `If-Match`（無ければ `If-Unmodified-Since`）がファイルに合わないときは、範囲指定の
+  リクエストでも 412 を返す。再開したダウンロードで新旧の内容が混ざらないようにするため。
+  静的ファイルの `ETag` は弱いタグなので、`If-Match` は `*` だけが一致する
 - 1 つのバイト範囲を求めるリクエスト（`Range: bytes=0-1023`、
   `bytes=1024-`、`bytes=-500`）には、`Content-Range` を付けて 206 を返す。
   音声や動画の途中への移動と、ダウンロードの再開に使える。ファイルの末尾

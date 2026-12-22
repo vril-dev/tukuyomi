@@ -225,6 +225,10 @@ the files that PHP-FPM and PSGI apps serve from their document root through
 `Last-Modified` and `Accept-Ranges: bytes`:
 
 - `If-None-Match` and `If-Modified-Since` are answered with 304.
+- An `If-Match`, or without it an `If-Unmodified-Since`, that no longer
+  describes the file is answered with 412, also for a range request, so that a
+  resumed download does not mix two versions of a file. The tag of a static
+  file is weak, so `If-Match` matches it only with `*`.
 - A request for one byte range (`Range: bytes=0-1023`, `bytes=1024-` or
   `bytes=-500`) is answered with 206 and a `Content-Range` header, so that
   players can seek in audio and video and a download can be resumed. A range

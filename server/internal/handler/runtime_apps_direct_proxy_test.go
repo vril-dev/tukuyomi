@@ -2157,7 +2157,7 @@ func TestServeProxyStaticVhostRangeOfTryFilesFallback(t *testing.T) {
 func TestStaticRequestedRangeMatchesServeContent(t *testing.T) {
 	const etag = `W/"a-18a6d673d35e6000"`
 	modTime := staticRangeModTime
-	numbers := []string{"", "0", "1", "2", "4", "9", "10", "11", "254", "299", "300", "301", " 3", "x", "-1", "00", "09"}
+	numbers := []string{"", "0", "1", "2", "4", "9", "10", "11", "254", "299", "300", "301", " 3", "x", "-1", "00", "09", "99999999999999999999x"}
 	ifRanges := []string{"", staticRangeModTime.Format(http.TimeFormat), staticRangeModTime.Add(time.Second).Format(http.TimeFormat), etag, `"a-18a6d673d35e6000"`, "x"}
 	headers := []string{"bytes=", "bytes= ", "bytes=,"}
 	for _, first := range numbers {
@@ -2211,6 +2211,59 @@ func TestStaticRequestedRangeMatchesServeContent(t *testing.T) {
 	}
 	if compared < 1000 {
 		t.Fatalf("compared only %d requests", compared)
+	}
+}
+
+func TestStaticVhostPreconditionsMatchServeContent(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "file.txt")
+	content := []byte("0123456789")
+	if err := os.WriteFile(path, content, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Chtimes(path, staticRangeModTime, staticRangeModTime); err != nil {
+		t.Fatal(err)
+	}
+	info, err := os.Stat(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	etag := buildStaticVhostETag(info)
+	same := staticRangeModTime.Format(http.TimeFormat)
+	older := staticRangeModTime.Add(-time.Hour).Format(http.TimeFormat)
+	for _, method := range []string{http.MethodGet, http.MethodHead} {
+		for _, headers := range []map[string]string{
+			{"If-Match": etag},
+			{"If-Match": `"nope"`},
+			{"If-Match": "*"},
+			{"If-Match": `"a", *`},
+			{"If-Unmodified-Since": same},
+			{"If-Unmodified-Since": older},
+			{"If-Unmodified-Since": "x"},
+			{"If-Match": "*", "If-Unmodified-Since": older},
+			{"If-Unmodified-Since": older, "If-None-Match": etag},
+		} {
+			for _, ranged := range []string{"", "bytes=5-"} {
+				req := httptest.NewRequest(method, "/file.txt", nil)
+				for name, value := range headers {
+					req.Header.Set(name, value)
+				}
+				if ranged != "" {
+					req.Header.Set("Range", ranged)
+				}
+				want := httptest.NewRecorder()
+				want.Header().Set("ETag", etag)
+				http.ServeContent(want, req, "file.txt", staticRangeModTime, bytes.NewReader(content))
+
+				res, err := buildStaticVhostResponse(req, vhostResolvedRequest{FilePath: path})
+				if err != nil {
+					t.Fatal(err)
+				}
+				_ = res.Body.Close()
+				if res.StatusCode != want.Code {
+					t.Errorf("%s %v Range=%q: status=%d, ServeContent %d", method, headers, ranged, res.StatusCode, want.Code)
+				}
+			}
+		}
 	}
 }
 

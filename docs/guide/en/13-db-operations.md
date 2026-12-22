@@ -260,6 +260,11 @@ GeoIP managed assets are also DB-backed after import.
 For `make db-migrate` and the defensive schema check at startup, it
 keeps the current migration **`version`** and **`dirty`** state.
 
+A release that changes the schema raises the `version`. An older release
+cannot open a database whose version is higher than its own: it stops at
+start with `no migration found for version <N>`. Back up the DB before an
+upgrade (§13.5), and restore that backup to go back.
+
 Other configured JSON / text files are **not runtime storage backends**;
 they are **initial seed / import / export artifacts**.
 

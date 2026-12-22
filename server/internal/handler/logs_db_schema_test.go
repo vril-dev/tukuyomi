@@ -2,8 +2,13 @@ package handler
 
 import (
 	"database/sql"
+	"path"
 	"path/filepath"
 	"testing"
+
+	gomysql "github.com/go-sql-driver/mysql"
+	migrate "github.com/golang-migrate/migrate/v4"
+	sourceiofs "github.com/golang-migrate/migrate/v4/source/iofs"
 
 	"tukuyomi/internal/pgtest"
 )
@@ -477,4 +482,209 @@ func TestMigrateLogsStatsStoreWithBackendSQLiteReplacesLegacyMigrationTable(t *t
 	if legacyColumns != 0 {
 		t.Fatalf("legacy migration_name column still exists")
 	}
+}
+
+func TestMySQLStoreDSNAddsFoundRowsAndMultiStatements(t *testing.T) {
+	for _, dsn := range []string{
+		"user:secret@tcp(db.example:3306)/tukuyomi?parseTime=true",
+		"user:secret@tcp(db.example:3306)/tukuyomi?parseTime=true&clientFoundRows=false&multiStatements=false",
+	} {
+		got, err := mysqlStoreDSN(dsn)
+		if err != nil {
+			t.Fatalf("mysqlStoreDSN(%q): %v", dsn, err)
+		}
+		cfg, err := gomysql.ParseDSN(got)
+		if err != nil {
+			t.Fatalf("parse %q: %v", got, err)
+		}
+		if !cfg.ClientFoundRows || !cfg.MultiStatements || !cfg.ParseTime || cfg.DBName != "tukuyomi" || cfg.User != "user" {
+			t.Fatalf("mysqlStoreDSN(%q) = %q: found_rows=%v multi_statements=%v parse_time=%v db=%q user=%q",
+				dsn, got, cfg.ClientFoundRows, cfg.MultiStatements, cfg.ParseTime, cfg.DBName, cfg.User)
+		}
+	}
+	if _, err := mysqlStoreDSN("  "); err == nil {
+		t.Fatal("an empty DSN was accepted")
+	}
+}
+
+// MySQL reports only the rows an UPDATE changed unless the connection asks for
+// the rows it found, which is what SQLite and PostgreSQL report.
+func TestMySQLStoreCountsRowsAnUpdateFinds(t *testing.T) {
+	driver, dsn := pgtest.Store(t)
+	if driver != logStatsDBDriverMySQL {
+		t.Skip(pgtest.MySQLDSNEnv + " is not set")
+	}
+	if err := InitLogsStatsStoreWithBackend("db", driver, "", dsn, 30); err != nil {
+		t.Fatalf("init mysql store: %v", err)
+	}
+	t.Cleanup(func() { _ = InitLogsStatsStore(false, "", 0) })
+	store := getLogsStatsStore()
+	if store == nil {
+		t.Fatal("expected mysql store")
+	}
+	if _, err := store.db.Exec(`INSERT INTO config_blobs (config_key, raw_text, etag, updated_at_unix, updated_at) VALUES ('rows-test', 'a', 'e', 1, 'x')`); err != nil {
+		t.Fatalf("insert: %v", err)
+	}
+	res, err := store.db.Exec(`UPDATE config_blobs SET raw_text = 'a' WHERE config_key = 'rows-test'`)
+	if err != nil {
+		t.Fatalf("update: %v", err)
+	}
+	if n, err := res.RowsAffected(); err != nil || n != 1 {
+		t.Fatalf("an update that writes the same values reports %d rows (err %v), want 1", n, err)
+	}
+}
+
+// A MySQL database that is at the last version of v1.7.3 gets the tables that
+// were missing, and ends with the schema of a new database.
+func TestMigrateLogsStatsStoreWithBackendMySQLUpgradeMatchesNewDatabase(t *testing.T) {
+	driver, upgradedDSN := pgtest.Store(t)
+	if driver != logStatsDBDriverMySQL {
+		t.Skip(pgtest.MySQLDSNEnv + " is not set")
+	}
+	_, freshDSN := pgtest.Store(t)
+
+	const lastVersionOfV173 = 46
+	migrateMySQLToVersionForTest(t, upgradedDSN, lastVersionOfV173)
+	upgraded := openMySQLForTest(t, upgradedDSN)
+	missing := []string{
+		"center_proxy_rule_bundles",
+		"center_device_proxy_rule_assignments",
+		"center_device_proxy_rule_apply_status",
+		"center_device_proxy_rule_apply_history",
+		"center_device_waf_rule_assignments",
+		"center_device_waf_rule_apply_status",
+		"center_device_waf_rule_apply_history",
+		"center_openapi_rule_sets",
+		"center_openapi_rule_set_revisions",
+		"center_openapi_rule_set_deployments",
+	}
+	for _, table := range missing {
+		if mysqlTableExistsForTest(t, upgraded, table) {
+			t.Fatalf("table %s exists at version %d", table, lastVersionOfV173)
+		}
+	}
+
+	if err := MigrateLogsStatsStoreWithBackend("db", driver, "", upgradedDSN); err != nil {
+		t.Fatalf("upgrade mysql: %v", err)
+	}
+	if err := MigrateLogsStatsStoreWithBackend("db", driver, "", upgradedDSN); err != nil {
+		t.Fatalf("upgrade mysql second run: %v", err)
+	}
+	if err := MigrateLogsStatsStoreWithBackend("db", driver, "", freshDSN); err != nil {
+		t.Fatalf("migrate new mysql: %v", err)
+	}
+	fresh := openMySQLForTest(t, freshDSN)
+
+	for name, db := range map[string]*sql.DB{"upgraded": upgraded, "new": fresh} {
+		for _, table := range missing {
+			if !mysqlTableExistsForTest(t, db, table) {
+				t.Fatalf("%s database has no table %s", name, table)
+			}
+		}
+		var version, dirty int
+		if err := db.QueryRow(`SELECT version, dirty FROM schema_migrations`).Scan(&version, &dirty); err != nil {
+			t.Fatalf("%s database: read version: %v", name, err)
+		}
+		if version != latestSchemaMigrationVersionForTest || dirty != 0 {
+			t.Fatalf("%s database: version=%d dirty=%d want version=%d dirty=0", name, version, dirty, latestSchemaMigrationVersionForTest)
+		}
+	}
+	want := mysqlSchemaForTest(t, fresh)
+	got := mysqlSchemaForTest(t, upgraded)
+	if len(want) == 0 {
+		t.Fatal("the schema of the new database is empty")
+	}
+	for i := 0; i < len(want) || i < len(got); i++ {
+		var w, g string
+		if i < len(want) {
+			w = want[i]
+		}
+		if i < len(got) {
+			g = got[i]
+		}
+		if w != g {
+			t.Fatalf("schema differs at entry %d: new=%q upgraded=%q", i, w, g)
+		}
+	}
+}
+
+func openMySQLForTest(t *testing.T, dsn string) *sql.DB {
+	t.Helper()
+	storeDSN, err := mysqlStoreDSN(dsn)
+	if err != nil {
+		t.Fatalf("mysql dsn: %v", err)
+	}
+	db, err := sql.Open("mysql", storeDSN)
+	if err != nil {
+		t.Fatalf("open mysql: %v", err)
+	}
+	t.Cleanup(func() { _ = db.Close() })
+	return db
+}
+
+// migrateMySQLToVersionForTest leaves a database as an older release did, with
+// only the embedded migrations up to version applied.
+func migrateMySQLToVersionForTest(t *testing.T, dsn string, version uint) {
+	t.Helper()
+	db := openMySQLForTest(t, dsn)
+	sourceDriver, err := sourceiofs.New(embeddedDBSchemaFS, path.Join("dbschema", logStatsDBDriverMySQL))
+	if err != nil {
+		t.Fatalf("open migrations: %v", err)
+	}
+	databaseDriver, closeDatabaseDriver, err := embeddedMigrationDatabaseDriver(db, logStatsDBDriverMySQL)
+	if err != nil {
+		t.Fatalf("migration driver: %v", err)
+	}
+	migrator, err := migrate.NewWithInstance("iofs", sourceDriver, migrationDatabaseName(logStatsDBDriverMySQL), databaseDriver)
+	if err != nil {
+		t.Fatalf("migrator: %v", err)
+	}
+	if err := migrator.Migrate(version); err != nil {
+		t.Fatalf("migrate to %d: %v", version, err)
+	}
+	if closeDatabaseDriver {
+		if sourceErr, databaseErr := migrator.Close(); sourceErr != nil || databaseErr != nil {
+			t.Fatalf("close migrator: %v %v", sourceErr, databaseErr)
+		}
+	}
+}
+
+func mysqlTableExistsForTest(t *testing.T, db *sql.DB, table string) bool {
+	t.Helper()
+	var count int
+	if err := db.QueryRow(`SELECT COUNT(*) FROM information_schema.tables WHERE table_schema = DATABASE() AND table_name = ?`, table).Scan(&count); err != nil {
+		t.Fatalf("look up table %s: %v", table, err)
+	}
+	return count > 0
+}
+
+// mysqlSchemaForTest lists every column and index of the current database.
+func mysqlSchemaForTest(t *testing.T, db *sql.DB) []string {
+	t.Helper()
+	var out []string
+	for _, query := range []string{
+		`SELECT CONCAT_WS('|', 'column', table_name, column_name, column_type, is_nullable, IFNULL(column_default, 'NULL'), IFNULL(collation_name, ''), extra)
+		   FROM information_schema.columns WHERE table_schema = DATABASE() ORDER BY table_name, column_name`,
+		`SELECT CONCAT_WS('|', 'index', table_name, index_name, seq_in_index, column_name, non_unique)
+		   FROM information_schema.statistics WHERE table_schema = DATABASE() ORDER BY table_name, index_name, seq_in_index`,
+	} {
+		rows, err := db.Query(query)
+		if err != nil {
+			t.Fatalf("read schema: %v", err)
+		}
+		for rows.Next() {
+			var line string
+			if err := rows.Scan(&line); err != nil {
+				rows.Close()
+				t.Fatalf("scan schema: %v", err)
+			}
+			out = append(out, line)
+		}
+		if err := rows.Err(); err != nil {
+			rows.Close()
+			t.Fatalf("read schema: %v", err)
+		}
+		rows.Close()
+	}
+	return out
 }

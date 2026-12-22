@@ -1329,7 +1329,34 @@ SELECT device_id, bundle_revision, asset_path, archive_path, asset_kind, etag,
 }
 
 func upsertWAFRuleAssignmentTx(ctx context.Context, tx *sql.Tx, driver string, in WAFRuleAssignmentUpdate, bundle WAFRuleBundleRecord, baseRevision string) error {
-	_, err := tx.ExecContext(ctx, `
+	args := []any{
+		in.DeviceID,
+		bundle.BundleRevision,
+		strings.ToLower(strings.TrimSpace(baseRevision)),
+		in.Reason,
+		in.AssignedBy,
+		in.AssignedAtUnix,
+		in.AssignedAtUnix,
+		0,
+	}
+	switch driver {
+	case "mysql":
+		_, err := tx.ExecContext(ctx, `
+INSERT INTO center_device_waf_rule_assignments
+    (device_id, bundle_revision, base_bundle_revision, reason, assigned_by, assigned_at_unix, updated_at_unix, dispatched_at_unix)
+VALUES
+    (`+placeholders(driver, 8, 1)+`)
+ON DUPLICATE KEY UPDATE
+    bundle_revision = VALUES(bundle_revision),
+    base_bundle_revision = VALUES(base_bundle_revision),
+    reason = VALUES(reason),
+    assigned_by = VALUES(assigned_by),
+    assigned_at_unix = VALUES(assigned_at_unix),
+    updated_at_unix = VALUES(updated_at_unix),
+    dispatched_at_unix = 0`, args...)
+		return err
+	default:
+		_, err := tx.ExecContext(ctx, `
 INSERT INTO center_device_waf_rule_assignments
     (device_id, bundle_revision, base_bundle_revision, reason, assigned_by, assigned_at_unix, updated_at_unix, dispatched_at_unix)
 VALUES
@@ -1341,17 +1368,9 @@ ON CONFLICT (device_id) DO UPDATE SET
     assigned_by = excluded.assigned_by,
     assigned_at_unix = excluded.assigned_at_unix,
     updated_at_unix = excluded.updated_at_unix,
-    dispatched_at_unix = 0`,
-		in.DeviceID,
-		bundle.BundleRevision,
-		strings.ToLower(strings.TrimSpace(baseRevision)),
-		in.Reason,
-		in.AssignedBy,
-		in.AssignedAtUnix,
-		in.AssignedAtUnix,
-		0,
-	)
-	return err
+    dispatched_at_unix = 0`, args...)
+		return err
+	}
 }
 
 func loadWAFRuleAssignmentTx(ctx context.Context, q queryer, driver string, deviceID string) (WAFRuleAssignmentRecord, bool, error) {
@@ -1415,7 +1434,32 @@ func wafRuleAssignmentDispatchActive(assignment WAFRuleAssignmentRecord, nowUnix
 }
 
 func upsertWAFRuleApplyStatusTx(ctx context.Context, tx *sql.Tx, driver string, status WAFRuleApplyStatusRecord) error {
-	_, err := tx.ExecContext(ctx, `
+	args := []any{
+		status.DeviceID,
+		status.DesiredBundleRevision,
+		status.LocalBundleRevision,
+		status.ApplyState,
+		status.ApplyError,
+		status.LastAttemptAtUnix,
+		status.UpdatedAtUnix,
+	}
+	var err error
+	switch driver {
+	case "mysql":
+		_, err = tx.ExecContext(ctx, `
+INSERT INTO center_device_waf_rule_apply_status
+    (device_id, desired_bundle_revision, local_bundle_revision, apply_state, apply_error, last_attempt_at_unix, updated_at_unix)
+VALUES
+    (`+placeholders(driver, 7, 1)+`)
+ON DUPLICATE KEY UPDATE
+    desired_bundle_revision = VALUES(desired_bundle_revision),
+    local_bundle_revision = VALUES(local_bundle_revision),
+    apply_state = VALUES(apply_state),
+    apply_error = VALUES(apply_error),
+    last_attempt_at_unix = VALUES(last_attempt_at_unix),
+    updated_at_unix = VALUES(updated_at_unix)`, args...)
+	default:
+		_, err = tx.ExecContext(ctx, `
 INSERT INTO center_device_waf_rule_apply_status
     (device_id, desired_bundle_revision, local_bundle_revision, apply_state, apply_error, last_attempt_at_unix, updated_at_unix)
 VALUES
@@ -1426,15 +1470,8 @@ ON CONFLICT (device_id) DO UPDATE SET
     apply_state = excluded.apply_state,
     apply_error = excluded.apply_error,
     last_attempt_at_unix = excluded.last_attempt_at_unix,
-    updated_at_unix = excluded.updated_at_unix`,
-		status.DeviceID,
-		status.DesiredBundleRevision,
-		status.LocalBundleRevision,
-		status.ApplyState,
-		status.ApplyError,
-		status.LastAttemptAtUnix,
-		status.UpdatedAtUnix,
-	)
+    updated_at_unix = excluded.updated_at_unix`, args...)
+	}
 	if err != nil {
 		return err
 	}
@@ -1459,7 +1496,37 @@ func upsertWAFRuleApplyHistoryTx(ctx context.Context, tx *sql.Tx, driver string,
 	if strings.TrimSpace(status.ApplyState) == "applied" {
 		appliedAt = attemptedAt
 	}
-	_, err := tx.ExecContext(ctx, `
+	args := []any{
+		status.DeviceID,
+		status.DesiredBundleRevision,
+		status.LocalBundleRevision,
+		status.ApplyState,
+		status.ApplyError,
+		attemptedAt,
+		appliedAt,
+		status.UpdatedAtUnix,
+	}
+	switch driver {
+	case "mysql":
+		_, err := tx.ExecContext(ctx, `
+INSERT INTO center_device_waf_rule_apply_history
+    (device_id, bundle_revision, local_bundle_revision, apply_state, apply_error,
+     last_attempt_at_unix, applied_at_unix, updated_at_unix)
+VALUES
+    (`+placeholders(driver, 8, 1)+`)
+ON DUPLICATE KEY UPDATE
+    local_bundle_revision = VALUES(local_bundle_revision),
+    apply_state = VALUES(apply_state),
+    apply_error = VALUES(apply_error),
+    last_attempt_at_unix = VALUES(last_attempt_at_unix),
+    applied_at_unix = CASE
+        WHEN VALUES(apply_state) = 'applied' THEN VALUES(applied_at_unix)
+        ELSE applied_at_unix
+    END,
+    updated_at_unix = VALUES(updated_at_unix)`, args...)
+		return err
+	default:
+		_, err := tx.ExecContext(ctx, `
 INSERT INTO center_device_waf_rule_apply_history
     (device_id, bundle_revision, local_bundle_revision, apply_state, apply_error,
      last_attempt_at_unix, applied_at_unix, updated_at_unix)
@@ -1474,17 +1541,9 @@ ON CONFLICT (device_id, bundle_revision) DO UPDATE SET
         WHEN excluded.apply_state = 'applied' THEN excluded.applied_at_unix
         ELSE center_device_waf_rule_apply_history.applied_at_unix
     END,
-    updated_at_unix = excluded.updated_at_unix`,
-		status.DeviceID,
-		status.DesiredBundleRevision,
-		status.LocalBundleRevision,
-		status.ApplyState,
-		status.ApplyError,
-		attemptedAt,
-		appliedAt,
-		status.UpdatedAtUnix,
-	)
-	return err
+    updated_at_unix = excluded.updated_at_unix`, args...)
+		return err
+	}
 }
 
 func loadWAFRuleApplyStatusTx(ctx context.Context, q queryer, driver string, deviceID string) (WAFRuleApplyStatusRecord, bool, error) {

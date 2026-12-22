@@ -43,6 +43,8 @@ Center でデバイスを承認した後、Gateway は Center をポーリング
 
 Center runtime build は、Center host 側の builder support を前提にします。たとえば Docker を使う PHP-FPM ／ PSGI build flow です。Center deployment のために Gateway 側へ Docker は不要です。Gateway はポーリングで pending request を受け取り、artifact metadata と target を検証し、圧縮済み artifact をダウンロードして Gateway ローカルの runtime をインストールまたは削除します。
 
+Center は、artifact のアーカイブを DB のレコードとは別のファイルとして保持します（既定では `data/persistent/center/runtime-artifacts/` の下）。このファイルが無い artifact はインストールできないので、DB と一緒にバックアップしてください。ファイルが失われても、保存したときと同じアーカイブが手元にあれば、`POST /center-api/runtime-artifacts/import`（JSON の `artifact_b64` にアーカイブを入れる）でもう一度 import すると、Center がファイルを書き直します。レコードは残っているため、応答の status は `duplicate` になります。ビルドし直したアーカイブはハッシュが異なるため、代わりには使えません。Center UI には import がなく、Center 自身がビルドした artifact をダウンロードする機能もないため、その artifact を元に戻す方法はバックアップだけです。
+
 runtime request は配信キューです。Gateway が取得する前であれば取り消せます。dispatch 後は、Gateway 側の apply status と runtime inventory を正とします。runtime 削除は Center と Gateway の両側で安全確認を行います。Center は最新の usage state から削除可能な場合だけ操作を有効化し、Gateway も local runtime file を削除する直前に Runtime App 参照と実行中プロセスを再確認します。
 
 runtime が稼働中のとき、Gateway はインストールのために一度停止し、完了後に起動し直します。停止後にインストールが失敗した場合も runtime を起動し直し、失敗は apply status として報告します。

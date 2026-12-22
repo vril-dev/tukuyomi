@@ -264,7 +264,7 @@ func openGORMDatabase(driver, dbPath, dbDSN string) (*gorm.DB, *sql.DB, error) {
 		}
 		gormDB, err = gorm.Open(gormsqlite.Open(p), gormConfig)
 	case logStatsDBDriverMySQL:
-		dsn, err := mysqlDSNWithMultiStatements(dbDSN)
+		dsn, err := mysqlStoreDSN(dbDSN)
 		if err != nil {
 			return nil, nil, err
 		}
@@ -288,7 +288,12 @@ func openGORMDatabase(driver, dbPath, dbDSN string) (*gorm.DB, *sql.DB, error) {
 	return gormDB, sqlDB, nil
 }
 
-func mysqlDSNWithMultiStatements(dbDSN string) (string, error) {
+// mysqlStoreDSN adds to the operator's DSN what the store relies on:
+// multi-statement migrations, and a RowsAffected that counts the rows an UPDATE
+// matched, as SQLite and PostgreSQL do. MySQL counts only the rows it changed,
+// so an update that writes the same values reports 0 and the callers that read
+// 0 as "not found" fail.
+func mysqlStoreDSN(dbDSN string) (string, error) {
 	dsn := strings.TrimSpace(dbDSN)
 	if dsn == "" {
 		return "", fmt.Errorf("mysql dsn is empty")
@@ -298,6 +303,7 @@ func mysqlDSNWithMultiStatements(dbDSN string) (string, error) {
 		return "", fmt.Errorf("parse mysql dsn: %w", err)
 	}
 	cfg.MultiStatements = true
+	cfg.ClientFoundRows = true
 	return cfg.FormatDSN(), nil
 }
 

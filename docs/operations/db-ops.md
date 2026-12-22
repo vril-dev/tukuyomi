@@ -215,6 +215,11 @@ The golang-migrate schema version table. It stores the current migration
 `version` and `dirty` state for `make db-migrate` and startup's defensive schema
 check.
 
+A release that changes the schema raises the `version`. An older release cannot
+open a database whose version is higher than its own; it stops at start with
+`no migration found for version <N>`. Back up the database before an upgrade, and
+restore the backup to go back.
+
 Other configured JSON/text files are not a runtime storage backend. They are
 initial seed/import/export artifacts:
 

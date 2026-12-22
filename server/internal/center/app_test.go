@@ -24,6 +24,7 @@ import (
 	"sort"
 	"strconv"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -1239,6 +1240,150 @@ func TestStoreRuntimeArtifactBundleIsIdempotentForSameRevision(t *testing.T) {
 	}
 }
 
+func TestStoreRuntimeArtifactBundleRestoresMissingPayloadFile(t *testing.T) {
+	restore := configureCenterAuthTest(t)
+	defer restore()
+
+	driver, dsn := pgtest.Store(t)
+	if err := handler.InitLogsStatsStoreWithBackend("db", driver, config.DBPath, dsn, 32); err != nil {
+		t.Fatalf("InitLogsStatsStoreWithBackend: %v", err)
+	}
+	defer handler.InitLogsStatsStore(false, "", 0)
+
+	first, err := runtimeArtifactBundleForStoreTest(time.Unix(1000, 0).UTC())
+	if err != nil {
+		t.Fatalf("build first artifact: %v", err)
+	}
+	rebuilt, err := runtimeArtifactBundleForStoreTest(time.Unix(2000, 123456789).UTC())
+	if err != nil {
+		t.Fatalf("build rebuilt artifact: %v", err)
+	}
+	if rebuilt.Revision != first.Revision || rebuilt.ArtifactHash == first.ArtifactHash {
+		t.Fatal("test setup expected the same revision and another archive hash")
+	}
+	stored, err := StoreRuntimeArtifactBundle(context.Background(), first.Compressed, "test")
+	if err != nil {
+		t.Fatalf("store artifact: %v", err)
+	}
+	payload := func() ([]byte, error) {
+		return readCenterPayloadFile(centerPayloadRuntimeArtifacts, stored.ArtifactRevision, centerPayloadRuntimeArtifactExt, stored.CompressedSize, stored.ArtifactHash)
+	}
+	removeCenterPayloadFile(centerPayloadRuntimeArtifacts, stored.ArtifactRevision, centerPayloadRuntimeArtifactExt)
+
+	// A rebuilt archive has another hash than the stored one, so it cannot stand in.
+	if _, err := StoreRuntimeArtifactBundle(context.Background(), rebuilt.Compressed, "test"); err != nil {
+		t.Fatalf("store rebuilt artifact: %v", err)
+	}
+	if _, err := payload(); !errors.Is(err, errCenterPayloadFileNotFound) {
+		t.Fatalf("payload read after rebuilt import err=%v want not found", err)
+	}
+
+	again, err := StoreRuntimeArtifactBundle(context.Background(), first.Compressed, "test")
+	if err != nil {
+		t.Fatalf("re-import artifact: %v", err)
+	}
+	if again.Stored || again.ArtifactHash != stored.ArtifactHash {
+		t.Fatalf("re-import changed the record: stored=%+v again=%+v", stored, again)
+	}
+	if body, err := payload(); err != nil || !bytes.Equal(body, first.Compressed) {
+		t.Fatalf("payload after re-import err=%v match=%v want restored", err, bytes.Equal(body, first.Compressed))
+	}
+
+	// A file that is there is not touched, damaged or not.
+	target, err := centerPayloadFilePath(centerPayloadRuntimeArtifacts, stored.ArtifactRevision, centerPayloadRuntimeArtifactExt)
+	if err != nil {
+		t.Fatalf("payload path: %v", err)
+	}
+	damaged := bytes.Repeat([]byte("x"), len(first.Compressed))
+	if err := os.WriteFile(target, damaged, 0o600); err != nil {
+		t.Fatalf("damage payload: %v", err)
+	}
+	if _, err := StoreRuntimeArtifactBundle(context.Background(), first.Compressed, "test"); err != nil {
+		t.Fatalf("re-import over a damaged payload: %v", err)
+	}
+	if body, err := os.ReadFile(target); err != nil || !bytes.Equal(body, damaged) {
+		t.Fatalf("damaged payload was replaced err=%v", err)
+	}
+}
+
+func TestStoreRuntimeArtifactBundleRestoresMissingPayloadFileConcurrently(t *testing.T) {
+	restore := configureCenterAuthTest(t)
+	defer restore()
+
+	driver, dsn := pgtest.Store(t)
+	if err := handler.InitLogsStatsStoreWithBackend("db", driver, config.DBPath, dsn, 32); err != nil {
+		t.Fatalf("InitLogsStatsStoreWithBackend: %v", err)
+	}
+	defer handler.InitLogsStatsStore(false, "", 0)
+
+	first, err := runtimeArtifactBundleForStoreTest(time.Unix(1000, 0).UTC())
+	if err != nil {
+		t.Fatalf("build artifact: %v", err)
+	}
+	stored, err := StoreRuntimeArtifactBundle(context.Background(), first.Compressed, "test")
+	if err != nil {
+		t.Fatalf("store artifact: %v", err)
+	}
+	removeCenterPayloadFile(centerPayloadRuntimeArtifacts, stored.ArtifactRevision, centerPayloadRuntimeArtifactExt)
+
+	const importers = 6
+	start := make(chan struct{})
+	errs := make(chan error, importers)
+	for i := 0; i < importers; i++ {
+		go func() {
+			<-start
+			_, err := StoreRuntimeArtifactBundle(context.Background(), first.Compressed, "test")
+			errs <- err
+		}()
+	}
+	close(start)
+	for i := 0; i < importers; i++ {
+		if err := <-errs; err != nil {
+			t.Fatalf("concurrent re-import: %v", err)
+		}
+	}
+	body, err := readCenterPayloadFile(centerPayloadRuntimeArtifacts, stored.ArtifactRevision, centerPayloadRuntimeArtifactExt, stored.CompressedSize, stored.ArtifactHash)
+	if err != nil || !bytes.Equal(body, first.Compressed) {
+		t.Fatalf("payload after concurrent re-import err=%v match=%v want restored", err, bytes.Equal(body, first.Compressed))
+	}
+}
+
+func TestStoreRuntimeArtifactBundleReportsAPayloadFileThatCannotBeRestored(t *testing.T) {
+	if os.Geteuid() == 0 {
+		t.Skip("a read-only directory does not stop root")
+	}
+	restore := configureCenterAuthTest(t)
+	defer restore()
+
+	driver, dsn := pgtest.Store(t)
+	if err := handler.InitLogsStatsStoreWithBackend("db", driver, config.DBPath, dsn, 32); err != nil {
+		t.Fatalf("InitLogsStatsStoreWithBackend: %v", err)
+	}
+	defer handler.InitLogsStatsStore(false, "", 0)
+
+	first, err := runtimeArtifactBundleForStoreTest(time.Unix(1000, 0).UTC())
+	if err != nil {
+		t.Fatalf("build artifact: %v", err)
+	}
+	stored, err := StoreRuntimeArtifactBundle(context.Background(), first.Compressed, "test")
+	if err != nil {
+		t.Fatalf("store artifact: %v", err)
+	}
+	removeCenterPayloadFile(centerPayloadRuntimeArtifacts, stored.ArtifactRevision, centerPayloadRuntimeArtifactExt)
+	target, err := centerPayloadFilePath(centerPayloadRuntimeArtifacts, stored.ArtifactRevision, centerPayloadRuntimeArtifactExt)
+	if err != nil {
+		t.Fatalf("payload path: %v", err)
+	}
+	if err := os.Chmod(filepath.Dir(target), 0o500); err != nil {
+		t.Fatalf("make the payload directory read-only: %v", err)
+	}
+	defer os.Chmod(filepath.Dir(target), 0o700)
+
+	if _, err := StoreRuntimeArtifactBundle(context.Background(), first.Compressed, "test"); !errors.Is(err, ErrRuntimeArtifactInvalid) {
+		t.Fatalf("re-import that cannot write err=%v want ErrRuntimeArtifactInvalid", err)
+	}
+}
+
 func TestRuntimeArtifactPayloadUsesFileStorageAndMigratesLegacyBlob(t *testing.T) {
 	restore := configureCenterAuthTest(t)
 	defer restore()
@@ -1698,6 +1843,321 @@ func TestCenterWAFRuleAssignmentQueue(t *testing.T) {
 	}
 	if !foundApplied || !foundCurrent || foundUnreferencedGateway {
 		t.Fatalf("saved WAF bundles mismatch: applied=%v current=%v unreferenced=%v bundles=%+v", foundApplied, foundCurrent, foundUnreferencedGateway, view.Bundles)
+	}
+}
+
+// A report that repeats what the Center holds must be accepted: MySQL counts
+// only changed rows, and a heartbeat in the same second with the same
+// inventory changes none.
+func TestTouchApprovedDeviceHeartbeatAcceptsTheSameReportTwice(t *testing.T) {
+	restore := configureCenterAuthTest(t)
+	defer restore()
+
+	driver, dsn := pgtest.Store(t)
+	if err := handler.InitLogsStatsStoreWithBackend("db", driver, config.DBPath, dsn, 32); err != nil {
+		t.Fatalf("InitLogsStatsStoreWithBackend: %v", err)
+	}
+	defer handler.InitLogsStatsStore(false, "", 0)
+
+	fixture := signedEnrollmentFixtureForTest(t, "heartbeat-device", "key-1", "nonce-heartbeat", time.Now().UTC())
+	publicKeyPEM, err := base64.StdEncoding.DecodeString(fixture.Request.PublicKeyPEMB64)
+	if err != nil {
+		t.Fatalf("decode public key: %v", err)
+	}
+	if _, err := BootstrapApprovedDevice(context.Background(), BootstrapApprovedDeviceInput{
+		DeviceID:                   fixture.Request.DeviceID,
+		KeyID:                      fixture.Request.KeyID,
+		PublicKeyPEM:               string(publicKeyPEM),
+		PublicKeyFingerprintSHA256: fixture.Fingerprint,
+		Actor:                      "test",
+	}); err != nil {
+		t.Fatalf("BootstrapApprovedDevice: %v", err)
+	}
+	inventory := DeviceRuntimeInventory{RuntimeRole: "gateway", BuildVersion: "test-build", GoVersion: "go-test", OS: "linux", Arch: "amd64"}
+	seenAt := time.Now().UTC().Unix()
+	for attempt := 1; attempt <= 2; attempt++ {
+		if err := TouchApprovedDeviceHeartbeat(context.Background(), fixture.Request.DeviceID, seenAt, inventory); err != nil {
+			t.Fatalf("TouchApprovedDeviceHeartbeat attempt %d: %v", attempt, err)
+		}
+	}
+
+	// A revoked device is still refused.
+	if _, err := RevokeDeviceApproval(context.Background(), fixture.Request.DeviceID, "tester"); err != nil {
+		t.Fatalf("RevokeDeviceApproval: %v", err)
+	}
+	if err := TouchApprovedDeviceHeartbeat(context.Background(), fixture.Request.DeviceID, seenAt, inventory); !errors.Is(err, ErrDeviceStatusNotFound) {
+		t.Fatalf("TouchApprovedDeviceHeartbeat of a revoked device err=%v want ErrDeviceStatusNotFound", err)
+	}
+}
+
+// An assignment that exists is replaced, and a later report of a bundle does
+// not move the time the bundle was applied. SQLite and PostgreSQL do this with
+// ON CONFLICT, MySQL with ON DUPLICATE KEY UPDATE.
+func TestCenterRuleDistributionUpdatesRowsThatExist(t *testing.T) {
+	restore := configureCenterAuthTest(t)
+	defer restore()
+
+	driver, dsn := pgtest.Store(t)
+	if err := handler.InitLogsStatsStoreWithBackend("db", driver, config.DBPath, dsn, 32); err != nil {
+		t.Fatalf("InitLogsStatsStoreWithBackend: %v", err)
+	}
+	defer handler.InitLogsStatsStore(false, "", 0)
+
+	fixture := signedEnrollmentFixtureForTest(t, "rule-update-device", "key-1", "nonce-rule-update", time.Now().UTC())
+	publicKeyPEM, err := base64.StdEncoding.DecodeString(fixture.Request.PublicKeyPEMB64)
+	if err != nil {
+		t.Fatalf("decode public key: %v", err)
+	}
+	deviceID := fixture.Request.DeviceID
+	if _, err := BootstrapApprovedDevice(context.Background(), BootstrapApprovedDeviceInput{
+		DeviceID:                   deviceID,
+		KeyID:                      fixture.Request.KeyID,
+		PublicKeyPEM:               string(publicKeyPEM),
+		PublicKeyFingerprintSHA256: fixture.Fingerprint,
+		Actor:                      "test",
+	}); err != nil {
+		t.Fatalf("BootstrapApprovedDevice: %v", err)
+	}
+
+	t.Run("proxy", func(t *testing.T) {
+		build := func(name string) ProxyRuleBundleRecord {
+			t.Helper()
+			bundle, err := BuildProxyRuleBundleForDevice(context.Background(), ProxyRuleBundleBuild{
+				DeviceID:        deviceID,
+				Raw:             `{"upstreams":[{"name":"` + name + `","url":"http://127.0.0.1:8080"}]}`,
+				SourceProxyETag: "proxy:1:" + name,
+				CreatedBy:       "tester",
+			})
+			if err != nil {
+				t.Fatalf("BuildProxyRuleBundleForDevice %s: %v", name, err)
+			}
+			return bundle
+		}
+		first, second := build("first"), build("second")
+		for i, bundle := range []ProxyRuleBundleRecord{first, second} {
+			assignment, err := AssignProxyRuleBundleToDevice(context.Background(), ProxyRuleAssignmentUpdate{
+				DeviceID:       deviceID,
+				BundleRevision: bundle.BundleRevision,
+				Reason:         "assignment " + strconv.Itoa(i+1),
+				AssignedBy:     "tester",
+				AssignedAtUnix: int64(1000 * (i + 1)),
+			})
+			if err != nil {
+				t.Fatalf("AssignProxyRuleBundleToDevice %d: %v", i+1, err)
+			}
+			if assignment.BundleRevision != bundle.BundleRevision || assignment.Reason != "assignment "+strconv.Itoa(i+1) || assignment.DispatchedAtUnix != 0 {
+				t.Fatalf("assignment %d was not replaced: %+v", i+1, assignment)
+			}
+		}
+		report := func(state, apply string, at int64) {
+			t.Helper()
+			if err := UpsertProxyRuleApplyStatus(context.Background(), ProxyRuleApplyStatusRecord{
+				DeviceID:              deviceID,
+				DesiredBundleRevision: first.BundleRevision,
+				LocalProxyETag:        "proxy:1:local",
+				ApplyState:            state,
+				ApplyError:            apply,
+				UpdatedAtUnix:         at,
+			}); err != nil {
+				t.Fatalf("UpsertProxyRuleApplyStatus %s: %v", state, err)
+			}
+		}
+		check := func(state, apply string, appliedAt int64) {
+			t.Helper()
+			view, err := ProxyRulesDeploymentForDevice(context.Background(), deviceID)
+			if err != nil {
+				t.Fatalf("ProxyRulesDeploymentForDevice: %v", err)
+			}
+			for _, bundle := range view.Bundles {
+				if bundle.BundleRevision != first.BundleRevision {
+					continue
+				}
+				if bundle.ApplyState != state || bundle.ApplyError != apply || bundle.AppliedAtUnix != appliedAt {
+					t.Fatalf("history state=%q error=%q applied_at=%d want %q %q %d", bundle.ApplyState, bundle.ApplyError, bundle.AppliedAtUnix, state, apply, appliedAt)
+				}
+				return
+			}
+			t.Fatalf("bundle %s is not in the history: %+v", first.BundleRevision, view.Bundles)
+		}
+		report("applied", "", 3000)
+		check("applied", "", 3000)
+		report("failed", "refused", 4000)
+		check("failed", "refused", 3000)
+		report("applied", "", 5000)
+		check("applied", "", 5000)
+	})
+
+	t.Run("waf", func(t *testing.T) {
+		store := func(body string, at int64) edgeartifactbundle.Parsed {
+			t.Helper()
+			built, err := edgeartifactbundle.BuildBundle([]edgeartifactbundle.RuleFile{
+				{Path: "rules/tukuyomi.conf", Kind: "base", ETag: "etag-" + body, Body: []byte(body + "\n")},
+			}, time.Unix(at, 0).UTC())
+			if err != nil {
+				t.Fatalf("build WAF bundle: %v", err)
+			}
+			parsed, err := edgeartifactbundle.Parse(built.Compressed)
+			if err != nil {
+				t.Fatalf("parse WAF bundle: %v", err)
+			}
+			if _, err := StoreRuleArtifactBundle(context.Background(), RuleArtifactBundleInsert{
+				DeviceID:         deviceID,
+				BundleRevision:   parsed.Revision,
+				BundleHash:       parsed.BundleHash,
+				CompressedSize:   parsed.CompressedSize,
+				UncompressedSize: parsed.UncompressedSize,
+				FileCount:        parsed.FileCount,
+				Files:            parsed.Files,
+				ReceivedAtUnix:   at,
+				Source:           RuleArtifactBundleSourceCenter,
+			}); err != nil {
+				t.Fatalf("StoreRuleArtifactBundle: %v", err)
+			}
+			return parsed
+		}
+		first, second := store("SecRuleEngine On", 1000), store("SecRuleEngine DetectionOnly", 2000)
+		for i, bundle := range []edgeartifactbundle.Parsed{first, second} {
+			assignment, err := AssignWAFRuleBundleToDevice(context.Background(), WAFRuleAssignmentUpdate{
+				DeviceID:       deviceID,
+				BundleRevision: bundle.Revision,
+				Reason:         "assignment " + strconv.Itoa(i+1),
+				AssignedBy:     "tester",
+				AssignedAtUnix: int64(1000 * (i + 1)),
+			})
+			if err != nil {
+				t.Fatalf("AssignWAFRuleBundleToDevice %d: %v", i+1, err)
+			}
+			if assignment.BundleRevision != bundle.Revision || assignment.Reason != "assignment "+strconv.Itoa(i+1) || assignment.DispatchedAtUnix != 0 {
+				t.Fatalf("assignment %d was not replaced: %+v", i+1, assignment)
+			}
+		}
+		report := func(state, apply string, at int64) {
+			t.Helper()
+			if err := UpsertWAFRuleApplyStatus(context.Background(), WAFRuleApplyStatusRecord{
+				DeviceID:              deviceID,
+				DesiredBundleRevision: first.Revision,
+				LocalBundleRevision:   first.Revision,
+				ApplyState:            state,
+				ApplyError:            apply,
+				UpdatedAtUnix:         at,
+			}); err != nil {
+				t.Fatalf("UpsertWAFRuleApplyStatus %s: %v", state, err)
+			}
+		}
+		check := func(state, apply string, appliedAt int64) {
+			t.Helper()
+			view, err := WAFRulesDeploymentForDevice(context.Background(), deviceID)
+			if err != nil {
+				t.Fatalf("WAFRulesDeploymentForDevice: %v", err)
+			}
+			for _, bundle := range view.Bundles {
+				if bundle.BundleRevision != first.Revision {
+					continue
+				}
+				if bundle.ApplyState != state || bundle.ApplyError != apply || bundle.AppliedAtUnix != appliedAt {
+					t.Fatalf("history state=%q error=%q applied_at=%d want %q %q %d", bundle.ApplyState, bundle.ApplyError, bundle.AppliedAtUnix, state, apply, appliedAt)
+				}
+				return
+			}
+			t.Fatalf("bundle %s is not in the history: %+v", first.Revision, view.Bundles)
+		}
+		report("applied", "", 3000)
+		check("applied", "", 3000)
+		report("failed", "refused", 4000)
+		check("failed", "refused", 3000)
+		report("applied", "", 5000)
+		check("applied", "", 5000)
+	})
+}
+
+// Several status calls and rule requests of one device run at the same time,
+// as a Gateway that retries does. Every one of them must succeed: the upserts
+// and the delete-then-insert of the inventory must not deadlock or fail on a
+// duplicate. Each request writes other values: at the repeatable read level of
+// MySQL, a request that writes the values another request has just committed
+// does not read that row back.
+func TestCenterDeviceReportsAndRuleRequestsRunConcurrently(t *testing.T) {
+	restore := configureCenterAuthTest(t)
+	defer restore()
+
+	driver, dsn := pgtest.Store(t)
+	if err := handler.InitLogsStatsStoreWithBackend("db", driver, config.DBPath, dsn, 32); err != nil {
+		t.Fatalf("InitLogsStatsStoreWithBackend: %v", err)
+	}
+	defer handler.InitLogsStatsStore(false, "", 0)
+
+	fixture := signedEnrollmentFixtureForTest(t, "concurrent-device", "key-1", "nonce-concurrent", time.Now().UTC())
+	publicKeyPEM, err := base64.StdEncoding.DecodeString(fixture.Request.PublicKeyPEMB64)
+	if err != nil {
+		t.Fatalf("decode public key: %v", err)
+	}
+	deviceID := fixture.Request.DeviceID
+	if _, err := BootstrapApprovedDevice(context.Background(), BootstrapApprovedDeviceInput{
+		DeviceID:                   deviceID,
+		KeyID:                      fixture.Request.KeyID,
+		PublicKeyPEM:               string(publicKeyPEM),
+		PublicKeyFingerprintSHA256: fixture.Fingerprint,
+		Actor:                      "test",
+	}); err != nil {
+		t.Fatalf("BootstrapApprovedDevice: %v", err)
+	}
+	bundle, err := BuildProxyRuleBundleForDevice(context.Background(), ProxyRuleBundleBuild{
+		DeviceID:        deviceID,
+		Raw:             `{"upstreams":[{"name":"a","url":"http://127.0.0.1:8080"}]}`,
+		SourceProxyETag: "proxy:1:a",
+	})
+	if err != nil {
+		t.Fatalf("BuildProxyRuleBundleForDevice: %v", err)
+	}
+	inventory := DeviceRuntimeInventory{
+		RuntimeRole: "gateway",
+		OS:          "linux",
+		Arch:        "amd64",
+		RuntimeInventory: []DeviceRuntimeSummary{
+			{RuntimeFamily: "php-fpm", RuntimeID: "php83", DisplayName: "PHP 8.3", DetectedVersion: "8.3.30", Source: "bundled", Available: true},
+			{RuntimeFamily: "psgi", RuntimeID: "perl540", DisplayName: "Perl 5.40", DetectedVersion: "5.40.0", Source: "bundled", Available: true},
+		},
+	}
+
+	const workers, rounds = 6, 15
+	start := make(chan struct{})
+	errs := make(chan error, workers*rounds*3)
+	var wg sync.WaitGroup
+	for w := 0; w < workers; w++ {
+		wg.Add(1)
+		go func(w int) {
+			defer wg.Done()
+			<-start
+			for i := 0; i < rounds; i++ {
+				at := time.Now().UTC().Unix()
+				if err := TouchApprovedDeviceHeartbeat(context.Background(), deviceID, at, inventory); err != nil {
+					errs <- fmt.Errorf("heartbeat: %w", err)
+				}
+				if err := UpsertProxyRuleApplyStatus(context.Background(), ProxyRuleApplyStatusRecord{
+					DeviceID:              deviceID,
+					DesiredBundleRevision: bundle.BundleRevision,
+					LocalProxyETag:        "proxy:1:x",
+					ApplyState:            "applied",
+					UpdatedAtUnix:         at,
+				}); err != nil {
+					errs <- fmt.Errorf("apply status: %w", err)
+				}
+				if _, err := AssignProxyRuleBundleToDevice(context.Background(), ProxyRuleAssignmentUpdate{
+					DeviceID:       deviceID,
+					BundleRevision: bundle.BundleRevision,
+					Reason:         fmt.Sprintf("worker %d round %d", w, i),
+					AssignedBy:     "tester",
+				}); err != nil {
+					errs <- fmt.Errorf("assign: %w", err)
+				}
+			}
+		}(w)
+	}
+	close(start)
+	wg.Wait()
+	close(errs)
+	for err := range errs {
+		t.Errorf("concurrent request failed: %v", err)
 	}
 }
 

@@ -149,6 +149,17 @@ Gateway. Each build pulls the current official base image, so the
 Center host needs access to the container registry (Docker Hub by
 default). Existing compatible artifacts can also be assigned directly.
 
+Center keeps the archive of each artifact as a file next to its database
+record, by default under `data/persistent/center/runtime-artifacts/`. Back up
+these files together with the database: without its file, an artifact cannot be
+installed any more. If you still have the archive that was
+stored, import it again with `POST /center-api/runtime-artifacts/import` (JSON
+body with the archive in `artifact_b64`), and Center writes the missing file
+again. The answer has the status `duplicate`, because the record exists. An
+archive that was built again has another hash and cannot replace the file. The
+Center UI has no import, and it offers no download of an artifact that Center
+built itself, so for those the backup is the only way back.
+
 Runtime changes are not applied by the Center HTTP request itself.
 They become **pending runtime requests**. The Gateway receives those
 requests during the signed status polling path, validates the artifact

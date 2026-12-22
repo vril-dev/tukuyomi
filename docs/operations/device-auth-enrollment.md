@@ -73,6 +73,17 @@ deployment: it receives a pending request during polling, validates artifact
 metadata and target, downloads the compressed artifact, and installs or removes
 the runtime locally.
 
+Center keeps the archive of each artifact as a file next to its database
+record, by default under `data/persistent/center/runtime-artifacts/`. Back up
+these files together with the database: without its file, an artifact cannot be
+installed any more. If you still have the archive that was
+stored, import it again with `POST /center-api/runtime-artifacts/import` (JSON
+body with the archive in `artifact_b64`), and Center writes the missing file
+again. The answer has the status `duplicate`, because the record exists. An
+archive that was built again has another hash and cannot replace the file. The
+Center UI has no import, and it offers no download of an artifact that Center
+built itself, so for those the backup is the only way back.
+
 Runtime requests are a delivery queue. A request can be canceled before Gateway
 picks it up; after dispatch, the Gateway-side apply status and runtime
 inventory are authoritative. Runtime removal is guarded on both sides: Center

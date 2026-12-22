@@ -121,6 +121,8 @@ Gateway は、スナップショットを送る前に、シークレットを `[
 `Runtime` では、Gateway から報告されたプラットフォームターゲットに対応するランタイム配布物を管理します。Center は、そのターゲット向けに PHP-FPM または PSGI のランタイム配布物をビルドし、圧縮済み artifact として保存したうえで Gateway に割り当てることができます。ビルドのたびに公式ベースイメージの最新版を取得するため、Center のホストからコンテナーレジストリ（既定では Docker Hub）へ接続できる必要があります。
 同じプラットフォームターゲット向けの artifact がすでに作成済みであれば、再ビルドせずに既存の artifact を選択して割り当てることもできます。
 
+Center は、artifact のアーカイブを DB のレコードとは別のファイルとして保持します（既定では `data/persistent/center/runtime-artifacts/` の下）。このファイルが無い artifact はインストールできないので、DB と一緒にバックアップしてください。ファイルが失われても、保存したときと同じアーカイブが手元にあれば、`POST /center-api/runtime-artifacts/import`（JSON の `artifact_b64` にアーカイブを入れる）でもう一度 import すると、Center がファイルを書き直します。レコードは残っているため、応答の status は `duplicate` になります。ビルドし直したアーカイブはハッシュが異なるため、代わりには使えません。Center UI には import がなく、Center 自身がビルドした artifact をダウンロードする機能もないため、その artifact を元に戻す方法はバックアップだけです。
+
 Runtime の変更は、Center UI/API の操作だけでは Gateway に即時反映されません。Center には **pending runtime requests** として登録され、Gateway が署名付きステータスのポーリングで取得したタイミングで処理されます。
 Gateway は、受け取った変更要求の artifact metadata とプラットフォームターゲットを検証し、圧縮済み artifact をダウンロードしたうえで、Gateway ローカルの runtime をインストールまたは削除します。pending request は、Gateway が取得する前であれば Center から取り消せます。
 runtime の削除は、Center と Gateway の両側で安全確認を行います。Center UI は最新の `Runtime inventory` をもとに危険な削除要求を無効化し、Gateway 側でもローカルの runtime ファイルを削除する直前に、Runtime App からの参照と実行中プロセスの有無を再確認します。

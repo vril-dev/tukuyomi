@@ -250,6 +250,11 @@ import 後の本番起動で **必要な file** は、
 `make db-migrate` と起動時の defensive schema check 用に、現在の migration
 **`version`** と **`dirty` state** を保持します。
 
+schema を変更するリリースは `version` を上げます。古いリリースは、自分より
+新しい `version` の DB を開けず、起動時に `no migration found for version
+<N>` で停止します。アップグレードの前に DB を backup し（§13.5）、元に戻す
+ときはその backup を restore してください。
+
 その他の設定済み JSON / text file は、runtime storage backend ではなく、
 **initial seed / import / export artifact** です。
 

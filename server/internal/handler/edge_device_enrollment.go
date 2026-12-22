@@ -3143,6 +3143,9 @@ func applyEdgeAppDeployAssignment(ctx context.Context, identity edgeDeviceIdenti
 	setEdgeAppDeployApplyStatus(status)
 
 	binding, err := edgeAppDeployBindingForAssignment(normalized)
+	if err == nil {
+		err = checkEdgeAppDeployRuntimeBinding(binding)
+	}
 	if err != nil {
 		status.ApplyState = "blocked"
 		status.ApplyError = err.Error()
@@ -3587,9 +3590,33 @@ func edgeRuntimePathForDeployRoot(vhost VhostConfig, runtimeField string) string
 }
 
 func updateEdgeAppDeployRuntimeBinding(binding edgeAppDeployBinding, actor string) error {
+	etag, cfg, updated, err := edgeAppDeployRuntimeBindingConfig(binding)
+	if err != nil || !updated {
+		return err
+	}
+	_, _, err = applyVhostConfigRaw(etag, mustJSON(cfg), actor)
+	return err
+}
+
+// checkEdgeAppDeployRuntimeBinding refuses, before anything is switched, a
+// binding update that the save after the switch would refuse for the names of
+// the apps. A configuration saved by an earlier version can have names that
+// differ only in case, and the deploy would otherwise end after the switch.
+func checkEdgeAppDeployRuntimeBinding(binding edgeAppDeployBinding) error {
+	_, cfg, updated, err := edgeAppDeployRuntimeBindingConfig(binding)
+	if err != nil || !updated {
+		return err
+	}
+	return validateVhostProcessNames(cfg)
+}
+
+// edgeAppDeployRuntimeBindingConfig returns the Runtime Apps configuration
+// with the app pointed at its managed paths, its etag, and whether that
+// changes the configuration.
+func edgeAppDeployRuntimeBindingConfig(binding edgeAppDeployBinding) (string, VhostConfigFile, bool, error) {
 	_, etag, cfg, _ := VhostConfigSnapshot()
 	if len(cfg.Vhosts) == 0 {
-		return fmt.Errorf("Runtime Apps config has no bindings")
+		return "", VhostConfigFile{}, false, fmt.Errorf("Runtime Apps config has no bindings")
 	}
 	updated := false
 	for i := range cfg.Vhosts {
@@ -3610,16 +3637,12 @@ func updateEdgeAppDeployRuntimeBinding(binding edgeAppDeployBinding, actor strin
 					updated = true
 				}
 			default:
-				return fmt.Errorf("Runtime Apps binding has unsupported deploy field")
+				return "", VhostConfigFile{}, false, fmt.Errorf("Runtime Apps binding has unsupported deploy field")
 			}
 		}
-		if !updated {
-			return nil
-		}
-		_, _, err := applyVhostConfigRaw(etag, mustJSON(cfg), actor)
-		return err
+		return etag, cfg, updated, nil
 	}
-	return fmt.Errorf("Runtime Apps binding for app_id %q was not found", binding.AppID)
+	return "", VhostConfigFile{}, false, fmt.Errorf("Runtime Apps binding for app_id %q was not found", binding.AppID)
 }
 
 func downloadEdgeAppDeployPackage(ctx context.Context, identity edgeDeviceIdentityRecord, assignment edgeAppDeployDeviceAssignment, binding edgeAppDeployBinding) (edgeDownloadedAppDeployPackage, error) {

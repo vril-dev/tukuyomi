@@ -465,3 +465,52 @@ func TestVhostConfigKeepsSeveralDaemonApps(t *testing.T) {
 		t.Fatalf("etag after reload=%q want %q", reloadedETag, etag)
 	}
 }
+
+// A deploy from Center points the app at its managed paths and saves the
+// Runtime Apps configuration after it has switched the files. When that save
+// would refuse the names of a configuration saved by an earlier version, the
+// deploy is refused before anything is switched.
+func TestEdgeAppDeployChecksRuntimeAppNamesBeforeSwitch(t *testing.T) {
+	if pgtest.MySQLEnabled() {
+		t.Skip("MySQL compares names without regard to case and never holds both")
+	}
+	restore := resetPHPProxyFoundationForTest(t)
+	defer restore()
+	t.Chdir(t.TempDir())
+
+	inventoryPath := filepath.Join("data", "php-fpm", "inventory.json")
+	initConfigDBStoreForTest(t)
+	inventoryCfg := importPHPRuntimeInventoryDBForTest(t, defaultPHPRuntimeInventoryRaw, inventoryPath)
+	daemon := func(name, target string) string {
+		return `{"name":"` + name + `","mode":"daemon","app_root":"data/apps/` + target + `","command":"bin/server","generated_target":"` + target + `"}`
+	}
+	binding := edgeAppDeployBinding{AppID: "App", Roots: []edgeAppDeployBoundRoot{{Root: edgeAppDeployRoot{RootID: "app_root", RuntimeField: "app_root"}}}}
+	for name, tc := range map[string]struct {
+		stored  string
+		refused bool
+	}{
+		"names that differ only in case": {`{"vhosts":[` + daemon("App", "one") + `,` + daemon("app", "two") + `]}`, true},
+		"distinct names":                 {`{"vhosts":[` + daemon("App", "one") + `,` + daemon("other", "two") + `]}`, false},
+	} {
+		t.Run(name, func(t *testing.T) {
+			importVhostRuntimeDBForTest(t, tc.stored, inventoryCfg)
+			if err := InitPHPRuntimeInventoryRuntime(inventoryPath, 2); err != nil {
+				t.Fatalf("InitPHPRuntimeInventoryRuntime: %v", err)
+			}
+			if err := InitVhostRuntime(filepath.Join("data", "php-fpm", "vhosts.json"), 2); err != nil {
+				t.Fatalf("InitVhostRuntime: %v", err)
+			}
+			_, before, _, _ := VhostConfigSnapshot()
+			err := checkEdgeAppDeployRuntimeBinding(binding)
+			if refused := err != nil; refused != tc.refused {
+				t.Fatalf("check err=%v, want refused=%v", err, tc.refused)
+			}
+			if tc.refused && !strings.Contains(err.Error(), "differs only in case") {
+				t.Fatalf("check err=%v", err)
+			}
+			if _, after, _, _ := VhostConfigSnapshot(); after != before {
+				t.Fatal("the check changed the configuration")
+			}
+		})
+	}
+}

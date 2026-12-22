@@ -193,6 +193,13 @@ func (s *wafEventStore) insertVhostConfigRowsTx(tx *sql.Tx, versionID int64, cfg
 		if vhost.IncludeExtlib != nil && *vhost.IncludeExtlib {
 			includeExtlib = 1
 		}
+		listenPort := vhost.ListenPort
+		if vhost.Mode == "daemon" {
+			// A daemon app has no listen target, but its row needs a value of
+			// its own in the unique key of hostname and port. Reading the config
+			// empties the port of a daemon app again.
+			listenPort = -i
+		}
 		if _, err := s.txExec(
 			tx,
 			`INSERT INTO vhosts (version_id, position, name, mode, hostname, listen_port, document_root, max_request_body_bytes, php_fpm_pool_settings, runtime_id, generated_target, linked_upstream_name, app_root, psgi_file, workers, max_requests, include_extlib, enabled, command, args_json, working_dir, run_user, run_group, restart_policy, graceful_stop_sec, persistent_paths_json) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
@@ -201,7 +208,7 @@ func (s *wafEventStore) insertVhostConfigRowsTx(tx *sql.Tx, versionID int64, cfg
 			vhost.Name,
 			vhost.Mode,
 			vhost.Hostname,
-			vhost.ListenPort,
+			listenPort,
 			vhost.DocumentRoot,
 			vhost.MaxRequestBodyBytes,
 			vhost.PHPPoolSettings,

@@ -306,3 +306,76 @@ func countRowsForRuntimeConfigPathTest(t *testing.T, db *sql.DB, table string, p
 	}
 	return count
 }
+
+func TestVhostConfigKeepsSeveralDaemonApps(t *testing.T) {
+	restore := resetPHPProxyFoundationForTest(t)
+	defer restore()
+	t.Chdir(t.TempDir())
+
+	tmp := t.TempDir()
+	inventoryPath := filepath.Join(tmp, "inventory.json")
+	vhostPath := filepath.Join(tmp, "vhosts.json")
+	store := initConfigDBStoreForTest(t)
+	inventoryCfg := importPHPRuntimeInventoryDBForTest(t, defaultPHPRuntimeInventoryRaw, inventoryPath)
+	importVhostRuntimeDBForTest(t, defaultVhostConfigRaw, inventoryCfg)
+	if err := InitPHPRuntimeInventoryRuntime(inventoryPath, 2); err != nil {
+		t.Fatalf("InitPHPRuntimeInventoryRuntime: %v", err)
+	}
+	if err := InitVhostRuntime(vhostPath, 2); err != nil {
+		t.Fatalf("InitVhostRuntime: %v", err)
+	}
+
+	// A static app between the daemon apps has a listen target of its own.
+	daemon := func(name string) string {
+		return `{"name":"` + name + `","mode":"daemon","app_root":"data/runtime-sites/` + name + `/app","command":"bin/server"}`
+	}
+	static := `{"name":"s1","mode":"static","hostname":"127.0.0.1","listen_port":9401,"document_root":"data/runtime-sites/s1/public"}`
+	apply := func(what string, apps ...string) string {
+		t.Helper()
+		_, etag, _, _ := VhostConfigSnapshot()
+		next, _, err := ApplyVhostConfigRaw(etag, `{"vhosts":[`+strings.Join(apps, ",")+`]}`)
+		if err != nil {
+			t.Fatalf("apply %s: %v", what, err)
+		}
+		return next
+	}
+	check := func(what string, cfg VhostConfigFile, want string) {
+		t.Helper()
+		var names []string
+		for _, vhost := range cfg.Vhosts {
+			names = append(names, vhost.Name)
+			if vhost.Mode == "daemon" && (vhost.Hostname != "" || vhost.ListenPort != 0) {
+				t.Fatalf("%s: daemon app %q has listen target %q:%d", what, vhost.Name, vhost.Hostname, vhost.ListenPort)
+			}
+			if vhost.Mode == "static" && (vhost.Hostname != "127.0.0.1" || vhost.ListenPort != 9401) {
+				t.Fatalf("%s: static app %q has listen target %q:%d", what, vhost.Name, vhost.Hostname, vhost.ListenPort)
+			}
+		}
+		if got := strings.Join(names, ","); got != want {
+			t.Fatalf("%s: apps=%q want %q", what, got, want)
+		}
+	}
+
+	apply("two daemon apps", daemon("d1"), daemon("d2"))
+	apply("three daemon apps", daemon("d1"), static, daemon("d2"), daemon("d3"))
+	stored, _, found, err := store.loadActiveVhostConfig()
+	if err != nil || !found {
+		t.Fatalf("load active vhost found=%v err=%v", found, err)
+	}
+	check("stored", stored, "d1,s1,d2,d3")
+
+	etag, rolledBack, _, err := RollbackVhostConfig()
+	if err != nil {
+		t.Fatalf("rollback: %v", err)
+	}
+	check("rolled back", rolledBack, "d1,d2")
+
+	if err := InitVhostRuntime(vhostPath, 2); err != nil {
+		t.Fatalf("InitVhostRuntime again: %v", err)
+	}
+	_, reloadedETag, reloaded, _ := VhostConfigSnapshot()
+	check("reloaded", reloaded, "d1,d2")
+	if reloadedETag != etag {
+		t.Fatalf("etag after reload=%q want %q", reloadedETag, etag)
+	}
+}

@@ -451,7 +451,8 @@ daemon はフォアグラウンドで動き続ける必要があります。起�
 `SIGKILL` で終了させます。停止のときの `SIGTERM` は、起動した process にだけ
 送られます。ラッパースクリプトを使う場合は、`exec` でプログラムを起動するか、
 signal をプログラムに渡してください。そうしないと、プログラムは graceful stop
-なしで終了します。
+なしで終了します。停止を要求した後は、process がどの終了コードや signal で
+終わっても、停止したものとして扱います。
 
 Center Runtime App Deploy では、daemon の app root は次の配備先に切り替わり
 ます。

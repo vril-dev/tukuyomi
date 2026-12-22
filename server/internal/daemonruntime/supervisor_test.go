@@ -635,3 +635,63 @@ func TestSupervisorGoesOnWhenOneStopFails(t *testing.T) {
 		check("shutdown", sup.Shutdown(), `daemon app "a": timeout`, `daemon app "c": timeout`)
 	})
 }
+
+// A daemon that was asked to stop counts as stopped whatever it ends with.
+func TestSupervisorStopsDaemonThatAnswersSIGTERMWithItsOwnStatus(t *testing.T) {
+	withTempCWD(t)
+	root := t.TempDir()
+	if err := os.MkdirAll(filepath.Join(root, "bin"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	script := "#!/bin/sh\ntrap 'exit 143' TERM\n: > ready\nwhile :; do sleep 1; done\n"
+	if err := os.WriteFile(filepath.Join(root, "bin", "daemon"), []byte(script), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	sup := New(Options{})
+	t.Cleanup(func() { _ = sup.Shutdown() })
+	specs := []Spec{{AppID: "a", ProcessID: "a", Enabled: true, AppRoot: root, Command: "bin/daemon"}}
+	running := func(what string, err error) int {
+		t.Helper()
+		if err != nil {
+			t.Fatalf("%s: %v", what, err)
+		}
+		ready := filepath.Join(root, "ready")
+		waitUntil(t, func() bool {
+			_, err := os.Stat(ready)
+			return err == nil
+		})
+		if err := os.Remove(ready); err != nil {
+			t.Fatal(err)
+		}
+		return waitDaemonStatus(t, sup, "a", func(status ProcessStatus) bool { return status.Running }).PID
+	}
+
+	running("start", sup.Reconcile(specs))
+	if err := sup.StopProcess("a", specs); err != nil {
+		t.Fatalf("stop: %v", err)
+	}
+	if err := sup.Reconcile(specs); err != nil {
+		t.Fatalf("reconcile after stop: %v", err)
+	}
+	status := waitDaemonStatus(t, sup, "a", func(ProcessStatus) bool { return true })
+	if status.Running || status.PID != 0 || status.LastAction != "manual_stopped" {
+		t.Fatalf("status after stop=%+v, want it to stay stopped", status)
+	}
+
+	first := running("start by name", sup.StartProcess("a", specs))
+	if second := running("reload", sup.ReloadProcess("a", specs)); second == first {
+		t.Errorf("reload kept the process %d", first)
+	}
+	specs[0].Args = []string{"changed"}
+	running("reconcile with a changed app", sup.Reconcile(specs))
+	if err := sup.Reconcile(nil); err != nil {
+		t.Fatalf("remove: %v", err)
+	}
+	if left := sup.Snapshot(); len(left) != 0 {
+		t.Errorf("status after remove=%+v", left)
+	}
+	running("add again", sup.Reconcile(specs))
+	if err := sup.Shutdown(); err != nil {
+		t.Fatalf("shutdown: %v", err)
+	}
+}

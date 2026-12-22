@@ -428,11 +428,10 @@ func (s *Supervisor) stop(appID string, deleteStatus bool) error {
 			return err
 		}
 	}
+	// The process was asked to end, so it counts as stopped whatever it ends
+	// with. A daemon may answer SIGTERM with a status of its own, such as 143.
 	select {
-	case err, ok := <-done:
-		if ok && err != nil && !strings.Contains(strings.ToLower(err.Error()), "signal: terminated") {
-			return err
-		}
+	case <-done:
 	case <-time.After(timeout):
 		if cmd.Process != nil {
 			if err := cmd.Process.Kill(); err != nil && !strings.Contains(strings.ToLower(err.Error()), "finished") {

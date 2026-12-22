@@ -1041,11 +1041,9 @@ func (s *phpRuntimeSupervisor) stop(runtimeID string, deleteStatus bool) error {
 		}
 	}
 
+	// The process was asked to end, so it counts as stopped whatever it ends with.
 	select {
-	case err, ok := <-done:
-		if ok && err != nil && !strings.Contains(strings.ToLower(err.Error()), "signal: terminated") {
-			return err
-		}
+	case <-done:
 	case <-time.After(5 * time.Second):
 		if cmd.Process != nil {
 			if err := cmd.Process.Kill(); err != nil && !strings.Contains(strings.ToLower(err.Error()), "finished") {
@@ -1735,11 +1733,9 @@ func (s *psgiRuntimeSupervisor) stop(processID string, deleteStatus bool) error 
 		}
 	}
 
+	// The process was asked to end, so it counts as stopped whatever it ends with.
 	select {
-	case err, ok := <-done:
-		if ok && err != nil && !strings.Contains(strings.ToLower(err.Error()), "signal: terminated") {
-			return err
-		}
+	case <-done:
 	case <-time.After(5 * time.Second):
 		if cmd.Process != nil {
 			if err := cmd.Process.Kill(); err != nil && !strings.Contains(strings.ToLower(err.Error()), "finished") {

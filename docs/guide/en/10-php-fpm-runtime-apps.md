@@ -471,7 +471,9 @@ the app counts as stopped. It runs in its own process group. After it has
 exited or was stopped, tukuyomi kills (`SIGKILL`) the child processes that
 are still running in that group. A stop sends `SIGTERM` to the started
 process only, so a wrapper script should start the program with `exec` or
-pass the signal on; otherwise the program ends without a graceful stop.
+pass the signal on; otherwise the program ends without a graceful stop. Once
+a stop has been requested, the app counts as stopped whatever exit status or
+signal the process ends with.
 
 Center Runtime App Deploy maps a daemon app root to:
 

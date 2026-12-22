@@ -1386,3 +1386,34 @@ func TestRuntimeSupervisorsGoOnWhenOneStopFails(t *testing.T) {
 		check("psgi shutdown", err, len(psgiSup.processes), `psgi process "a": timeout`, `psgi process "c": timeout`)
 	})
 }
+
+// A runtime that was asked to stop counts as stopped whatever it ends with.
+func TestRuntimeSupervisorsCountAnExitAfterStopAsStopped(t *testing.T) {
+	ended := func() chan error {
+		done := make(chan error, 1)
+		done <- errors.New("exit status 1")
+		return done
+	}
+
+	phpSup := &phpRuntimeSupervisor{
+		processes: map[string]*phpRuntimeManagedProcess{"a": {cmd: &exec.Cmd{}, done: ended(), desired: true}},
+		statuses:  map[string]PHPRuntimeProcessStatus{},
+	}
+	if err := phpSup.stop("a", false); err != nil {
+		t.Errorf("php stop: %v", err)
+	}
+	if status := phpSup.statuses["a"]; status.Running || status.LastAction != "stopped" {
+		t.Errorf("php status=%+v, want stopped", status)
+	}
+
+	psgiSup := &psgiRuntimeSupervisor{
+		processes: map[string]*psgiRuntimeManagedProcess{"a": {cmd: &exec.Cmd{}, done: ended(), desired: true}},
+		statuses:  map[string]PSGIRuntimeProcessStatus{},
+	}
+	if err := psgiSup.stop("a", false); err != nil {
+		t.Errorf("psgi stop: %v", err)
+	}
+	if status := psgiSup.statuses["a"]; status.Running || status.LastAction != "stopped" {
+		t.Errorf("psgi status=%+v, want stopped", status)
+	}
+}

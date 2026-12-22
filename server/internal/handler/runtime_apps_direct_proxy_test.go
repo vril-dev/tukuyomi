@@ -2603,3 +2603,21 @@ func TestServeProxyStaticVhostRangeStaysBelowTheDocumentRoot(t *testing.T) {
 		}
 	}
 }
+
+func TestServeProxyRuntimeAppWritesNothingAfterTheClientHasGone(t *testing.T) {
+	site := newStaticRangeSite(t, map[string]string{"digits.txt": "0123456789"}, "")
+	req := httptest.NewRequest(http.MethodGet, "http://docs.example.com/digits.txt", nil)
+	ctx, cancel := context.WithCancel(req.Context())
+	ctx, _ = withNewProxyRequestContextState(ctx)
+	req = req.WithContext(ctx)
+	cancel()
+	rec := httptest.NewRecorder()
+	w := newProxyObservedResponseWriter(rec, ctx)
+	site.ServeHTTP(w, req)
+	if got := proxyAccessLogStatus(req, w); got != proxyStatusClientClosedRequest {
+		t.Fatalf("logged status=%d", got)
+	}
+	if rec.Body.Len() != 0 {
+		t.Fatalf("wrote %q to a client that has gone", rec.Body.String())
+	}
+}

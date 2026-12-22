@@ -73,6 +73,15 @@ func serveDirectProxyTarget(w http.ResponseWriter, r *http.Request, decision pro
 		return fmt.Errorf("no Runtime App metadata found for selected upstream %q (%s)", decision.SelectedUpstream, decision.SelectedUpstreamURL)
 	}
 	resp, err := buildDirectVhostResponse(r, decision, vhost)
+	// The client may have gone while the app was answering. Writing to it would
+	// log the status of the app, or of the failure, for a request it never got.
+	if r.Context().Err() == context.Canceled {
+		markProxyResponseAborted(r.Context())
+		if resp != nil && resp.Body != nil {
+			_ = resp.Body.Close()
+		}
+		return nil
+	}
 	if err != nil {
 		return err
 	}

@@ -68,7 +68,6 @@ status_code="$(
   curl -sS -o "${tmp_body}" -w '%{http_code}' \
     -X POST \
     -b "${cookie_jar}" -c "${cookie_jar}" \
-    -H "X-Tukuyomi-Actor: make-${action}" \
     -H "X-CSRF-Token: ${csrf_token}" \
     -H 'Content-Type: application/json' \
     "${api_base}/php-runtimes/${runtime_id}/${action}"

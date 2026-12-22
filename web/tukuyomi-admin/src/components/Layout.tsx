@@ -111,7 +111,7 @@ const baseNavGroups: NavGroup[] = [
 const settingsNavItem: NavItem = {
   to: "/settings",
   label: "Settings",
-  hint: "startup config, operator identity, verify manifest",
+  hint: "startup config, session, verify manifest",
 };
 
 const notificationsNavItem: NavItem = {

@@ -1,12 +1,10 @@
 import { useCallback, useEffect, useMemo, useState } from "react";
-import type { FormEvent, ReactNode } from "react";
+import type { ReactNode } from "react";
 import {
   apiGetBinary,
   apiGetJson,
   apiPostJson,
   apiPutJson,
-  getOperatorIdentity,
-  setOperatorIdentity,
 } from "@/lib/api";
 import { useAuth } from "@/lib/auth";
 import { useAdminRuntime } from "@/lib/adminRuntime";
@@ -735,9 +733,6 @@ function normalizeWAFEngineCapabilities(
 
 export default function SettingsPanel() {
   const { tx } = useI18n();
-  const [operatorIdentityInput, setOperatorIdentityInput] = useState(() =>
-    getOperatorIdentity(),
-  );
   const [helperNotice, setHelperNotice] = useState("");
   const [helperError, setHelperError] = useState("");
   const [checking, setChecking] = useState(false);
@@ -761,11 +756,6 @@ export default function SettingsPanel() {
   const [showAdvanced, setShowAdvanced] = useState(false);
   const { session, refresh } = useAuth();
   const { readOnly } = useAdminRuntime();
-
-  const hasOperatorIdentity = useMemo(
-    () => operatorIdentityInput.trim().length > 0,
-    [operatorIdentityInput],
-  );
 
   const dirty = useMemo(
     () => JSON.stringify(listenerAdminConfig) !== JSON.stringify(serverConfig),
@@ -813,24 +803,6 @@ export default function SettingsPanel() {
   useEffect(() => {
     void loadSettingsConfig();
   }, [loadSettingsConfig]);
-
-  function onSaveOperatorIdentity(e: FormEvent) {
-    e.preventDefault();
-    setOperatorIdentity(operatorIdentityInput);
-    setHelperError("");
-    setHelperNotice(
-      tx(
-        "Saved. This browser now sends the configured operator identity on /tukuyomi-api requests.",
-      ),
-    );
-  }
-
-  function onClearOperatorIdentity() {
-    setOperatorIdentityInput("");
-    setOperatorIdentity("");
-    setHelperError("");
-    setHelperNotice(tx("Operator identity cleared."));
-  }
 
   async function onVerify() {
     setChecking(true);
@@ -1048,12 +1020,6 @@ export default function SettingsPanel() {
           >
             {tx("session")}{" "}
             {session.authenticated ? tx("active") : tx("missing")}
-          </span>
-          <span
-            className={`px-2 py-0.5 text-xs rounded ${hasOperatorIdentity ? "bg-green-100 text-green-800" : "bg-gray-100 text-gray-700"}`}
-          >
-            {tx("actor")}{" "}
-            {hasOperatorIdentity ? tx("configured") : tx("not set")}
           </span>
         </div>
       </header>
@@ -3247,47 +3213,17 @@ export default function SettingsPanel() {
 
         <p className="text-xs text-neutral-600">
           {tx(
-            "Browser access now uses a signed admin session cookie. Sign in once on the login page, then use this panel to manage optional operator identity metadata and verify the current session.",
+            "Browser access now uses a signed admin session cookie. Sign in once on the login page, then use this panel to verify the current session. Audit records carry the name of the signed-in user.",
           )}
         </p>
 
-        <form onSubmit={onSaveOperatorIdentity} className="space-y-3">
-          <div className="space-y-1">
-            <label
-              className="block text-xs text-neutral-600"
-              htmlFor="operator-identity-input"
-            >
-              {tx("Audit operator identity")}
-            </label>
-            <input
-              id="operator-identity-input"
-              type="text"
-              value={operatorIdentityInput}
-              onChange={(e) => setOperatorIdentityInput(e.target.value)}
-              className="w-full rounded border border-neutral-200 bg-white"
-              placeholder={tx("alice@example.com")}
-            />
-            <p className="text-xs text-neutral-500">
-              {tx("Stored in localStorage and sent as")}{" "}
-              <code>X-Tukuyomi-Actor</code>{" "}
-              {tx("on admin API requests when set.")}
-            </p>
-          </div>
-
-          <div className="flex flex-wrap items-center gap-2">
-            <button type="submit">{tx("Save")}</button>
-            <button
-              type="button"
-              onClick={onVerify}
-              disabled={checking || !session.authenticated}
-            >
-              {checking ? tx("Verifying...") : tx("Verify Session")}
-            </button>
-            <button type="button" onClick={onClearOperatorIdentity}>
-              {tx("Clear operator identity")}
-            </button>
-          </div>
-        </form>
+        <button
+          type="button"
+          onClick={onVerify}
+          disabled={checking || !session.authenticated}
+        >
+          {checking ? tx("Verifying...") : tx("Verify Session")}
+        </button>
 
         {helperNotice ? (
           <div className="rounded border border-green-300 bg-green-50 px-3 py-2 text-xs text-green-900">

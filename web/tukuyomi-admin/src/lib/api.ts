@@ -1,8 +1,5 @@
 const API_BASE = "/tukuyomi-api";
 const CSRF_COOKIE_NAME = "tukuyomi_admin_csrf";
-const OPERATOR_IDENTITY_STORAGE_KEY = "tukuyomi_operator_identity";
-
-let runtimeOperatorIdentity = "";
 
 export const AUTH_REQUIRED_EVENT = "tukuyomi-admin-auth-required";
 
@@ -52,45 +49,8 @@ async function readAPIErrorMessage(res: Response, payload?: unknown) {
   return text || `HTTP ${res.status}`;
 }
 
-function canUseStorage() {
-  return typeof window !== "undefined" && typeof window.localStorage !== "undefined";
-}
-
-function readStoredOperatorIdentity() {
-  if (!canUseStorage()) {
-    return "";
-  }
-  try {
-    return (window.localStorage.getItem(OPERATOR_IDENTITY_STORAGE_KEY) || "").trim();
-  } catch {
-    return "";
-  }
-}
-
-runtimeOperatorIdentity = readStoredOperatorIdentity();
-
 export function getAPIBasePath() {
   return API_BASE;
-}
-
-export function getOperatorIdentity() {
-  return runtimeOperatorIdentity;
-}
-
-export function setOperatorIdentity(raw: string) {
-  runtimeOperatorIdentity = (raw || "").trim();
-  if (!canUseStorage()) {
-    return;
-  }
-  try {
-    if (runtimeOperatorIdentity) {
-      window.localStorage.setItem(OPERATOR_IDENTITY_STORAGE_KEY, runtimeOperatorIdentity);
-    } else {
-      window.localStorage.removeItem(OPERATOR_IDENTITY_STORAGE_KEY);
-    }
-  } catch {
-    // ignore storage errors
-  }
 }
 
 function readCookie(name: string) {
@@ -110,12 +70,6 @@ function readCookie(name: string) {
 function isSafeMethod(method: string) {
   const normalized = method.toUpperCase();
   return normalized === "GET" || normalized === "HEAD" || normalized === "OPTIONS";
-}
-
-function withAdminHeaders(headers: Headers) {
-  if (runtimeOperatorIdentity) {
-    headers.set("X-Tukuyomi-Actor", runtimeOperatorIdentity);
-  }
 }
 
 function withCSRF(headers: Headers, method: string) {
@@ -145,7 +99,6 @@ function emitAuthRequired() {
 async function apiFetch(path: string, init: RequestInit = {}) {
   const method = String(init.method || "GET").toUpperCase();
   const headers = new Headers(init.headers || {});
-  withAdminHeaders(headers);
   withCSRF(headers, method);
 
   const res = await fetch(`${API_BASE}${path}`, {

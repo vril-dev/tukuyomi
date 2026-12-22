@@ -22,17 +22,31 @@ type testAdminAuditEntry struct {
 	Count   int    `json:"count"`
 }
 
-func TestAdminAuditActorPrefersOperatorIdentity(t *testing.T) {
+func TestAdminAuditActorIgnoresActorHeader(t *testing.T) {
 	gin.SetMode(gin.TestMode)
 
-	rec := httptest.NewRecorder()
-	c, _ := gin.CreateTestContext(rec)
-	req := httptest.NewRequest(http.MethodGet, "/", nil)
-	req.Header.Set("X-Tukuyomi-Actor", "alice@example.com")
-	c.Request = req
+	for _, tc := range []struct {
+		name          string
+		authenticated string
+		want          string
+	}{
+		{name: "authenticated name", authenticated: "operator-user", want: "operator-user"},
+		{name: "no authenticated name", want: "unknown"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			rec := httptest.NewRecorder()
+			c, _ := gin.CreateTestContext(rec)
+			req := httptest.NewRequest(http.MethodPut, "/", nil)
+			req.Header.Set("X-Tukuyomi-Actor", "owner")
+			c.Request = req
+			if tc.authenticated != "" {
+				c.Set("tukuyomi.admin_auth_fallback_actor", tc.authenticated)
+			}
 
-	if got := adminAuditActor(c); got != "alice@example.com" {
-		t.Fatalf("actor=%q want=%q", got, "alice@example.com")
+			if got := adminAuditActor(c); got != tc.want {
+				t.Fatalf("actor=%q want=%q", got, tc.want)
+			}
+		})
 	}
 }
 
@@ -91,7 +105,7 @@ func TestAppendAndReadAdminAuditLatest(t *testing.T) {
 	rec := httptest.NewRecorder()
 	c, _ := gin.CreateTestContext(rec)
 	req := httptest.NewRequest(http.MethodGet, "/", nil)
-	req.Header.Set("X-Tukuyomi-Actor", "alice@example.com")
+	c.Set("tukuyomi.admin_auth_fallback_actor", "alice@example.com")
 	req.RemoteAddr = "198.51.100.30:4000"
 	req.Header.Set("X-Real-IP", "203.0.113.7")
 	req.Header.Set("X-Forwarded-For", "203.0.113.8")

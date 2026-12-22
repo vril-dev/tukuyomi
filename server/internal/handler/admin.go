@@ -94,9 +94,6 @@ func adminAuditActor(c *gin.Context) string {
 	if c == nil {
 		return "unknown"
 	}
-	if actor := strings.TrimSpace(c.GetHeader("X-Tukuyomi-Actor")); actor != "" {
-		return actor
-	}
 	if actor := strings.TrimSpace(c.GetString("tukuyomi.admin_auth_fallback_actor")); actor != "" {
 		return actor
 	}

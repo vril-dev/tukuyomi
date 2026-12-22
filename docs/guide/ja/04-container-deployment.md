@@ -87,7 +87,7 @@ operator contract は次のとおりです。
   外れる
 - admin への到達可否は、引き続き `admin.external_mode` と
   `admin.trusted_cidrs` で決まる
-- built-in TLS / HTTP redirect / HTTP/3 は、この slice では public listener
+- built-in TLS / HTTP redirect / HTTP/3 は、現在の実装では public listener
   専用
 - listener 分離と source guard は別物なので混同しない
 - コンテナ platform では、意図的に private network へ出すのでない限り、
@@ -99,9 +99,15 @@ operator contract は次のとおりです。
 扱います。具体的には次のようなルールです。
 
 - readiness は public listener を見る
-- old task / pod を外す前に new task / pod を起動する
+- frontend を複製する構成（Tier 2）では、old task / pod を外す前に
+  new task / pod を起動する。single-instance（Tier 1）では revision を
+  重ねられないので、old task / pod を先に止める（4.2 節）
 - ingress / load balancer から old task / pod への新規 connection を止める
-- old task / pod は少なくとも `server.graceful_shutdown_timeout_sec` 以上残す
+- old task / pod は少なくとも `server.graceful_shutdown_timeout_sec` 以上残す。
+  container 内で supervisor を動かす場合（`runtime.process_model` が
+  `supervised`）は、さらに 5 秒を足す。platform の停止 timeout（Compose の
+  `stop_grace_period` など）もこれに合わせて長くする。この timeout が尽きると、
+  設定値にかかわらず platform が container を終了させる
 - 通常の Docker / Kubernetes 内では **systemd socket activation には依存
   しない**
 - HTTP/3 は process replacement をまたいだ QUIC connection continuity を
@@ -157,6 +163,11 @@ docker build -f server/Dockerfile -t tukuyomi:local server
 config の copy、CRS の install（既定のバージョン）までを image build 内で完結
 させる構成が用意されています。
 
+この build は途中で DB を作るので、先に `data/conf/config.json` の
+`admin.session_secret` に 16 文字以上の乱数を設定してください。リポジトリには
+この値が無く、無いままだと build が止まります。設定した値は image に入るので、
+本番では配備時に render した `config.json` で置き換えます（4.9 節）。
+
 ```bash
 docker build -f docs/build/Dockerfile.example -t tukuyomi:deploy .
 ```
@@ -198,6 +209,12 @@ Tier 1 の official な mutable single-instance で **最低限必要な writabl
 - `/app/data/scheduled-tasks`
 - `/app/audit`
 - `/app/data/persistent`（`persistent_storage.backend=local` の場合）
+- `/app/db`（`storage.db_driver=sqlite` の場合。既定）
+
+`/app/db/tukuyomi.db` は image の中に作られます。`/app/db` を mount せず、MySQL /
+PostgreSQL も使わないと、task や Pod を置き換えるたびに、管理 user、proxy 設定、
+WAF rule の変更が image を作ったときの状態に戻ります。sample artifact は `/app/db`
+を mount していません。
 
 ephemeral local state を許容しない運用なら、これらを platform 側で mount して
 ください。
@@ -404,7 +421,7 @@ dedicated scheduler artifact:
 - `proxyphpfpm`
 
 Azure Container Apps sample は primary ingress を 1 つだけ持ちます。
-`admin.listen_addr` を有効にする場合も、この first slice では admin port は
+`admin.listen_addr` を有効にする場合も、この sample では admin port は
 **private path のまま** にし、別途 internal exposure を外側で組んでください。
 
 将来 frontend instance を複数にするときのルール:
@@ -419,7 +436,8 @@ dedicated scheduler artifact:
 ### 4.10.4　ローカル検証 / operator reference
 
 repository に同梱された Docker Compose 導線は、同じ topology をローカルで
-確認するための reference として残しています。
+確認するための reference として残しています。4.6.2 節と同じく、先に
+`data/conf/config.json` の `admin.session_secret` を設定してください。
 
 ```bash
 make compose-up
@@ -449,7 +467,9 @@ client -> ALB / nginx / ingress -> tukuyomi container -> app container/service
 - `scripts/install_crs.sh` は image build 時でも startup 時でも実行できます。
   1 番目の引数で別の tag を渡さない限り、既定のバージョンの CRS を install します。
   稼働中の配備の CRS を更新する方法は第13章 13.8 節にあります。
-- runtime で policy file を変更したい場合は `/app/conf` を mount してください。
+- policy file の初期値を image に入れずに渡したい場合は `/app/conf` を mount して
+  ください。読み込むのは `db-import` を実行したときだけで、そのとき DB の内容を
+  JSON の値で置き換えます。稼働中の変更は管理 UI か API で行います。
   WAF/CRS asset は `/app/data/tmp` staging から DB へ import します。
 - repository 同梱の `docker-compose.yml` には、`scheduled-tasks` profile 配下
   で `scheduled-task-runner` sidecar が入ります。
@@ -467,14 +487,14 @@ client -> ALB / nginx / ingress -> tukuyomi container -> app container/service
   make compose-up
   ```
 
-- `make compose-up` は `coraza` と一緒に `scheduled-task-runner` を起動します。起動の前に組み込みの archive task を一度だけ登録する（`bootstrap-scheduled-task-defaults`）ので、先に `make db-import` を実行してください。生の command もこの順番を守ります。`coraza` は起動時に scheduled task を読むので、task の登録は service の起動前に行い、動いている間には行いません。
+- `make compose-up` は `coraza` と一緒に `scheduled-task-runner` を起動します。起動の前に組み込みの archive task を一度だけ登録する（`bootstrap-scheduled-task-defaults`）ので、初回だけ、先に `make db-import` を実行してください（実行するたびに DB の設定が seed の内容に置き換わります）。生の command もこの順番を守ります。`coraza` は起動時に scheduled task を読むので、task の登録は service の起動前に行い、動いている間には行いません。
 - 生の compose コマンド:
 
   ```bash
   PUID="$(id -u)" GUID="$(id -g)" docker compose build coraza
   PUID="$(id -u)" GUID="$(id -g)" docker compose --profile scheduled-tasks stop coraza scheduled-task-runner
   PUID="$(id -u)" GUID="$(id -g)" docker compose run --rm --no-deps coraza /app/server bootstrap-scheduled-task-defaults
-  PUID="$(id -u)" GUID="$(id -g)" docker compose --profile scheduled-tasks up -d coraza scheduled-task-runner
+  PUID="$(id -u)" GUID="$(id -g)" docker compose --profile scheduled-tasks up -d --build coraza scheduled-task-runner
   ```
 
 - `artisan schedule:run` のような application command を動かすには、

@@ -198,7 +198,8 @@ func CanInjectTelemetry(cfg InjectionConfig, req *http.Request, res *http.Respon
 	if req.Method != http.MethodGet || !LooksLikeBrowserRequest(req) || !isLikelyHTMLNavigation(req) {
 		return false
 	}
-	if res.StatusCode < 200 || res.StatusCode >= 300 {
+	// A script added to a partial body would no longer match its Content-Range.
+	if res.StatusCode < 200 || res.StatusCode >= 300 || res.StatusCode == http.StatusPartialContent {
 		return false
 	}
 	if !strings.Contains(strings.ToLower(strings.TrimSpace(res.Header.Get("Content-Type"))), "text/html") {

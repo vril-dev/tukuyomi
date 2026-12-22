@@ -2,6 +2,7 @@ package handler
 
 import (
 	"bytes"
+	"context"
 	"encoding/json"
 	"io"
 	"net/http"
@@ -512,5 +513,38 @@ func TestSecurityAuditEvidenceStaysInBlobDirForHostileRequestID(t *testing.T) {
 	}
 	if name := entries[0].Name(); strings.ContainsAny(name, `/\`) || strings.Contains(name, "..") {
 		t.Fatalf("unsafe evidence file name %q", name)
+	}
+}
+
+// The final status of an audit record is the status that the access log
+// records: 499 for a client that left before the answer.
+func TestSecurityAuditFinalStatusMatchesAccessLog(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+	rt := testSecurityAuditRuntime(t.TempDir())
+	setSecurityAuditRuntimeForTest(t, rt)
+
+	rec := httptest.NewRecorder()
+	c, _ := gin.CreateTestContext(rec)
+	ctx, cancel := context.WithCancel(context.Background())
+	ctx, _ = withNewProxyRequestContextState(ctx)
+	c.Request = httptest.NewRequest(http.MethodGet, "https://proxy.example.com/search", nil).WithContext(ctx)
+	trail := newSecurityAuditTrail(c.Request, "req-left", "203.0.113.9", "JP")
+	if trail == nil {
+		t.Fatal("expected audit trail")
+	}
+	trail.addNode(securityAuditDecisionNode{Phase: "pre_waf", PolicyFamily: "semantic", Matched: true, SourceEvent: "semantic_anomaly", ActionCandidate: "log", ActionEffective: "log"})
+	cancel()
+	trail.Finalize(c)
+
+	items, err := readSecurityAuditByReqID("req-left")
+	if err != nil {
+		t.Fatalf("readSecurityAuditByReqID: %v", err)
+	}
+	if len(items) != 1 {
+		t.Fatalf("items=%d want=1", len(items))
+	}
+	want := proxyAccessLogStatus(c.Request, c.Writer)
+	if want != proxyStatusClientClosedRequest || items[0].FinalStatus != want {
+		t.Fatalf("audit final status=%d access log status=%d want %d", items[0].FinalStatus, want, proxyStatusClientClosedRequest)
 	}
 }

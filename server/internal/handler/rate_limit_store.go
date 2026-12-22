@@ -697,6 +697,9 @@ func buildRateLimitRuntimeFromRaw(raw []byte) (*runtimeRateLimitConfig, error) {
 		if err != nil {
 			return nil, fmt.Errorf("hosts[%q]: %w", rawHost, err)
 		}
+		if _, exists := runtime.Hosts[hostKey]; exists {
+			return nil, fmt.Errorf("hosts[%q]: duplicate normalized host scope %q", rawHost, hostKey)
+		}
 		hostObject, err := decodeRateLimitObjectValue(rawScope, fmt.Sprintf("hosts[%q]", rawHost))
 		if err != nil {
 			return nil, err

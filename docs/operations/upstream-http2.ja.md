@@ -2,7 +2,7 @@
 
 `tukuyomi` は以前から `force_http2` によって、HTTPS 上流サーバーとの HTTP/2 交渉を扱っていました。ただし、この設定は「すべての上流接続を厳密に HTTP/2 へ固定するスイッチ」と誤解されやすい名前です。
 
-この文書では、現在の運用モデル、runtime 全体へ適用する平文 HTTP/2 設定、名前付き upstream と route 直指定 upstream を混在させる場合の考え方を整理します。
+この文書では、現在の運用モデル、runtime 全体へ適用する平文 HTTP/2 設定、HTTP と HTTPS の名前付き upstream を混在させる場合の考え方を整理します。
 
 このページが扱うのは Gateway から upstream への transport です。client から
 Gateway への受信側 HTTP/2 は、公開 HTTPS リスナー設定の `server.http2.enabled`
@@ -28,10 +28,9 @@ Gateway への受信側 HTTP/2 は、公開 HTTPS リスナー設定の `server.
 - 影響対象は runtime が扱う上流向け通信全体
   - primary upstream
   - 名前付き upstream
-  - route に直接書いた upstream URL
   - active health check
 - 設定される upstream はすべて `http://` スキームである必要がある
-- `tls_client_cert` / `tls_client_key` とは併用できない
+- upstream の TLS 設定（runtime 全体と upstream 単位の両方）や `upstreams[].http2_mode` とは併用できない
 - 1 つの runtime で `http://` と `https://` を混在させる構成はサポートしない
 
 `h2c_upstream` は、信頼済みの内部ネットワーク上で、上流サーバーが平文 HTTP/2 を明示的に待ち受けている場合だけを想定しています。HTTP/1.1 の Upgrade 方式ではありません。
@@ -105,31 +104,7 @@ runtime 全体の既定値:
 
 - runtime 全体の TLS 既定値は HTTPS upstream に適用される。名前付き upstream 側に TLS 設定があれば、その値で上書きされる
 - upstream 単位の TLS 設定は `https://` upstream にだけ有効
-- この対象範囲では、絶対 URL で直接指定した route target は runtime 全体の TLS 設定だけを使う。route 単位の TLS 上書きは未対応
 - `h2c_prior_knowledge` は引き続き `http://` 専用で、upstream TLS 設定は使わない
-
-### route 直指定 target
-
-route の target が絶対 URL で直接指定した upstream の時だけ、`action.upstream_http2_mode` または `action.canary_upstream_http2_mode` を使います:
-
-```json
-{
-  "routes": [
-    {
-      "name": "h2c-direct",
-      "match": { "path": { "type": "prefix", "value": "/bench" } },
-      "action": {
-        "upstream": "http://h2c-direct.internal:8080",
-        "upstream_http2_mode": "h2c_prior_knowledge"
-      }
-    }
-  ]
-}
-```
-
-- route 単位の上書きは、名前付き upstream 参照には適用しない
-- route 直指定 target はリクエスト単位で扱う。active health や `/status.backends` 用の管理対象 backend state は作らない
-- health 管理された混在構成と安定した可観測性が必要な場合は、名前付き upstream を使う
 
 ## runtime で確認できる項目
 
@@ -151,8 +126,7 @@ Status API の主な項目:
 - 単純に runtime 全体で HTTPS upstream の HTTP/2 優先度を上げたい場合は、`force_http2=true` を使う
 - `h2c_upstream=true` は、runtime 配下の upstream がすべて平文 HTTP/2 に対応している時だけ使う
 - HTTP と HTTPS が混在する upstream 構成では、`h2c_upstream=false` を維持し、`upstreams[].http2_mode` を使う
-- 絶対 URL で直接指定した HTTPS route target の TLS は runtime 全体の既定値を使う。upstream 単位の TLS 上書きは名前付き upstream 向け
-- route 単位の `*_http2_mode` は、名前付き upstream 参照ではなく、絶対 URL で直接指定した upstream 向け
+- mode は route ではなく upstream に指定する。`action.upstream_http2_mode` に `default` 以外を指定した route は、検証で拒否される
 - retry、passive health、active health check は、実際に選ばれた接続先と同じ transport mode に追従する
 - ヘッダー指定 / body 条件付き health check も、同じ transport mode に追従する
 - `upstream_keepalive_sec` で HTTP/1.1 / HTTPS / h2c upstream への TCP keepalive 間隔を制御できます。reload 後の実効値は `/status` で確認してください
@@ -160,7 +134,9 @@ Status API の主な項目:
 - クライアントはアップロードの途中でも、HTTP/1 の upstream が返す `413` などの応答を受け取れます。アップロードが終わる前に応答が終わると、tukuyomi はその upstream への接続を閉じます
 - HTTP/1 のクライアントは、tukuyomi がリクエストを読み終えた後なら、接続を切って upstream へのリクエストや接続待ちを取り消せます。送信側だけを閉じた場合も切断として扱います。tukuyomi は再試行せず、パッシブヘルスチェックとサーキットブレーカーで upstream の障害に数えません
 - HTTP/2 の upstream への接続は、複数のリクエストが共有します。応答の時間切れ、アップロードの停滞、クライアントの切断、クライアントが読み取らない応答は、そのリクエストだけを終わらせ、同じ接続のほかのリクエストには影響しません。`response_header_timeout` は、リクエストを本文まで送り終えてから、応答のヘッダーを待つ時間です。時間切れの後は PING で接続を確かめ、応答がなければ接続を閉じます
-- upstream が GOAWAY または `REFUSED_STREAM` で「処理していない」と知らせたリクエストは、新しい接続などで送り直します（最大 3 回）。`retry_attempts` の設定は要りません。本文をもう一度読めないリクエストは送り直さず、失敗として扱います
-- retry（`retry_attempts`、`retry_methods`）でリクエストを送り直すのは、本文をもう一度読める場合だけです。`buffer_request_body` を有効にしたルートか、本文の無いリクエストが当たります。それ以外は 1 回だけ送り、最初の応答を返します。1.7.3 からは、`Content-Length` も `Content-Type` も付けない HTTP/3 のリクエスト（ブラウザーの `GET` など）に本文が無ければ、そのパスを WAF が検査するかどうかにかかわらず、本文の無いリクエストとして扱います。送り直すことも、応答キャッシュを使うこともできます
+- upstream が GOAWAY または `REFUSED_STREAM` で「処理していない」と知らせたリクエストは、`retry_attempts` の設定が無くても送り直します。1 回目はすぐに、その後は 10 ミリ秒、20 ミリ秒、40 ミリ秒…（それぞれ最大 10 % 加算）の間隔を空けて、最大 7 回です。間隔の合計は 1 秒に満たないので、すべて断る upstream でも、502 を返すまでや、`retry_attempts` で別の upstream に送るまでの時間はほとんど延びません。待っている間にクライアントが切断するか期限が来ると、そこで終わります。本文をもう一度読めないリクエストは送り直さず、失敗として扱います。エラーコード付きの GOAWAY を受けたときは、その接続の最初のリクエストを送り直しません
+- upstream が処理したかもしれないリクエストは、`net/http` と同じく、次の条件をすべて満たす場合だけ 1 回送り直します。条件は、その接続で先に別のリクエストを送っていたこと、応答が 1 バイトも届く前に接続が終わったこと、リクエストに本文が無いこと、メソッドが `GET`、`HEAD`、`OPTIONS`、`TRACE` のどれかであるか `Idempotency-Key`・`X-Idempotency-Key` ヘッダーが付いていることです。それ以外は失敗として扱います
+- 新しいリクエストは、upstream に開いている HTTP/2 の接続を古いものから順に試します。送り直しで最初に試す接続は、送り直し 1 回ごとに（ほかのリクエストの分も数えて）1 つずつずらします。nginx の `keepalive_requests` のように、一定数のリクエストで接続を閉じる upstream で、1 つの接続に断られたリクエストが、次に閉じられる接続へ集中しないようにするためです
+- retry（`retry_attempts`、`retry_methods`）は、プールの中の別の接続先に 1 回ずつ送り直します。upstream が 1 つのルートでは再送しません。また、送り直すのは本文をもう一度読める場合だけです。`buffer_request_body`（プロキシ全体の設定）を有効にしているときか、本文の無いリクエストが当たります。それ以外は 1 回だけ送り、最初の応答を返します。1.7.3 からは、`Content-Length` も `Content-Type` も付けない HTTP/3 のリクエスト（ブラウザーの `GET` など）に本文が無ければ、そのパスを WAF が検査するかどうかにかかわらず、本文の無いリクエストとして扱います。送り直すことも、応答キャッシュを使うこともできます
 - 本文の無いリクエストは、本文のフレーミングを付けずに upstream へ送ります。HTTP/1 の upstream には空のチャンク形式の本文を送らず、HTTP/2 の upstream には空の DATA フレームを送りません。本文の無い `POST`、`PUT`、`PATCH` には `Content-Length: 0` を付けます
-- HTTP/2 または HTTP/3 のクライアントから届いた、トレーラーだけで本文のデータが無いリクエストは、HTTP/2 と HTTP/1 のどちらの upstream にも、トレーラーを付けたまま転送します
+- HTTP/2 または HTTP/3 のクライアントが `Trailer` ヘッダーで予告したトレーラーは、本文のデータの有無にかかわらず、HTTP/2 と HTTP/1 のどちらの upstream へも転送します。値は本文の終わりで読むため、クライアントが最後にしか分からない値（チェックサムや最終ステータスなど）も届きます。トレーラーを予告したリクエストは、HTTP/1 の upstream へは chunked 形式の本文で、HTTP/2 の upstream へは `content-length` 無しで送ります。予告の無いトレーラーは、upstream に届かないことがあります。トレーラーを予告しないリクエストは、クライアントが送ったままの形式で送ります。HTTP/1 のクライアントのトレーラーは転送しません

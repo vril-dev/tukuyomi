@@ -7,6 +7,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"math/rand/v2"
 	"net"
 	"net/http"
 	"net/http/httptrace"
@@ -15,6 +16,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"tukuyomi/internal/proxybuffer"
@@ -25,19 +27,25 @@ import (
 )
 
 const (
-	nativeHTTP2InitialWindowSize     int64  = 65535
-	nativeHTTP2DefaultMaxFrameSize   uint32 = 16384
-	nativeHTTP2MaxFrameSizeLimit     uint32 = 1<<24 - 1
-	nativeHTTP2DefaultMaxConcurrent  uint32 = 100
-	nativeHTTP2LocalMaxConcurrent    uint32 = 256
-	nativeHTTP2MaxHeaderListBytes    uint32 = 1 << 20
-	nativeHTTP2WriteQueueBuffer             = 128
-	nativeHTTP2DefaultSettingsWait          = 5 * time.Second
-	nativeHTTP2PingWait                     = 5 * time.Second
-	nativeHTTP2RapidResetWindow             = 1 * time.Second
-	nativeHTTP2RapidResetLimit              = 64
-	nativeHTTP2MaxGoAwayDebugBytes          = 1024
-	nativeHTTP2MaxUnprocessedRetries        = 3
+	nativeHTTP2InitialWindowSize    int64  = 65535
+	nativeHTTP2DefaultMaxFrameSize  uint32 = 16384
+	nativeHTTP2MaxFrameSizeLimit    uint32 = 1<<24 - 1
+	nativeHTTP2DefaultMaxConcurrent uint32 = 100
+	nativeHTTP2LocalMaxConcurrent   uint32 = 256
+	nativeHTTP2MaxHeaderListBytes   uint32 = 1 << 20
+	nativeHTTP2WriteQueueBuffer            = 128
+	nativeHTTP2DefaultSettingsWait         = 5 * time.Second
+	nativeHTTP2PingWait                    = 5 * time.Second
+	nativeHTTP2RapidResetWindow            = 1 * time.Second
+	nativeHTTP2RapidResetLimit             = 64
+	nativeHTTP2MaxGoAwayDebugBytes         = 1024
+	// A request is sent again as often as golang.org/x/net/http2 does, up to
+	// seven times, and with a pause that doubles in the same way: the first retry
+	// at once, later ones after 10 ms, 20 ms, 40 ms and so on. x/net starts with
+	// 1 s. That adds up to a minute with an upstream that refuses everything, in
+	// which the Gateway could have tried another upstream or answered 502.
+	nativeHTTP2MaxRetries = 7
+	nativeHTTP2RetryWait  = 10 * time.Millisecond
 )
 
 var (
@@ -63,13 +71,21 @@ type nativeHTTP2Transport struct {
 	tlsWait    time.Duration
 	idleWait   time.Duration
 	pingWait   time.Duration
+	retryWait  time.Duration
 	maxConns   int
 
 	mu       sync.Mutex
 	sessions map[nativeHTTP2ConnKey][]*nativeHTTP2Session
+	next     uint // where the next request that is sent again starts to look for a session
 	active   map[nativeHTTP2ConnKey]int
 	waiters  map[nativeHTTP2ConnKey][]chan struct{}
 	closed   bool
+
+	// closeIdle is set by CloseIdleConnections, as in net/http: a session that
+	// has requests then is closed when the last one ends. Unlike net/http, a
+	// new request does not clear it, because the Gateway calls
+	// CloseIdleConnections only on a transport that it stops using.
+	closeIdle atomic.Bool
 }
 
 type nativeHTTP2ConnKey struct {
@@ -108,6 +124,7 @@ func buildProxyNativeHTTP2Transport(cfg ProxyRulesConfig, profile proxyTransport
 		tlsWait:    5 * time.Second,
 		idleWait:   time.Duration(cfg.IdleConnTimeout) * time.Second,
 		pingWait:   nativeHTTP2PingWait,
+		retryWait:  nativeHTTP2RetryWait,
 		maxConns:   cfg.MaxConnsPerHost,
 		sessions:   make(map[nativeHTTP2ConnKey][]*nativeHTTP2Session),
 		active:     make(map[nativeHTTP2ConnKey]int),
@@ -154,8 +171,9 @@ func (t *nativeHTTP2Transport) RoundTrip(req *http.Request) (*http.Response, err
 		serverName: nativeHTTP1ServerName(t.tlsConfig, req.URL.Hostname()),
 		mode:       t.mode,
 	}
+	maybeProcessedRetried := false
 	for attempt := 0; ; attempt++ {
-		st, err := t.acquireStream(req.Context(), key, req.URL.Hostname(), req)
+		st, err := t.acquireStream(req.Context(), key, req.URL.Hostname(), req, attempt > 0)
 		if errors.Is(err, errNativeHTTP2UseHTTP1Fallback) && t.fallbackH1 != nil {
 			return t.fallbackH1.RoundTrip(req)
 		}
@@ -163,15 +181,45 @@ func (t *nativeHTTP2Transport) RoundTrip(req *http.Request) (*http.Response, err
 			return nil, err
 		}
 		resp, err := st.session.roundTrip(req, st)
-		if err == nil || req.Context().Err() != nil || attempt >= nativeHTTP2MaxUnprocessedRetries || !nativeHTTP2RequestUnprocessed(err) {
+		if err == nil || req.Context().Err() != nil || attempt >= nativeHTTP2MaxRetries {
+			return resp, err
+		}
+		switch {
+		case nativeHTTP2RequestUnprocessed(err):
+		case !maybeProcessedRetried && nativeHTTP2RequestMayBeSentAgain(req, st, err):
+			// The connection ended, perhaps before the upstream read the
+			// request: once, as net/http does.
+			maybeProcessedRetried = true
+		default:
 			return resp, err
 		}
 		again := nativeHTTP2RequestAgain(req)
 		if again == nil {
 			return nil, err
 		}
+		if pause := nativeHTTP2RetryPause(t.retryWait, attempt); pause > 0 {
+			timer := time.NewTimer(pause)
+			select {
+			case <-timer.C:
+			case <-req.Context().Done():
+				timer.Stop()
+				return nil, req.Context().Err()
+			}
+		}
 		req = again
 	}
+}
+
+// nativeHTTP2RetryPause is the pause before the retry that follows the failed
+// attempt, as in the retry loop of golang.org/x/net/http2: none after the first
+// attempt, then wait, 2*wait, 4*wait and so on, plus up to 10 %.
+func nativeHTTP2RetryPause(wait time.Duration, attempt int) time.Duration {
+	if attempt == 0 {
+		return 0
+	}
+	backoff := float64(uint(1) << uint(attempt-1))
+	backoff += backoff * (0.1 * rand.Float64())
+	return time.Duration(float64(wait) * backoff)
 }
 
 // nativeHTTP2RequestUnprocessed reports whether the upstream said that it did
@@ -180,6 +228,17 @@ func (t *nativeHTTP2Transport) RoundTrip(req *http.Request) (*http.Response, err
 func nativeHTTP2RequestUnprocessed(err error) bool {
 	var streamErr nativeHTTP2StreamError
 	return errors.As(err, &streamErr) && (streamErr.Unprocessed || streamErr.Code == http2.ErrCodeRefusedStream)
+}
+
+// nativeHTTP2RequestMayBeSentAgain reports whether req, which failed on st
+// with err, may be sent again although the upstream may have processed it. It
+// follows persistConn.shouldRetryRequest of net/http: the connection was used
+// before (an earlier stream, as isReused), it ended without any byte of the
+// response, 1xx included, and the request has no body and a method that does
+// not change anything or that the client marked as idempotent (isReplayable).
+func nativeHTTP2RequestMayBeSentAgain(req *http.Request, st *nativeHTTP2Stream, err error) bool {
+	return st.id > 1 && !st.responseBytesSeen() && nativeHTTP1RetryableConnError(err) &&
+		!nativeHTTP2RequestHasBody(req) && nativeHTTP1RequestReplayable(req)
 }
 
 // nativeHTTP2RequestAgain returns req for another attempt, or nil when its
@@ -207,6 +266,9 @@ func (t *nativeHTTP2Transport) CloseIdleConnections() {
 	if t == nil {
 		return
 	}
+	// Set before the idle sessions are collected: a session that becomes idle
+	// after that closes itself.
+	t.closeIdle.Store(true)
 	var sessions []*nativeHTTP2Session
 	t.mu.Lock()
 	for _, list := range t.sessions {
@@ -225,12 +287,12 @@ func (t *nativeHTTP2Transport) CloseIdleConnections() {
 	}
 }
 
-func (t *nativeHTTP2Transport) acquireStream(ctx context.Context, key nativeHTTP2ConnKey, hostname string, req *http.Request) (*nativeHTTP2Stream, error) {
+func (t *nativeHTTP2Transport) acquireStream(ctx context.Context, key nativeHTTP2ConnKey, hostname string, req *http.Request, again bool) (*nativeHTTP2Stream, error) {
 	if ctx == nil {
 		ctx = context.Background()
 	}
 	for {
-		for _, s := range t.snapshotSessions(key) {
+		for _, s := range t.snapshotSessions(key, again) {
 			st, ok, err := s.openStream(ctx, req)
 			if err != nil {
 				return nil, err
@@ -276,12 +338,23 @@ func (t *nativeHTTP2Transport) acquireStream(ctx context.Context, key nativeHTTP
 	}
 }
 
-func (t *nativeHTTP2Transport) snapshotSessions(key nativeHTTP2ConnKey) []*nativeHTTP2Session {
+// snapshotSessions returns the sessions of key in the order in which a request
+// tries them: the oldest first. A request that is sent again starts one session
+// after the one that the previous such request started with. Requests that
+// were refused by the oldest session then do not all go to the next oldest one,
+// which an upstream with a limit on the requests of a connection closes next.
+func (t *nativeHTTP2Transport) snapshotSessions(key nativeHTTP2ConnKey, again bool) []*nativeHTTP2Session {
 	t.mu.Lock()
 	defer t.mu.Unlock()
 	list := t.sessions[key]
 	out := make([]*nativeHTTP2Session, len(list))
-	copy(out, list)
+	start := 0
+	if again && len(list) > 0 {
+		start = int(t.next % uint(len(list)))
+		t.next++
+	}
+	n := copy(out, list[start:])
+	copy(out[n:], list[:start])
 	return out
 }
 
@@ -709,8 +782,14 @@ func (s *nativeHTTP2Session) handleFrame(frame http2.Frame) error {
 			return nil
 		}
 		// An upstream that answered without reading the whole request sends
-		// NO_ERROR after its complete response (RFC 9113 section 8.1).
-		if !st.remoteClosedSeen() {
+		// NO_ERROR after its complete response (RFC 9113 section 8.1), and
+		// one that does not take a request now sends REFUSED_STREAM (section
+		// 8.7). The Gateway sends a refused request again, so counting those
+		// would close the connection on the requests that are in progress.
+		// Once the response has begun, a refusal is not one: the request is
+		// not sent again and the reset counts.
+		refused := f.ErrCode == http2.ErrCodeRefusedStream && !st.responseStarted()
+		if !st.remoteClosedSeen() && !refused {
 			if err := s.recordInboundRSTStream(time.Now()); err != nil {
 				return err
 			}
@@ -814,7 +893,10 @@ func (s *nativeHTTP2Session) handleGoAway(f *http2.GoAwayFrame) error {
 	}
 	s.mu.Unlock()
 	for _, st := range failed {
-		s.releaseStream(st, nativeHTTP2StreamError{StreamID: st.id, Code: f.ErrCode, Unprocessed: true})
+		// As x/net does, do not send the first request of a connection again
+		// after an error: a new connection is not likely to be better.
+		retry := st.id != 1 || f.ErrCode == http2.ErrCodeNo
+		s.releaseStream(st, nativeHTTP2StreamError{StreamID: st.id, Code: f.ErrCode, Unprocessed: retry})
 	}
 	return nil
 }
@@ -867,6 +949,7 @@ func (s *nativeHTTP2Session) handleMetaHeaders(f *http2.MetaHeadersFrame) error 
 			return nil
 		}
 		if informational {
+			st.markInformational()
 			if trace := httptrace.ContextClientTrace(st.req.Context()); trace != nil && trace.Got1xxResponse != nil {
 				if err := trace.Got1xxResponse(resp.StatusCode, textproto.MIMEHeader(resp.Header)); err != nil {
 					s.releaseStream(st, err)
@@ -1227,13 +1310,20 @@ func (s *nativeHTTP2Session) sendRequestBody(ctx context.Context, st *nativeHTTP
 		}
 	}
 	proxybuffer.PutCopyBuffer(buf)
-	trailer, err := nativeHTTP2RequestTrailerFields(req.Trailer)
+	// The client sent these, so a failure is not the upstream's.
+	trailer, err := nativeHTTP2RequestTrailerFields(proxyRequestTrailer(req))
 	if err != nil {
-		return err
+		return nativeRequestBuildError{Err: err}
 	}
 	if len(trailer) > 0 {
 		if err := s.validateOutboundHeaderList(trailer); err != nil {
-			return err
+			return nativeRequestBuildError{Err: err}
+		}
+		// As for the end of the body in sendData: the upstream may have
+		// answered and reset the stream, and frames on a closed stream end
+		// the connection.
+		if s.stream(st.id) != st {
+			return errNativeHTTP2StreamClosed
 		}
 		if err := s.writeFrame(ctx, s.headerBlockWriter(st.id, trailer, true)); err != nil {
 			return err
@@ -1662,7 +1752,12 @@ func (s *nativeHTTP2Session) releaseStream(st *nativeHTTP2Stream, err error) boo
 				s.activeStreams--
 			}
 		}
-		closeDrainedSession = s.registered && !s.closed && s.activeStreams == 0 && s.remoteMaxStreams == 0
+		closeDrainedSession = s.registered && !s.closed && s.activeStreams == 0 &&
+			(s.remoteMaxStreams == 0 || s.transport != nil && s.transport.closeIdle.Load())
+		if closeDrainedSession {
+			// No new stream may start before the session is closed.
+			s.reusable = false
+		}
 		s.notifyWindowLocked()
 		s.mu.Unlock()
 		if err != nil && !responseQueued {
@@ -1679,7 +1774,7 @@ func (s *nativeHTTP2Session) releaseStream(st *nativeHTTP2Stream, err error) boo
 	})
 	// Session shutdown also waits for stream cleanup through closeOnce.
 	if closeDrainedSession {
-		s.closeWithError(fmt.Errorf("native http2 upstream disabled concurrent streams"))
+		s.closeWithError(fmt.Errorf("native http2 drained session close"))
 	}
 	return released
 }
@@ -1790,6 +1885,7 @@ type nativeHTTP2Stream struct {
 	localClosed     bool
 	remoteClosed    bool
 	startedResponse bool
+	informational   bool // a 1xx response arrived
 	hasExpectedLen  bool
 	noBodyExpected  bool
 	trailersSeen    bool
@@ -1918,6 +2014,20 @@ type nativeHTTP2FlowControlWindowTimeoutError struct {
 
 func (e nativeHTTP2FlowControlWindowTimeoutError) Error() string {
 	return fmt.Sprintf("native http2 flow-control window timeout after %s", e.Wait)
+}
+
+// responseBytesSeen reports whether anything of the response arrived: the
+// upstream has then read the request.
+func (st *nativeHTTP2Stream) responseBytesSeen() bool {
+	st.mu.Lock()
+	defer st.mu.Unlock()
+	return st.startedResponse || st.informational
+}
+
+func (st *nativeHTTP2Stream) markInformational() {
+	st.mu.Lock()
+	st.informational = true
+	st.mu.Unlock()
 }
 
 func (st *nativeHTTP2Stream) responseStarted() bool {

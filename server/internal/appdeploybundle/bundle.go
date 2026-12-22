@@ -89,9 +89,6 @@ func parseZIP(raw []byte, stripWrapper bool) (Parsed, error) {
 	files := make([]File, 0, len(entries))
 	for _, entry := range entries {
 		uncompressed += entry.SizeBytes
-		if uncompressed > MaxUncompressedBytes {
-			return Parsed{}, fmt.Errorf("app deploy package exceeds %d uncompressed bytes", MaxUncompressedBytes)
-		}
 		files = append(files, entry)
 	}
 	return Parsed{
@@ -130,6 +127,18 @@ func CleanArchivePath(raw string) (string, bool) {
 func readZIPEntries(zr *zip.Reader) ([]File, error) {
 	if len(zr.File) > MaxFiles*2 {
 		return nil, fmt.Errorf("app deploy package has too many zip entries")
+	}
+	// The total is judged from the sizes the entries declare, before any of them
+	// is read. Reading an entry that does not have its declared size fails.
+	var total uint64
+	for _, zf := range zr.File {
+		if zf == nil || zf.FileInfo().Mode().IsDir() {
+			continue
+		}
+		if zf.UncompressedSize64 > MaxUncompressedBytes-total {
+			return nil, fmt.Errorf("app deploy package exceeds %d uncompressed bytes", MaxUncompressedBytes)
+		}
+		total += zf.UncompressedSize64
 	}
 	files := make([]File, 0, len(zr.File))
 	seen := make(map[string]struct{}, len(zr.File))

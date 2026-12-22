@@ -1,6 +1,7 @@
 package handler
 
 import (
+	"bufio"
 	"bytes"
 	"context"
 	"errors"
@@ -12,6 +13,7 @@ import (
 	"net/url"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strconv"
 	"strings"
 	"sync"
@@ -717,14 +719,21 @@ func TestStaticVhostResponseChecksOpenedFile(t *testing.T) {
 			if err := tc.replace(dir, file, outside); err != nil {
 				t.Fatal(err)
 			}
-			resp, err := buildStaticVhostResponse(httptest.NewRequest(http.MethodGet, "/docs/page.txt", nil), vhostResolvedRequest{FilePath: resolvedPath})
-			if (err == nil) != tc.ok {
-				t.Fatalf("err=%v, want ok=%t", err, tc.ok)
-			}
-			if err == nil {
-				defer resp.Body.Close()
-				if body, err := io.ReadAll(resp.Body); err != nil || string(body) != "page" {
-					t.Fatalf("body=%q err=%v", body, err)
+			for _, rangeHeader := range []string{"", "bytes=1-2"} {
+				req := httptest.NewRequest(http.MethodGet, "/docs/page.txt", nil)
+				if rangeHeader != "" {
+					req.Header.Set("Range", rangeHeader)
+				}
+				resp, err := buildStaticVhostResponse(req, vhostResolvedRequest{FilePath: resolvedPath})
+				if (err == nil) != tc.ok {
+					t.Fatalf("Range=%q: err=%v, want ok=%t", rangeHeader, err, tc.ok)
+				}
+				if err == nil {
+					want := map[string]string{"": "page", "bytes=1-2": "ag"}[rangeHeader]
+					if body, err := io.ReadAll(resp.Body); err != nil || string(body) != want {
+						t.Fatalf("Range=%q: body=%q err=%v", rangeHeader, body, err)
+					}
+					_ = resp.Body.Close()
 				}
 			}
 		})
@@ -1658,6 +1667,73 @@ func TestServeProxyReturnsGeneric500ForFastCGIStderrOnly(t *testing.T) {
 	}
 }
 
+// Only the end record completes a response. An application that closes the
+// connection before it, as a PHP-FPM worker that dies does, has cut the
+// response short.
+func TestBuildFastCGIVhostResponseRejectsResponseWithoutEndRecord(t *testing.T) {
+	for _, tc := range []struct {
+		name       string
+		recordType uint8
+		content    string
+	}{
+		{"cut body", fcgiStdout, "Content-Type: text/plain\r\n\r\npartial"},
+		{"stderr only", fcgiStderr, "PHP Fatal error"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			listener, address := startTestFastCGIServerFunc(t, "tcp", "127.0.0.1:0", func(conn net.Conn) {
+				defer conn.Close()
+				if _, _, err := readTestFastCGIRequest(conn); err != nil {
+					panic(fmt.Sprintf("readTestFastCGIRequest: %v", err))
+				}
+				if err := writeFastCGIRecord(conn, tc.recordType, fcgiRequestID, []byte(tc.content)); err != nil {
+					panic(fmt.Sprintf("write record: %v", err))
+				}
+			})
+			defer listener.Close()
+
+			req := httptest.NewRequest(http.MethodGet, "http://app.example.com/index.php", nil)
+			resp, err := buildFastCGIVhostResponse(req, &url.URL{Scheme: "fcgi", Host: address}, VhostConfig{Name: "app"}, vhostResolvedRequest{ScriptName: "/index.php"})
+			if !errors.Is(err, io.ErrUnexpectedEOF) {
+				status := 0
+				if resp != nil {
+					status = resp.StatusCode
+				}
+				t.Fatalf("status=%d err=%v, want io.ErrUnexpectedEOF", status, err)
+			}
+		})
+	}
+}
+
+// What PHP wrote to stderr is kept for the log however the response was cut
+// short: between records, inside a record, or in its padding.
+func TestReadFastCGIResponseKeepsStderrOfCutResponse(t *testing.T) {
+	var stream bytes.Buffer
+	if err := writeFastCGIRecord(&stream, fcgiStderr, fcgiRequestID, []byte("PHP Fatal error")); err != nil {
+		t.Fatal(err)
+	}
+	stderrEnd := stream.Len()
+	if err := writeFastCGIRecord(&stream, fcgiStdout, fcgiRequestID, []byte("Content-Type: text/plain\r\n\r\nbody")); err != nil {
+		t.Fatal(err)
+	}
+	full := stream.Bytes()
+	for name, cut := range map[string]int{
+		"between records": stderrEnd,
+		"in the header":   stderrEnd + 4,
+		"in the content":  stderrEnd + 8 + 10,
+		"in the padding":  len(full) - 1,
+	} {
+		t.Run(name, func(t *testing.T) {
+			stdout, stderr, err := readFastCGIResponse(bytes.NewReader(full[:cut]))
+			if !errors.Is(err, io.ErrUnexpectedEOF) {
+				t.Fatalf("err=%v want io.ErrUnexpectedEOF", err)
+			}
+			if stdout != nil || string(stderr) != "PHP Fatal error" {
+				t.Fatalf("stdout=%q stderr=%q", stdout, stderr)
+			}
+		})
+	}
+}
+
 func TestServeProxyRunsFastCGIOverUnixSocket(t *testing.T) {
 	restore := resetPHPProxyFoundationForTest(t)
 	defer restore()
@@ -1934,5 +2010,692 @@ func TestWriteDirectProxyResponseMarksAbortedBody(t *testing.T) {
 		if got := proxyContextResponseAborted(req.Context()); got != failing {
 			t.Fatalf("failing=%v aborted=%v", failing, got)
 		}
+	}
+}
+
+// staticRangeSite is a static Runtime App behind the response cache and
+// ServeProxy, for the tests of Range requests.
+type staticRangeSite struct {
+	docroot string
+}
+
+// staticRangeModTime is the modification time of the files of a staticRangeSite.
+var staticRangeModTime = time.Date(2026, 4, 16, 12, 34, 56, 0, time.UTC)
+
+// newStaticRangeSite serves files, name to content, from a static Runtime App.
+// proxyExtra is added to the proxy configuration, as members of its JSON object.
+func newStaticRangeSite(t *testing.T, files map[string]string, proxyExtra string, tryFiles ...string) *staticRangeSite {
+	t.Helper()
+	restore := resetPHPProxyFoundationForTest(t)
+	t.Cleanup(restore)
+
+	tmp := t.TempDir()
+	docroot := filepath.Join(tmp, "static")
+	if err := os.MkdirAll(docroot, 0o755); err != nil {
+		t.Fatalf("MkdirAll(docroot): %v", err)
+	}
+	for name, content := range files {
+		path := filepath.Join(docroot, filepath.FromSlash(name))
+		if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
+			t.Fatalf("MkdirAll(%s): %v", name, err)
+		}
+		if err := os.WriteFile(path, []byte(content), 0o644); err != nil {
+			t.Fatalf("WriteFile(%s): %v", name, err)
+		}
+		if err := os.Chtimes(path, staticRangeModTime, staticRangeModTime); err != nil {
+			t.Fatalf("Chtimes(%s): %v", name, err)
+		}
+	}
+	tryFilesJSON := ""
+	if len(tryFiles) > 0 {
+		quoted := make([]string, len(tryFiles))
+		for i, entry := range tryFiles {
+			quoted[i] = strconv.Quote(entry)
+		}
+		tryFilesJSON = `, "try_files": [` + strings.Join(quoted, ",") + `]`
+	}
+	if proxyExtra != "" {
+		proxyExtra = ", " + proxyExtra
+	}
+	inventoryPath := filepath.Join(tmp, "inventory.json")
+	vhostPath := filepath.Join(tmp, "vhosts.json")
+	proxyPath := filepath.Join(tmp, "proxy.json")
+	vhosts := `{"vhosts": [{"name": "docs", "mode": "static", "hostname": "127.0.0.1", "listen_port": 9401,
+"document_root": ` + strconv.Quote(filepath.ToSlash(docroot)) + `, "generated_target": "docs-static", "linked_upstream_name": "docs"` + tryFilesJSON + `}]}`
+	proxyRaw := `{"upstreams": [{"name": "docs", "url": "static://docs-static", "weight": 1, "enabled": true}],
+"default_route": {"action": {"upstream": "docs"}}` + proxyExtra + `}`
+	for path, raw := range map[string]string{inventoryPath: defaultPHPRuntimeInventoryRaw, vhostPath: vhosts, proxyPath: proxyRaw} {
+		if err := os.WriteFile(path, []byte(raw), 0o600); err != nil {
+			t.Fatalf("write %s: %v", filepath.Base(path), err)
+		}
+	}
+	if err := InitPHPRuntimeInventoryRuntime(inventoryPath, 2); err != nil {
+		t.Fatalf("InitPHPRuntimeInventoryRuntime: %v", err)
+	}
+	if err := InitVhostRuntime(vhostPath, 2); err != nil {
+		t.Fatalf("InitVhostRuntime: %v", err)
+	}
+	if err := InitProxyRuntime(proxyPath, 2); err != nil {
+		t.Fatalf("InitProxyRuntime: %v", err)
+	}
+	return &staticRangeSite{docroot: docroot}
+}
+
+// ServeHTTP routes the request to the static Runtime App and serves it as the
+// listener does, through the response cache.
+func (s *staticRangeSite) ServeHTTP(w http.ResponseWriter, r *http.Request) {
+	decision, err := resolveProxyRouteDecision(r, currentProxyConfig(), proxyRuntimeHealth())
+	if err != nil {
+		http.Error(w, err.Error(), http.StatusInternalServerError)
+		return
+	}
+	ServeProxyWithCacheHTTP(w, r.WithContext(withProxyRouteDecision(r.Context(), decision)))
+}
+
+func (s *staticRangeSite) request(t *testing.T, method, target string, header http.Header) *httptest.ResponseRecorder {
+	t.Helper()
+	req := httptest.NewRequest(method, "http://docs.example.com"+target, nil)
+	for name, values := range header {
+		req.Header[name] = values
+	}
+	rec := httptest.NewRecorder()
+	s.ServeHTTP(rec, req)
+	return rec
+}
+
+func TestServeProxyStaticVhostRange(t *testing.T) {
+	const digits = "0123456789"
+	site := newStaticRangeSite(t, map[string]string{
+		"digits.txt":      digits,
+		"empty.txt":       "",
+		"docs/index.html": "<html>docs</html>",
+	}, "")
+	modified := staticRangeModTime.Format(http.TimeFormat)
+	partial := func(start, end int, total int) (string, string) {
+		return fmt.Sprintf("bytes %d-%d/%d", start, end, total), strconv.Itoa(end - start + 1)
+	}
+	for _, tc := range []struct {
+		name, method, target string
+		header               http.Header
+		status               int
+		body                 string
+		contentRange         string // "" for none
+	}{
+		{"no range", "GET", "/digits.txt", nil, 200, digits, ""},
+		{"first to last", "GET", "/digits.txt", http.Header{"Range": {"bytes=2-4"}}, 206, "234", "bytes 2-4/10"},
+		{"one byte", "GET", "/digits.txt", http.Header{"Range": {"bytes=9-9"}}, 206, "9", "bytes 9-9/10"},
+		{"from first to the end", "GET", "/digits.txt", http.Header{"Range": {"bytes=0-"}}, 206, digits, "bytes 0-9/10"},
+		{"from the middle", "GET", "/digits.txt", http.Header{"Range": {"bytes=7-"}}, 206, "789", "bytes 7-9/10"},
+		{"suffix", "GET", "/digits.txt", http.Header{"Range": {"bytes=-3"}}, 206, "789", "bytes 7-9/10"},
+		{"suffix longer than the file", "GET", "/digits.txt", http.Header{"Range": {"bytes=-99"}}, 206, digits, "bytes 0-9/10"},
+		{"last beyond the end", "GET", "/digits.txt", http.Header{"Range": {"bytes=8-99"}}, 206, "89", "bytes 8-9/10"},
+		{"last beyond the int64 range", "GET", "/digits.txt", http.Header{"Range": {"bytes=8-99999999999999999999999"}}, 206, "89", "bytes 8-9/10"},
+		{"suffix beyond the int64 range", "GET", "/digits.txt", http.Header{"Range": {"bytes=-99999999999999999999999"}}, 206, digits, "bytes 0-9/10"},
+		{"spaces around the numbers", "GET", "/digits.txt", http.Header{"Range": {"bytes= 2 - 4 "}}, 206, "234", "bytes 2-4/10"},
+		{"unit in capitals", "GET", "/digits.txt", http.Header{"Range": {"BYTES=2-4"}}, 206, "234", "bytes 2-4/10"},
+		{"first at the size", "GET", "/digits.txt", http.Header{"Range": {"bytes=10-"}}, 416, "", "bytes */10"},
+		{"first beyond the int64 range", "GET", "/digits.txt", http.Header{"Range": {"bytes=99999999999999999999999-"}}, 416, "", "bytes */10"},
+		{"last before first", "GET", "/digits.txt", http.Header{"Range": {"bytes=5-3"}}, 416, "", "bytes */10"},
+		{"suffix of zero", "GET", "/digits.txt", http.Header{"Range": {"bytes=-0"}}, 416, "", "bytes */10"},
+		{"no numbers", "GET", "/digits.txt", http.Header{"Range": {"bytes=-"}}, 416, "", "bytes */10"},
+		{"no dash", "GET", "/digits.txt", http.Header{"Range": {"bytes=5"}}, 416, "", "bytes */10"},
+		{"letters", "GET", "/digits.txt", http.Header{"Range": {"bytes=a-b"}}, 416, "", "bytes */10"},
+		{"sign", "GET", "/digits.txt", http.Header{"Range": {"bytes=+1-3"}}, 416, "", "bytes */10"},
+		{"negative last", "GET", "/digits.txt", http.Header{"Range": {"bytes=1--3"}}, 416, "", "bytes */10"},
+		{"several ranges", "GET", "/digits.txt", http.Header{"Range": {"bytes=0-1,4-5"}}, 200, digits, ""},
+		{"overlapping ranges", "GET", "/digits.txt", http.Header{"Range": {"bytes=0-9,0-9,0-9"}}, 200, digits, ""},
+		{"many ranges", "GET", "/digits.txt", http.Header{"Range": {"bytes=" + strings.Repeat("0-0,", 1000) + "1-1"}}, 200, digits, ""},
+		{"no range after the unit", "GET", "/digits.txt", http.Header{"Range": {"bytes= "}}, 200, digits, ""},
+		{"another unit", "GET", "/digits.txt", http.Header{"Range": {"items=2-4"}}, 200, digits, ""},
+		{"empty header", "GET", "/digits.txt", http.Header{"Range": {""}}, 200, digits, ""},
+		{"empty file from first", "GET", "/empty.txt", http.Header{"Range": {"bytes=0-"}}, 200, "", ""},
+		{"empty file suffix", "GET", "/empty.txt", http.Header{"Range": {"bytes=-5"}}, 200, "", ""},
+		{"head", "HEAD", "/digits.txt", http.Header{"Range": {"bytes=2-4"}}, 206, "", "bytes 2-4/10"},
+		{"head unsatisfiable", "HEAD", "/digits.txt", http.Header{"Range": {"bytes=20-"}}, 416, "", "bytes */10"},
+		{"index file of a directory", "GET", "/docs/", http.Header{"Range": {"bytes=1-4"}}, 206, "html", "bytes 1-4/17"},
+		{"missing file", "GET", "/missing.txt", http.Header{"Range": {"bytes=0-1"}}, 404, "Not Found\n", ""},
+		{"post", "POST", "/digits.txt", http.Header{"Range": {"bytes=0-1"}}, 405, "Method Not Allowed\n", ""},
+		{"matching If-Range date", "GET", "/digits.txt", http.Header{"Range": {"bytes=2-4"}, "If-Range": {modified}}, 206, "234", "bytes 2-4/10"},
+		{"other If-Range date", "GET", "/digits.txt", http.Header{"Range": {"bytes=2-4"}, "If-Range": {staticRangeModTime.Add(-time.Hour).Format(http.TimeFormat)}}, 200, digits, ""},
+		{"If-Range that is no date", "GET", "/digits.txt", http.Header{"Range": {"bytes=2-4"}, "If-Range": {"yesterday"}}, 200, digits, ""},
+		{"If-Range with the tag", "GET", "/digits.txt", http.Header{"Range": {"bytes=2-4"}, "If-Range": {`"a-18a6d673d35e6000"`}}, 206, "234", "bytes 2-4/10"},
+		{"If-Range with the tag made weak", "GET", "/digits.txt", http.Header{"Range": {"bytes=2-4"}, "If-Range": {`W/"a-18a6d673d35e6000"`}}, 200, digits, ""},
+		{"If-Range with another tag", "GET", "/digits.txt", http.Header{"Range": {"bytes=2-4"}, "If-Range": {`"a-18a6d673d35e6001"`}}, 200, digits, ""},
+		{"If-Match with the tag", "GET", "/digits.txt", http.Header{"Range": {"bytes=2-4"}, "If-Match": {`"a-18a6d673d35e6000"`}}, 206, "234", "bytes 2-4/10"},
+		{"If-Match with the tag made weak", "GET", "/digits.txt", http.Header{"Range": {"bytes=2-4"}, "If-Match": {`W/"a-18a6d673d35e6000"`}}, 412, "Precondition Failed\n", ""},
+		{"If-Range does not rescue a bad range", "GET", "/digits.txt", http.Header{"Range": {"bytes=5-3"}, "If-Range": {"yesterday"}}, 200, digits, ""},
+		{"If-None-Match first", "GET", "/digits.txt", http.Header{"Range": {"bytes=2-4"}, "If-None-Match": {"*"}}, 304, "", ""},
+		{"If-None-Match with the tag", "GET", "/digits.txt", http.Header{"If-None-Match": {`"a-18a6d673d35e6000"`}}, 304, "", ""},
+		{"If-None-Match with the weak tag of earlier versions", "GET", "/digits.txt", http.Header{"If-None-Match": {`W/"a-18a6d673d35e6000"`}}, 304, "", ""},
+		{"If-Modified-Since first", "GET", "/digits.txt", http.Header{"Range": {"bytes=2-4"}, "If-Modified-Since": {modified}}, 304, "", ""},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			rec := site.request(t, tc.method, tc.target, tc.header)
+			if rec.Code != tc.status {
+				t.Fatalf("status=%d want %d body=%q", rec.Code, tc.status, rec.Body.String())
+			}
+			if tc.status != 416 && rec.Body.String() != tc.body {
+				t.Fatalf("body=%q want %q", rec.Body.String(), tc.body)
+			}
+			if got := rec.Header().Get("Content-Range"); got != tc.contentRange {
+				t.Fatalf("Content-Range=%q want %q", got, tc.contentRange)
+			}
+			if got := rec.Header().Get("Content-Encoding"); got != "" {
+				t.Fatalf("Content-Encoding=%q", got)
+			}
+			switch tc.status {
+			case 200, 206:
+				if got := rec.Header().Get("Accept-Ranges"); got != "bytes" {
+					t.Fatalf("Accept-Ranges=%q", got)
+				}
+				if rec.Header().Get("ETag") == "" || rec.Header().Get("Last-Modified") != modified {
+					t.Fatalf("validators: ETag=%q Last-Modified=%q", rec.Header().Get("ETag"), rec.Header().Get("Last-Modified"))
+				}
+				wantLength := strconv.Itoa(len(tc.body))
+				if tc.method == "HEAD" && tc.status == 206 {
+					_, wantLength = partial(2, 4, 10)
+				}
+				if tc.method == "HEAD" && tc.status == 200 {
+					wantLength = ""
+				}
+				if wantLength != "" && rec.Header().Get("Content-Length") != wantLength {
+					t.Fatalf("Content-Length=%q want %q", rec.Header().Get("Content-Length"), wantLength)
+				}
+			case 304, 416:
+				if got := rec.Header().Get("Accept-Ranges"); tc.status == 304 && got != "" {
+					t.Fatalf("Accept-Ranges=%q on a 304", got)
+				}
+				if rec.Body.Len() != 0 && tc.status == 304 {
+					t.Fatalf("304 with body %q", rec.Body.String())
+				}
+			}
+		})
+	}
+}
+
+func TestServeProxyStaticVhostRangeOfTryFilesFallback(t *testing.T) {
+	site := newStaticRangeSite(t, map[string]string{"app/shell.html": "<html>shell</html>"}, "", "$uri", "/app/shell.html")
+	rec := site.request(t, "GET", "/app/missing", http.Header{"Range": {"bytes=-7"}})
+	if rec.Code != 206 || rec.Body.String() != "</html>" || rec.Header().Get("Content-Range") != "bytes 11-17/18" {
+		t.Fatalf("status=%d Content-Range=%q body=%q", rec.Code, rec.Header().Get("Content-Range"), rec.Body.String())
+	}
+}
+
+// TestStaticRequestedRangeMatchesServeContent compares the answer to one byte
+// range, with and without If-Range, with that of net/http.ServeContent. The
+// cases left out are those in which ServeContent sends an invalid
+// Content-Range (an empty file, a suffix of zero bytes), reads a number with a
+// sign, or beyond the int64 range, as an error, or serves several ranges.
+// TestServeProxyStaticVhostRange covers them.
+func TestStaticRequestedRangeMatchesServeContent(t *testing.T) {
+	const etag = `"a-18a6d673d35e6000"`
+	modTime := staticRangeModTime
+	numbers := []string{"", "0", "1", "2", "4", "9", "10", "11", "254", "299", "300", "301", " 3", "x", "-1", "00", "09", "99999999999999999999x"}
+	ifRanges := []string{"", staticRangeModTime.Format(http.TimeFormat), staticRangeModTime.Add(time.Second).Format(http.TimeFormat), etag, `W/"a-18a6d673d35e6000"`, `"a-18a6d673d35e6001"`, "x"}
+	headers := []string{"bytes=", "bytes= ", "bytes=,"}
+	for _, first := range numbers {
+		for _, last := range numbers {
+			if first != "" || strings.Trim(last, "0") != "" { // a suffix of zero bytes is left out
+				headers = append(headers, "bytes="+first+"-"+last)
+			}
+		}
+	}
+	compared := 0
+	for _, size := range []int{1, 10, 300} {
+		content := make([]byte, size)
+		for i := range content {
+			content[i] = byte('a' + i%26)
+		}
+		for _, header := range headers {
+			for _, ifRange := range ifRanges {
+				req := httptest.NewRequest(http.MethodGet, "/file", nil)
+				req.Header.Set("Range", header)
+				if ifRange != "" {
+					req.Header.Set("If-Range", ifRange)
+				}
+				want := httptest.NewRecorder()
+				want.Header().Set("ETag", etag)
+				http.ServeContent(want, req, "file.txt", modTime, bytes.NewReader(content))
+
+				start, length, result := staticRequestedRange(req, int64(size), etag, modTime)
+				switch result {
+				case staticRangeNone:
+					if want.Code != http.StatusOK {
+						t.Fatalf("size=%d %q If-Range=%q: whole file, ServeContent answers %d", size, header, ifRange, want.Code)
+					}
+				case staticRangePartial:
+					if want.Code != http.StatusPartialContent {
+						t.Fatalf("size=%d %q If-Range=%q: range, ServeContent answers %d", size, header, ifRange, want.Code)
+					}
+					if got, wantRange := fmt.Sprintf("bytes %d-%d/%d", start, start+length-1, size), want.Header().Get("Content-Range"); got != wantRange {
+						t.Fatalf("size=%d %q If-Range=%q: Content-Range=%q, ServeContent %q", size, header, ifRange, got, wantRange)
+					}
+					if got := string(content[start : start+length]); got != want.Body.String() {
+						t.Fatalf("size=%d %q If-Range=%q: body=%q, ServeContent %q", size, header, ifRange, got, want.Body.String())
+					}
+				case staticRangeUnsatisfiable:
+					if want.Code != http.StatusRequestedRangeNotSatisfiable {
+						t.Fatalf("size=%d %q If-Range=%q: unsatisfiable, ServeContent answers %d", size, header, ifRange, want.Code)
+					}
+				}
+				compared++
+			}
+		}
+	}
+	if compared < 1000 {
+		t.Fatalf("compared only %d requests", compared)
+	}
+}
+
+func TestStaticVhostPreconditionsMatchServeContent(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "file.txt")
+	content := []byte("0123456789")
+	if err := os.WriteFile(path, content, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Chtimes(path, staticRangeModTime, staticRangeModTime); err != nil {
+		t.Fatal(err)
+	}
+	info, err := os.Stat(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	etag := buildStaticVhostETag(info)
+	same := staticRangeModTime.Format(http.TimeFormat)
+	older := staticRangeModTime.Add(-time.Hour).Format(http.TimeFormat)
+	for _, method := range []string{http.MethodGet, http.MethodHead} {
+		for _, headers := range []map[string]string{
+			{"If-Match": etag},
+			{"If-Match": `"nope"`},
+			{"If-Match": "*"},
+			{"If-Match": `"a", *`},
+			{"If-Unmodified-Since": same},
+			{"If-Unmodified-Since": older},
+			{"If-Unmodified-Since": "x"},
+			{"If-Match": "*", "If-Unmodified-Since": older},
+			{"If-Unmodified-Since": older, "If-None-Match": etag},
+		} {
+			for _, ranged := range []string{"", "bytes=5-"} {
+				req := httptest.NewRequest(method, "/file.txt", nil)
+				for name, value := range headers {
+					req.Header.Set(name, value)
+				}
+				if ranged != "" {
+					req.Header.Set("Range", ranged)
+				}
+				want := httptest.NewRecorder()
+				want.Header().Set("ETag", etag)
+				http.ServeContent(want, req, "file.txt", staticRangeModTime, bytes.NewReader(content))
+
+				res, err := buildStaticVhostResponse(req, vhostResolvedRequest{FilePath: path})
+				if err != nil {
+					t.Fatal(err)
+				}
+				_ = res.Body.Close()
+				if res.StatusCode != want.Code {
+					t.Errorf("%s %v Range=%q: status=%d, ServeContent %d", method, headers, ranged, res.StatusCode, want.Code)
+				}
+			}
+		}
+	}
+}
+
+func FuzzStaticRequestedRange(f *testing.F) {
+	for _, seed := range []string{"bytes=0-", "bytes=-1", "bytes=1-2", "bytes=9-1", "bytes=99999999999999999999-", "bytes=0-0,1-1", "bytes=", "bytes", "-", ""} {
+		f.Add(seed, int64(10))
+	}
+	f.Fuzz(func(t *testing.T, header string, size int64) {
+		req := httptest.NewRequest(http.MethodGet, "/file", nil)
+		req.Header.Set("Range", header)
+		start, length, result := staticRequestedRange(req, size, `W/"x"`, staticRangeModTime)
+		if result != staticRangePartial {
+			return
+		}
+		if size <= 0 || start < 0 || length <= 0 || start >= size || length > size-start {
+			t.Fatalf("Range %q on %d bytes: start=%d length=%d", header, size, start, length)
+		}
+	})
+}
+
+func TestServeProxyWithCacheDoesNotStoreStaticRange(t *testing.T) {
+	site := newStaticRangeSite(t, map[string]string{"digits.txt": "0123456789"}, "")
+	cacheStorePath := filepath.Join(t.TempDir(), "cache-store.json")
+	if err := os.WriteFile(cacheStorePath, []byte(`{"enabled":true,"store_dir":`+strconv.Quote(t.TempDir())+`,"max_bytes":1048576}`), 0o600); err != nil {
+		t.Fatalf("write cache store: %v", err)
+	}
+	if err := InitResponseCacheRuntime(cacheStorePath); err != nil {
+		t.Fatalf("InitResponseCacheRuntime: %v", err)
+	}
+	previousRules := cacheconf.Get()
+	t.Cleanup(func() {
+		if previousRules != nil {
+			cacheconf.Set(previousRules)
+			return
+		}
+		emptyRules, _ := cacheconf.LoadFromString("")
+		cacheconf.Set(emptyRules)
+	})
+	rules, err := cacheconf.LoadFromString(`ALLOW prefix=/digits.txt methods=GET,HEAD ttl=600 vary=Accept-Encoding`)
+	if err != nil {
+		t.Fatalf("load cache rules: %v", err)
+	}
+	cacheconf.Set(rules)
+
+	rangeHeader := http.Header{"Range": {"bytes=2-4"}}
+	step := func(name string, header http.Header, wantCode int, wantBody, wantCache string) {
+		t.Helper()
+		rec := site.request(t, "GET", "/digits.txt", header)
+		if rec.Code != wantCode || rec.Body.String() != wantBody || rec.Header().Get(proxyResponseCacheHeader) != wantCache {
+			t.Fatalf("%s: status=%d body=%q cache=%q, want %d %q %q", name, rec.Code, rec.Body.String(), rec.Header().Get(proxyResponseCacheHeader), wantCode, wantBody, wantCache)
+		}
+	}
+	// A partial answer is not stored, and a stored full answer is not sent for a range.
+	step("range on an empty cache", rangeHeader, 206, "234", "")
+	if _, _, _, stats := ResponseCacheSnapshot(); stats.Stores != 0 || stats.EntryCount != 0 {
+		t.Fatalf("a 206 was stored: stores=%d entries=%d", stats.Stores, stats.EntryCount)
+	}
+	step("plain, first", nil, 200, "0123456789", "MISS")
+	step("plain, second", nil, 200, "0123456789", "HIT")
+	step("range on a stored full answer", rangeHeader, 206, "234", "")
+	step("plain after the range", nil, 200, "0123456789", "HIT")
+	if rec := site.request(t, "HEAD", "/digits.txt", rangeHeader); rec.Code != 206 || rec.Body.Len() != 0 || rec.Header().Get(proxyResponseCacheHeader) != "" {
+		t.Fatalf("HEAD with a range: status=%d cache=%q", rec.Code, rec.Header().Get(proxyResponseCacheHeader))
+	}
+	if _, _, _, stats := ResponseCacheSnapshot(); stats.Stores != 1 || stats.EntryCount != 1 || stats.Hits != 2 || stats.Misses != 1 {
+		t.Fatalf("stores=%d entries=%d hits=%d misses=%d", stats.Stores, stats.EntryCount, stats.Hits, stats.Misses)
+	}
+}
+
+// Static files are sent as they are, whatever the client accepts, so that the
+// bytes of a range are those of the file.
+func TestServeProxyStaticVhostRangeIsNotCompressed(t *testing.T) {
+	body := strings.Repeat("0123456789", 100)
+	site := newStaticRangeSite(t, map[string]string{"big.txt": body},
+		`"max_response_buffer_bytes": 1048576, "response_compression": {"enabled": true, "algorithms": ["gzip"], "min_bytes": 1, "mime_types": ["text/*"]}`)
+	for _, tc := range []struct {
+		rangeHeader string
+		status      int
+		want        string
+	}{{"", 200, body}, {"bytes=100-199", 206, body[100:200]}, {"bytes=-5", 206, body[995:]}} {
+		header := http.Header{"Accept-Encoding": {"gzip"}}
+		if tc.rangeHeader != "" {
+			header.Set("Range", tc.rangeHeader)
+		}
+		rec := site.request(t, "GET", "/big.txt", header)
+		if rec.Code != tc.status || rec.Body.String() != tc.want || rec.Header().Get("Content-Encoding") != "" {
+			t.Fatalf("Range=%q: status=%d Content-Encoding=%q body length=%d, want %d with %d plain bytes", tc.rangeHeader, rec.Code, rec.Header().Get("Content-Encoding"), rec.Body.Len(), tc.status, len(tc.want))
+		}
+		if got := rec.Header().Get("Content-Length"); got != strconv.Itoa(len(tc.want)) {
+			t.Fatalf("Range=%q: Content-Length=%q want %d", tc.rangeHeader, got, len(tc.want))
+		}
+	}
+}
+
+// The script that the bot defense adds to a page changes the bytes of the
+// answer, so a range of the file does not describe it, and a range of the file
+// is not changed.
+func TestServeProxyStaticVhostRangeAndBotDefenseTelemetry(t *testing.T) {
+	const page = "<html><body>hello</body></html>"
+	site := newStaticRangeSite(t, map[string]string{"page.html": page}, "")
+	rt, err := ValidateBotDefenseRaw(`{
+  "enabled": true,
+  "mode": "suspicious",
+  "path_prefixes": ["/"],
+  "device_signals": {"enabled": true, "invisible_html_injection": true, "invisible_max_body_bytes": 4096, "score_threshold": 2, "risk_score_per_signal": 2}
+}`)
+	if err != nil {
+		t.Fatalf("ValidateBotDefenseRaw() unexpected error: %v", err)
+	}
+	restore := saveBotDefenseStateForTest()
+	defer restore()
+	botDefenseMu.Lock()
+	botDefenseRuntime = rt
+	botDefenseMu.Unlock()
+	browser := func() http.Header {
+		return http.Header{
+			"User-Agent": {"Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 Chrome/123.0.0.0 Safari/537.36"},
+			"Accept":     {"text/html,application/xhtml+xml"},
+		}
+	}
+
+	whole := site.request(t, "GET", "/page.html", browser())
+	if whole.Code != 200 || whole.Header().Get("X-Tukuyomi-Bot-Telemetry") != "injected" || whole.Body.String() == page {
+		t.Fatalf("the page was not changed: status=%d header=%v", whole.Code, whole.Header())
+	}
+	if got := whole.Header().Get("Accept-Ranges"); got != "" {
+		t.Fatalf("a changed page offers ranges: Accept-Ranges=%q", got)
+	}
+	// An If-Range with the date of the file would bring a part of the file,
+	// which is not a part of this page.
+	if got := whole.Header().Get("Last-Modified"); got != "" {
+		t.Fatalf("a changed page carries the date of the file: Last-Modified=%q", got)
+	}
+	header := browser()
+	header.Set("Range", "bytes=6-11")
+	part := site.request(t, "GET", "/page.html", header)
+	if part.Code != 206 || part.Body.String() != page[6:12] || part.Header().Get("Content-Range") != "bytes 6-11/31" || part.Header().Get("X-Tukuyomi-Bot-Telemetry") != "" {
+		t.Fatalf("range: status=%d Content-Range=%q body=%q header=%v", part.Code, part.Header().Get("Content-Range"), part.Body.String(), part.Header())
+	}
+}
+
+func TestServeProxyStaticVhostRangeDoesNotReadTheWholeFile(t *testing.T) {
+	const size = 1 << 29
+	site := newStaticRangeSite(t, nil, "")
+	path := filepath.Join(site.docroot, "huge.bin")
+	file, err := os.Create(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := errors.Join(file.Truncate(size), writeAt(file, "TAIL", size-4), file.Close()); err != nil {
+		t.Fatal(err)
+	}
+	for _, tc := range []struct {
+		rangeHeader, want string
+	}{
+		{"bytes=-4", "TAIL"},
+		{"bytes=" + strconv.Itoa(size-4) + "-", "TAIL"},
+		{"bytes=" + strconv.Itoa(size/2) + "-" + strconv.Itoa(size/2+3), "\x00\x00\x00\x00"},
+	} {
+		var before, after runtime.MemStats
+		runtime.GC()
+		runtime.ReadMemStats(&before)
+		rec := site.request(t, "GET", "/huge.bin", http.Header{"Range": {tc.rangeHeader}})
+		runtime.ReadMemStats(&after)
+		if rec.Code != 206 || rec.Body.String() != tc.want {
+			t.Fatalf("Range=%q: status=%d body=%q", tc.rangeHeader, rec.Code, rec.Body.String())
+		}
+		if allocated := after.TotalAlloc - before.TotalAlloc; allocated > 8<<20 {
+			t.Fatalf("Range=%q allocated %d bytes of a %d byte file", tc.rangeHeader, allocated, size)
+		}
+	}
+}
+
+func writeAt(file *os.File, content string, offset int64) error {
+	_, err := file.WriteAt([]byte(content), offset)
+	return err
+}
+
+// The answer comes from the file that was opened, whatever happens to the path
+// afterwards, and ends where the file ends.
+func TestStaticVhostRangeBodyFollowsTheOpenedFile(t *testing.T) {
+	for _, tc := range []struct {
+		name   string
+		change func(file string) error
+		want   string
+		short  bool
+	}{
+		{"replaced", func(file string) error {
+			return errors.Join(os.WriteFile(file+".new", []byte("ABCDEFGHIJ"), 0o600), os.Rename(file+".new", file))
+		}, "234", false},
+		{"removed", os.Remove, "234", false},
+		{"truncated", func(file string) error { return os.Truncate(file, 3) }, "2", true},
+		{"extended", func(file string) error {
+			return os.WriteFile(file, []byte("0123456789-and-more"), 0o600)
+		}, "234", false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			file := filepath.Join(t.TempDir(), "digits.txt")
+			if err := os.WriteFile(file, []byte("0123456789"), 0o600); err != nil {
+				t.Fatal(err)
+			}
+			req := httptest.NewRequest(http.MethodGet, "/digits.txt", nil)
+			req.Header.Set("Range", "bytes=2-4")
+			resp, err := buildStaticVhostResponse(req, vhostResolvedRequest{FilePath: file})
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer resp.Body.Close()
+			if resp.StatusCode != 206 || resp.ContentLength != 3 || resp.Header.Get("Content-Range") != "bytes 2-4/10" {
+				t.Fatalf("status=%d length=%d Content-Range=%q", resp.StatusCode, resp.ContentLength, resp.Header.Get("Content-Range"))
+			}
+			if err := tc.change(file); err != nil {
+				t.Fatal(err)
+			}
+			body, err := io.ReadAll(resp.Body)
+			if err != nil || string(body) != tc.want {
+				t.Fatalf("body=%q err=%v, want %q", body, err, tc.want)
+			}
+		})
+	}
+}
+
+// A file that ends before the length that was announced must end the
+// connection, not leave it open for the next request.
+func TestNativeHTTP1ServerEndsConnectionAfterShortStaticRange(t *testing.T) {
+	file := filepath.Join(t.TempDir(), "digits.txt")
+	if err := os.WriteFile(file, []byte("0123456789"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	srv, addr := nativeHTTP1StartTestServer(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		resp, err := buildStaticVhostResponse(r, vhostResolvedRequest{FilePath: file})
+		if err != nil {
+			t.Errorf("buildStaticVhostResponse: %v", err)
+			return
+		}
+		if err := os.Truncate(file, 3); err != nil { // the file shrinks while it is sent
+			t.Errorf("Truncate: %v", err)
+		}
+		_ = writeDirectProxyResponse(w, r, resp)
+	}))
+	defer srv.Close()
+	conn, err := net.Dial("tcp", addr)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer conn.Close()
+	_ = conn.SetDeadline(time.Now().Add(5 * time.Second))
+	br := bufio.NewReader(conn)
+	if _, err := io.WriteString(conn, "GET /digits.txt HTTP/1.1\r\nHost: example.com\r\nRange: bytes=2-8\r\n\r\n"); err != nil {
+		t.Fatal(err)
+	}
+	resp, err := http.ReadResponse(br, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if resp.StatusCode != 206 || resp.ContentLength != 7 {
+		t.Fatalf("status=%d length=%d", resp.StatusCode, resp.ContentLength)
+	}
+	if body, err := io.ReadAll(resp.Body); !errors.Is(err, io.ErrUnexpectedEOF) || string(body) != "2" {
+		t.Fatalf("body=%q err=%v, want the first byte and an unexpected EOF", body, err)
+	}
+	if _, err := io.WriteString(conn, "GET /digits.txt HTTP/1.1\r\nHost: example.com\r\n\r\n"); err == nil {
+		if _, err := http.ReadResponse(br, nil); err == nil {
+			t.Fatal("the connection took another request after a short body")
+		}
+	}
+}
+
+func TestNativeHTTP1ServerServesStaticRangesOnOneConnection(t *testing.T) {
+	site := newStaticRangeSite(t, map[string]string{"digits.txt": "0123456789"}, "")
+	srv, addr := nativeHTTP1StartTestServer(t, site)
+	defer srv.Close()
+	conn, err := net.Dial("tcp", addr)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer conn.Close()
+	_ = conn.SetDeadline(time.Now().Add(5 * time.Second))
+	br := bufio.NewReader(conn)
+	for i, tc := range []struct {
+		method, rangeHeader string
+		status              int
+		contentRange, body  string
+	}{
+		{"GET", "bytes=2-4", 206, "bytes 2-4/10", "234"},
+		{"GET", "bytes=20-", 416, "bytes */10", "Requested Range Not Satisfiable\n"},
+		{"HEAD", "bytes=-3", 206, "bytes 7-9/10", ""},
+		{"GET", "", 200, "", "0123456789"},
+	} {
+		request := tc.method + " /digits.txt HTTP/1.1\r\nHost: docs.example.com\r\n"
+		if tc.rangeHeader != "" {
+			request += "Range: " + tc.rangeHeader + "\r\n"
+		}
+		if _, err := io.WriteString(conn, request+"\r\n"); err != nil {
+			t.Fatalf("request %d: %v", i, err)
+		}
+		resp, err := http.ReadResponse(br, &http.Request{Method: tc.method})
+		if err != nil {
+			t.Fatalf("request %d: %v", i, err)
+		}
+		body, err := io.ReadAll(resp.Body)
+		_ = resp.Body.Close()
+		if err != nil || resp.StatusCode != tc.status || resp.Header.Get("Content-Range") != tc.contentRange || string(body) != tc.body {
+			t.Fatalf("request %d: status=%d Content-Range=%q body=%q err=%v", i, resp.StatusCode, resp.Header.Get("Content-Range"), body, err)
+		}
+	}
+	if got := srv.keepAliveReuses.Load(); got != 3 {
+		t.Fatalf("keepAliveReuses=%d want 3", got)
+	}
+}
+
+// The access log records what was sent, not the status of the whole file.
+func TestServeProxyStaticVhostRangeIsLoggedAsSent(t *testing.T) {
+	site := newStaticRangeSite(t, map[string]string{"digits.txt": "0123456789"}, "")
+	req := httptest.NewRequest(http.MethodGet, "http://docs.example.com/digits.txt", nil)
+	req.Header.Set("Range", "bytes=2-4")
+	ctx, _ := withNewProxyRequestContextState(req.Context())
+	req = req.WithContext(ctx)
+	rec := httptest.NewRecorder()
+	site.ServeHTTP(newProxyObservedResponseWriter(rec, ctx, req.Method), req)
+	if got := proxyContextResponseStatus(ctx); got != 206 {
+		t.Fatalf("logged status=%d", got)
+	}
+	if got := proxyContextResponseBytes(ctx); got != 3 {
+		t.Fatalf("logged bytes=%d", got)
+	}
+}
+
+func TestServeProxyStaticVhostRangeStaysBelowTheDocumentRoot(t *testing.T) {
+	site := newStaticRangeSite(t, map[string]string{"public.txt": "public", ".env": "SECRET=1"}, "")
+	outside := filepath.Join(t.TempDir(), "secret.txt")
+	if err := os.WriteFile(outside, []byte("do-not-serve"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(outside, filepath.Join(site.docroot, "link.txt")); err != nil {
+		t.Skipf("symlink: %v", err)
+	}
+	for _, target := range []string{"/link.txt", "/.env", "/%2e%2e/%2e%2e/etc/passwd"} {
+		rec := site.request(t, "GET", target, http.Header{"Range": {"bytes=0-"}})
+		if rec.Code != http.StatusNotFound || strings.Contains(rec.Body.String(), "do-not-serve") || strings.Contains(rec.Body.String(), "SECRET") {
+			t.Fatalf("%s: status=%d body=%q", target, rec.Code, rec.Body.String())
+		}
+	}
+}
+
+func TestServeProxyRuntimeAppWritesNothingAfterTheClientHasGone(t *testing.T) {
+	site := newStaticRangeSite(t, map[string]string{"digits.txt": "0123456789"}, "")
+	req := httptest.NewRequest(http.MethodGet, "http://docs.example.com/digits.txt", nil)
+	ctx, cancel := context.WithCancel(req.Context())
+	ctx, _ = withNewProxyRequestContextState(ctx)
+	req = req.WithContext(ctx)
+	cancel()
+	rec := httptest.NewRecorder()
+	w := newProxyObservedResponseWriter(rec, ctx, req.Method)
+	site.ServeHTTP(w, req)
+	if got := proxyAccessLogStatus(req, w); got != proxyStatusClientClosedRequest {
+		t.Fatalf("logged status=%d", got)
+	}
+	if rec.Body.Len() != 0 {
+		t.Fatalf("wrote %q to a client that has gone", rec.Body.String())
 	}
 }

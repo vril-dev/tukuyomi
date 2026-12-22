@@ -56,6 +56,13 @@ func ValidateRuntimeApps(c *gin.Context) {
 		})
 		return
 	}
+	if err := validateVhostProcessNames(cfg); err != nil {
+		c.JSON(http.StatusUnprocessableEntity, gin.H{
+			"ok":       false,
+			"messages": []string{err.Error()},
+		})
+		return
+	}
 	if err := validatePSGIVhostRuntimePreflight(cfg, currentPSGIRuntimeInventoryConfig()); err != nil {
 		c.JSON(http.StatusUnprocessableEntity, gin.H{
 			"ok":       false,
@@ -88,7 +95,7 @@ func PutRuntimeApps(c *gin.Context) {
 		c.JSON(http.StatusPreconditionRequired, gin.H{"error": "If-Match header is required"})
 		return
 	}
-	etag, cfg, err := ApplyVhostConfigRaw(ifMatch, in.Raw)
+	etag, cfg, err := applyVhostConfigRaw(ifMatch, in.Raw, adminAuditActor(c))
 	if err != nil {
 		var conflict proxyRulesConflictError
 		if asProxyRulesConflict(err, &conflict) {
@@ -109,7 +116,7 @@ func PutRuntimeApps(c *gin.Context) {
 }
 
 func RollbackRuntimeApps(c *gin.Context) {
-	etag, cfg, restored, err := RollbackVhostConfig()
+	etag, cfg, restored, err := rollbackVhostConfig(adminAuditActor(c))
 	if err != nil {
 		if strings.Contains(err.Error(), "no rollback snapshot") {
 			c.JSON(http.StatusConflict, gin.H{"error": "no rollback snapshot"})
@@ -177,6 +184,7 @@ type VhostRewriteRule struct {
 	Replacement   string `json:"replacement,omitempty"`
 	Flag          string `json:"flag,omitempty"`
 	PreserveQuery bool   `json:"preserve_query,omitempty"`
+	compiled      *regexp.Regexp
 }
 
 type VhostAccessRule struct {
@@ -276,16 +284,16 @@ func InitVhostRuntime(path string, rollbackMax int) error {
 			if err := RefreshPHPRuntimeMaterialization(); err != nil {
 				return fmt.Errorf("materialize php runtime config: %w", err)
 			}
-			if err := ReconcilePHPRuntimeSupervisor(); err != nil {
+			if err := WarnRuntimeStartFailure("reconcile php runtime supervisor", ReconcilePHPRuntimeSupervisor()); err != nil {
 				return fmt.Errorf("reconcile php runtime supervisor: %w", err)
 			}
 			if err := RefreshPSGIRuntimeMaterialization(); err != nil {
 				return fmt.Errorf("materialize psgi runtime config: %w", err)
 			}
-			if err := ReconcilePSGIRuntimeSupervisor(); err != nil {
+			if err := WarnRuntimeStartFailure("reconcile psgi runtime supervisor", ReconcilePSGIRuntimeSupervisor()); err != nil {
 				return fmt.Errorf("reconcile psgi runtime supervisor: %w", err)
 			}
-			if err := ReconcileDaemonRuntimeSupervisor(); err != nil {
+			if err := WarnRuntimeStartFailure("reconcile daemon runtime supervisor", reconcileDaemonRuntimeSupervisorWithConfig(prepared.cfg)); err != nil {
 				return fmt.Errorf("reconcile daemon runtime supervisor: %w", err)
 			}
 			return nil
@@ -308,16 +316,16 @@ func InitVhostRuntime(path string, rollbackMax int) error {
 		if err := refreshPHPRuntimeMaterializationWithConfig(currentPHPRuntimeInventoryConfig(), VhostConfigFile{}); err != nil {
 			return fmt.Errorf("materialize isolated php runtime config: %w", err)
 		}
-		if err := ReconcilePHPRuntimeSupervisor(); err != nil {
+		if err := WarnRuntimeStartFailure("reconcile isolated php runtime supervisor", ReconcilePHPRuntimeSupervisor()); err != nil {
 			return fmt.Errorf("reconcile isolated php runtime supervisor: %w", err)
 		}
 		if err := refreshPSGIRuntimeMaterializationWithConfig(currentPSGIRuntimeInventoryConfig(), VhostConfigFile{}); err != nil {
 			return fmt.Errorf("materialize isolated psgi runtime config: %w", err)
 		}
-		if err := ReconcilePSGIRuntimeSupervisor(); err != nil {
+		if err := WarnRuntimeStartFailure("reconcile isolated psgi runtime supervisor", ReconcilePSGIRuntimeSupervisor()); err != nil {
 			return fmt.Errorf("reconcile isolated psgi runtime supervisor: %w", err)
 		}
-		if err := ReconcileDaemonRuntimeSupervisor(); err != nil {
+		if err := WarnRuntimeStartFailure("reconcile isolated daemon runtime supervisor", reconcileDaemonRuntimeSupervisorWithConfig(VhostConfigFile{})); err != nil {
 			return fmt.Errorf("reconcile isolated daemon runtime supervisor: %w", err)
 		}
 		return startupErr
@@ -337,16 +345,16 @@ func InitVhostRuntime(path string, rollbackMax int) error {
 	if err := RefreshPHPRuntimeMaterialization(); err != nil {
 		return fmt.Errorf("materialize php runtime config: %w", err)
 	}
-	if err := ReconcilePHPRuntimeSupervisor(); err != nil {
+	if err := WarnRuntimeStartFailure("reconcile php runtime supervisor", ReconcilePHPRuntimeSupervisor()); err != nil {
 		return fmt.Errorf("reconcile php runtime supervisor: %w", err)
 	}
 	if err := RefreshPSGIRuntimeMaterialization(); err != nil {
 		return fmt.Errorf("materialize psgi runtime config: %w", err)
 	}
-	if err := ReconcilePSGIRuntimeSupervisor(); err != nil {
+	if err := WarnRuntimeStartFailure("reconcile psgi runtime supervisor", ReconcilePSGIRuntimeSupervisor()); err != nil {
 		return fmt.Errorf("reconcile psgi runtime supervisor: %w", err)
 	}
-	if err := ReconcileDaemonRuntimeSupervisor(); err != nil {
+	if err := WarnRuntimeStartFailure("reconcile daemon runtime supervisor", reconcileDaemonRuntimeSupervisorWithConfig(prepared.cfg)); err != nil {
 		return fmt.Errorf("reconcile daemon runtime supervisor: %w", err)
 	}
 	return nil
@@ -421,6 +429,26 @@ func ValidateVhostConfigRawWithInventories(raw string, phpInventory PHPRuntimeIn
 	return cloneVhostConfigFile(prepared.cfg), nil
 }
 
+// validateVhostProcessNames rejects PSGI apps, or daemon apps, whose names
+// differ only in case: their process is named after the name in lower case, so
+// only one of them would run. It is checked when a configuration is saved and
+// not when it is loaded, so that the Gateway still starts with one that was
+// saved before.
+func validateVhostProcessNames(cfg VhostConfigFile) error {
+	seen := make(map[[2]string]string, len(cfg.Vhosts))
+	for i, vhost := range cfg.Vhosts {
+		if vhost.Mode != "psgi" && vhost.Mode != "daemon" {
+			continue
+		}
+		key := [2]string{vhost.Mode, normalizeConfigToken(vhost.Name)}
+		if first, exists := seen[key]; exists {
+			return fmt.Errorf("vhosts[%d].name duplicates %q: the name differs only in case", i, first)
+		}
+		seen[key] = vhost.Name
+	}
+	return nil
+}
+
 func validatePSGIVhostRuntimePreflight(cfg VhostConfigFile, psgiInventory PSGIRuntimeInventoryFile) error {
 	materialized, _, err := buildPSGIRuntimeMaterializations(psgiInventory, cfg)
 	if err != nil {
@@ -445,6 +473,10 @@ func validatePSGIVhostRuntimePreflight(cfg VhostConfigFile, psgiInventory PSGIRu
 }
 
 func ApplyVhostConfigRaw(ifMatch string, raw string) (string, VhostConfigFile, error) {
+	return applyVhostConfigRaw(ifMatch, raw, "")
+}
+
+func applyVhostConfigRaw(ifMatch string, raw string, actor string) (string, VhostConfigFile, error) {
 	rt := vhostRuntimeInstance()
 	if rt == nil {
 		return "", VhostConfigFile{}, fmt.Errorf("vhost runtime is not initialized")
@@ -470,10 +502,13 @@ func ApplyVhostConfigRaw(ifMatch string, raw string) (string, VhostConfigFile, e
 	if _, err := prepareProxyRulesRawWithSitesAndVhosts(currentProxyRawConfigRaw(), currentSiteConfig(), prepared.cfg); err != nil {
 		return "", VhostConfigFile{}, err
 	}
+	if err := validateVhostProcessNames(prepared.cfg); err != nil {
+		return "", VhostConfigFile{}, err
+	}
 	if err := validatePSGIVhostRuntimePreflight(prepared.cfg, currentPSGIRuntimeInventoryConfig()); err != nil {
 		return "", VhostConfigFile{}, err
 	}
-	nextETag, nextVersionID, err := persistVhostConfigAuthoritative(rt.configPath, rt.etag, prepared, configVersionSourceApply, 0)
+	nextETag, nextVersionID, err := persistVhostConfigAuthoritative(rt.configPath, rt.etag, prepared, configVersionSourceApply, actor, 0)
 	if err != nil {
 		if errors.Is(err, errConfigVersionConflict) {
 			return "", VhostConfigFile{}, proxyRulesConflictError{CurrentETag: currentConfigVersionETag(vhostConfigDomain, rt.etag)}
@@ -493,7 +528,7 @@ func ApplyVhostConfigRaw(ifMatch string, raw string) (string, VhostConfigFile, e
 		rt.versionID = prevVersionID
 		rt.cfg = prevCfg
 		rt.loadError = prevLoadError
-		if restoredETag, restoredVersionID, restoreErr := persistVhostConfigAuthoritative(rt.configPath, prepared.etag, vhostPreparedConfig{raw: prevRaw, etag: prevETag, cfg: prevCfg}, configVersionSourceRollback, prevVersionID); restoreErr == nil {
+		if restoredETag, restoredVersionID, restoreErr := persistVhostConfigAuthoritative(rt.configPath, prepared.etag, vhostPreparedConfig{raw: prevRaw, etag: prevETag, cfg: prevCfg}, configVersionSourceRollback, actor, prevVersionID); restoreErr == nil {
 			rt.etag = restoredETag
 			rt.versionID = restoredVersionID
 		}
@@ -505,7 +540,7 @@ func ApplyVhostConfigRaw(ifMatch string, raw string) (string, VhostConfigFile, e
 		rt.versionID = prevVersionID
 		rt.cfg = prevCfg
 		rt.loadError = prevLoadError
-		if restoredETag, restoredVersionID, restoreErr := persistVhostConfigAuthoritative(rt.configPath, prepared.etag, vhostPreparedConfig{raw: prevRaw, etag: prevETag, cfg: prevCfg}, configVersionSourceRollback, prevVersionID); restoreErr == nil {
+		if restoredETag, restoredVersionID, restoreErr := persistVhostConfigAuthoritative(rt.configPath, prepared.etag, vhostPreparedConfig{raw: prevRaw, etag: prevETag, cfg: prevCfg}, configVersionSourceRollback, actor, prevVersionID); restoreErr == nil {
 			rt.etag = restoredETag
 			rt.versionID = restoredVersionID
 		}
@@ -513,7 +548,7 @@ func ApplyVhostConfigRaw(ifMatch string, raw string) (string, VhostConfigFile, e
 		_ = ReconcilePHPRuntimeSupervisor()
 		_ = refreshPSGIRuntimeMaterializationWithConfig(currentPSGIRuntimeInventoryConfig(), prevCfg)
 		_ = ReconcilePSGIRuntimeSupervisor()
-		_ = ReconcileDaemonRuntimeSupervisor()
+		_ = reconcileDaemonRuntimeSupervisorWithConfig(prevCfg)
 		return "", VhostConfigFile{}, err
 	}
 	if err := refreshPSGIRuntimeMaterializationWithConfig(currentPSGIRuntimeInventoryConfig(), prepared.cfg); err != nil {
@@ -522,7 +557,7 @@ func ApplyVhostConfigRaw(ifMatch string, raw string) (string, VhostConfigFile, e
 		rt.versionID = prevVersionID
 		rt.cfg = prevCfg
 		rt.loadError = prevLoadError
-		if restoredETag, restoredVersionID, restoreErr := persistVhostConfigAuthoritative(rt.configPath, prepared.etag, vhostPreparedConfig{raw: prevRaw, etag: prevETag, cfg: prevCfg}, configVersionSourceRollback, prevVersionID); restoreErr == nil {
+		if restoredETag, restoredVersionID, restoreErr := persistVhostConfigAuthoritative(rt.configPath, prepared.etag, vhostPreparedConfig{raw: prevRaw, etag: prevETag, cfg: prevCfg}, configVersionSourceRollback, actor, prevVersionID); restoreErr == nil {
 			rt.etag = restoredETag
 			rt.versionID = restoredVersionID
 		}
@@ -530,7 +565,7 @@ func ApplyVhostConfigRaw(ifMatch string, raw string) (string, VhostConfigFile, e
 		_ = ReconcilePHPRuntimeSupervisor()
 		_ = refreshPSGIRuntimeMaterializationWithConfig(currentPSGIRuntimeInventoryConfig(), prevCfg)
 		_ = ReconcilePSGIRuntimeSupervisor()
-		_ = ReconcileDaemonRuntimeSupervisor()
+		_ = reconcileDaemonRuntimeSupervisorWithConfig(prevCfg)
 		return "", VhostConfigFile{}, err
 	}
 	if err := ReconcilePSGIRuntimeSupervisor(); err != nil {
@@ -539,7 +574,7 @@ func ApplyVhostConfigRaw(ifMatch string, raw string) (string, VhostConfigFile, e
 		rt.versionID = prevVersionID
 		rt.cfg = prevCfg
 		rt.loadError = prevLoadError
-		if restoredETag, restoredVersionID, restoreErr := persistVhostConfigAuthoritative(rt.configPath, prepared.etag, vhostPreparedConfig{raw: prevRaw, etag: prevETag, cfg: prevCfg}, configVersionSourceRollback, prevVersionID); restoreErr == nil {
+		if restoredETag, restoredVersionID, restoreErr := persistVhostConfigAuthoritative(rt.configPath, prepared.etag, vhostPreparedConfig{raw: prevRaw, etag: prevETag, cfg: prevCfg}, configVersionSourceRollback, actor, prevVersionID); restoreErr == nil {
 			rt.etag = restoredETag
 			rt.versionID = restoredVersionID
 		}
@@ -547,16 +582,16 @@ func ApplyVhostConfigRaw(ifMatch string, raw string) (string, VhostConfigFile, e
 		_ = ReconcilePHPRuntimeSupervisor()
 		_ = refreshPSGIRuntimeMaterializationWithConfig(currentPSGIRuntimeInventoryConfig(), prevCfg)
 		_ = ReconcilePSGIRuntimeSupervisor()
-		_ = ReconcileDaemonRuntimeSupervisor()
+		_ = reconcileDaemonRuntimeSupervisorWithConfig(prevCfg)
 		return "", VhostConfigFile{}, err
 	}
-	if err := ReconcileDaemonRuntimeSupervisor(); err != nil {
+	if err := reconcileDaemonRuntimeSupervisorWithConfig(prepared.cfg); err != nil {
 		rt.raw = prevRaw
 		rt.etag = prevETag
 		rt.versionID = prevVersionID
 		rt.cfg = prevCfg
 		rt.loadError = prevLoadError
-		if restoredETag, restoredVersionID, restoreErr := persistVhostConfigAuthoritative(rt.configPath, prepared.etag, vhostPreparedConfig{raw: prevRaw, etag: prevETag, cfg: prevCfg}, configVersionSourceRollback, prevVersionID); restoreErr == nil {
+		if restoredETag, restoredVersionID, restoreErr := persistVhostConfigAuthoritative(rt.configPath, prepared.etag, vhostPreparedConfig{raw: prevRaw, etag: prevETag, cfg: prevCfg}, configVersionSourceRollback, actor, prevVersionID); restoreErr == nil {
 			rt.etag = restoredETag
 			rt.versionID = restoredVersionID
 		}
@@ -564,7 +599,7 @@ func ApplyVhostConfigRaw(ifMatch string, raw string) (string, VhostConfigFile, e
 		_ = ReconcilePHPRuntimeSupervisor()
 		_ = refreshPSGIRuntimeMaterializationWithConfig(currentPSGIRuntimeInventoryConfig(), prevCfg)
 		_ = ReconcilePSGIRuntimeSupervisor()
-		_ = ReconcileDaemonRuntimeSupervisor()
+		_ = reconcileDaemonRuntimeSupervisorWithConfig(prevCfg)
 		return "", VhostConfigFile{}, err
 	}
 	if err := reloadProxyRuntimeWithSitesAndVhosts(currentSiteConfig(), prepared.cfg); err != nil {
@@ -573,7 +608,7 @@ func ApplyVhostConfigRaw(ifMatch string, raw string) (string, VhostConfigFile, e
 		rt.versionID = prevVersionID
 		rt.cfg = prevCfg
 		rt.loadError = prevLoadError
-		if restoredETag, restoredVersionID, restoreErr := persistVhostConfigAuthoritative(rt.configPath, prepared.etag, vhostPreparedConfig{raw: prevRaw, etag: prevETag, cfg: prevCfg}, configVersionSourceRollback, prevVersionID); restoreErr == nil {
+		if restoredETag, restoredVersionID, restoreErr := persistVhostConfigAuthoritative(rt.configPath, prepared.etag, vhostPreparedConfig{raw: prevRaw, etag: prevETag, cfg: prevCfg}, configVersionSourceRollback, actor, prevVersionID); restoreErr == nil {
 			rt.etag = restoredETag
 			rt.versionID = restoredVersionID
 		}
@@ -581,7 +616,7 @@ func ApplyVhostConfigRaw(ifMatch string, raw string) (string, VhostConfigFile, e
 		_ = ReconcilePHPRuntimeSupervisor()
 		_ = refreshPSGIRuntimeMaterializationWithConfig(currentPSGIRuntimeInventoryConfig(), prevCfg)
 		_ = ReconcilePSGIRuntimeSupervisor()
-		_ = ReconcileDaemonRuntimeSupervisor()
+		_ = reconcileDaemonRuntimeSupervisorWithConfig(prevCfg)
 		return "", VhostConfigFile{}, err
 	}
 	rt.pushRollbackLocked(proxyRollbackEntry{
@@ -593,6 +628,10 @@ func ApplyVhostConfigRaw(ifMatch string, raw string) (string, VhostConfigFile, e
 }
 
 func RollbackVhostConfig() (string, VhostConfigFile, proxyRollbackEntry, error) {
+	return rollbackVhostConfig("")
+}
+
+func rollbackVhostConfig(actor string) (string, VhostConfigFile, proxyRollbackEntry, error) {
 	rt := vhostRuntimeInstance()
 	if rt == nil {
 		return "", VhostConfigFile{}, proxyRollbackEntry{}, fmt.Errorf("vhost runtime is not initialized")
@@ -627,7 +666,7 @@ func RollbackVhostConfig() (string, VhostConfigFile, proxyRollbackEntry, error) 
 			restoredVersionID = foundID
 		}
 	}
-	nextETag, nextVersionID, err := persistVhostConfigAuthoritative(rt.configPath, rt.etag, prepared, configVersionSourceRollback, restoredVersionID)
+	nextETag, nextVersionID, err := persistVhostConfigAuthoritative(rt.configPath, rt.etag, prepared, configVersionSourceRollback, actor, restoredVersionID)
 	if err != nil {
 		if errors.Is(err, errConfigVersionConflict) {
 			return "", VhostConfigFile{}, proxyRollbackEntry{}, proxyRulesConflictError{CurrentETag: currentConfigVersionETag(vhostConfigDomain, rt.etag)}
@@ -649,7 +688,7 @@ func RollbackVhostConfig() (string, VhostConfigFile, proxyRollbackEntry, error) 
 		rt.versionID = prevVersionID
 		rt.cfg = prevCfg
 		rt.loadError = prevLoadError
-		if restoredETag, restoredVersionID, restoreErr := persistVhostConfigAuthoritative(rt.configPath, prepared.etag, vhostPreparedConfig{raw: prevRaw, etag: prevETag, cfg: prevCfg}, configVersionSourceApply, prevVersionID); restoreErr == nil {
+		if restoredETag, restoredVersionID, restoreErr := persistVhostConfigAuthoritative(rt.configPath, prepared.etag, vhostPreparedConfig{raw: prevRaw, etag: prevETag, cfg: prevCfg}, configVersionSourceApply, actor, prevVersionID); restoreErr == nil {
 			rt.etag = restoredETag
 			rt.versionID = restoredVersionID
 		}
@@ -657,7 +696,7 @@ func RollbackVhostConfig() (string, VhostConfigFile, proxyRollbackEntry, error) 
 		_ = ReconcilePHPRuntimeSupervisor()
 		_ = refreshPSGIRuntimeMaterializationWithConfig(currentPSGIRuntimeInventoryConfig(), prevCfg)
 		_ = ReconcilePSGIRuntimeSupervisor()
-		_ = ReconcileDaemonRuntimeSupervisor()
+		_ = reconcileDaemonRuntimeSupervisorWithConfig(prevCfg)
 		rt.pushRollbackLocked(entry)
 		return "", VhostConfigFile{}, proxyRollbackEntry{}, err
 	}
@@ -667,7 +706,7 @@ func RollbackVhostConfig() (string, VhostConfigFile, proxyRollbackEntry, error) 
 		rt.versionID = prevVersionID
 		rt.cfg = prevCfg
 		rt.loadError = prevLoadError
-		if restoredETag, restoredVersionID, restoreErr := persistVhostConfigAuthoritative(rt.configPath, prepared.etag, vhostPreparedConfig{raw: prevRaw, etag: prevETag, cfg: prevCfg}, configVersionSourceApply, prevVersionID); restoreErr == nil {
+		if restoredETag, restoredVersionID, restoreErr := persistVhostConfigAuthoritative(rt.configPath, prepared.etag, vhostPreparedConfig{raw: prevRaw, etag: prevETag, cfg: prevCfg}, configVersionSourceApply, actor, prevVersionID); restoreErr == nil {
 			rt.etag = restoredETag
 			rt.versionID = restoredVersionID
 		}
@@ -675,7 +714,7 @@ func RollbackVhostConfig() (string, VhostConfigFile, proxyRollbackEntry, error) 
 		_ = ReconcilePHPRuntimeSupervisor()
 		_ = refreshPSGIRuntimeMaterializationWithConfig(currentPSGIRuntimeInventoryConfig(), prevCfg)
 		_ = ReconcilePSGIRuntimeSupervisor()
-		_ = ReconcileDaemonRuntimeSupervisor()
+		_ = reconcileDaemonRuntimeSupervisorWithConfig(prevCfg)
 		rt.pushRollbackLocked(entry)
 		return "", VhostConfigFile{}, proxyRollbackEntry{}, err
 	}
@@ -685,7 +724,7 @@ func RollbackVhostConfig() (string, VhostConfigFile, proxyRollbackEntry, error) 
 		rt.versionID = prevVersionID
 		rt.cfg = prevCfg
 		rt.loadError = prevLoadError
-		if restoredETag, restoredVersionID, restoreErr := persistVhostConfigAuthoritative(rt.configPath, prepared.etag, vhostPreparedConfig{raw: prevRaw, etag: prevETag, cfg: prevCfg}, configVersionSourceApply, prevVersionID); restoreErr == nil {
+		if restoredETag, restoredVersionID, restoreErr := persistVhostConfigAuthoritative(rt.configPath, prepared.etag, vhostPreparedConfig{raw: prevRaw, etag: prevETag, cfg: prevCfg}, configVersionSourceApply, actor, prevVersionID); restoreErr == nil {
 			rt.etag = restoredETag
 			rt.versionID = restoredVersionID
 		}
@@ -693,7 +732,7 @@ func RollbackVhostConfig() (string, VhostConfigFile, proxyRollbackEntry, error) 
 		_ = ReconcilePHPRuntimeSupervisor()
 		_ = refreshPSGIRuntimeMaterializationWithConfig(currentPSGIRuntimeInventoryConfig(), prevCfg)
 		_ = ReconcilePSGIRuntimeSupervisor()
-		_ = ReconcileDaemonRuntimeSupervisor()
+		_ = reconcileDaemonRuntimeSupervisorWithConfig(prevCfg)
 		rt.pushRollbackLocked(entry)
 		return "", VhostConfigFile{}, proxyRollbackEntry{}, err
 	}
@@ -703,7 +742,7 @@ func RollbackVhostConfig() (string, VhostConfigFile, proxyRollbackEntry, error) 
 		rt.versionID = prevVersionID
 		rt.cfg = prevCfg
 		rt.loadError = prevLoadError
-		if restoredETag, restoredVersionID, restoreErr := persistVhostConfigAuthoritative(rt.configPath, prepared.etag, vhostPreparedConfig{raw: prevRaw, etag: prevETag, cfg: prevCfg}, configVersionSourceApply, prevVersionID); restoreErr == nil {
+		if restoredETag, restoredVersionID, restoreErr := persistVhostConfigAuthoritative(rt.configPath, prepared.etag, vhostPreparedConfig{raw: prevRaw, etag: prevETag, cfg: prevCfg}, configVersionSourceApply, actor, prevVersionID); restoreErr == nil {
 			rt.etag = restoredETag
 			rt.versionID = restoredVersionID
 		}
@@ -711,17 +750,17 @@ func RollbackVhostConfig() (string, VhostConfigFile, proxyRollbackEntry, error) 
 		_ = ReconcilePHPRuntimeSupervisor()
 		_ = refreshPSGIRuntimeMaterializationWithConfig(currentPSGIRuntimeInventoryConfig(), prevCfg)
 		_ = ReconcilePSGIRuntimeSupervisor()
-		_ = ReconcileDaemonRuntimeSupervisor()
+		_ = reconcileDaemonRuntimeSupervisorWithConfig(prevCfg)
 		rt.pushRollbackLocked(entry)
 		return "", VhostConfigFile{}, proxyRollbackEntry{}, err
 	}
-	if err := ReconcileDaemonRuntimeSupervisor(); err != nil {
+	if err := reconcileDaemonRuntimeSupervisorWithConfig(prepared.cfg); err != nil {
 		rt.raw = prevRaw
 		rt.etag = prevETag
 		rt.versionID = prevVersionID
 		rt.cfg = prevCfg
 		rt.loadError = prevLoadError
-		if restoredETag, restoredVersionID, restoreErr := persistVhostConfigAuthoritative(rt.configPath, prepared.etag, vhostPreparedConfig{raw: prevRaw, etag: prevETag, cfg: prevCfg}, configVersionSourceApply, prevVersionID); restoreErr == nil {
+		if restoredETag, restoredVersionID, restoreErr := persistVhostConfigAuthoritative(rt.configPath, prepared.etag, vhostPreparedConfig{raw: prevRaw, etag: prevETag, cfg: prevCfg}, configVersionSourceApply, actor, prevVersionID); restoreErr == nil {
 			rt.etag = restoredETag
 			rt.versionID = restoredVersionID
 		}
@@ -729,7 +768,7 @@ func RollbackVhostConfig() (string, VhostConfigFile, proxyRollbackEntry, error) 
 		_ = ReconcilePHPRuntimeSupervisor()
 		_ = refreshPSGIRuntimeMaterializationWithConfig(currentPSGIRuntimeInventoryConfig(), prevCfg)
 		_ = ReconcilePSGIRuntimeSupervisor()
-		_ = ReconcileDaemonRuntimeSupervisor()
+		_ = reconcileDaemonRuntimeSupervisorWithConfig(prevCfg)
 		rt.pushRollbackLocked(entry)
 		return "", VhostConfigFile{}, proxyRollbackEntry{}, err
 	}
@@ -739,7 +778,7 @@ func RollbackVhostConfig() (string, VhostConfigFile, proxyRollbackEntry, error) 
 		rt.versionID = prevVersionID
 		rt.cfg = prevCfg
 		rt.loadError = prevLoadError
-		if restoredETag, restoredVersionID, restoreErr := persistVhostConfigAuthoritative(rt.configPath, prepared.etag, vhostPreparedConfig{raw: prevRaw, etag: prevETag, cfg: prevCfg}, configVersionSourceApply, prevVersionID); restoreErr == nil {
+		if restoredETag, restoredVersionID, restoreErr := persistVhostConfigAuthoritative(rt.configPath, prepared.etag, vhostPreparedConfig{raw: prevRaw, etag: prevETag, cfg: prevCfg}, configVersionSourceApply, actor, prevVersionID); restoreErr == nil {
 			rt.etag = restoredETag
 			rt.versionID = restoredVersionID
 		}
@@ -747,7 +786,7 @@ func RollbackVhostConfig() (string, VhostConfigFile, proxyRollbackEntry, error) 
 		_ = ReconcilePHPRuntimeSupervisor()
 		_ = refreshPSGIRuntimeMaterializationWithConfig(currentPSGIRuntimeInventoryConfig(), prevCfg)
 		_ = ReconcilePSGIRuntimeSupervisor()
-		_ = ReconcileDaemonRuntimeSupervisor()
+		_ = reconcileDaemonRuntimeSupervisorWithConfig(prevCfg)
 		rt.pushRollbackLocked(entry)
 		return "", VhostConfigFile{}, proxyRollbackEntry{}, err
 	}
@@ -1217,12 +1256,12 @@ func countVhostsByMode(cfg VhostConfigFile, mode string) int {
 	return count
 }
 
-func persistVhostConfigAuthoritative(path string, expectedETag string, prepared vhostPreparedConfig, source string, restoredFromVersionID int64) (string, int64, error) {
+func persistVhostConfigAuthoritative(path string, expectedETag string, prepared vhostPreparedConfig, source string, actor string, restoredFromVersionID int64) (string, int64, error) {
 	store, err := requireConfigDBStore()
 	if err != nil {
 		return "", 0, err
 	}
-	rec, err := store.writeVhostConfigVersion(expectedETag, prepared.cfg, source, "", "Runtime Apps config update", restoredFromVersionID)
+	rec, err := store.writeVhostConfigVersion(expectedETag, prepared.cfg, source, actor, "Runtime Apps config update", restoredFromVersionID)
 	if err != nil {
 		return "", 0, err
 	}
@@ -1663,9 +1702,11 @@ func validateVhostRewriteRules(rules []VhostRewriteRule, field string) error {
 		if strings.ContainsAny(rule.Pattern, "\r\n") {
 			return fmt.Errorf("%s.pattern must be a single line", ruleField)
 		}
-		if _, err := regexp.Compile(rule.Pattern); err != nil {
+		compiled, err := regexp.Compile(rule.Pattern)
+		if err != nil {
 			return fmt.Errorf("%s.pattern: %w", ruleField, err)
 		}
+		rules[i].compiled = compiled
 		if strings.ContainsAny(rule.Replacement, "\r\n") {
 			return fmt.Errorf("%s.replacement must be a single line", ruleField)
 		}

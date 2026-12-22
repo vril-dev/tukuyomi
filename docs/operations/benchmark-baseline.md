@@ -17,9 +17,10 @@ It is intentionally operator-facing: the goal is to make benchmark runs comparab
 `make bench` and `make bench-proxy` are wrappers around `./scripts/benchmark_proxy_tuning.sh`.
 The script:
 
-- prepares an isolated benchmark config and SQLite DB by default
+- prepares an isolated benchmark config and SQLite DB by default, also when `storage.db_driver` in the config is `mysql` or `pgsql`
 - starts the local `tukuyomi` compose stack
 - launches a temporary concurrent Go upstream mock from `scripts/benchmark_upstream.go`
+- removes the compose stack with `docker compose down` at the end; a stack already running from the same checkout is recreated and removed as well. With `BENCH_RUNNER=local`, starts the built `tukuyomi` directly instead, without Docker
 - applies proxy presets through `/tukuyomi-api/proxy-rules`
 - measures the normal proxy listener path, including WAF inspection, unless `BENCH_PROXY_MODE=proxy-only` is explicitly set
 - warms the route
@@ -34,9 +35,10 @@ Use it to compare proxy tuning presets and to catch large regressions before rel
 `make bench-waf` is a wrapper around `./scripts/benchmark_waf.sh`.
 The script:
 
-- prepares an isolated benchmark config and SQLite DB by default
+- prepares an isolated benchmark config and SQLite DB by default, also when `storage.db_driver` in the config is `mysql` or `pgsql`
 - starts the local `tukuyomi` compose stack
 - launches a temporary concurrent Go upstream mock from `scripts/benchmark_upstream.go`
+- removes the compose stack with `docker compose down` at the end; a stack already running from the same checkout is recreated and removed as well
 - applies a stable benchmark proxy route through `/tukuyomi-api/proxy-rules`
 - optionally disables rate-limit rules during the run
 - optionally disables bot-defense, semantic, and IP-reputation guard files during the run so WAF/proxy measurements are not mixed with challenge/block side effects
@@ -58,11 +60,9 @@ Do not use it as a replacement for `make gotestwaf`; GoTestWAF remains the broad
 
 Recommended use cases:
 
-- after changing proxy transport behavior
-  - `force_http2`
+- after changing proxy transport behavior (HTTP/2 to the upstream is not measured)
   - buffering
   - timeouts
-  - response compression
 - before release if the runtime path changed in a way that could affect throughput or latency
 - when comparing one proxy preset against another on the same machine
 
@@ -105,6 +105,7 @@ make bench-full
 - Docker and Docker Compose are available
 - `ab` is installed locally
 - `curl`, `jq`, and Go are available
+- GitHub is reachable, to download the CRS
 - the machine is quiet enough that repeated runs are comparable
 
 If you want to compare two branches, use the same host, concurrency levels, and request count for both runs.
@@ -113,8 +114,8 @@ If you want to compare two branches, use the same host, concurrency levels, and 
 
 | Variable | Default | Meaning |
 | --- | --- | --- |
-| `BENCH_REQUESTS` | `120` via Makefile, `600` script fallback | Measured requests per preset/concurrency row; use `>=600` for decision runs |
-| `WARMUP_REQUESTS` | `20` via Makefile, `100` script fallback | Warm-up requests sent before measurement |
+| `BENCH_REQUESTS` | `120` via Makefile; run directly, `600` in `benchmark_proxy_tuning.sh` and `300` in `benchmark_waf.sh` | Measured requests per preset/concurrency row; use `>=600` for decision runs |
+| `WARMUP_REQUESTS` | `20` via Makefile; run directly, `100` in `benchmark_proxy_tuning.sh` and `50` in `benchmark_waf.sh` | Warm-up requests sent before measurement |
 | `BENCH_CONCURRENCY` | `1,10,50` | Comma-separated concurrency levels |
 | `BENCH_PATH` | `/bench` | Path requested through `tukuyomi` |
 | `BENCH_TIMEOUT_SEC` | `30` | ApacheBench timeout |
@@ -124,6 +125,7 @@ If you want to compare two branches, use the same host, concurrency levels, and 
 | `BENCH_CLIENT_KEEPALIVE` | `1` | Pass `-k` to ApacheBench when `1`; set `0` for the older connection-churn baseline |
 | `BENCH_PROXY_MODE` | `current` | `current` includes WAF inspection; `proxy-only` temporarily bypasses WAF inspection for `BENCH_PATH` |
 | `BENCH_PROXY_ENGINE` | `tukuyomi_proxy` | Temporarily writes `proxy.engine.mode` in the benchmark config; only `tukuyomi_proxy` is supported |
+| `BENCH_RUNNER` | `docker` | `local` starts the built `tukuyomi` directly, without Docker (`make bench-proxy` only) |
 | `BENCH_ISOLATED_RUNTIME` | `1` | Use temporary benchmark config/DB under `data/tmp/bench`; set `0` only when intentionally measuring the current local runtime state |
 | `BENCH_PROFILE` | `0` | Set to `1` to capture pprof CPU, heap, and allocation artifacts |
 | `BENCH_PROFILE_ADDR` | `127.0.0.1:6060` | Loopback-only pprof listener address inside the container |
@@ -230,8 +232,8 @@ Rules:
 - for `make bench-waf`, `BENCH_MAX_FAIL_RATE_PCT` gates the unexpected response-family rate after an exact preflight status probe
 - use `BENCH_MIN_RPS` when you have a known machine-local baseline to defend
 - do not reuse one machine's `BENCH_MIN_RPS` on a different runner without recalibration
-- if you intentionally want rate-limit behavior included, set `BENCH_DISABLE_RATE_LIMIT=0` and record that explicitly in the review
-- if you intentionally want bot-defense, semantic, or IP-reputation behavior included, set `BENCH_DISABLE_REQUEST_GUARDS=0` and record that explicitly in the review
+- if you intentionally want rate-limit behavior included, set `BENCH_DISABLE_RATE_LIMIT=0`, put the rules in `data/conf/rate-limit.json` (settings saved in the admin UI are not used), and record that explicitly in the review
+- if you intentionally want bot-defense, semantic, or IP-reputation behavior included, set `BENCH_DISABLE_REQUEST_GUARDS=0`, put the settings in `bot-defense.json`, `semantic.json`, or `ip-reputation.json` under `data/conf/`, and record that explicitly in the review
 - treat single-run `BENCH_REQUESTS<600` output as smoke data only; decision baselines need `BENCH_REQUESTS>=600` or three same-condition runs with median reporting
 
 ## Why this is not a normal CI gate
@@ -274,7 +276,7 @@ Good comparison questions:
 | `low-latency` | `force_http2=false`, `disable_compression=true`, `buffer_request_body=false`, `flush_interval_ms=0` | API / SSE style lower-latency workloads |
 | `buffered-guard` | `force_http2=false`, `buffer_request_body=true`, `max_response_buffer_bytes=1048576`, `flush_interval_ms=0` | Stronger buffering and response-size control |
 
-`disable_compression` has no effect. Since 1.0.1, the upstream transports of tukuyomi neither ask the upstream for compression on their own nor decode a response, so `balanced` and `low-latency` differ only in the other keys. The Gateway sends the client's `Accept-Encoding` to the upstream as it is. The key stays in the configuration so that existing files still load.
+`disable_compression` has no effect. Since 1.0.1, the upstream transports of tukuyomi neither ask the upstream for compression on their own nor decode a response. It is the only key that differs between `balanced` and `low-latency`, so the two presets currently behave the same. The Gateway sends the client's `Accept-Encoding` to the upstream as it is. The key stays in the configuration so that existing files still load.
 
 ## Related docs
 

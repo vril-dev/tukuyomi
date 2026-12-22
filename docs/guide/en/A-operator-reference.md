@@ -6,10 +6,6 @@ Make targets, policy files, security controls, and logs / cache. Use
 it as the place to look up a configuration key directly when reading
 the main text.
 
-Each section keeps the structure of the upstream
-`docs/operations/operator-reference.md` while polishing the prose for a
-book-length read.
-
 ## A.1 Runtime configuration
 
 `.env` is **only for container / runtime deltas**.
@@ -67,7 +63,9 @@ Env typically required for container startup:
 - `server.read_timeout_sec`: inbound read budget for request line +
   headers + body in total. On HTTP/3, from 1.7.3, the limit applies
   to each request body separately and starts after the headers arrive.
-- `server.write_timeout_sec`: upper bound for response write.
+- `server.write_timeout_sec`: upper bound for response write. The default is
+  0 (no limit); only when you set it does tukuyomi close the connection of a
+  slow client.
 - `server.idle_timeout_sec`: upper bound for keep-alive idle between
   requests.
 - `server.graceful_shutdown_timeout_sec`: upper bound for draining
@@ -237,17 +235,19 @@ not in the DB**, such as the ACME cache.
 ```
 
 - `local` is for a single node or an operator-prepared shared mount.
-- S3 stores **only non-secret information** in DB `app_config`:
+- The S3 settings in DB `app_config` hold **only non-secret information**:
   provider name, bucket, region, endpoint, prefix, etc. Use
   `force_path_style=true` for MinIO and other S3-compatible
   endpoints.
 - API keys / secret keys / client secrets / tokens / connection
   strings are **not** stored in JSON or DB.
-- AWS / Azure / GCP authentication is delivered via env, managed
-  identity, Workload Identity, ADC, and similar platform mechanisms.
+- Pass S3 credentials as environment variables. Credentials from an
+  instance profile, a task role, managed identity, Workload Identity or ADC
+  are not supported.
 - The S3 backend reads `AWS_ACCESS_KEY_ID` /
-  `AWS_SECRET_ACCESS_KEY` / optional `AWS_SESSION_TOKEN` /
-  `AWS_REGION` / `AWS_DEFAULT_REGION` from the runtime env.
+  `AWS_SECRET_ACCESS_KEY` (both required) / optional `AWS_SESSION_TOKEN` /
+  `AWS_REGION` / `AWS_DEFAULT_REGION` from the runtime env. Startup fails
+  without the two required ones.
 - Azure Blob / GCS are fail-closed until provider adapters ship; no
   implicit fallback to local.
 
@@ -386,10 +386,12 @@ main screens:
 | `/scheduled-tasks` | Cron-style command tasks and last-run status |
 | `/settings` | Edit DB `app_config` (restart-required settings) |
 
-The UI samples live under the shared `docs/images/ui-samples/` directory. This
-book references them with `../../images/ui-samples/`.
-
 ### A.2.1 Bringing it up
+
+First set `admin.session_secret` in `data/conf/config.json` to a random string
+of 16 characters or more. The repository does not ship this value, and
+without it `make db-migrate` and the other commands stop (`make install`
+generates it for you).
 
 ```bash
 make env-init
@@ -431,8 +433,9 @@ Three patterns for the response on upstream failure:
   `502 Bad Gateway`.
 - `error_html_file` set: a maintenance page for HTML clients,
   plain-text `503` for everything else.
-- `error_redirect_url` set: redirect `GET` / `HEAD`, plain-text `503`
-  for everything else.
+- `error_redirect_url` set: redirect `GET` / `HEAD`; other methods get the
+  built-in HTML `503` page if the client accepts HTML, and a plain-text
+  `503` otherwise.
 
 `error_html_file` must name a regular file of at most 1 MiB whose name
 ends in `.html` or `.htm` (any letter case); a symbolic link must point to
@@ -453,6 +456,14 @@ for passive health or the circuit breaker.
 From 1.7.3, a `HEAD` response sent to an HTTP/1 client keeps the
 upstream's `Content-Length`. With buffering enabled this also holds
 when the value exceeds `max_response_buffer_bytes`.
+
+With `max_response_buffer_bytes` above `0`, the Gateway buffers an upstream
+response up to that size before sending it. A larger response (not for
+`HEAD`) is an upstream failure and is answered as described above. The
+seeded default is `0`, so that large responses such as downloads pass.
+Response compression needs a value above `0`; this is a proxy-wide setting.
+With `0`, responses are streamed, and a response that ends early is handled
+as described in the next paragraph.
 
 A buffered upstream response (`max_response_buffer_bytes` above `0`)
 whose body ends before its declared `Content-Length`, or before the end
@@ -498,6 +509,8 @@ Routing model:
   not accept compression, and a route that removed it stopped the
   compression. A response that the upstream compresses because of that
   header still reaches every client as it is.
+- The Gateway does not compress a partial response (206): `Content-Range`
+  counts the bytes of the response as the upstream sent it.
 - `response_header_sanitize`: the final response-header safety gate.
 - The structured editor surfaces the workflow in this order:
   1. `Upstreams`
@@ -593,11 +606,13 @@ Request body inspection (since 1.6.0, applied after a restart):
   discovery materialized targets.
 - Runtime App generated targets are handled in `Runtime Apps`, not
   in `Backends`.
-- URLs written directly into routes and Runtime App generated
-  targets are **not operable** at runtime.
+- Runtime App generated targets are **not operable** at runtime.
 - Backends in `draining` / `disabled` / `unhealthy` are excluded
   from new target selection.
-- `proxy_access` log fields about the selected backend (see Chapter
+- Without `health_check_path`, a backend that passive health checks
+  marked `unhealthy` is tried again with one request after a wait (see
+  Chapter 5 §5.3.1).
+- The `proxy_access` log records the selected backend (see Chapter
   5 §5.3.1).
 
 For ordinary `http://` / `https://` upstream proxying, the following
@@ -611,9 +626,10 @@ With `emit_upstream_name_request_header=true`:
 
 - `X-Tukuyomi-Upstream-Name`
 
-This is an internal observability header. `[proxy]` strips any inbound
+This is an internal observability header. The proxy strips any inbound
 header of the same name first and re-emits only when the final target
-is a configured named upstream from `Proxy Rules > Upstreams`. These
+is a configured named upstream from `Proxy Rules > Upstreams`, or a target
+generated from a site's `default_upstream` (named `site:<site name>`). These
 runtime-managed headers cannot be overridden from a route-level
 `request_headers`.
 
@@ -656,19 +672,25 @@ A minimal route-scoped backend pool (same as Chapter 5 §5.1.4):
 
 See Chapter 5 §5.5. `type=dns` resolves A / AAAA;
 `type=dns_srv` resolves SRV. Refresh cadence is governed by
-`refresh_interval_sec`. With a first-failure and no last-good, there
-are zero selectable targets; on subsequent failure, the last-good set
-is retained.
+`refresh_interval_sec`. If the first lookup fails, there is no
+last-good set and no target can be selected. If a later lookup fails, the
+last-good set is retained.
 
 ### A.3.6 Backend pool sticky sessions
 
 See Chapter 5 §5.6.
 `backend_pools[].sticky_session.enabled=true` makes the proxy issue a
-signed cookie. Sticky targets that are tampered / expired / unknown /
-disabled / draining / unhealthy are ignored. `same_site=none`
+signed cookie. A tampered or expired cookie is ignored, and so is a
+target that is unknown, disabled, draining or unhealthy. `same_site=none`
 requires `secure=true`.
 
 ### A.3.7 Dry-run
+
+In the admin UI, open the `User` screen and create a personal access token
+with the `Read and write` scope. Keep it in the environment variable
+`WAF_ADMIN_TOKEN`. The default `Read only` scope is rejected with `403`
+because this request is a `POST`. The example sends the request to a Gateway
+that listens on the default `:9090`.
 
 ```bash
 curl -sS \
@@ -676,7 +698,7 @@ curl -sS \
   -H "Content-Type: application/json" \
   -X POST \
   --data '{"host":"api.example.com","path":"/servicea/users"}' \
-  http://127.0.0.1:8080/tukuyomi-api/proxy-rules/dry-run
+  http://127.0.0.1:9090/tukuyomi-api/proxy-rules/dry-run
 ```
 
 Route-related logs:
@@ -725,7 +747,11 @@ groups:
 
 ## A.5 Policy files and security controls
 
-### A.5.1 WAF Bypass / special rule
+A policy is rejected when two keys under `hosts` name the same host after
+normalization, such as `example.com` and `example.com.`, or keys that differ
+only in letter case.
+
+### A.5.1 WAF bypass / special rule
 
 `paths.bypass_file` defaults to `conf/waf-bypass.json`.
 
@@ -919,7 +945,7 @@ value of every setting applies.
 - `/rules` shows Coraza CRS assets and base WAF rule assets in
   runtime order.
 - The active DB-backed base rule asset is editable.
-- Base WAF rule assets are disable-able. A disabled asset stays
+- Base WAF rule assets can be disabled. A disabled asset stays
   editable but drops out of the live WAF load set.
 - Toggle DB-backed CRS assets named like
   `rules/crs/rules/*.conf`.
@@ -934,8 +960,9 @@ hash policy, logs and country lookup see.
 
 - **Off by default.** The client address is the connection source, or
   the PROXY protocol source with `server.proxy_protocol`. Client-sent
-  `X-Forwarded-For`, `X-Real-IP` and `X-Country-Code` are ignored, and
-  a warning is logged at most once a minute.
+  `X-Forwarded-For`, `X-Real-IP` and `X-Country-Code` are ignored. When
+  `X-Forwarded-For` or `X-Real-IP` arrives, a warning is logged at most once
+  a minute (not for `X-Country-Code`).
 - **Behind an HTTP load balancer** that does not send PROXY protocol,
   set `enabled: true` and list the proxy addresses in `trusted_cidrs`.
   Otherwise every client has the proxy's address: rate limits are
@@ -943,8 +970,11 @@ hash policy, logs and country lookup see.
 - Only connections from `trusted_cidrs` are read, and only the one
   `header` chosen (`X-Forwarded-For` by default, or `X-Real-IP`).
   `X-Forwarded-For` is read from the right: trusted entries are
-  skipped and the first other entry is the client. A missing header or
-  a non-IP entry gives the proxy's address.
+  skipped and the first other entry is the client. A missing header, or a
+  non-IP entry reached before the client is found when reading from the
+  right, gives the proxy's address. If every entry is a trusted address, the leftmost one is used. At
+  most the 32 rightmost entries are read. `X-Real-IP` is read only when it
+  is a single line.
 - The trusted proxy must append the client to `X-Forwarded-For` or
   overwrite it (overwrite `X-Real-IP` when that is selected). A proxy
   that passes the client's header through lets clients choose their
@@ -992,7 +1022,7 @@ every reading and stay exempt; `/static/..%2Fadmin` is not.
 The match types keep their meaning: an entry that ends in `/` is a prefix,
 other entries name one path (a bypass entry also accepts repeated
 slashes and one trailing slash on the request), and paths are compared
-case-sensitively. A bypass entry is read as an escaped path once, when it is
+case-sensitively. The `%XX` escapes in a bypass entry are decoded once, when it is
 loaded, so `/a%2Fb/` and `/a/b/` are one entry. Route matching, route
 `access` and cache rules read the path as received.
 

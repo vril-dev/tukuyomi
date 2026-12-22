@@ -11,7 +11,7 @@ This is intentionally static and does not use Go runtime `.so` plugins.
 `request_security_plugins` are not the first request-extensibility layer
 anymore.
 
-Before request-security plugins run, `[proxy]` now executes
+Before request-security plugins run, the proxy executes
 `request_metadata_resolvers`.
 
 That enrichment-only phase is responsible for normalizing typed request
@@ -26,8 +26,8 @@ Current order is:
 1. proxy request entry
 2. request metadata resolvers
 3. country block
-4. rate limit
-5. request-security plugins
+4. request-security plugins
+5. rate limit
 6. WAF / CRS
 
 Rules:
@@ -49,13 +49,11 @@ type requestSecurityPlugin interface {
     Name() string
     Phase() requestSecurityPluginPhase
     Enabled() bool
-    Handle(c *gin.Context, ctx *requestSecurityPluginContext) bool
+    Handle(c *proxyServeContext, ctx *requestSecurityPluginContext) bool
 }
 ```
 
-- `Phase()`:
-  - `requestSecurityPluginPhasePreWAF`
-  - `requestSecurityPluginPhasePostWAF`
+- `Phase()`: returns `requestSecurityPluginPhasePreWAF`. A constant `requestSecurityPluginPhasePostWAF` also exists, but the proxy does not run plugins of that phase today, so a plugin that returns `PostWAF` is never called.
 - `Handle(...)` return value:
   - `true`: continue to the next plugin
   - `false`: request handled or blocked, stop the chain
@@ -169,8 +167,6 @@ Recommended naming:
 ```go
 package handler
 
-import "github.com/gin-gonic/gin"
-
 type sampleRequestSecurityPlugin struct{}
 
 func init() {
@@ -193,7 +189,7 @@ func (p *sampleRequestSecurityPlugin) Enabled() bool {
     return true
 }
 
-func (p *sampleRequestSecurityPlugin) Handle(c *gin.Context, ctx *requestSecurityPluginContext) bool {
+func (p *sampleRequestSecurityPlugin) Handle(c *proxyServeContext, ctx *requestSecurityPluginContext) bool {
     if c.GetHeader("X-Tukuyomi-Sample-Block") == "1" {
         c.AbortWithStatus(451)
         return false

@@ -10,6 +10,7 @@ PSGI support is intended for Movable Type and other Perl PSGI apps that should b
 - The runtime inventory is exposed on `/options` and persisted in DB as `psgi_runtime_inventory`.
 - A PSGI Runtime App selects one runtime and defines `app_root`, `psgi_file`, static `document_root`, runtime listen `hostname`/`listen_port`, worker count, max requests, optional `extlib`, and environment variables.
 - tukuyomi supervises one Starman process per PSGI Runtime App. This is intentionally different from PHP-FPM, where one PHP-FPM master can own multiple pools.
+- Because the process is named after the app in lower case, two PSGI apps cannot have names that differ only in case. Validate and save refuse such names; a stored configuration that already has them still loads, but cannot be saved until one of them is renamed.
 
 ## Movable Type Shape
 
@@ -24,7 +25,7 @@ For Movable Type, use:
 Static files are served directly from `document_root`; dynamic requests fall through to Starman through the `@psgi` sentinel.
 Movable Type application config such as `mt-config.cgi`, `CGIPath`, database DSN, and plugin settings remains application-owned. tukuyomi validates runtime files and paths before saving a PSGI Runtime App, but application-specific config errors are reported by the PSGI process at start time.
 
-Route public traffic from `Proxy Rules` to the generated PSGI upstream target.
+To publish the app, add an upstream `psgi://<hostname>:<listen_port>` in `Proxy Rules > Upstreams` and select it from a route (see [Publishing a Runtime App](php-fpm-vhosts.md#publishing-a-runtime-app)).
 The Runtime App `hostname` field is the Starman listen host/address, not a public
 VirtualHost name.
 
@@ -40,7 +41,11 @@ make psgi-down RUNTIME_APP=mt-site
 
 The same controls are available from `/options` under PSGI Processes.
 
-These `make` targets sign in to the admin API as `WAF_ADMIN_USERNAME` with `WAF_ADMIN_PASSWORD`. While that administrator still has the initial password they stop and tell you to change it in the admin UI first, then set `WAF_ADMIN_PASSWORD` to the new password.
+Each Starman process runs in its own process group. When the Starman master has exited, tukuyomi kills (`SIGKILL`) the workers that are still running, because a worker that outlives its master keeps the listen port and the process could not start again. Pressing Ctrl-C in a terminal that runs the Gateway in the foreground reaches the Gateway only; the Gateway then stops Starman while it shuts down. If the Gateway is process 1 of a container, the killed workers stay in the process table as defunct entries until the container stops; start the container with an init process (`docker run --init`, or `init: true` in Compose).
+
+If the Starman master exits on its own after it has started to accept connections, tukuyomi starts it again after a 2-second pause; after 5 restarts within one minute the process state shows `restart_limited`, and the next attempt follows when that minute is over. A process that exits before it accepts connections shows `start_failed`, and no restart is scheduled for it. After you fix the cause, `make psgi-up` starts the process at once; `make psgi-reload` does the same for a process that waits for its next start, but does not start one that was stopped with `make psgi-down`. Starman's output is in `starman-supervisor.log` in the runtime directory.
+
+These `make` targets sign in to the admin API as `WAF_ADMIN_USERNAME` with `WAF_ADMIN_PASSWORD`. While that administrator still has the initial password they stop and tell you to change it in the admin UI first, then set `WAF_ADMIN_PASSWORD` to the new password. The targets connect to `http://127.0.0.1:9090/tukuyomi-api`; change the port with `CORAZA_PORT`. They cannot connect if the admin listener uses TLS or the API base path was changed.
 
 ## Build
 

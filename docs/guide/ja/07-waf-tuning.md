@@ -19,8 +19,8 @@ Tuner は次の第8章で扱うので、本章は **operator が手で進める�
   発火した rule、対象 path、client 情報を必ず記録する。
 - **影響範囲を切り分ける**: そのブロックは「この 1 endpoint だけ」「この
   parameter だけ」「この method だけ」のいずれに限定されるかを言語化する。
-- **緩和は最小限の単位で**: 広い bypass を最初の手段にしない。`extra_rule`
-  による per-path snippet が最初の選択肢。
+- **緩和は最小限の単位で**: 広い bypass を最初の手段にしない。特定の rule id
+  だけを外す `ctl:ruleRemoveById` が最初の選択肢。
 - **変更は検証して残す**: 再現 request を CI に乗せ、攻撃 payload が依然
   ブロックされることも確認する。
 - **一時回避は期限を切る**: 期限付きで入れて、必ず Issue 化して戻す。
@@ -65,13 +65,14 @@ Tuner は次の第8章で扱うので、本章は **operator が手で進める�
 緩和の選択肢には次の 3 段階があります。**上から順に、より狭い緩和** です。
 **極力上から選んで** ください。
 
-1. **`Bypass Rules` で対象 path だけに `extra_rule` を指定する**
-2. **`Rules > Advanced > Bypass snippets` で専用 `*.conf` asset を用意し、
-   対象 rule を `ctl:ruleRemoveById` で限定的に無効化する**
+1. **`Rules` 画面の基本の rule ファイルに `ctl:ruleRemoveById` を書き、
+   対象 rule だけを限定的に無効化する**（7.4.2 節）
+2. **`Bypass Rules` で対象 path だけに `extra_rule` を指定し、その path は
+   専用の `*.conf` asset の rule だけで検査する**（7.4.1 節）
 3. **最終手段として、広い path の bypass を使う**（必ず期限付きで実施し、
    後で戻す）
 
-それぞれを順に見ます。
+それぞれを見ていきます。
 
 ![Bypass Rules](../../images/ui-samples/05-bypass-rules.png)
 
@@ -107,7 +108,8 @@ scope の側にも entry を再掲する必要があります。
 
 entry が request に適用されるのは、request path の読み方がすべて
 entry に合うときだけです。受信したままの path（`%XX` を 1 回だけ decode）と、
-正規化した path（`..`、`//`、`;parameters`、`\` を解決）です。`/static/a%2Fb` と
+正規化した path（`..`、`//`、`;parameters`、`\` を解決）です。escape が二重に
+書かれた path は、もう一度 decode した形も調べます。`/static/a%2Fb` と
 `/static//a` は `/static/` の entry の中にあり、`/static/..%2Fadmin` は
 中にありません。規則は Appendix A.5.14 にあります。
 
@@ -121,9 +123,10 @@ SecRule ARGS:q "@rx (?i)(<script|union([[:space:]]+all)?[[:space:]]+select|bench
   "id:100001,phase:2,deny,status:403,log,msg:'suspicious search query'"
 ```
 
-これは `ARGS:q` に対して、より狭くチューニングした deny rule を当てる例です。
-**自前の deny rule を、その path にだけ追加で評価する** という形で、CRS の
-広い rule set と独立した tune を入れられます。
+これは `ARGS:q` に対する deny rule の例です。`extra_rule` を指定した path
+では、基本の rule set（CRS と `tukuyomi.conf`）の代わりに、その snippet の rule
+だけで検査します。CRS による検査はその path では行われません。snippet には、
+その path で必要な rule をすべて書いてください。
 
 なお、active な WAF engine が Coraza ではない場合（将来 ModSecurity adapter
 等が入った場合）、`extra_rule` の Coraza snippet はそのままでは適用できません。
@@ -132,17 +135,22 @@ SecRule ARGS:q "@rx (?i)(<script|union([[:space:]]+all)?[[:space:]]+select|bench
 ### 7.4.2　`ctl:ruleRemoveById` で限定無効化
 
 `extra_rule` 側で snippet を組むより、**特定の CRS rule id を狭い scope で
-だけ無効にする** ほうが素直なケースもあります。`Rules > Advanced > Bypass
-snippets` に、対象 rule を `ctl:ruleRemoveById` で外す `*.conf` を用意します。
+だけ無効にする** ほうが素直なケースもあります。基本の rule を残したまま特定の
+rule id だけを外したいときは、`ctl:ruleRemoveById` を含む rule を、`Rules` 画面の
+基本の rule ファイル（`Base WAF rules` の `tukuyomi.conf` など）に書きます。
 
 ```conf
-SecRule REQUEST_URI "@beginsWith /api/legacy/"
+SecRule REQUEST_URI "@beginsWith /api/legacy/" \
   "id:200001,phase:1,pass,nolog,ctl:ruleRemoveById=942100"
 ```
 
 `ctl:ruleRemoveById` は、その request だけ rule を外す動作です。`@beginsWith`
 で path を絞り、対象 rule を 1 件だけ外す形にすれば、全体の感度は変えずに
 当該 path だけ通せます。
+
+なお、`Bypass snippets` に置いた `*.conf` は、`extra_rule` で指定された path
+でしか読み込まれず、その path では基本の rule は動かないため、この目的には
+使えません。
 
 `REQUEST_URI` に入るのは path と query string だけです（例:
 `/api/legacy/run?x=1`）。1.6.2 からは、request target に絶対 URL を書いた
@@ -177,8 +185,10 @@ HTTP/3 の `Content-Length` の無い body も検出できます。Gateway が W
 - **body が原因の遮断を見分ける。** block event の `matched_variable` が body の
   引数（`ARGS_POST:comment` や `json.` で始まる key など）を指します。body の
   判定で決まった event には `request_body_reason` が付きます。
-- **まず狭く調整する。** `extra_rule` や `ctl:ruleRemoveById` の手法はそのまま
-  使えます。rule 全体ではなく、body の引数を対象にします。
+- **まず狭く調整する。** 基本の rule ファイルに書く `ctl:ruleRemoveById` の
+  手法（特定の引数だけを外す `ctl:ruleRemoveTargetById` も同様）はそのまま
+  使えます。rule 全体ではなく、body の引数を対象にします。`extra_rule` は、
+  その path の基本の rule をすべて置き換えるので、この目的には向きません。
 - **path 単位で絞る。** bypass entry に `"request_body": "skip"` を指定すると、
   その path（大きな upload を受ける endpoint など）だけ body の検査を止め、
   URL、header、cookie の検査は続けます。`"request_body_inspect_limit_bytes"`
@@ -254,8 +264,9 @@ issue tracker にだけ残ります。
 
 - 誤検知への対処は、**証跡 → 影響範囲 → 狭い緩和 → CRS 再点検 → 検証 →
   変更管理** の 6 ステップで進める。
-- 緩和の優先順は、**`extra_rule` による per-path snippet → `ctl:ruleRemoveById`
-  による rule 限定外し → 広い bypass（期限付き）** の順に弱くなる。
+- 緩和の優先順は、**基本の rule ファイルでの `ctl:ruleRemoveById` による
+  rule 限定外し → `extra_rule` による per-path snippet → 広い bypass（期限付き）**
+  の順に弱くなる。
 - `Bypass Rules` の host scope は default を merge **しない**。
 - 緩和が攻撃を素通りさせていないことの確認まで含めて 1 セット。
 - 一時回避は期限を切り、Issue で追跡する。

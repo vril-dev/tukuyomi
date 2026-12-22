@@ -3,10 +3,13 @@ package handler
 import (
 	"encoding/json"
 	"errors"
+	"io"
 	"net"
 	"net/http"
 	"os"
+	"os/exec"
 	"path/filepath"
+	"runtime"
 	"strconv"
 	"strings"
 	"sync"
@@ -337,6 +340,91 @@ func TestPHPRuntimeSupervisorDelaysAndLimitsRestartsOfExitedRuntime(t *testing.T
 	})
 }
 
+type psgiReconcileCountingController struct {
+	localRuntimeAppProcessController
+	reconciles atomic.Int32
+}
+
+func (c *psgiReconcileCountingController) ReconcilePSGIRuntimeSupervisor() error {
+	c.reconciles.Add(1)
+	return nil
+}
+
+func TestPSGIRuntimeSupervisorDelaysAndLimitsRestartsOfExitedProcess(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		controller := &psgiReconcileCountingController{}
+		SetRuntimeAppProcessController(controller)
+		t.Cleanup(ResetRuntimeAppProcessController)
+
+		sup := &psgiRuntimeSupervisor{
+			processes:       map[string]*psgiRuntimeManagedProcess{},
+			statuses:        map[string]PSGIRuntimeProcessStatus{},
+			restarts:        map[string]phpRuntimeRestartState{},
+			manuallyStopped: map[string]bool{},
+		}
+		mat := PSGIRuntimeMaterializedStatus{ProcessID: "app"}
+		// The process had accepted connections before it exited.
+		exit := func() {
+			proc := &psgiRuntimeManagedProcess{processID: mat.ProcessID, desired: true, ready: true}
+			sup.mu.Lock()
+			sup.processes[mat.ProcessID] = proc
+			sup.mu.Unlock()
+			sup.handleExit(mat, proc, errors.New("exit status 2"))
+		}
+		lastAction := func() string {
+			sup.mu.Lock()
+			defer sup.mu.Unlock()
+			return sup.statuses[mat.ProcessID].LastAction
+		}
+
+		for i := 1; i <= phpRuntimeMaxRestart; i++ {
+			exit()
+			synctest.Wait()
+			if got := int(controller.reconciles.Load()); got != i-1 {
+				t.Fatalf("exit %d: reconciles=%d before the delay, want %d", i, got, i-1)
+			}
+			time.Sleep(phpRuntimeRestartDelay)
+			synctest.Wait()
+			if got := int(controller.reconciles.Load()); got != i {
+				t.Fatalf("exit %d: reconciles=%d after the delay, want %d", i, got, i)
+			}
+		}
+
+		exit()
+		time.Sleep(phpRuntimeRestartDelay)
+		synctest.Wait()
+		if got := int(controller.reconciles.Load()); got != phpRuntimeMaxRestart {
+			t.Fatalf("reconciles=%d after the limit, want %d", got, phpRuntimeMaxRestart)
+		}
+		if got := lastAction(); got != "restart_limited" {
+			t.Fatalf("last_action=%q want restart_limited", got)
+		}
+
+		// It tries again by itself once the window has passed.
+		time.Sleep(phpRuntimeRestartWindow)
+		synctest.Wait()
+		if got := int(controller.reconciles.Load()); got != phpRuntimeMaxRestart+1 {
+			t.Fatalf("reconciles=%d after the window, want %d", got, phpRuntimeMaxRestart+1)
+		}
+
+		for i := 0; i <= phpRuntimeMaxRestart; i++ {
+			exit()
+		}
+		if got := lastAction(); got != "restart_limited" {
+			t.Fatalf("last_action=%q want restart_limited", got)
+		}
+		if err := sup.stop(mat.ProcessID, true); err != nil {
+			t.Fatalf("stop: %v", err)
+		}
+		exit()
+		synctest.Wait()
+		if got := lastAction(); got == "restart_limited" {
+			t.Fatalf("removing the process should clear the restart count, last_action=%q", got)
+		}
+		time.Sleep(phpRuntimeRestartWindow) // let the pending attempts end
+	})
+}
+
 // A runtime that is removed from the configuration while it is down must not
 // leave its status behind.
 func TestRuntimeSupervisorsForgetExitedRuntimeThatIsRemoved(t *testing.T) {
@@ -364,6 +452,7 @@ func TestRuntimeSupervisorsForgetExitedRuntimeThatIsRemoved(t *testing.T) {
 		psgiSup := &psgiRuntimeSupervisor{
 			processes:       map[string]*psgiRuntimeManagedProcess{},
 			statuses:        map[string]PSGIRuntimeProcessStatus{},
+			restarts:        map[string]phpRuntimeRestartState{},
 			manuallyStopped: map[string]bool{},
 		}
 		psgiMat := PSGIRuntimeMaterializedStatus{ProcessID: "app"}
@@ -575,6 +664,7 @@ func installSleepingPSGIRuntimeForTest(t *testing.T) (*psgiRuntimeSupervisor, PS
 	sup := &psgiRuntimeSupervisor{
 		processes:       map[string]*psgiRuntimeManagedProcess{},
 		statuses:        map[string]PSGIRuntimeProcessStatus{},
+		restarts:        map[string]phpRuntimeRestartState{},
 		manuallyStopped: map[string]bool{},
 	}
 	psgiRuntimeSupervisorMu.Lock()
@@ -619,6 +709,117 @@ func TestPSGIRuntimeSupervisorStartsOneProcessWhenAskedTwiceAtOnce(t *testing.T)
 		}
 		if err := sup.stop(mat.ProcessID, false); err != nil {
 			t.Fatalf("stop: %v", err)
+		}
+	}
+}
+
+// A delayed start after a crash may have looked up the supervisor just before
+// the shutdown and get its turn after it. Nothing would stop what it starts.
+func TestRuntimeSupervisorsStartNothingAfterShutdown(t *testing.T) {
+	t.Run("php-fpm", func(t *testing.T) {
+		sup, mat := installSleepingPHPRuntimeForTest(t)
+		if err := sup.shutdown(); err != nil {
+			t.Fatalf("shutdown: %v", err)
+		}
+		before := liveChildrenForTest(t)
+		err := sup.reconcile([]PHPRuntimeMaterializedStatus{mat})
+		if started := newChildrenForTest(t, before); len(started) != 0 {
+			t.Fatalf("%d php-fpm masters were started after the shutdown (err=%v)", len(started), err)
+		}
+	})
+	t.Run("psgi", func(t *testing.T) {
+		sup, mat := installSleepingPSGIRuntimeForTest(t)
+		if err := sup.shutdown(); err != nil {
+			t.Fatalf("shutdown: %v", err)
+		}
+		before := liveChildrenForTest(t)
+		err := sup.reconcile([]PSGIRuntimeMaterializedStatus{mat})
+		if started := newChildrenForTest(t, before); len(started) != 0 {
+			t.Fatalf("%d starman masters were started after the shutdown (err=%v)", len(started), err)
+		}
+	})
+}
+
+// The runtime user can replace a generated file with a pipe. The signature is
+// computed under the lock of all starts and stops, so reading it must not wait
+// for a writer.
+func TestRuntimeMaterializationSignaturesDoNotWaitForPipe(t *testing.T) {
+	dir := t.TempDir()
+	regular := filepath.Join(dir, "regular")
+	if err := os.WriteFile(regular, []byte("x"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	pipe := filepath.Join(dir, "pipe")
+	if err := syscall.Mkfifo(pipe, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	for name, sign := range map[string]func() (string, error){
+		"php-fpm config": func() (string, error) {
+			return phpRuntimeMaterializationSignature(PHPRuntimeMaterializedStatus{RuntimeDir: dir, ConfigFile: pipe})
+		},
+		"php-fpm pool": func() (string, error) {
+			return phpRuntimeMaterializationSignature(PHPRuntimeMaterializedStatus{RuntimeDir: dir, ConfigFile: regular, PoolFiles: []string{pipe}})
+		},
+		"psgi manifest": func() (string, error) {
+			return psgiRuntimeMaterializationSignature(PSGIRuntimeMaterializedStatus{RuntimeDir: dir, ManifestFile: pipe})
+		},
+	} {
+		done := make(chan error, 1)
+		go func() {
+			_, err := sign()
+			done <- err
+		}()
+		select {
+		case err := <-done:
+			if err == nil {
+				t.Errorf("%s: a pipe was accepted", name)
+			}
+		case <-time.After(2 * time.Second):
+			t.Errorf("%s: reading a pipe waits for a writer", name)
+			// Let the blocked reader go.
+			if writer, err := os.OpenFile(pipe, os.O_WRONLY|syscall.O_NONBLOCK, 0); err == nil {
+				_ = writer.Close()
+			}
+			<-done
+		}
+	}
+}
+
+// The runtime user can also leave a huge file, which may be sparse, where a
+// signature reads. It is refused without reading it into memory.
+func TestRuntimeMaterializationSignaturesRefuseHugeFiles(t *testing.T) {
+	dir := t.TempDir()
+	regular := filepath.Join(dir, "regular")
+	if err := os.WriteFile(regular, []byte("x"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	huge := filepath.Join(dir, "huge")
+	if err := os.WriteFile(huge, nil, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Truncate(huge, 256<<20); err != nil {
+		t.Fatal(err)
+	}
+	for name, sign := range map[string]func() (string, error){
+		"php-fpm config": func() (string, error) {
+			return phpRuntimeMaterializationSignature(PHPRuntimeMaterializedStatus{RuntimeDir: dir, ConfigFile: huge})
+		},
+		"php-fpm pool": func() (string, error) {
+			return phpRuntimeMaterializationSignature(PHPRuntimeMaterializedStatus{RuntimeDir: dir, ConfigFile: regular, PoolFiles: []string{huge}})
+		},
+		"psgi manifest": func() (string, error) {
+			return psgiRuntimeMaterializationSignature(PSGIRuntimeMaterializedStatus{RuntimeDir: dir, ManifestFile: huge})
+		},
+	} {
+		var before, after runtime.MemStats
+		runtime.ReadMemStats(&before)
+		_, err := sign()
+		runtime.ReadMemStats(&after)
+		if err == nil {
+			t.Errorf("%s: a huge file was accepted", name)
+		}
+		if allocated := after.TotalAlloc - before.TotalAlloc; allocated > 8<<20 {
+			t.Errorf("%s: allocated %d bytes", name, allocated)
 		}
 	}
 }
@@ -673,6 +874,208 @@ func TestPSGIRuntimeSupervisorReloadKeepsOperatorStop(t *testing.T) {
 	}
 	if running := newChildrenForTest(t, before); len(running) != 0 {
 		t.Fatalf("the refused reload cancelled the manual stop: %d masters are running", len(running))
+	}
+}
+
+// A runtime directory belongs to the runtime's user, who can put a link where
+// the supervisor opens its log. That runtime stays down with its error in the
+// status and the secret behind the link stays untouched. The runtimes after it
+// still start, and so does the Gateway (reconcile returns no error). Asking for
+// the runtime by name still reports why it is down.
+func TestPHPRuntimeSupervisorReconcileStartsOtherRuntimesWhenLogIsLinkedOutside(t *testing.T) {
+	SetRuntimeAppProcessController(&phpReconcileCountingController{}) // no delayed start of its own
+	t.Cleanup(ResetRuntimeAppProcessController)
+	sup, healthy := installSleepingPHPRuntimeForTest(t)
+	broken := healthy
+	broken.RuntimeID = "php80" // sorts before php82, so that the loop meets it first
+	broken.RuntimeDir = filepath.Join("data", "php-fpm", "runtime", broken.RuntimeID)
+	broken.ConfigFile = filepath.Join(broken.RuntimeDir, "php-fpm.conf")
+	broken.PoolFiles = []string{filepath.Join(broken.RuntimeDir, "pools", "app.conf")}
+	for _, path := range append([]string{broken.ConfigFile}, broken.PoolFiles...) {
+		if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(path, []byte("[global]\n"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+	secret := filepath.Join(t.TempDir(), "secret")
+	if err := os.WriteFile(secret, []byte("SECRET\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(secret, filepath.Join(broken.RuntimeDir, "php-fpm-supervisor.log")); err != nil {
+		t.Fatal(err)
+	}
+	phpRuntimeMaterializationMu.Lock()
+	phpRuntimeMaterialized[broken.RuntimeID] = broken
+	phpRuntimeMaterializationMu.Unlock()
+
+	before := liveChildrenForTest(t)
+	if err := sup.reconcile([]PHPRuntimeMaterializedStatus{broken, healthy}); err == nil || !strings.Contains(err.Error(), broken.RuntimeID) {
+		t.Fatalf("reconcile error=%v, want the runtime that is down", err)
+	}
+	sup.mu.Lock()
+	brokenStatus, healthyStatus := sup.statuses[broken.RuntimeID], sup.statuses[healthy.RuntimeID]
+	_, brokenRunning := sup.processes[broken.RuntimeID]
+	sup.mu.Unlock()
+	if brokenRunning || brokenStatus.Running || brokenStatus.LastAction != "start_failed" || brokenStatus.LastError == "" {
+		t.Fatalf("broken runtime status=%+v running=%v, want down with start_failed and its error", brokenStatus, brokenRunning)
+	}
+	if !healthyStatus.Running || healthyStatus.PID == 0 {
+		t.Fatalf("healthy runtime status=%+v, want running", healthyStatus)
+	}
+	if started := newChildrenForTest(t, before); len(started) != 1 {
+		t.Fatalf("%d php-fpm masters are running, want 1", len(started))
+	}
+	if body, err := os.ReadFile(secret); err != nil || string(body) != "SECRET\n" {
+		t.Fatalf("the file behind the link was changed: %q, %v", body, err)
+	}
+	if err := sup.startRuntime(broken.RuntimeID); err == nil {
+		t.Fatal("starting the broken runtime by name should report its error")
+	}
+}
+
+// The same for PSGI: process "aaa-broken" sorts before "app".
+func TestPSGIRuntimeSupervisorReconcileStartsOtherProcessesWhenLogIsLinkedOutside(t *testing.T) {
+	SetRuntimeAppProcessController(&phpReconcileCountingController{})
+	t.Cleanup(ResetRuntimeAppProcessController)
+	sup, healthy := installSleepingPSGIRuntimeForTest(t)
+	broken := healthy
+	broken.ProcessID, broken.VhostName = "aaa-broken", "aaa-broken"
+	broken.RuntimeDir = filepath.Join("data", "psgi", "runtime", broken.ProcessID)
+	broken.ManifestFile = filepath.Join(broken.RuntimeDir, "process.json")
+	if err := os.MkdirAll(broken.RuntimeDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(broken.ManifestFile, []byte("{}\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	secret := filepath.Join(t.TempDir(), "secret")
+	if err := os.WriteFile(secret, []byte("SECRET\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(secret, filepath.Join(broken.RuntimeDir, "starman-supervisor.log")); err != nil {
+		t.Fatal(err)
+	}
+	psgiRuntimeMaterializationMu.Lock()
+	psgiRuntimeMaterialized[broken.ProcessID] = broken
+	psgiRuntimeMaterializationMu.Unlock()
+
+	before := liveChildrenForTest(t)
+	if err := sup.reconcile([]PSGIRuntimeMaterializedStatus{broken, healthy}); err == nil || !strings.Contains(err.Error(), broken.ProcessID) {
+		t.Fatalf("reconcile error=%v, want the process that is down", err)
+	}
+	sup.mu.Lock()
+	brokenStatus, healthyStatus := sup.statuses[broken.ProcessID], sup.statuses[healthy.ProcessID]
+	_, brokenRunning := sup.processes[broken.ProcessID]
+	sup.mu.Unlock()
+	if brokenRunning || brokenStatus.Running || brokenStatus.LastAction != "start_failed" || brokenStatus.LastError == "" {
+		t.Fatalf("broken process status=%+v running=%v, want down with start_failed and its error", brokenStatus, brokenRunning)
+	}
+	if healthyStatus.PID == 0 {
+		t.Fatalf("healthy process status=%+v, want started", healthyStatus)
+	}
+	if started := newChildrenForTest(t, before); len(started) != 1 {
+		t.Fatalf("%d starman masters are running, want 1", len(started))
+	}
+	if body, err := os.ReadFile(secret); err != nil || string(body) != "SECRET\n" {
+		t.Fatalf("the file behind the link was changed: %q, %v", body, err)
+	}
+	if err := sup.startProcess(broken.ProcessID); err == nil {
+		t.Fatal("starting the broken process by name should report its error")
+	}
+}
+
+// The startup goes on when a daemon app cannot be started: the supervisor tells
+// that some runtimes are down, the startup logs it and starts the others. A
+// failure that is not of that kind stays an error.
+func TestStartupGoesOnWhenDaemonAppCannotStart(t *testing.T) {
+	restore := resetPHPProxyFoundationForTest(t)
+	defer restore()
+	t.Chdir(t.TempDir())
+	script := filepath.Join("data", "runtime-sites", "b-healthy", "app", "bin", "server")
+	if err := os.MkdirAll(filepath.Dir(script), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(script, []byte("#!/bin/sh\nexec sleep 30\n"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	vhostPath := filepath.Join(t.TempDir(), "vhosts.json")
+	raw := `{"vhosts":[
+{"name":"a-broken","mode":"daemon","enabled":true,"app_root":"data/runtime-sites/a-broken/app","command":"bin/server"},
+{"name":"b-healthy","mode":"daemon","enabled":true,"app_root":"data/runtime-sites/b-healthy/app","command":"bin/server"}]}`
+	if err := os.WriteFile(vhostPath, []byte(raw), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := InitVhostRuntime(vhostPath, 2); err != nil {
+		t.Fatalf("InitVhostRuntime: %v", err)
+	}
+	err := InitDaemonRuntimeSupervisor()
+	defer func() { _ = ShutdownDaemonRuntimeSupervisor() }()
+	if !IsRuntimeStartFailure(err) || !strings.Contains(err.Error(), "a-broken") {
+		t.Fatalf("InitDaemonRuntimeSupervisor error=%v, want the runtimes that are down", err)
+	}
+	if err := WarnRuntimeStartFailure("daemon runtime supervisor", err); err != nil {
+		t.Fatalf("the startup should go on: %v", err)
+	}
+	if other := errors.New("db is gone"); WarnRuntimeStartFailure("daemon runtime supervisor", other) != other {
+		t.Fatal("an error that is not about runtimes that are down must stay")
+	}
+	for _, status := range DaemonRuntimeProcessSnapshot() {
+		switch status.AppID {
+		case "a-broken":
+			if status.Running || status.LastAction != "preflight_failed" || status.LastError == "" {
+				t.Fatalf("broken daemon app status=%+v", status)
+			}
+		case "b-healthy":
+			if !status.Running {
+				t.Fatalf("healthy daemon app status=%+v, want running", status)
+			}
+		}
+	}
+	// Reading the configuration again, as a process owner does for each request, does not fail either.
+	if err := InitVhostRuntime(vhostPath, 2); err != nil {
+		t.Fatalf("InitVhostRuntime with the supervisor running: %v", err)
+	}
+}
+
+// Over the control socket, the answer 422 of a reconcile says that some runtimes
+// are down. Any other failure is not that: it must stop the startup.
+func TestRuntimeAppProcessHTTPControllerReconcileTellsStartFailureFromOthers(t *testing.T) {
+	socketPath := filepath.Join(t.TempDir(), "control.sock")
+	ln, err := net.Listen("unix", socketPath)
+	if err != nil {
+		t.Fatalf("listen unix: %v", err)
+	}
+	status := http.StatusOK
+	srv := &http.Server{Handler: http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.WriteHeader(status)
+		_, _ = w.Write([]byte(`{"error":"php runtime \"php80\": down"}`))
+	})}
+	go func() { _ = srv.Serve(ln) }()
+	controller, err := NewRuntimeAppProcessHTTPController(socketPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, reconcile := range map[string]func() error{
+		"php": controller.ReconcilePHPRuntimeSupervisor, "psgi": controller.ReconcilePSGIRuntimeSupervisor, "daemon": controller.ReconcileDaemonRuntimeSupervisor,
+	} {
+		status = http.StatusOK
+		if err := reconcile(); err != nil {
+			t.Fatalf("200: %v", err)
+		}
+		status = http.StatusUnprocessableEntity
+		if err := reconcile(); !IsRuntimeStartFailure(err) || !strings.Contains(err.Error(), "php80") {
+			t.Fatalf("422: error=%v, want a start failure that says which runtime", err)
+		}
+		status = http.StatusInternalServerError
+		if err := reconcile(); err == nil || IsRuntimeStartFailure(err) {
+			t.Fatalf("500: error=%v, want an error that is not a start failure", err)
+		}
+	}
+	_ = srv.Close()
+	if err := controller.ReconcilePHPRuntimeSupervisor(); err == nil || IsRuntimeStartFailure(err) {
+		t.Fatalf("no connection: error=%v, want an error that is not a start failure", err)
 	}
 }
 
@@ -752,6 +1155,7 @@ func TestPSGIRuntimeSupervisorStartDropsSupplementaryGroupsOfRoot(t *testing.T) 
 	sup := &psgiRuntimeSupervisor{
 		processes:       map[string]*psgiRuntimeManagedProcess{},
 		statuses:        map[string]PSGIRuntimeProcessStatus{},
+		restarts:        map[string]phpRuntimeRestartState{},
 		manuallyStopped: map[string]bool{},
 	}
 	mat := PSGIRuntimeMaterializedStatus{ProcessID: "app", StarmanPath: starmanPath, RuntimeDir: tmp, AppRoot: tmp, ListenHost: "127.0.0.1"}
@@ -814,6 +1218,7 @@ func TestRuntimeSupervisorLogDoesNotFollowLinkOutOfRuntimeDirectory(t *testing.T
 	psgiSup := &psgiRuntimeSupervisor{
 		processes:       map[string]*psgiRuntimeManagedProcess{},
 		statuses:        map[string]PSGIRuntimeProcessStatus{},
+		restarts:        map[string]phpRuntimeRestartState{},
 		manuallyStopped: map[string]bool{},
 	}
 	psgiMat := PSGIRuntimeMaterializedStatus{ProcessID: "app", StarmanPath: starman, RuntimeDir: psgiDir, AppRoot: tmp, ListenHost: "127.0.0.1"}
@@ -972,4 +1377,245 @@ func waitForTCPState(t *testing.T, address string, wantOpen bool) {
 		t.Fatalf("timed out waiting for %s to open", address)
 	}
 	t.Fatalf("timed out waiting for %s to close", address)
+}
+
+// reconcileSignalController reports the reconcile that follows an exit, so that
+// a test can wait for it instead of for a fixed time.
+type reconcileSignalController struct {
+	localRuntimeAppProcessController
+	php, psgi chan struct{}
+}
+
+func newReconcileSignalController() *reconcileSignalController {
+	return &reconcileSignalController{php: make(chan struct{}, 1), psgi: make(chan struct{}, 1)}
+}
+
+func (c *reconcileSignalController) ReconcilePHPRuntimeSupervisor() error {
+	select {
+	case c.php <- struct{}{}:
+	default:
+	}
+	return nil
+}
+
+func (c *reconcileSignalController) ReconcilePSGIRuntimeSupervisor() error {
+	select {
+	case c.psgi <- struct{}{}:
+	default:
+	}
+	return nil
+}
+
+// installPreforkingStandInForTest makes the binary a master that starts one
+// worker and then waits, as php-fpm and starman do. The worker holds the write
+// end of a FIFO, so the second channel closes when no process holds it any more.
+func installPreforkingStandInForTest(t *testing.T, binaryPath string) (workerStarted, workerGone <-chan struct{}) {
+	t.Helper()
+	dir := t.TempDir()
+	fifo := filepath.Join(dir, "worker.fifo")
+	pidPath := filepath.Join(dir, "worker.pid")
+	if err := syscall.Mkfifo(fifo, 0o600); err != nil {
+		t.Fatalf("mkfifo: %v", err)
+	}
+	script := "#!/bin/sh\nsleep 60 > " + shellQuoteCommandPart(fifo) + " &\necho $! > " + shellQuoteCommandPart(pidPath) + "\nexec sleep 30\n"
+	if err := os.WriteFile(binaryPath, []byte(script), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	started := make(chan struct{})
+	gone := make(chan struct{})
+	go func() {
+		defer close(gone)
+		f, err := os.Open(fifo) // returns when the worker has opened its end
+		if err != nil {
+			return
+		}
+		defer f.Close()
+		close(started)
+		_, _ = io.Copy(io.Discard, f)
+	}()
+	t.Cleanup(func() {
+		// A worker that the supervisor did not kill must not outlive the test.
+		if raw, err := os.ReadFile(pidPath); err == nil {
+			if pid, err := strconv.Atoi(strings.TrimSpace(string(raw))); err == nil && pid > 1 {
+				_ = syscall.Kill(pid, syscall.SIGKILL)
+			}
+		}
+		// Lets the reader go if the worker never started.
+		if f, err := os.OpenFile(fifo, os.O_WRONLY|syscall.O_NONBLOCK, 0); err == nil {
+			_ = f.Close()
+		}
+	})
+	return started, gone
+}
+
+func waitForSignalForTest(t *testing.T, ch <-chan struct{}, what string) {
+	t.Helper()
+	select {
+	case <-ch:
+	case <-time.After(10 * time.Second):
+		t.Fatal(what)
+	}
+}
+
+// The workers of a master that was killed keep the listening socket, and the
+// runtime cannot be started again until they are gone.
+func TestPHPRuntimeSupervisorKillsWorkersOfKilledMaster(t *testing.T) {
+	controller := newReconcileSignalController()
+	SetRuntimeAppProcessController(controller)
+	t.Cleanup(ResetRuntimeAppProcessController)
+	sup, mat := installSleepingPHPRuntimeForTest(t)
+
+	for _, how := range []string{"the master is killed", "the runtime is stopped"} {
+		workerStarted, workerGone := installPreforkingStandInForTest(t, mat.BinaryPath)
+		if err := sup.startRuntime(mat.RuntimeID); err != nil {
+			t.Fatalf("%s: start: %v", how, err)
+		}
+		waitForSignalForTest(t, workerStarted, how+": the worker did not start")
+		sup.mu.Lock()
+		master := sup.statuses[mat.RuntimeID].PID
+		sup.mu.Unlock()
+		if how == "the master is killed" {
+			if master <= 1 { // kill(0, ...) would signal the test process group
+				t.Fatalf("%s: no pid for the master: %d", how, master)
+			}
+			if err := syscall.Kill(master, syscall.SIGKILL); err != nil {
+				t.Fatalf("kill master: %v", err)
+			}
+			waitForSignalForTest(t, controller.php, how+": the runtime is not started again")
+		} else if err := sup.stopRuntime(mat.RuntimeID); err != nil {
+			t.Fatalf("%s: stop: %v", how, err)
+		}
+		waitForSignalForTest(t, workerGone, how+": the worker still runs")
+		if err := sup.stopRuntime(mat.RuntimeID); err != nil {
+			t.Fatalf("%s: stop: %v", how, err)
+		}
+	}
+}
+
+func TestPSGIRuntimeSupervisorKillsWorkersOfKilledMaster(t *testing.T) {
+	controller := newReconcileSignalController()
+	SetRuntimeAppProcessController(controller)
+	t.Cleanup(ResetRuntimeAppProcessController)
+	sup, mat := installSleepingPSGIRuntimeForTest(t)
+
+	for _, how := range []string{"the master is killed", "the process is stopped"} {
+		workerStarted, workerGone := installPreforkingStandInForTest(t, mat.StarmanPath)
+		if err := sup.startProcess(mat.ProcessID); err != nil {
+			t.Fatalf("%s: start: %v", how, err)
+		}
+		waitForSignalForTest(t, workerStarted, how+": the worker did not start")
+		sup.mu.Lock()
+		master := sup.statuses[mat.ProcessID].PID
+		sup.mu.Unlock()
+		if how == "the master is killed" {
+			if master <= 1 { // kill(0, ...) would signal the test process group
+				t.Fatalf("%s: no pid for the master: %d", how, master)
+			}
+			if err := syscall.Kill(master, syscall.SIGKILL); err != nil {
+				t.Fatalf("kill master: %v", err)
+			}
+			waitForSignalForTest(t, controller.psgi, how+": the process is not started again")
+		} else if err := sup.stopProcess(mat.ProcessID); err != nil {
+			t.Fatalf("%s: stop: %v", how, err)
+		}
+		waitForSignalForTest(t, workerGone, how+": the worker still runs")
+		if err := sup.stopProcess(mat.ProcessID); err != nil {
+			t.Fatalf("%s: stop: %v", how, err)
+		}
+		// Starts again for the next round: an operator stop is cleared by Start.
+	}
+}
+
+// A runtime whose stop fails keeps neither the other runtimes from being
+// stopped nor the configured ones from being tried.
+func TestRuntimeSupervisorsGoOnWhenOneStopFails(t *testing.T) {
+	t.Chdir(t.TempDir())
+	synctest.Test(t, func(t *testing.T) {
+		// "a" and "c" never end, so stopping them times out. "b" has ended.
+		newDone := func(id string) chan error {
+			done := make(chan error, 1)
+			if id == "b" {
+				done <- nil
+			}
+			return done
+		}
+		check := func(what string, err error, left int, want ...string) {
+			t.Helper()
+			for _, part := range want {
+				if err == nil || !strings.Contains(err.Error(), part) {
+					t.Errorf("%s error=%v, want %q", what, err, part)
+				}
+			}
+			if left != 0 {
+				t.Errorf("%d processes left after %s", left, what)
+			}
+		}
+
+		phpSup := &phpRuntimeSupervisor{
+			processes:       map[string]*phpRuntimeManagedProcess{},
+			statuses:        map[string]PHPRuntimeProcessStatus{},
+			restarts:        map[string]phpRuntimeRestartState{},
+			manuallyStopped: map[string]bool{},
+		}
+		addPHP := func() {
+			for _, id := range []string{"a", "b", "c"} {
+				phpSup.processes[id] = &phpRuntimeManagedProcess{cmd: &exec.Cmd{}, done: newDone(id), desired: true}
+			}
+		}
+		addPHP()
+		err := phpSup.reconcile([]PHPRuntimeMaterializedStatus{{RuntimeID: "kept"}})
+		check("php reconcile", err, len(phpSup.processes), `php runtime "a": timeout`, `php runtime "c": timeout`, `php runtime "kept": `)
+		addPHP()
+		err = phpSup.shutdown()
+		check("php shutdown", err, len(phpSup.processes), `php runtime "a": timeout`, `php runtime "c": timeout`)
+
+		psgiSup := &psgiRuntimeSupervisor{
+			processes:       map[string]*psgiRuntimeManagedProcess{},
+			statuses:        map[string]PSGIRuntimeProcessStatus{},
+			restarts:        map[string]phpRuntimeRestartState{},
+			manuallyStopped: map[string]bool{},
+		}
+		addPSGI := func() {
+			for _, id := range []string{"a", "b", "c"} {
+				psgiSup.processes[id] = &psgiRuntimeManagedProcess{cmd: &exec.Cmd{}, done: newDone(id), desired: true}
+			}
+		}
+		addPSGI()
+		err = psgiSup.reconcile([]PSGIRuntimeMaterializedStatus{{ProcessID: "kept"}})
+		check("psgi reconcile", err, len(psgiSup.processes), `psgi process "a": timeout`, `psgi process "c": timeout`, `psgi process "kept": `)
+		addPSGI()
+		err = psgiSup.shutdown()
+		check("psgi shutdown", err, len(psgiSup.processes), `psgi process "a": timeout`, `psgi process "c": timeout`)
+	})
+}
+
+// A runtime that was asked to stop counts as stopped whatever it ends with.
+func TestRuntimeSupervisorsCountAnExitAfterStopAsStopped(t *testing.T) {
+	ended := func() chan error {
+		done := make(chan error, 1)
+		done <- errors.New("exit status 1")
+		return done
+	}
+
+	phpSup := &phpRuntimeSupervisor{
+		processes: map[string]*phpRuntimeManagedProcess{"a": {cmd: &exec.Cmd{}, done: ended(), desired: true}},
+		statuses:  map[string]PHPRuntimeProcessStatus{},
+	}
+	if err := phpSup.stop("a", false); err != nil {
+		t.Errorf("php stop: %v", err)
+	}
+	if status := phpSup.statuses["a"]; status.Running || status.LastAction != "stopped" {
+		t.Errorf("php status=%+v, want stopped", status)
+	}
+
+	psgiSup := &psgiRuntimeSupervisor{
+		processes: map[string]*psgiRuntimeManagedProcess{"a": {cmd: &exec.Cmd{}, done: ended(), desired: true}},
+		statuses:  map[string]PSGIRuntimeProcessStatus{},
+	}
+	if err := psgiSup.stop("a", false); err != nil {
+		t.Errorf("psgi stop: %v", err)
+	}
+	if status := psgiSup.statuses["a"]; status.Running || status.LastAction != "stopped" {
+		t.Errorf("psgi status=%+v, want stopped", status)
+	}
 }

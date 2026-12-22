@@ -26,6 +26,8 @@ Remote SSH は、Gateway にインバウンドポートを公開せず、承認�
 
 ## 設定
 
+設定ファイルの `remote_ssh.*` は、DB を作る前の初期値としてだけ使われます。Center は、設定を一度でも保存すると DB の値が優先されます。Center 側は、Center UI の `Settings` にある `Remote SSH service`（`Enable Remote SSH on this Center`）か、Remote SSH 画面の `Enable Center service` で有効にします。Gateway 側は、`Options` の `Remote SSH Gateway` で保存して再起動します。この画面で署名公開鍵の欄が空のまま有効にすると、Gateway が承認済みの Center から鍵を取得して固定します。以下の JSON は、設定ファイルから初期値を入れる場合の例です。
+
 Center 側の例:
 
 ```json

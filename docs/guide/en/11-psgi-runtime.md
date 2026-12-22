@@ -35,6 +35,11 @@ and Starman process**. This split exists because Perl / Starman tends
 to use significant memory and worker tuning is best done at the vhost
 level.
 
+Because the process is named after the app in lower case, two PSGI apps
+cannot have names that differ only in case. Validate and save refuse such
+names. A stored configuration that already has them still loads, but cannot
+be saved until one of them is renamed.
+
 ## 11.2 The Movable Type shape
 
 A typical PSGI Runtime App for Movable Type looks like:
@@ -70,8 +75,10 @@ generate them. tukuyomi only:
 A Movable Type misconfiguration in `mt-config.cgi` shows up in the
 Starman startup log.
 
-The public traffic flow is the same as for PHP-FPM. **Public traffic
-is routed from `Proxy Rules` to the generated PSGI upstream target**.
+The public traffic flow is the same as for PHP-FPM. **To publish the
+app, add an upstream `psgi://<hostname>:<listen_port>` in
+`Proxy Rules > Upstreams` and select it from a route** (Chapter 10
+§10.5.1).
 The Runtime App's `hostname` is **Starman's listen host / address**,
 not a public VirtualHost name.
 
@@ -89,13 +96,32 @@ make psgi-down   RUNTIME_APP=mt-site
 The same operations are available from **PSGI Processes** in
 `/options`.
 
-These `make` targets sign in to the admin API as `WAF_ADMIN_USERNAME` with `WAF_ADMIN_PASSWORD`. While that administrator still has the initial password they stop and tell you to change it in the admin UI first, then set `WAF_ADMIN_PASSWORD` to the new password.
+These `make` targets sign in to the admin API as `WAF_ADMIN_USERNAME` with `WAF_ADMIN_PASSWORD`. If that administrator still has the initial password, the targets stop and tell you to change it in the admin UI first. Then set `WAF_ADMIN_PASSWORD` to the new password. The targets connect to `http://127.0.0.1:9090/tukuyomi-api`; change the port with `CORAZA_PORT`. They cannot connect if the admin listener uses TLS or the API base path was changed.
 
 PHP-FPM controls are at the **runtime (language version) level** with
 `make php-fpm-up RUNTIME=php83`, while PSGI controls are at the
 **Runtime App level**. With one Starman process per Movable Type
 site, when you co-host multiple sites you operate each one with its
 own `RUNTIME_APP=...`.
+
+Each Starman process runs in its own process group. When the Starman master
+has exited, tukuyomi kills (`SIGKILL`) the workers that are still running,
+because a worker that outlives its master keeps the listen port and the
+process could not start again. Pressing Ctrl-C in a terminal that runs the
+Gateway in the foreground reaches the Gateway only; the Gateway then stops
+Starman while it shuts down. For a Gateway that is process 1 of a container,
+see the note on defunct entries in section 10.7.
+
+If the Starman master exits on its own after it has started to accept
+connections, tukuyomi starts it again after a 2-second pause. After 5
+restarts within one minute the process state shows `restart_limited`, and
+the next attempt follows when that minute is over. A process that exits
+before it accepts connections shows `start_failed`, and no restart is
+scheduled for it. After you fix the cause, `make psgi-up` starts the
+process at once. `make psgi-reload` does the same for a process that waits
+for its next start, but it does not start a process that you stopped with
+`make psgi-down`. Starman's output is in `starman-supervisor.log` in the
+runtime directory.
 
 ## 11.4 Build
 
@@ -124,8 +150,8 @@ The build produces these artifacts under
 Docker is required only at build time. Each build pulls the current
 official Perl base image (`docker build --pull`), so the build host
 needs access to the container registry (Docker Hub by default). Rebuild
-and replace the bundle to pick up security updates for Perl / base
-image library.
+and replace the bundle to pick up security updates for Perl and the
+libraries of the base image.
 
 ### 11.4.1 Major modules included in the bundled runtime
 
@@ -172,7 +198,8 @@ Imager` on the Movable Type side.
 
 ## 11.7 Bridge to the next chapter
 
-Chapter 12 covers the third leg of Runtime Apps: **scheduled tasks**.
+Chapter 12 covers **scheduled tasks**, which tukuyomi runs next to Runtime
+Apps.
 The chapter is about running cron-style PHP CLI tasks on tukuyomi in
 a structured way and choosing the right deployment pattern for binary
 or container deployment.

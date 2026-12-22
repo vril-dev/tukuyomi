@@ -168,6 +168,9 @@ func prepareTukuyomiProxyRequest(r *http.Request) (*http.Request, string, error)
 			}
 			outReq.ContentLength = -1
 		}
+	} else if len(outReq.Trailer) > 0 {
+		// HTTP/1 sends trailers only after a chunked body.
+		outReq.ContentLength = -1
 	}
 	removeProxyHopByHopHeaders(outReq.Header)
 	outReq = rewriteTukuyomiProxyRequest(r, outReq)
@@ -318,6 +321,8 @@ func (e *tukuyomiProxyEngine) serveUpgradeResponse(w http.ResponseWriter, r *htt
 		logTukuyomiProxyTunnelError(r, "write upgrade response", err)
 		return
 	}
+	// The 101 does not pass through the response writer.
+	recordProxyResponseStatus(r.Context(), res.StatusCode)
 	if err := brw.Flush(); err != nil {
 		logTukuyomiProxyTunnelError(r, "flush upgrade response", err)
 		return

@@ -1,6 +1,6 @@
 # Upstream HTTP/2 Modes
 
-`tukuyomi` already supported HTTPS upstream HTTP/2 negotiation through `force_http2`, but that knob was easy to misread as a strict protocol switch. This document defines the current operator model, the runtime-wide cleartext extension, and the mixed-topology shape for named upstreams and direct route targets.
+`tukuyomi` already supported HTTPS upstream HTTP/2 negotiation through `force_http2`, but that knob was easy to misread as a strict protocol switch. This document defines the current operator model, the runtime-wide cleartext extension, and the mixed-topology shape for named upstreams.
 
 This page is about Gateway-to-upstream transport. Client-to-Gateway HTTP/2 is
 configured separately with `server.http2.enabled` under the public HTTPS
@@ -26,10 +26,9 @@ listener settings.
 - Applies to all configured upstream traffic:
   - primary upstreams
   - named upstreams
-  - direct route upstream URLs
   - active health checks
 - Requires every configured upstream to use the `http://` scheme
-- Cannot be combined with `tls_client_cert` / `tls_client_key`
+- Cannot be combined with upstream TLS settings (runtime-wide or per upstream) or with `upstreams[].http2_mode`
 - Does not support mixed `http://` + `https://` upstream topologies in one runtime
 
 `h2c_upstream` is intended for trusted internal networks where the upstream explicitly expects cleartext HTTP/2. It is not an HTTP/1.1 upgrade mode.
@@ -103,31 +102,7 @@ Example:
 
 - Runtime-wide TLS defaults apply to HTTPS upstreams unless the named upstream overrides them
 - Per-upstream TLS settings are valid only for `https://` upstreams
-- Direct absolute route targets continue to use runtime-wide TLS settings in this slice; per-route TLS overrides are not supported
 - `h2c_prior_knowledge` remains `http://` only and does not use upstream TLS settings
-
-### Direct route targets
-
-Use `action.upstream_http2_mode` or `action.canary_upstream_http2_mode` only when the route target is a direct absolute upstream URL:
-
-```json
-{
-  "routes": [
-    {
-      "name": "h2c-direct",
-      "match": { "path": { "type": "prefix", "value": "/bench" } },
-      "action": {
-        "upstream": "http://h2c-direct.internal:8080",
-        "upstream_http2_mode": "h2c_prior_knowledge"
-      }
-    }
-  ]
-}
-```
-
-- Route-level overrides do not apply to named upstream references
-- Route-level direct targets stay request-scoped; they do not create managed backend state for active health or `/status.backends`
-- Use named upstreams when you need health-managed mixed topologies with stable observability
 
 ## Runtime visibility
 
@@ -149,8 +124,7 @@ Status API fields:
 - Use `force_http2=true` for simple runtime-wide HTTPS tuning
 - Use `h2c_upstream=true` only when every upstream behind the runtime is cleartext HTTP/2 capable
 - For mixed HTTP/HTTPS upstream topologies, keep `h2c_upstream=false` and configure `upstreams[].http2_mode`
-- Use runtime-wide TLS defaults for direct absolute HTTPS route targets; per-upstream TLS overrides are for named upstreams
-- Use route-level `*_http2_mode` only for direct absolute upstream URLs, not named upstream references
+- Set the mode on the upstream, not on the route: the validation rejects a route whose `action.upstream_http2_mode` is anything but `default`
 - Retry, passive health, and active health checks follow the same transport mode as the selected live target
 - Header-based and body-matching health checks follow that same transport mode as well
 - `upstream_keepalive_sec` controls the TCP keepalive interval used for HTTP/1.1, HTTPS, and h2c upstream dials; confirm the active value in `/status` after reload
@@ -158,7 +132,9 @@ Status API fields:
 - Clients can receive an HTTP/1 upstream's response, such as `413`, while an upload is still in progress. If the response ends before the upload does, tukuyomi closes that upstream connection.
 - Once tukuyomi has read the request, an HTTP/1 client can disconnect to cancel the upstream request or leave the connection queue. A client that closes only its sending side counts as disconnected. The cancellation does not trigger a retry or count against the upstream for passive health or the circuit breaker.
 - Requests share an HTTP/2 connection to an upstream. A response that times out, an upload that stalls, a client that disconnects, or a response that a client does not read ends only that request, not the others on the connection. `response_header_timeout` is how long tukuyomi waits for the response headers after it has sent the whole request, body included. After a timeout it checks the connection with a PING and closes it when there is no answer.
-- Requests that an upstream reports as not processed, with GOAWAY or `REFUSED_STREAM`, are sent again, up to three times, without any `retry_attempts` setting. A request whose body cannot be read again is not: it fails.
-- Retries (`retry_attempts`, `retry_methods`) send the request again only when its body can be read again: on routes with `buffer_request_body`, or when the request has no body. Otherwise the request is sent once and the first answer is returned. From 1.7.3, an HTTP/3 request with neither `Content-Length` nor `Content-Type` and no body (such as a browser `GET`) counts as a request without a body, whether or not the WAF inspects its path. It can be retried and can use the response cache
+- Requests that an upstream reports as not processed, with GOAWAY or `REFUSED_STREAM`, are sent again without any `retry_attempts` setting: the first time at once, then after a pause of 10 ms, 20 ms, 40 ms and so on (plus up to 10 %), at most seven times. The pauses add up to less than a second, so an upstream that refuses everything hardly delays the 502 answer or, with `retry_attempts`, the change to another upstream. The pause ends with the request, so a client deadline or disconnect stops it. A request whose body cannot be read again is not sent again: it fails. After a GOAWAY that carries an error code, the first request of the connection is not sent again
+- A request that the upstream may have processed is sent again once, as `net/http` does, only if all of these hold: another request was sent on the connection before it, the connection ended before any byte of the response arrived, the request has no body, and its method is `GET`, `HEAD`, `OPTIONS` or `TRACE` or it carries an `Idempotency-Key` or `X-Idempotency-Key` header. Other requests fail
+- A new request tries the open HTTP/2 connections to an upstream oldest first. The connection that a resend tries first moves on by one with each resend, those of other requests included, so that the requests that one connection refused do not all go to the connection that an upstream with a limit on the requests of a connection, such as nginx with `keepalive_requests`, ends next
+- Retries (`retry_attempts`, `retry_methods`) send the request again to another target of the pool, each target at most once; a route with a single upstream is never retried. A request is sent again only when its body can be read again: when `buffer_request_body` (a proxy-wide setting) is enabled, or when the request has no body. Otherwise the request is sent once and the first answer is returned. From 1.7.3, an HTTP/3 request with neither `Content-Length` nor `Content-Type` and no body (such as a browser `GET`) counts as a request without a body, whether or not the WAF inspects its path. It can be retried and can use the response cache
 - A request without a body is sent to the upstream without body framing: no empty chunked body to an HTTP/1 upstream and no empty DATA frame to an HTTP/2 upstream. `POST`, `PUT` and `PATCH` without a body carry `Content-Length: 0`
-- A request from an HTTP/2 or HTTP/3 client that has trailers but no body data keeps its trailers when it is forwarded to an HTTP/2 or HTTP/1 upstream
+- Trailers that an HTTP/2 or HTTP/3 client announces in the `Trailer` header are forwarded to an HTTP/2 or HTTP/1 upstream, whether or not the request has body data. The Gateway reads their values when the body ends, so they can carry a value that the client knows only then, such as a checksum or a final status. A request that announces trailers goes to an HTTP/1 upstream as a chunked body and to an HTTP/2 upstream without a `content-length` field. Trailers that the client does not announce may not reach the upstream. A request that announces none keeps the framing that the client sent. Trailers of an HTTP/1 client are not forwarded

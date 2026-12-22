@@ -31,7 +31,7 @@ afterwards".
 
 First, build the tukuyomi binary on the build host or your workstation.
 
-You need `make`, Go toolchain 1.26.12 or newer, and Node.js 24 LTS + npm 11+
+You need `make`, a Go toolchain 1.26.12 or newer, and Node.js 24 LTS + npm 11+
 for the Gateway / Center UI build. When local Node.js 24 LTS + npm 11+ is not
 available, the default `tools/npm-node24.sh` wrapper uses Docker image
 `node:24-alpine`. On a minimal VPS, that means Docker must not only be
@@ -48,6 +48,12 @@ sudo usermod -aG docker "$USER"
 The `docker` group change requires a new login session. After logging in again,
 confirm that `docker ps` works. If the distribution Go package is too old,
 install Go 1.26.12 or newer from the official Go tarball.
+
+Before `make setup`, set `admin.session_secret` in `data/conf/config.json` to a
+random string of 16 or more characters. The repository does not ship one, and
+without it `make setup` stops when it creates the DB. To only build the binary,
+`make build` is enough and you can skip `make setup`. `make install` generates
+the value for you.
 
 ```bash
 make setup
@@ -123,8 +129,8 @@ Each behavior is described below.
 - If `PREFIX` is under the home directory of the user running install,
   `INSTALL_CREATE_USER=auto` reuses that user as the runtime user and
   does not run `useradd`.
-- A runtime tree under home is owned by the user's login user / primary
-  group.
+- A runtime tree under the home directory is owned by that login user and
+  the user's primary group.
 - For a system path such as `/opt/tukuyomi`, the default is to create
   (or reuse) the system user / group `tukuyomi`.
 - When deployed to a system path under a service account, the
@@ -159,21 +165,21 @@ The `center-protected` role is the packaged same-host shape for exposing
 Center safely. Center keeps its loopback listener, and the Gateway front
 starts with path-scoped routes for `/center-ui`, the operator-facing
 `/center-manage-api`, and the Gateway/device-facing `/center-api` path to
-`http://127.0.0.1:9092`. Remote Gateways poll below `/center-api/v1`.
+`http://127.0.0.1:9092`. Remote Gateways poll under `/center-api/v1`.
 During install, the role also enables Gateway
 IoT / Edge device authentication and bootstraps the matching Center approval
 locally. The Gateway private key stays in the Gateway DB; Center receives only
 the public key identity. If an existing DB contains conflicting device trust,
 the bootstrap fails instead of replacing it silently.
 
-For first-host setup, `center-protected` opens the embedded Gateway admin UI
-with `admin.external_mode=full_external`. This lets the operator finish TLS /
-Let's Encrypt, listener port, and Gateway front settings before the host is put
-behind stricter network controls. After those settings are complete, close
-Gateway UI exposure from Gateway Settings by changing `admin.external_mode`
-back to `api_only_external` or `deny_external`. If the first boot must stay
-closed, install with
-`INSTALL_CENTER_PROTECTED_GATEWAY_ADMIN_EXTERNAL_MODE=api_only_external`.
+`center-protected` keeps the Gateway default of
+`admin.external_mode=api_only_external`: the admin UI opens only from
+`admin.trusted_cidrs` (loopback and private addresses by default). To finish
+TLS / Let's Encrypt, listener port, and Gateway front settings in a browser
+from anywhere else, install with
+`INSTALL_CENTER_PROTECTED_GATEWAY_ADMIN_EXTERNAL_MODE=full_external`. After those
+settings are complete, close Gateway UI exposure from Gateway Settings by
+changing `admin.external_mode` back to `api_only_external` or `deny_external`.
 
 `INSTALL_CENTER_API_BASE_PATH` controls the Center UI management API path and
 defaults to `/center-manage-api`. `INSTALL_CENTER_GATEWAY_API_BASE_PATH`
@@ -197,7 +203,7 @@ not `X-Forwarded-For`.
 - The first-run DB seed creates a default upstream named `primary`.
   Adjust it to your real backend endpoint before pointing real proxy
   traffic at it.
-- When re-run with an existing DB, only `db migrate` and a WAF/CRS
+- When re-run with an existing DB, only `db-migrate` and a WAF/CRS
   asset re-import happen. The re-import **replaces every WAF rule asset**,
   including rules edited in the UI. On an installed environment, pass
   `INSTALL_REFRESH_WAF_ASSETS=0` to keep the current assets (a first install
@@ -234,7 +240,9 @@ Chapter 12 covers scheduled-task deployment patterns.
   runtime sets this mode on every start and refuses to start when it
   cannot. Run backups and other DB reads as the runtime user.
 - When an env or config file already exists, `make install` **does not
-  overwrite it by default**.
+  overwrite it by default**. In the config file it only sets
+  `runtime.process_model` to the value for the role and renames the old key
+  `storage.db_retention_days` to `storage.hot_log_retention_days`, when needed.
 
 ### 3.3.6 Package staging / smoke
 
@@ -315,9 +323,11 @@ import:
 - `data/php-fpm/inventory.json`
 - `data/php-fpm/vhosts.json`
 
-After import, when bundled PHP-FPM is in use the executable bundle is
-still required, but `inventory.json` / `vhosts.json` / `runtime.json`
-/ `modules.json` are no longer the runtime authority (the DB is).
+After import, `inventory.json` and `vhosts.json` are no longer the runtime
+authority (the DB is). When bundled PHP-FPM is in use,
+`data/php-fpm/binaries/<runtime_id>/` is still required. Do not delete
+`runtime.json` and `modules.json` in it: without `modules.json` the runtime
+cannot be used, and without `runtime.json` its version is not shown.
 
 ### 3.4.2 Scheduled-task directory
 
@@ -331,10 +341,14 @@ If you also use the managed GeoIP country-DB refresh, add:
 
 ### 3.4.3 A worked manual-install example
 
-If you want to lay the tree down by hand instead of `make install`, it
-looks like this:
+Use `make install` unless you have a reason not to. If you lay the tree down
+by hand, placing the files looks like this. The commands use `-g tukuyomi`, so
+the group and the user come first:
 
 ```bash
+sudo groupadd --system tukuyomi
+sudo useradd --system --home /opt/tukuyomi --shell /usr/sbin/nologin --gid tukuyomi tukuyomi
+
 sudo install -d -m 755 \
   /opt/tukuyomi/bin \
   /opt/tukuyomi/conf \
@@ -353,6 +367,19 @@ sudo cp -R seeds/conf/. /opt/tukuyomi/seeds/conf/
 sudo install -o root -g tukuyomi -m 640 data/conf/config.json /opt/tukuyomi/conf/config.json
 sudo install -o root -g tukuyomi -m 640 /dev/null /opt/tukuyomi/conf/crs-disabled.conf
 ```
+
+Then do the three things that `make install` would do for you:
+
+1. Set `admin.session_secret` in `/opt/tukuyomi/conf/config.json` to a random
+   string of 16 or more characters.
+2. Create the DB in the deployment tree: run `make db-migrate`,
+   `make crs-install`, and `make db-import`, in this order, as root with
+   `DB_MIGRATE_WORKDIR=/opt/tukuyomi` (for example,
+   `sudo env "PATH=$PATH" make db-migrate DB_MIGRATE_WORKDIR=/opt/tukuyomi`).
+   Without `DB_MIGRATE_WORKDIR`, the DB is created under `data/db/` of the
+   repository you are working in.
+3. Last, change the owner of `db/`, `audit/`, `cache/`, and `data/` under
+   `/opt/tukuyomi` to `tukuyomi:tukuyomi`.
 
 ### 3.4.4 Things to watch for when laying the tree
 
@@ -436,7 +463,7 @@ The default backend is local:
 - Azure Blob Storage / Google Cloud Storage are fail-closed until a
   provider adapter ships — there is no implicit fallback to local.
 
-ACME selects `mode=acme` on the `TLS` screen. `production` / `staging`
+For ACME, select `mode=acme` on the `TLS` screen. `production` / `staging`
 chooses Let's Encrypt's production or staging CA, and the account email is
 optional. Because HTTP-01 is used, the DNS name must resolve to this host and
 external TCP/80 and TCP/443 must reach it.
@@ -463,7 +490,8 @@ the DNS name. Always verify with the DNS name configured in the TLS binding
 warning state; after switching to `production`, confirm again in a new tab or
 private window.
 
-Proxy engine selection is a restart-required DB `app_config` setting:
+The proxy engine setting in DB `app_config` is currently fixed to
+`tukuyomi_proxy`:
 
 ```json
 {
@@ -524,6 +552,11 @@ the embedded admin UI / API on a separate high port, set
 
 A full sample lives at `docs/build/config.split-listener.example.json`.
 
+This JSON shows values that live in DB `app_config`. Before the first
+`make db-import` you can put them in `conf/config.json`, and the import takes
+them into the DB. Once the DB exists, changes to `conf/config.json` have no
+effect: save the values in `Settings` and restart the service.
+
 Operator contract:
 
 - `server.listen_addr` stays the public listener.
@@ -534,8 +567,8 @@ Operator contract:
   online while adding HTTP on `:80` and HTTPS on `:443`.
 - `admin.external_mode` and `admin.trusted_cidrs` continue to apply on
   the admin listener.
-- Built-in TLS / HTTP redirect / HTTP/3 are public-listener-only in
-  this slice.
+- Built-in TLS / HTTP redirect / HTTP/3 are currently
+  public-listener-only.
 - With explicit `server.public_listeners`, keep `:80` as an HTTP row for ACME.
   If you later want HTTP-to-HTTPS redirect, express it with
   `http_behavior=redirect`. Do not combine it with legacy
@@ -553,7 +586,12 @@ For the default layout under `/opt/tukuyomi`:
 ```bash
 make php-fpm-build RUNTIME=php85
 sudo make php-fpm-copy RUNTIME=php85
+sudo chown -R tukuyomi:tukuyomi /opt/tukuyomi/data/php-fpm/runtime
 ```
+
+`sudo make php-fpm-copy` creates `data/php-fpm/runtime/` owned by root. The
+service writes there, so hand it to the runtime user (your `INSTALL_USER` if
+you changed it). `php-fpm-copy` needs `rsync`.
 
 To stage somewhere else:
 
@@ -574,13 +612,16 @@ make php-fpm-copy RUNTIME=php85 DEST="$HOME/tukuyomi"
 PHP-FPM bundle notes:
 
 - `php-fpm-copy` syncs `data/php-fpm/binaries/<runtime_id>/` into the
-  binary deployment tree. Run `make db-import` to import inventory and
-  module metadata before deleting the PHP-FPM JSON manifests.
+  binary deployment tree.
+- `make db-import` replaces the DB settings (proxy, `sites`, the policies, and
+  so on) with the seed contents every time it runs. Use it only for the first
+  import into an empty DB, never against a DB in use.
 - After placement, refresh the runtime inventory under Options or
   restart `tukuyomi` if needed.
-- `sudo make php-fpm-prune RUNTIME=php85` removes unused staged
-  bundles. Confirm DB Runtime App references and live PIDs first; only
-  then `binaries/<runtime_id>` and `runtime/<runtime_id>` are removed.
+- `sudo make php-fpm-prune RUNTIME=php85` removes an unused staged
+  bundle: `binaries/<runtime_id>` and `runtime/<runtime_id>`. It checks only
+  the `vhosts.json` at the destination and running PIDs, so first confirm
+  under `/runtime-apps` that no Runtime App in the DB uses the runtime.
 - `data/php-fpm/runtime/` is not copy material. It is generated from
   Runtime App definitions after `tukuyomi` starts.
 - Docker is required only at `php-fpm-build` time. Once the bundle is
@@ -658,9 +699,9 @@ Principles for secret handling:
   shared admin API key.
 - The default posture is `admin.external_mode=api_only_external`.
   Tighten to `deny_external` if remote admin API is not needed.
-  `INSTALL_ROLE=center-protected` intentionally starts with
-  `full_external` for first-host setup; tighten it again from Gateway
-  Settings after TLS and listener setup are complete.
+  If you installed `INSTALL_ROLE=center-protected` with `full_external`
+  for first-host setup (§3.3.2), tighten it again from Gateway Settings
+  after TLS and listener setup are complete.
 - When you must use `admin.external_mode=full_external` on a
   non-loopback listener, do not rely solely on the startup warning —
   add front-side allowlisting / authentication.
@@ -697,7 +738,7 @@ listen address, API/UI base paths, and manual TLS certificate/key paths.
 Listener and TLS changes apply after restarting `tukuyomi-center`.
 
 For graceful binary replacement, use systemd **socket activation**.
-The socket units hold the public / admin / redirect / HTTP3 listeners,
+The socket units hold the public / admin / redirect / HTTP/3 listeners,
 which separates the service-process shutdown / restart from the
 listener-bind race.
 
@@ -757,13 +798,15 @@ Notes for socket activation:
 ### 3.11.4 Graceful replacement
 
 ```bash
-sudo install -m 755 build/tukuyomi /opt/tukuyomi/bin/tukuyomi
+sudo install -m 755 bin/tukuyomi /opt/tukuyomi/bin/tukuyomi
 sudo systemctl restart tukuyomi.service
 ```
 
 When socket activation is enabled, systemd holds the listening
-sockets, the old process drains accepted HTTP requests, and the new
-process starts on the same descriptors. `SIGTERM` / `SIGINT` /
+sockets, so connections that arrive during the restart are not refused;
+they wait until the new process starts. The old process drains accepted
+HTTP requests and exits first, and then the new process starts on the
+same descriptors. `SIGTERM` / `SIGINT` /
 `SIGHUP` all initiate a graceful shutdown. Long-lived connections
 (Upgrade / WebSocket) are tracked and waited on up to
 `server.graceful_shutdown_timeout_sec`, after which they are force
@@ -776,7 +819,18 @@ connections do not survive process replacement.
   paths `conf/`, `audit/`, and `data/tmp/` stay inside the deployment
   root.
 - `server.graceful_shutdown_timeout_sec` defaults to `30`. Raise it if
-  you keep WebSockets open across deploys.
+  you keep WebSockets open across deploys. With `runtime.process_model`
+  `supervised`, the supervisor waits for the worker to drain for that
+  time plus 5 seconds (10 seconds at least) and then kills the worker.
+  After the worker, the supervisor stops the Runtime Apps one after
+  another, so set `TimeoutStopSec` in the service unit to that time plus
+  the time your Runtime Apps need to stop (for a daemon app, up to its
+  `graceful_stop_sec`). The Gateway sample unit uses `45`, which leaves
+  10 seconds for them. `tukuyomi release-activate` replaces the worker
+  and ends after 90 seconds at most, so a longer graceful shutdown time
+  is cut to fit. It does not replace the supervisor: after an update from
+  1.7.3 or earlier, restart the service once, because the old supervisor
+  waits 10 seconds whatever the setting says.
 - The scheduled-task service uses the same working directory and env
   file, so `run-scheduled-tasks` sees the same `conf/` and
   `data/scheduled-tasks/` as the main service.
@@ -792,8 +846,8 @@ connections do not survive process replacement.
   has no built-in TLS. Operate it on a trusted private network or
   behind a front proxy that terminates TLS. Center standalone has its
   own manual TLS listener controls in Center `Settings`.
-- This capability is **for low-port binds only**. Switching `php-fpm`
-  to a UID/GID other than `tukuyomi` (for example, `www-data`) still
+- `CAP_NET_BIND_SERVICE` is **for low-port binds only**. Switching
+  `php-fpm` to a UID/GID other than `tukuyomi` (for example, `www-data`) still
   needs root start-up.
 - If you expose `tukuyomi` directly and enable built-in HTTP/3, open
   both TCP and UDP on the listener port.

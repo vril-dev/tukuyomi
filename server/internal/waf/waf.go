@@ -92,7 +92,7 @@ func buildWAFWithRoot(files []string, root fs.FS) (coraza.WAF, error) {
 	cfg := coraza.NewWAFConfig().
 		WithDebugLogger(debuglog.Default().WithLevel(debuglog.LevelInfo)).
 		WithErrorCallback(func(m types.MatchedRule) {
-			log.Printf("[WAF] Blocked: URI=%s, MSG=%s", m.URI(), m.MatchedDatas())
+			log.Printf("[WAF] Blocked: URI=%s, MSG=%q, MATCHED=%q", m.URI(), m.Message(), convertCorazaMatchData(m.MatchedDatas()))
 		})
 	if root != nil {
 		cfg = cfg.WithRootFS(root)
@@ -115,7 +115,7 @@ func buildWAFWithDirectives(raw []byte) (coraza.WAF, error) {
 	cfg := coraza.NewWAFConfig().
 		WithDebugLogger(debuglog.Default().WithLevel(debuglog.LevelInfo)).
 		WithErrorCallback(func(m types.MatchedRule) {
-			log.Printf("[WAF] Blocked: URI=%s, MSG=%s", m.URI(), m.MatchedDatas())
+			log.Printf("[WAF] Blocked: URI=%s, MSG=%q, MATCHED=%q", m.URI(), m.Message(), convertCorazaMatchData(m.MatchedDatas()))
 		}).
 		WithDirectives(string(raw)).
 		WithDirectives(builtinRequestBodyDirectives)

@@ -34,7 +34,9 @@ control plane** と表現しています。この言い回しは少し長いの�
 
 tukuyomi は Go で書かれた単一バイナリとして配布します。Gateway 機能と、Center
 機能（中央管理側）の双方を、同じバイナリに含めています。どちらの役割で動くかは、
-インストール時の `INSTALL_ROLE` や、起動時の設定で決まります。
+起動するコマンド（`tukuyomi` なら Gateway、`tukuyomi center` なら Center）で決まり
+ます。インストール時の `INSTALL_ROLE` は、どちらを起動する systemd ユニットを
+入れるかを選びます。
 
 その結果、
 
@@ -108,7 +110,8 @@ tukuyomi が想定する運用のシーンを、いくつか具体的に見て�
 ECS / Fargate、Kubernetes（AKS / GKE）、Azure Container Apps などのコンテナ
 プラットフォーム上で動かす配備形態です。tukuyomi は **single-instance（mutable）**、
 **replicated（immutable rolling update）**、**distributed（mutable cluster）**
-の 3 段階のサポート tier を持ち、それぞれに合った deployment 例を提供します。
+の 3 段階に tier を分けています。現時点で正式にサポートしているのは
+single-instance だけで、deployment 例もこの tier を前提にしています（第4章）。
 
 ### 既存 PHP / Movable Type 環境の置き換え
 

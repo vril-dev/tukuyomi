@@ -16,9 +16,9 @@ This document covers the optional PHP-FPM workflow exposed through `/options`, `
   - generated backend ownership for web runtime apps
 - `/proxy-rules`
   - direct backends, backend pools, and explicit routes for traffic not owned by Runtime Apps
-  - PHP-FPM application backend settings move to `/runtime-apps`
+  - PHP-FPM process and pool settings move to `/runtime-apps`
   - configured upstream URLs are never rewritten by `/runtime-apps`
-  - do not treat raw `fcgi://` transport details as the normal operator entrypoint
+  - add an upstream that points at a Runtime App's listen target (`fcgi://` or `psgi://`) only to publish that app (see [Publishing a Runtime App](#publishing-a-runtime-app))
 
 ## Data Layout
 
@@ -80,14 +80,14 @@ After a successful build:
    - configured run user/group
    - materialized target usage count
    - runtime process state
-4. Run `Load` to refresh the runtime list.
 
-If a runtime bundle is removed from `data/php-fpm/binaries/<runtime_id>/`, it disappears from `/options` on the next load.
+The runtime list refreshes by itself every few seconds while `/options` is open.
+If a runtime bundle is removed from `data/php-fpm/binaries/<runtime_id>/`, it disappears from `/options` within a few seconds.
 
 Notes:
 
 - `php-fpm-copy` defaults to `/opt/tukuyomi`; override with `DEST=/srv/tukuyomi` when needed
-- `php-fpm-prune` uses the same default destination and checks staged Runtime App references in `vhosts.json` plus the runtime pid before deleting the staged bundle
+- `php-fpm-prune` uses the same default destination and checks only the Runtime App references in the `vhosts.json` at the destination plus the runtime pid before deleting the staged bundle; it does not check the DB, so open `/runtime-apps` first and confirm that no Runtime App uses that runtime
 - Docker is required only while building the runtime bundle; runtime execution does not depend on Docker once the bundle is staged. Each build pulls the current official PHP base image (`docker build --pull`), so the build host needs access to the container registry (Docker Hub by default)
 - PHP, base image library, and PECL extension security updates are operator-managed, so rebuild and restage the bundle when those updates are needed, then confirm the PHP version in `detected_version` of `data/php-fpm/binaries/<runtime_id>/runtime.json`
 - the bundled runtime includes the major DB extensions needed for SQLite, MySQL/MariaDB, and PostgreSQL
@@ -100,8 +100,8 @@ Notes:
 
 Use `/runtime-apps` when you need to define managed application ownership.
 
-`/runtime-apps` is visible after at least one PHP-FPM or PSGI runtime bundle is
-built and detected, or when daemon Runtime Apps are configured.
+The `/runtime-apps` entry is always in the sidebar, also when you use only PSGI
+or daemon apps.
 
 Each PHP-FPM runtime app requires:
 
@@ -110,6 +110,7 @@ Each PHP-FPM runtime app requires:
 - `listen_port`
 - `document_root`
 - `runtime_id`
+- `mode` (`php-fpm` for PHP-FPM; if omitted it is `static`, PHP files are not executed and `runtime_id` is ignored)
 
 Optional controls:
 
@@ -122,6 +123,8 @@ Optional controls:
 - `php_admin_value`
 - `max_request_body_bytes`
 - `php_fpm_pool_settings` for allowlisted PHP-FPM pool tuning
+
+Give the users of a basic auth password hashes of the same bcrypt cost. A user name that is not configured is checked against the costliest hash, so that it takes as long as a known name; a user with a cheaper hash is answered sooner, which shows that the name exists.
 
 If `try_files` is omitted, Tukuyomi does not fall back to `index.php`.
 Missing static paths return `404`. Configure `/index.php?$query_string`
@@ -158,6 +161,34 @@ or PSGI receives a request:
   uses the 64 MiB default, and the configured upper bound is 2 GiB
 - the request header `Proxy` is stripped before Runtime App backend
   delivery, so PHP-FPM never receives it as `HTTP_PROXY`
+
+The Gateway sends static files itself: the files of static Runtime Apps, and
+the files that PHP-FPM and PSGI apps serve from their document root through
+`try_files`. An answer with the file (200 or 206) carries `ETag`,
+`Last-Modified` and `Accept-Ranges: bytes`:
+
+- `If-None-Match` and `If-Modified-Since` are answered with 304.
+- An `If-Match`, or without it an `If-Unmodified-Since`, that no longer
+  describes the file is answered with 412, also for a range request. The `ETag`
+  of a static file is a strong tag of its size and modification time, so
+  `If-Match` matches it as sent; a tag made weak (`W/"..."`) never matches.
+- A request for one byte range (`Range: bytes=0-1023`, `bytes=1024-` or
+  `bytes=-500`) is answered with 206 and a `Content-Range` header. A range
+  that starts beyond the end of the file is answered with 416 and
+  `Content-Range: bytes */<size>`. A last position beyond the end is cut to
+  the end of the file.
+- `If-Range` is honoured with the `ETag` as sent or with the modification
+  time, in the form of `Last-Modified`.
+- The whole file is sent, with 200, when the request has several ranges, a
+  unit other than `bytes`, an `If-Range` that no longer matches, or when the
+  file is empty. HEAD gets the headers of the file itself, also for a page
+  into which GET gets a script (see below).
+- A partial answer is never compressed and never stored in the response
+  cache. A request with `Range` bypasses the cache. The Gateway does not
+  compress static files at all: response compression does not apply to them.
+- A page into which the Bot Defense device-signal script is injected has no
+  `ETag`, no `Last-Modified` and no `Accept-Ranges`, and a request for a range
+  of it is answered with the range of the file, without the script.
 
 For PHP-FPM apps, `php_fpm_pool_settings` accepts one allowlisted PHP-FPM pool
 directive per line. It is not raw PHP-FPM passthrough: tukuyomi rejects
@@ -209,6 +240,8 @@ Daemon mode rejects web runtime fields such as `hostname`, `listen_port`,
 `runtime_id` empty. Gateway resolves `command` under `app_root`, executes it
 without a shell, and rejects absolute paths or `..` escapes.
 
+Two daemon apps, and likewise two PSGI apps, cannot have names that differ only in case, because their process is named after the app in lower case. Validate and save refuse such names. A stored configuration that already has them still loads, but cannot be saved until one of them is renamed.
+
 Daemon Runtime Apps do not create generated proxy targets or routes. Publish
 only explicit HTTP control endpoints through Proxy Rules. Keep MQTT or other
 non-HTTP listeners on a dedicated local/VLAN segment unless a protocol-specific
@@ -253,7 +286,7 @@ written.
 
 ## Upstreams to Runtime Apps Boundary
 
-Do not model Tukuyomi-owned PHP-FPM applications as direct backends in `Proxy Rules > Upstreams`; move those connection settings to `/runtime-apps`.
+Do not write PHP-FPM process or pool settings in `Proxy Rules > Upstreams`; they belong to `/runtime-apps`. To publish a Runtime App, add an upstream that points at its listen target (see [Publishing a Runtime App](#publishing-a-runtime-app)).
 
 - `Proxy Rules > Upstreams`
   - direct backends such as external HTTP/HTTPS services
@@ -270,7 +303,7 @@ name or Host-header match.
 
 After a runtime app is saved:
 
-- `/runtime-apps` persists the definition into `data/php-fpm/vhosts.json`
+- `/runtime-apps` persists the definition in the DB (`data/php-fpm/vhosts.json` is only the seed that is imported into an empty DB; it is not updated on every save)
 - the runtime layer materializes pool/config data under `data/php-fpm/runtime/<runtime_id>/`
 - the effective proxy runtime gets an internal generated target named by `generated_target`
 - configured upstream URLs in `Proxy Rules > Upstreams` are left unchanged
@@ -296,6 +329,17 @@ Keep PHP runtime details in `/runtime-apps`. Keep public traffic selection in
 `Proxy Rules`; generated Runtime App targets are not selected directly from
 routes.
 
+## Publishing a Runtime App
+
+Saving a Runtime App does not make it reachable. Add an upstream that points at the app's listen target in `Proxy Rules`, and a route that selects that upstream. The generated target name cannot be selected from a route.
+
+1. Save the Runtime App in `/runtime-apps` (`Validate`, then `Apply`) and note its `Listen Host` and `Listen Port`.
+2. In `/proxy-rules` > `Upstreams`, press `Add upstream` and set `URL` to `fcgi://<hostname>:<listen_port>` (PHP-FPM, for example `fcgi://127.0.0.1:9400`) or `psgi://<hostname>:<listen_port>` (PSGI). The host and port must match the `hostname` and `listen_port` of the Runtime App. If they do not, requests fail (with `502` by default) and the log shows `no Runtime App metadata found for selected upstream`.
+3. Press `Add route` (or `Add default route`), set the conditions such as Host, select that upstream, then `Save`.
+4. You can also write the same URL in the `default_upstream` of a Site. Requests that no explicit route matches, and whose host matches the Site's hosts, reach the Runtime App.
+
+Through the API, send `{"raw": "<the JSON as a string>"}` with `PUT /tukuyomi-api/runtime-apps` and `PUT /tukuyomi-api/proxy-rules`, with the etag from the preceding GET in `If-Match`.
+
 ## Process Lifecycle
 
 For active `php-fpm` Runtime Apps, tukuyomi supervises one `php-fpm` master per active `runtime_id`.
@@ -305,6 +349,8 @@ For active `php-fpm` Runtime Apps, tukuyomi supervises one `php-fpm` master per 
 - runtime status is visible from `/options`
 - generated slowlog paths are visible in runtime state when slow request logging is enabled
 - if the `php-fpm` master exits on its own, tukuyomi starts it again after a 2-second pause; after 5 restarts within one minute the runtime state shows `restart_limited`, and the next attempt follows when that minute is over. After you fix the cause, `make php-fpm-up` starts the runtime at once; `make php-fpm-reload` does the same for a runtime that waits for its next start, but does not start one that was stopped with `make php-fpm-down`. The master's own output is in `php-fpm-supervisor.log` in the runtime directory
+- each `php-fpm` master runs in its own process group. When the master has exited, tukuyomi kills (`SIGKILL`) the workers that are still running, because a worker that outlives its master keeps the listen port and the runtime could not start again. After `make php-fpm-down` or a reload the master has ended its workers itself, so nothing is left to kill. If the Gateway is process 1 of a container, the killed workers stay in the process table as defunct entries until the container stops, because the Gateway does not reap processes it did not start itself; start the container with an init process (`docker run --init`, or `init: true` in Compose)
+- if the connection to PHP-FPM closes before PHP-FPM reports the end of a request, for example because the worker died while it was writing the response, the client gets the proxy error response (`502` by default), not the part that had arrived
 
 You can also control a built runtime explicitly:
 
@@ -314,7 +360,7 @@ make php-fpm-reload RUNTIME=php83
 make php-fpm-down RUNTIME=php83
 ```
 
-These `make` targets sign in to the admin API as `WAF_ADMIN_USERNAME` with `WAF_ADMIN_PASSWORD`. While that administrator still has the initial password they stop and tell you to change it in the admin UI first, then set `WAF_ADMIN_PASSWORD` to the new password.
+These `make` targets sign in to the admin API as `WAF_ADMIN_USERNAME` with `WAF_ADMIN_PASSWORD`. While that administrator still has the initial password they stop and tell you to change it in the admin UI first, then set `WAF_ADMIN_PASSWORD` to the new password. The targets connect to `http://127.0.0.1:9090/tukuyomi-api`; change the port with `CORAZA_PORT`. If the admin listener uses TLS or the API base path was changed, set `PHP_FPM_API_BASE` to the URL to connect to.
 
 To remove a built runtime bundle when it is no longer referenced:
 
@@ -329,6 +375,14 @@ In that case the Gateway also hands the generated runtime directory (`data/.../r
 Daemon Runtime Apps are supervised per `name`. `Start`, `Restart`, and `Stop`
 controls are available from `/runtime-apps`, and App Deploy restart behavior
 can reload or restart the daemon after a package switch.
+
+A daemon must stay in the foreground: when the started process exits, the app
+counts as stopped. It runs in its own process group. After it has exited or was
+stopped, tukuyomi kills (`SIGKILL`) the child processes that are still running in
+that group. A stop sends `SIGTERM` to the started process only, so a wrapper
+script should start the program with `exec` or pass the signal on; otherwise the
+program ends without a graceful stop. Once a stop has been requested, the app
+counts as stopped whatever exit status or signal the process ends with.
 
 ## Tests and Smoke
 

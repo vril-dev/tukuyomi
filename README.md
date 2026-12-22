@@ -24,6 +24,21 @@ It is designed for operators who want one product to cover:
 - optional allow-list WAF rules generated in Center from OpenAPI descriptions
 - single-binary or Docker deployment
 
+## Operator Guide
+
+The tukuyomi Operation Guide takes you from a first local preview to production
+in 19 chapters: deployment, routing, WAF false-positive tuning, HTTP/3 and TLS,
+Runtime Apps, database operations, IoT / Edge device enrollment, and more.
+
+- Read it free on GitHub:
+  - [docs/guide/en/index.md](docs/guide/en/index.md)
+  - PDF and EPUB editions are attached to each
+    [release](https://github.com/vril-dev/tukuyomi/releases/latest).
+- Kindle edition (paid):
+  - [tukuyomi Operation Guide on Amazon](https://www.amazon.com/dp/B0HWQ5KGS7)
+  - Built from the same guide and formatted for Kindle. Buying it helps support
+    the project.
+
 ## IoT / Edge Device Enrollment
 
 The Gateway includes an optional IoT / Edge mode for deployments that need a
@@ -43,6 +58,11 @@ preview URL caveats, and public key fingerprint format, see
 
 This repository intentionally does **not** bundle the full OWASP CRS files.
 It ships a minimal bootstrappable base rule seed under `seeds/waf/rules/`.
+
+Set `admin.session_secret` in `data/conf/config.json` to a random string of 16
+or more characters; the repository does not ship one, and the commands below
+stop without it. `make install` and `make gateway-preview-up` generate it for
+you.
 
 Prepare the DB first, then install CRS seed files and import WAF rule assets:
 
@@ -124,8 +144,8 @@ Gateway DB; Center stores only the public identity.
 Gateway installs use the supervisor/worker runtime internally: the supervisor
 owns TCP listeners and activates the initial worker after readiness. Center is
 installed as a separate control-plane role and does not use the Gateway
-request-path supervisor. HTTP/3 is rejected by the Gateway supervisor until UDP
-handoff lands.
+request-path supervisor. HTTP/3 UDP socket handoff is supported, but existing
+QUIC connections do not survive process replacement.
 
 For detailed install options such as `PREFIX`, `INSTALL_USER`, scheduled task
 units, or container/platform deployment instead of host install, see:
@@ -245,8 +265,9 @@ with `action.backend_pool`.
 
 For Runtime Apps-owned applications, define the runtime listener in `Runtime Apps`.
 The runtime creates a generated backend from the configured listen host and
-port. `Proxy Rules` remains responsible for routing traffic to that generated
-upstream target. Configured upstream URLs in `Proxy Rules > Upstreams` are never
+port. To publish the app, add an upstream that points at that listen target
+(`fcgi://` or `psgi://`) and a route that selects it in `Proxy Rules`; the
+generated target itself cannot be selected from a route. Configured upstream URLs in `Proxy Rules > Upstreams` are never
 rebound or rewritten by Runtime Apps. Runtime enable/drain/disable and runtime weight
 override remain limited to direct named upstreams shown in `Backends`.
 
@@ -261,8 +282,9 @@ Optional `emit_upstream_name_request_header=true` also adds:
 - `X-Tukuyomi-Upstream-Name`
 
 This internal observability header is emitted only when the final target is a
-configured named upstream from `Proxy Rules > Upstreams`. Direct route URLs and
-generated Runtime Apps targets do not receive it, and route-level `request_headers`
+configured named upstream from `Proxy Rules > Upstreams`, or a target generated
+from a site's `default_upstream` (named `site:<site name>`). Generated
+Runtime Apps targets do not receive it, and route-level `request_headers`
 cannot override it.
 
 ### Minimal Route-Scoped Backend Pool Example

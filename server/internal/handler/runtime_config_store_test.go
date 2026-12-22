@@ -2,11 +2,18 @@ package handler
 
 import (
 	"database/sql"
+	"fmt"
+	"net/http"
+	"net/http/httptest"
+	"os"
 	"path/filepath"
 	"strings"
 	"testing"
 
+	"github.com/gin-gonic/gin"
+
 	"tukuyomi/internal/config"
+	"tukuyomi/internal/pgtest"
 )
 
 func TestNormalizedRuntimeConfigStoresVersionedTypedRows(t *testing.T) {
@@ -305,4 +312,205 @@ func countRowsForRuntimeConfigPathTest(t *testing.T, db *sql.DB, table string, p
 		t.Fatalf("count %s path %s: %v", table, path, err)
 	}
 	return count
+}
+
+// The process of a PSGI or daemon app is named after the app in lower case, so
+// of two names that differ only in case one app would run.
+func TestSaveRejectsRuntimeAppNamesThatDifferOnlyInCase(t *testing.T) {
+	restore := resetPHPProxyFoundationForTest(t)
+	defer restore()
+	t.Chdir(t.TempDir())
+
+	inventoryPath := filepath.Join("data", "php-fpm", "inventory.json")
+	psgiInventoryPath := filepath.Join("data", "psgi", "inventory.json")
+	initConfigDBStoreForTest(t)
+	inventoryCfg := importPHPRuntimeInventoryDBForTest(t, defaultPHPRuntimeInventoryRaw, inventoryPath)
+	daemon := func(name, target string) string {
+		return `{"name":"` + name + `","mode":"daemon","app_root":"data/apps/` + target + `","command":"bin/server","generated_target":"` + target + `"}`
+	}
+	daemons := `{"vhosts":[` + daemon("App", "one") + `,` + daemon("app", "two") + `]}`
+	// The stored configuration has both names, so that loading it below shows
+	// that one saved before still loads. MySQL compares names without regard to
+	// case and never held one.
+	stored := daemons
+	if pgtest.MySQLEnabled() {
+		stored = defaultVhostConfigRaw
+	}
+	importVhostRuntimeDBForTest(t, stored, inventoryCfg)
+	if err := InitPHPRuntimeInventoryRuntime(inventoryPath, 2); err != nil {
+		t.Fatalf("InitPHPRuntimeInventoryRuntime: %v", err)
+	}
+	writeTestPSGIRuntimeArtifact(t, psgiInventoryPath, "perl538")
+	psgiInventory, err := preparePSGIRuntimeInventoryRaw(defaultPSGIRuntimeInventoryRaw, psgiInventoryPath)
+	if err != nil {
+		t.Fatalf("prepare psgi runtime inventory: %v", err)
+	}
+	if _, err := getLogsStatsStore().writePSGIRuntimeInventoryPreparedConfigVersion("", psgiInventory, configVersionSourceImport, "", "test psgi runtime inventory import", 0); err != nil {
+		t.Fatalf("write psgi runtime inventory: %v", err)
+	}
+	if err := InitPSGIRuntimeInventoryRuntime(psgiInventoryPath, 2); err != nil {
+		t.Fatalf("InitPSGIRuntimeInventoryRuntime: %v", err)
+	}
+	if err := InitVhostRuntime(filepath.Join("data", "php-fpm", "vhosts.json"), 2); err != nil {
+		t.Fatalf("InitVhostRuntime: %v", err)
+	}
+
+	validate := func(raw string) (int, string) {
+		rec := httptest.NewRecorder()
+		c, _ := gin.CreateTestContext(rec)
+		c.Request = httptest.NewRequest(http.MethodPost, "/runtime-apps/validate", strings.NewReader(mustJSON(vhostConfigPutBody{Raw: raw})))
+		c.Request.Header.Set("Content-Type", "application/json")
+		ValidateRuntimeApps(c)
+		return rec.Code, rec.Body.String()
+	}
+	psgi := func(name, target string, port int) string {
+		root := filepath.ToSlash(filepath.Join("data", "apps", target))
+		if err := os.MkdirAll(filepath.Join(root, "public"), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(root, "app.psgi"), []byte("sub { }\n"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		return fmt.Sprintf(`{"name":%q,"mode":"psgi","hostname":"127.0.0.1","listen_port":%d,"runtime_id":"perl538","app_root":%q,"document_root":%q,"psgi_file":"app.psgi","generated_target":%q}`,
+			name, port, root, root+"/public", target)
+	}
+	psgis := `{"vhosts":[` + psgi("Site", "three", 9501) + `,` + psgi("site", "four", 9502) + `]}`
+
+	_, etag, _, _ := VhostConfigSnapshot()
+	for what, raw := range map[string]string{"daemon": daemons, "psgi": psgis} {
+		if code, body := validate(raw); code != http.StatusUnprocessableEntity || !strings.Contains(body, "name differs only in case") {
+			t.Errorf("validate %s: status=%d body=%s", what, code, body)
+		}
+		if _, _, err := ApplyVhostConfigRaw(etag, raw); err == nil || !strings.Contains(err.Error(), "name differs only in case") {
+			t.Errorf("apply %s: err=%v", what, err)
+			_, etag, _, _ = VhostConfigSnapshot()
+		}
+	}
+	// The same name in another mode runs beside it.
+	mixed := `{"vhosts":[` + daemon("Site", "one") + `,` + psgi("site", "four", 9502) + `]}`
+	if code, body := validate(mixed); code != http.StatusOK {
+		t.Errorf("validate names in different modes: status=%d body=%s", code, body)
+	}
+}
+
+func TestVhostConfigKeepsSeveralDaemonApps(t *testing.T) {
+	restore := resetPHPProxyFoundationForTest(t)
+	defer restore()
+	t.Chdir(t.TempDir())
+
+	tmp := t.TempDir()
+	inventoryPath := filepath.Join(tmp, "inventory.json")
+	vhostPath := filepath.Join(tmp, "vhosts.json")
+	store := initConfigDBStoreForTest(t)
+	inventoryCfg := importPHPRuntimeInventoryDBForTest(t, defaultPHPRuntimeInventoryRaw, inventoryPath)
+	importVhostRuntimeDBForTest(t, defaultVhostConfigRaw, inventoryCfg)
+	if err := InitPHPRuntimeInventoryRuntime(inventoryPath, 2); err != nil {
+		t.Fatalf("InitPHPRuntimeInventoryRuntime: %v", err)
+	}
+	if err := InitVhostRuntime(vhostPath, 2); err != nil {
+		t.Fatalf("InitVhostRuntime: %v", err)
+	}
+
+	// A static app between the daemon apps has a listen target of its own.
+	daemon := func(name string) string {
+		return `{"name":"` + name + `","mode":"daemon","app_root":"data/runtime-sites/` + name + `/app","command":"bin/server"}`
+	}
+	static := `{"name":"s1","mode":"static","hostname":"127.0.0.1","listen_port":9401,"document_root":"data/runtime-sites/s1/public"}`
+	apply := func(what string, apps ...string) string {
+		t.Helper()
+		_, etag, _, _ := VhostConfigSnapshot()
+		next, _, err := ApplyVhostConfigRaw(etag, `{"vhosts":[`+strings.Join(apps, ",")+`]}`)
+		if err != nil {
+			t.Fatalf("apply %s: %v", what, err)
+		}
+		return next
+	}
+	check := func(what string, cfg VhostConfigFile, want string) {
+		t.Helper()
+		var names []string
+		for _, vhost := range cfg.Vhosts {
+			names = append(names, vhost.Name)
+			if vhost.Mode == "daemon" && (vhost.Hostname != "" || vhost.ListenPort != 0) {
+				t.Fatalf("%s: daemon app %q has listen target %q:%d", what, vhost.Name, vhost.Hostname, vhost.ListenPort)
+			}
+			if vhost.Mode == "static" && (vhost.Hostname != "127.0.0.1" || vhost.ListenPort != 9401) {
+				t.Fatalf("%s: static app %q has listen target %q:%d", what, vhost.Name, vhost.Hostname, vhost.ListenPort)
+			}
+		}
+		if got := strings.Join(names, ","); got != want {
+			t.Fatalf("%s: apps=%q want %q", what, got, want)
+		}
+	}
+
+	apply("two daemon apps", daemon("d1"), daemon("d2"))
+	apply("three daemon apps", daemon("d1"), static, daemon("d2"), daemon("d3"))
+	stored, _, found, err := store.loadActiveVhostConfig()
+	if err != nil || !found {
+		t.Fatalf("load active vhost found=%v err=%v", found, err)
+	}
+	check("stored", stored, "d1,s1,d2,d3")
+
+	etag, rolledBack, _, err := RollbackVhostConfig()
+	if err != nil {
+		t.Fatalf("rollback: %v", err)
+	}
+	check("rolled back", rolledBack, "d1,d2")
+
+	if err := InitVhostRuntime(vhostPath, 2); err != nil {
+		t.Fatalf("InitVhostRuntime again: %v", err)
+	}
+	_, reloadedETag, reloaded, _ := VhostConfigSnapshot()
+	check("reloaded", reloaded, "d1,d2")
+	if reloadedETag != etag {
+		t.Fatalf("etag after reload=%q want %q", reloadedETag, etag)
+	}
+}
+
+// A deploy from Center points the app at its managed paths and saves the
+// Runtime Apps configuration after it has switched the files. When that save
+// would refuse the names of a configuration saved by an earlier version, the
+// deploy is refused before anything is switched.
+func TestEdgeAppDeployChecksRuntimeAppNamesBeforeSwitch(t *testing.T) {
+	if pgtest.MySQLEnabled() {
+		t.Skip("MySQL compares names without regard to case and never holds both")
+	}
+	restore := resetPHPProxyFoundationForTest(t)
+	defer restore()
+	t.Chdir(t.TempDir())
+
+	inventoryPath := filepath.Join("data", "php-fpm", "inventory.json")
+	initConfigDBStoreForTest(t)
+	inventoryCfg := importPHPRuntimeInventoryDBForTest(t, defaultPHPRuntimeInventoryRaw, inventoryPath)
+	daemon := func(name, target string) string {
+		return `{"name":"` + name + `","mode":"daemon","app_root":"data/apps/` + target + `","command":"bin/server","generated_target":"` + target + `"}`
+	}
+	binding := edgeAppDeployBinding{AppID: "App", Roots: []edgeAppDeployBoundRoot{{Root: edgeAppDeployRoot{RootID: "app_root", RuntimeField: "app_root"}}}}
+	for name, tc := range map[string]struct {
+		stored  string
+		refused bool
+	}{
+		"names that differ only in case": {`{"vhosts":[` + daemon("App", "one") + `,` + daemon("app", "two") + `]}`, true},
+		"distinct names":                 {`{"vhosts":[` + daemon("App", "one") + `,` + daemon("other", "two") + `]}`, false},
+	} {
+		t.Run(name, func(t *testing.T) {
+			importVhostRuntimeDBForTest(t, tc.stored, inventoryCfg)
+			if err := InitPHPRuntimeInventoryRuntime(inventoryPath, 2); err != nil {
+				t.Fatalf("InitPHPRuntimeInventoryRuntime: %v", err)
+			}
+			if err := InitVhostRuntime(filepath.Join("data", "php-fpm", "vhosts.json"), 2); err != nil {
+				t.Fatalf("InitVhostRuntime: %v", err)
+			}
+			_, before, _, _ := VhostConfigSnapshot()
+			err := checkEdgeAppDeployRuntimeBinding(binding)
+			if refused := err != nil; refused != tc.refused {
+				t.Fatalf("check err=%v, want refused=%v", err, tc.refused)
+			}
+			if tc.refused && !strings.Contains(err.Error(), "differs only in case") {
+				t.Fatalf("check err=%v", err)
+			}
+			if _, after, _, _ := VhostConfigSnapshot(); after != before {
+				t.Fatal("the check changed the configuration")
+			}
+		})
+	}
 }

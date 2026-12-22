@@ -42,7 +42,7 @@ make release-binary-smoke
 - 同梱の Docker smoke 環境を build / 起動できる
 - 展開した配布物から、管理ログイン、セッション状態確認、ログアウトによるセッション無効化が通る
 - protected-host を経由する routed proxy の通信が通る
-- 公開成果物からクライアント向け gzip 圧縮が動く
+- 公開成果物で、レスポンス圧縮を有効にするとクライアント向け gzip 圧縮が動く
 - 公開成果物から、固定 fixture に対する WAF block が再現する
 
 ## 推奨の使い方
@@ -95,10 +95,10 @@ make release-assets-check
 
 ## マルチアーキテクチャ方針
 
-ローカルの release-binary smoke は、既定では実行ホストと同じアーキテクチャの成果物を対象にします。
+ローカルの release-binary smoke の既定の対象は `amd64` の成果物です。実行ホストの CPU に合わせて選ぶことはせず、ホストと合わない成果物を指定すると、実行の前にエラーで止まります。
 
-- `amd64` host では通常 `RELEASE_BINARY_SMOKE_ARCH=amd64`
-- `arm64` host では通常 `RELEASE_BINARY_SMOKE_ARCH=arm64`
+- `amd64` host では、そのまま実行する
+- `arm64` host では `RELEASE_BINARY_SMOKE_ARCH=arm64` を付ける
 - 非 native 成果物の検証は、対応 hardware、release host、またはその arch を担当する専用 CI で行う前提です。リリースのワークフローは、arm64 のランナーで arm64 の smoke を実行します
 
 ローカルで別アーキテクチャの成果物をあえて試す場合だけ、次を指定してください。

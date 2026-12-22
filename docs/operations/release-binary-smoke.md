@@ -41,7 +41,7 @@ The extracted public bundle proves:
 - the bundle-local Docker smoke environment builds and boots
 - admin login, session status, and logout invalidation work from the extracted artifact
 - routed protected-host traffic works
-- client-facing gzip still works from the public artifact
+- client-facing gzip works from the public artifact once response compression is turned on
 - the deterministic WAF block still triggers from the public artifact
 
 ## Recommended use
@@ -104,10 +104,12 @@ differences are for the release notes and never fail the check.
 
 ## Multi-arch policy
 
-Local release-binary smoke is defined as host-native by default.
+Local release-binary smoke targets the `amd64` artifact by default. It does not
+choose by the host CPU, and stops before it starts when the artifact does not
+match the host.
 
-- `amd64` hosts should normally smoke `RELEASE_BINARY_SMOKE_ARCH=amd64`
-- `arm64` hosts should normally smoke `RELEASE_BINARY_SMOKE_ARCH=arm64`
+- on `amd64` hosts, run it as it is
+- on `arm64` hosts, set `RELEASE_BINARY_SMOKE_ARCH=arm64`
 - non-native artifact validation should happen on matching hardware, a release host, or dedicated CI that is explicitly responsible for that architecture; the release workflow runs the arm64 smoke on an arm64 runner
 
 If you intentionally want to try a cross-arch local run, set:

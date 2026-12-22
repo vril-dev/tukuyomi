@@ -7,8 +7,6 @@ import {
     apiGetJson,
     apiPostJson,
     apiPutJson,
-    getOperatorIdentity,
-    setOperatorIdentity,
 } from "./api.js";
 
 const originalFetch = globalThis.fetch;
@@ -21,7 +19,6 @@ afterEach(() => {
     globalThis.window = originalWindow;
     globalThis.document = originalDocument;
     globalThis.dispatchEvent = originalDispatchEvent;
-    setOperatorIdentity("");
 });
 
 test("apiGetJson uses default API base path", async () => {
@@ -73,62 +70,6 @@ test("apiPutJson sends JSON body and content type", async () => {
     assert.equal(contentType, "application/json");
     assert.equal(csrfHeader, "csrf-token-123");
     assert.equal(body, JSON.stringify({ a: 1 }));
-});
-
-test("operator identity persists through localStorage helpers", () => {
-    const storage = new Map<string, string>();
-    globalThis.window = {
-        localStorage: {
-            getItem: (key: string) => storage.get(key) ?? null,
-            setItem: (key: string, value: string) => {
-                storage.set(key, value);
-            },
-            removeItem: (key: string) => {
-                storage.delete(key);
-            },
-        },
-    } as Window & typeof globalThis;
-
-    setOperatorIdentity("alice@example.com");
-    assert.equal(getOperatorIdentity(), "alice@example.com");
-    assert.equal(storage.get("tukuyomi_operator_identity"), "alice@example.com");
-
-    setOperatorIdentity("");
-    assert.equal(getOperatorIdentity(), "");
-    assert.equal(storage.has("tukuyomi_operator_identity"), false);
-});
-
-test("apiGetJson attaches X-Tukuyomi-Actor when configured", async () => {
-    let sentActor = "";
-    globalThis.fetch = async (_input, init) => {
-        sentActor = new Headers(init?.headers).get("X-Tukuyomi-Actor") || "";
-        return new Response(JSON.stringify({ ok: true }), {
-            status: 200,
-            headers: { "Content-Type": "application/json" },
-        });
-    };
-    setOperatorIdentity("alice@example.com");
-
-    const out = await apiGetJson<{ ok: boolean }>("/status");
-    assert.equal(out.ok, true);
-    assert.equal(sentActor, "alice@example.com");
-});
-
-test("apiGetJson omits X-Tukuyomi-Actor when operator identity is empty", async () => {
-    let sentActor: string | null = "placeholder";
-    setOperatorIdentity("");
-    globalThis.fetch = async (_input, init) => {
-        const headers = new Headers(init?.headers);
-        sentActor = headers.get("X-Tukuyomi-Actor");
-        return new Response(JSON.stringify({ ok: true }), {
-            status: 200,
-            headers: { "Content-Type": "application/json" },
-        });
-    };
-
-    const out = await apiGetJson<{ ok: boolean }>("/status");
-    assert.equal(out.ok, true);
-    assert.equal(sentActor, null);
 });
 
 test("apiGetJson emits auth required and raises APIUnauthorizedError on 401", async () => {

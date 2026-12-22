@@ -5,6 +5,7 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"os"
@@ -15,18 +16,24 @@ import (
 	"sync"
 	"syscall"
 	"time"
+
+	"tukuyomi/internal/procgroup"
 )
 
 const (
 	daemonRuntimeDefaultStopSec = 5
-	daemonRuntimeMaxRestart     = 5
-	daemonRuntimeRestartWindow  = time.Minute
-	daemonRuntimeRestartDelay   = 2 * time.Second
-	daemonRuntimeDefaultLogTail = 16 * 1024
-	daemonRuntimeMaxLogTail     = 64 * 1024
-	daemonRuntimeMaxLogBytes    = 10 * 1024 * 1024
-	daemonRuntimeLocalArchives  = 3
-	daemonRuntimeArchiveSuffix  = ".log.gz"
+	// daemonRuntimeOutputWaitDelay is how long the output of a daemon that has
+	// exited is read, when a child that left its process group keeps it open. It
+	// is shorter than the wait after the kill in stop.
+	daemonRuntimeOutputWaitDelay = 2 * time.Second
+	daemonRuntimeMaxRestart      = 5
+	daemonRuntimeRestartWindow   = time.Minute
+	daemonRuntimeRestartDelay    = 2 * time.Second
+	daemonRuntimeDefaultLogTail  = 16 * 1024
+	daemonRuntimeMaxLogTail      = 64 * 1024
+	daemonRuntimeMaxLogBytes     = 10 * 1024 * 1024
+	daemonRuntimeLocalArchives   = 3
+	daemonRuntimeArchiveSuffix   = ".log.gz"
 )
 
 type ProcessStatus struct {
@@ -123,12 +130,18 @@ type Options struct {
 }
 
 type Supervisor struct {
+	// opMu lets one start, stop or reconcile run at a time; mu guards the maps
+	// and is never held while waiting for a process.
+	opMu      sync.Mutex
 	mu        sync.Mutex
 	options   Options
 	processes map[string]*managedProcess
 	statuses  map[string]ProcessStatus
 	restarts  map[string]restartState
 	manual    map[string]bool
+	// closed is set by Shutdown and guarded by opMu. A start that waited for
+	// the shutdown to finish must not leave a process behind.
+	closed bool
 }
 
 func New(options Options) *Supervisor {
@@ -165,39 +178,56 @@ func (s *Supervisor) Reconcile(desired []Spec) error {
 	if s == nil {
 		return nil
 	}
+	s.opMu.Lock()
+	defer s.opMu.Unlock()
 	desiredMap := make(map[string]Spec, len(desired))
 	for _, spec := range desired {
 		desiredMap[spec.AppID] = spec
 	}
 
+	// An app that exited has a status but no process until it is started again.
 	s.mu.Lock()
-	existingIDs := make([]string, 0, len(s.processes))
+	known := make(map[string]struct{}, len(s.processes)+len(s.statuses))
 	for appID := range s.processes {
+		known[appID] = struct{}{}
+	}
+	for appID := range s.statuses {
+		known[appID] = struct{}{}
+	}
+	existingIDs := make([]string, 0, len(known))
+	for appID := range known {
 		existingIDs = append(existingIDs, appID)
 	}
 	s.mu.Unlock()
 	sort.Strings(existingIDs)
+	// One that fails to stop does not keep the others from being stopped.
+	var failed []error
 	for _, appID := range existingIDs {
 		if _, ok := desiredMap[appID]; ok {
 			continue
 		}
 		if err := s.stop(appID, true); err != nil {
-			return err
+			failed = append(failed, fmt.Errorf("daemon app %q: %w", appID, err))
 		}
 	}
 
+	// An app that cannot be started does not keep the apps after it from being
+	// tried. ensureProcess has recorded in the status why it is down.
 	for _, spec := range desired {
 		if err := s.ensureProcess(spec, false); err != nil {
-			return err
+			failed = append(failed, fmt.Errorf("daemon app %q: %w", spec.AppID, err))
 		}
 	}
-	return nil
+	return errors.Join(failed...)
 }
 
 func (s *Supervisor) Shutdown() error {
 	if s == nil {
 		return nil
 	}
+	s.opMu.Lock()
+	defer s.opMu.Unlock()
+	s.closed = true
 	s.mu.Lock()
 	appIDs := make([]string, 0, len(s.processes))
 	for appID := range s.processes {
@@ -205,12 +235,13 @@ func (s *Supervisor) Shutdown() error {
 	}
 	s.mu.Unlock()
 	sort.Strings(appIDs)
+	var failed []error
 	for _, appID := range appIDs {
 		if err := s.stop(appID, true); err != nil {
-			return err
+			failed = append(failed, fmt.Errorf("daemon app %q: %w", appID, err))
 		}
 	}
-	return nil
+	return errors.Join(failed...)
 }
 
 func (s *Supervisor) ensureProcess(spec Spec, explicit bool) error {
@@ -272,6 +303,8 @@ func (s *Supervisor) StartProcess(appID string, desired []Spec) error {
 		return fmt.Errorf("daemon app %q is not configured", appID)
 	}
 	spec.Enabled = true
+	s.opMu.Lock()
+	defer s.opMu.Unlock()
 	s.clearManualStop(spec.AppID)
 	return s.ensureProcess(spec, true)
 }
@@ -281,6 +314,8 @@ func (s *Supervisor) StopProcess(appID string, desired []Spec) error {
 	if !ok {
 		return fmt.Errorf("daemon app %q is not configured", appID)
 	}
+	s.opMu.Lock()
+	defer s.opMu.Unlock()
 	if err := s.stop(spec.AppID, false); err != nil {
 		return err
 	}
@@ -295,6 +330,8 @@ func (s *Supervisor) ReloadProcess(appID string, desired []Spec) error {
 	if !ok {
 		return fmt.Errorf("daemon app %q is not configured", appID)
 	}
+	s.opMu.Lock()
+	defer s.opMu.Unlock()
 	s.clearManualStop(spec.AppID)
 	if err := s.stop(spec.AppID, false); err != nil {
 		return err
@@ -313,6 +350,9 @@ func daemonRuntimeSpecByAppID(appID string, desired []Spec) (Spec, bool) {
 }
 
 func (s *Supervisor) start(spec Spec, signature string, identity Identity) error {
+	if s.closed {
+		return fmt.Errorf("daemon runtime supervisor is closed")
+	}
 	cmdPath, workingDir, err := s.launchPaths(spec)
 	if err != nil {
 		return err
@@ -330,6 +370,7 @@ func (s *Supervisor) start(spec Spec, signature string, identity Identity) error
 	cmd.Env = s.launchEnv(spec)
 	cmd.Stdout = logFile
 	cmd.Stderr = logFile
+	cmd.WaitDelay = daemonRuntimeOutputWaitDelay
 	if uint32(os.Geteuid()) != identity.UID || uint32(os.Getegid()) != identity.GID {
 		cmd.SysProcAttr = &syscall.SysProcAttr{
 			Credential: &syscall.Credential{
@@ -338,6 +379,9 @@ func (s *Supervisor) start(spec Spec, signature string, identity Identity) error
 			},
 		}
 	}
+	// Its own process group, so that children cannot outlive a daemon that was
+	// killed. They hold its output open, and the exit would never be noticed.
+	procgroup.Own(cmd)
 	if err := cmd.Start(); err != nil {
 		_ = logFile.Close()
 		return err
@@ -357,7 +401,10 @@ func (s *Supervisor) start(spec Spec, signature string, identity Identity) error
 	s.mu.Unlock()
 
 	go func() {
-		err := cmd.Wait()
+		err := procgroup.Wait(cmd)
+		if errors.Is(err, exec.ErrWaitDelay) {
+			err = nil // it exited successfully; only its output was still open
+		}
 		proc.done <- err
 		close(proc.done)
 		s.handleExit(proc, err)
@@ -396,11 +443,10 @@ func (s *Supervisor) stop(appID string, deleteStatus bool) error {
 			return err
 		}
 	}
+	// The process was asked to end, so it counts as stopped whatever it ends
+	// with. A daemon may answer SIGTERM with a status of its own, such as 143.
 	select {
-	case err, ok := <-done:
-		if ok && err != nil && !strings.Contains(strings.ToLower(err.Error()), "signal: terminated") {
-			return err
-		}
+	case <-done:
 	case <-time.After(timeout):
 		if cmd.Process != nil {
 			if err := cmd.Process.Kill(); err != nil && !strings.Contains(strings.ToLower(err.Error()), "finished") {

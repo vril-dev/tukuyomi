@@ -20,11 +20,11 @@ This document describes practical operating steps to safely reduce false positiv
 
 Recommended order:
 
-1. Set an `extra_rule` only on the affected path in `Bypass Rules`.
-2. If needed, create a dedicated `*.conf` asset from `Rules` > Advanced > `Bypass snippets` and disable the target rule narrowly with `ctl:ruleRemoveById`.
+1. Write a rule with `ctl:ruleRemoveById` in a base rule file on the `Rules` screen (under `Base WAF rules`, for example `tukuyomi.conf`) to remove a single rule id, narrowed to the affected path.
+2. If that is not enough, set an `extra_rule` only on the affected path in `Bypass Rules`. The path is then inspected only by the rules of that snippet, not by the base rule set.
 3. Use a broader path bypass only as a last resort (time-boxed, and roll it back later).
 
-`extra_rule` is a Coraza-backed tuning hook. When a non-Coraza WAF engine is active,
+`extra_rule` is a Coraza-backed tuning hook. On a path that has an `extra_rule`, the WAF uses only the rules in that snippet instead of the base rule set (CRS and `tukuyomi.conf`), so the CRS does not inspect that path. Write every rule the path needs in the snippet. A snippet under `Rules` > Advanced > `Bypass snippets` is loaded only for the paths that name it, so a `ctl:ruleRemoveById` rule placed there cannot remove a rule of the base rule set. When a non-Coraza WAF engine is active,
 use full bypass entries or engine-native tuning instead of Coraza snippets.
 
 Bypass Rules JSON example:
@@ -59,7 +59,7 @@ SecRule ARGS:q "@rx (?i)(<script|union([[:space:]]+all)?[[:space:]]+select|bench
 
 Since 1.6.0, form, multipart, JSON and XML request bodies are inspected (`waf.request_body`). When a block comes from a body argument, the event's `matched_variable` points at it (for example `ARGS_POST:comment` or a `json.` key), and events decided by the body policy carry `request_body_reason`.
 
-1. Tune the rule for that argument first, with `extra_rule` or `ctl:ruleRemoveTargetById`.
+1. Tune the rule for that argument first, with `ctl:ruleRemoveTargetById` in a base rule file. `extra_rule` is not suited to this, because it replaces the base rules on that path.
 2. For a path whose body must not be inspected, such as a large upload endpoint, add a bypass entry with `"request_body": "skip"`. The WAF keeps checking the URL, headers and cookies of that path.
 3. While investigating, `waf.request_body.mode = detect` records body-caused blocks as `waf_block_dry_run` events without stopping requests. It applies to every host, so give it an expiry.
 4. `waf.request_body.mode = off` stops the inspection of request bodies and is the last resort.

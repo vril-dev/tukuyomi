@@ -85,8 +85,8 @@ const JA_STRINGS: Record<string, string> = {
   "upstream and transport tuning": "upstream と transport の調整",
   "hostname ownership and tls binding": "ホスト名管理とTLS紐付け",
   "routes, cache, traffic ownership": "ルーティング、キャッシュ、配送管理",
-  "startup config, operator identity, verify manifest":
-    "startup 設定、操作主体、verify manifest",
+  "startup config, session, verify manifest":
+    "startup 設定、session、verify manifest",
   "account, password, tokens": "アカウント、パスワード、トークン",
   "runtime helpers and access": "ランタイム補助とアクセス管理",
   "Control Room": "Control Room",
@@ -394,12 +394,10 @@ const JA_STRINGS: Record<string, string> = {
   Name: "名前",
   URL: "URL",
   Weight: "重み",
-  "Define direct backend nodes here. PHP-FPM/PSGI app backends belong in Runtime Apps.":
-    "ここでは direct backend node を定義します。PHP-FPM/PSGI app の backend は Runtime Apps 側です。",
-  "Named upstreams are direct backends. Define PHP-FPM/PSGI app backends in Runtime Apps instead.":
-    "名前付き upstream は direct backend 用です。PHP-FPM/PSGI app の backend は Runtime Apps で定義してください。",
-  "No named upstreams configured. Add upstreams only for direct route targets outside Runtime Apps.":
-    "名前付き upstream は未設定です。Runtime Apps 外の direct route target が必要な場合だけ upstream を追加してください。",
+  "Define direct backend nodes here. PHP-FPM/PSGI apps are defined in Runtime Apps; to publish one, add an upstream with its listen host and port (fcgi:// or psgi://) and select it from a route.":
+    "ここでは direct backend node を定義します。PHP-FPM/PSGI app は Runtime Apps で定義します。公開するときは、その待ち受け host と port を指す upstream（fcgi:// または psgi://）を追加し、route で選びます。",
+  "No named upstreams configured. Add one for each direct backend, and one for each Runtime App you publish.":
+    "名前付き upstream は未設定です。direct backend ごと、公開する Runtime App ごとに upstream を追加してください。",
   "Upstream #{index}": "upstream #{index}",
   "Name is referenced from route action.upstream.":
     "この名前は route の action.upstream から参照されます。",
@@ -737,9 +735,6 @@ const JA_STRINGS: Record<string, string> = {
   "No visible diff.": "表示できる差分はありません。",
   "Copy summary": "Copy summary",
   Cancel: "キャンセル",
-  "Saved. This browser now sends the configured operator identity on /tukuyomi-api requests.":
-    "保存しました。このブラウザは今後、設定した operator identity を /tukuyomi-api へのリクエストに付けます。",
-  "Operator identity cleared.": "operator identity をクリアしました。",
   "Verified. Current admin session is valid.":
     "確認できました。現在の admin session は有効です。",
   "Verification failed: {message}": "確認に失敗しました: {message}",
@@ -754,16 +749,10 @@ const JA_STRINGS: Record<string, string> = {
     "browser シナリオや attack シナリオを実行する前に、外部 WAF テストランナー向けの verify manifest scaffold を出力します。",
   "Downloading...": "ダウンロード中...",
   "Download Verify Manifest": "Verify Manifest をダウンロード",
-  "Browser access now uses a signed admin session cookie. Sign in once on the login page, then use this panel to manage optional operator identity metadata and verify the current session.":
-    "ブラウザアクセスは signed admin session cookie を使います。ログイン画面で一度サインインした後、この画面で任意の operator identity メタデータ管理と現在の session 確認を行います。",
-  "Audit operator identity": "監査用 operator identity",
-  "alice@example.com": "alice@example.com",
-  "Stored in localStorage and sent as": "localStorage に保存し、設定時は",
-  "on admin API requests when set.":
-    "として admin API リクエストへ送信します。",
+  "Browser access now uses a signed admin session cookie. Sign in once on the login page, then use this panel to verify the current session. Audit records carry the name of the signed-in user.":
+    "ブラウザアクセスは signed admin session cookie を使います。ログイン画面で一度サインインした後、この画面で現在の session を確認できます。監査記録には、サインインしたユーザーの名前が残ります。",
   "Verifying...": "確認中...",
   "Verify Session": "セッション確認",
-  "Clear operator identity": "operator identity をクリア",
   "Loading user...": "ユーザー情報を読み込んでいます...",
   "Password change required": "パスワード変更が必要",
   "Change the initial password before continuing.":
@@ -1143,8 +1132,6 @@ const JA_STRINGS: Record<string, string> = {
   "restored at": "復元時刻",
   "Not used for default route": "デフォルトルートでは使いません",
   "any path": "任意パス",
-  actor: "操作主体",
-  "not set": "未設定",
   "Default backend": "デフォルト backend",
   "/up": "/up",
   "Action status": "応答ステータス",

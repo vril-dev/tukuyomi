@@ -6,8 +6,10 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
+	"log"
 	"net"
 	"net/http"
 	"os"
@@ -20,6 +22,7 @@ import (
 	"time"
 
 	"tukuyomi/internal/daemonruntime"
+	"tukuyomi/internal/procgroup"
 	"tukuyomi/internal/runtimefiles"
 )
 
@@ -157,7 +160,7 @@ func InitDaemonRuntimeSupervisor() error {
 	daemonRuntimeSupervisorMu.Lock()
 	daemonRuntimeSupervisorRt = sup
 	daemonRuntimeSupervisorMu.Unlock()
-	return ReconcileDaemonRuntimeSupervisor()
+	return reconcileDaemonRuntimeSupervisorWithConfig(currentVhostConfig())
 }
 
 func ShutdownDaemonRuntimeSupervisor() error {
@@ -222,7 +225,62 @@ func localReconcileDaemonRuntimeSupervisor() error {
 	if sup == nil {
 		return nil
 	}
-	return sup.Reconcile(currentDaemonRuntimeAppSpecs())
+	return asRuntimeStartFailure(sup.Reconcile(daemonRuntimeAppSpecsSnapshot()))
+}
+
+// runtimeStartFailure is the error of a reconcile after which some runtimes are
+// down. It lists them, their status says why, and the other runtimes were tried.
+type runtimeStartFailure struct{ err error }
+
+func (e runtimeStartFailure) Error() string { return e.err.Error() }
+
+func (e runtimeStartFailure) Unwrap() error { return e.err }
+
+func asRuntimeStartFailure(err error) error {
+	if err == nil {
+		return nil
+	}
+	return runtimeStartFailure{err: err}
+}
+
+// IsRuntimeStartFailure reports whether err only says that some runtimes are down.
+func IsRuntimeStartFailure(err error) bool {
+	var target runtimeStartFailure
+	return errors.As(err, &target)
+}
+
+// WarnRuntimeStartFailure is for the startup, which goes on without the runtimes
+// that are down: it logs such an error and returns nil, and returns any other
+// error as it is. A save of the configuration does not use it and keeps the error.
+func WarnRuntimeStartFailure(what string, err error) error {
+	if IsRuntimeStartFailure(err) {
+		log.Printf("[RUNTIME_APPS][WARN] %s: some runtimes are down: %v", what, err)
+		return nil
+	}
+	return err
+}
+
+var (
+	daemonRuntimeAppSpecsMu sync.RWMutex
+	daemonRuntimeAppSpecs   []daemonRuntimeAppSpec
+)
+
+// reconcileDaemonRuntimeSupervisorWithConfig reconciles the daemon apps of cfg.
+// The apps come from cfg and not from the Runtime Apps runtime, whose lock the
+// caller may hold (apply and rollback do), like the php-fpm and psgi
+// materializations that are refreshed from the prepared config first.
+func reconcileDaemonRuntimeSupervisorWithConfig(cfg VhostConfigFile) error {
+	specs := daemonRuntimeAppSpecsFromConfig(cfg)
+	daemonRuntimeAppSpecsMu.Lock()
+	daemonRuntimeAppSpecs = specs
+	daemonRuntimeAppSpecsMu.Unlock()
+	return ReconcileDaemonRuntimeSupervisor()
+}
+
+func daemonRuntimeAppSpecsSnapshot() []daemonRuntimeAppSpec {
+	daemonRuntimeAppSpecsMu.RLock()
+	defer daemonRuntimeAppSpecsMu.RUnlock()
+	return append([]daemonRuntimeAppSpec(nil), daemonRuntimeAppSpecs...)
 }
 
 func localStartDaemonProcess(appID string) error {
@@ -250,7 +308,10 @@ func localReloadDaemonProcess(appID string) error {
 }
 
 func currentDaemonRuntimeAppSpecs() []daemonRuntimeAppSpec {
-	cfg := currentVhostConfig()
+	return daemonRuntimeAppSpecsFromConfig(currentVhostConfig())
+}
+
+func daemonRuntimeAppSpecsFromConfig(cfg VhostConfigFile) []daemonRuntimeAppSpec {
 	out := make([]daemonRuntimeAppSpec, 0, len(cfg.Vhosts))
 	for _, vhost := range cfg.Vhosts {
 		if normalizeVhostMode(vhost.Mode) != "daemon" {
@@ -380,6 +441,15 @@ type runtimeAppProcessActionRequest struct {
 	MaxBytes  int64  `json:"max_bytes,omitempty"`
 }
 
+type runtimeAppProcessControlError struct {
+	status  int
+	message string
+}
+
+func (e runtimeAppProcessControlError) Error() string {
+	return "runtime app process control failed: " + e.message
+}
+
 type runtimeAppProcessErrorResponse struct {
 	Error    string   `json:"error,omitempty"`
 	Messages []string `json:"messages,omitempty"`
@@ -413,7 +483,7 @@ func (c *RuntimeAppProcessHTTPController) PHPRuntimeProcessSnapshot() []PHPRunti
 }
 
 func (c *RuntimeAppProcessHTTPController) ReconcilePHPRuntimeSupervisor() error {
-	return c.doJSON(http.MethodPost, "/v1/php/reconcile", nil, nil, runtimeAppProcessControlMutationTimeout)
+	return c.reconcile("/v1/php/reconcile")
 }
 
 func (c *RuntimeAppProcessHTTPController) StartPHPRuntimeProcess(runtimeID string) error {
@@ -439,7 +509,7 @@ func (c *RuntimeAppProcessHTTPController) PSGIRuntimeProcessSnapshot() []PSGIRun
 }
 
 func (c *RuntimeAppProcessHTTPController) ReconcilePSGIRuntimeSupervisor() error {
-	return c.doJSON(http.MethodPost, "/v1/psgi/reconcile", nil, nil, runtimeAppProcessControlMutationTimeout)
+	return c.reconcile("/v1/psgi/reconcile")
 }
 
 func (c *RuntimeAppProcessHTTPController) StartPSGIProcess(processID string) error {
@@ -474,7 +544,18 @@ func (c *RuntimeAppProcessHTTPController) DaemonRuntimeProcessLog(processID stri
 }
 
 func (c *RuntimeAppProcessHTTPController) ReconcileDaemonRuntimeSupervisor() error {
-	return c.doJSON(http.MethodPost, "/v1/daemon/reconcile", nil, nil, runtimeAppProcessControlMutationTimeout)
+	return c.reconcile("/v1/daemon/reconcile")
+}
+
+// reconcile asks the process owner to reconcile. It answers 422 when it did and
+// some runtimes are down; any other failure is not that.
+func (c *RuntimeAppProcessHTTPController) reconcile(path string) error {
+	err := c.doJSON(http.MethodPost, path, nil, nil, runtimeAppProcessControlMutationTimeout)
+	var controlErr runtimeAppProcessControlError
+	if errors.As(err, &controlErr) && controlErr.status == http.StatusUnprocessableEntity {
+		return runtimeStartFailure{err: err}
+	}
+	return err
 }
 
 func (c *RuntimeAppProcessHTTPController) StartDaemonProcess(processID string) error {
@@ -535,7 +616,7 @@ func (c *RuntimeAppProcessHTTPController) doJSON(method string, path string, in 
 		if msg == "" {
 			msg = resp.Status
 		}
-		return fmt.Errorf("runtime app process control failed: %s", msg)
+		return runtimeAppProcessControlError{status: resp.StatusCode, message: msg}
 	}
 	if out == nil || len(raw) == 0 {
 		return nil
@@ -591,6 +672,9 @@ type phpRuntimeSupervisor struct {
 	statuses        map[string]PHPRuntimeProcessStatus
 	restarts        map[string]phpRuntimeRestartState
 	manuallyStopped map[string]bool
+	// closed is set by shutdown and guarded by opMu. A start that waited for
+	// the shutdown to finish must not leave a process behind.
+	closed bool
 }
 
 var (
@@ -674,7 +758,7 @@ func localReconcilePHPRuntimeSupervisor() error {
 	if sup == nil {
 		return nil
 	}
-	return sup.reconcile(PHPRuntimeMaterializationSnapshot())
+	return asRuntimeStartFailure(sup.reconcile(PHPRuntimeMaterializationSnapshot()))
 }
 
 func localStartPHPRuntimeProcess(runtimeID string) error {
@@ -727,6 +811,8 @@ func (s *phpRuntimeSupervisor) reconcile(desired []PHPRuntimeMaterializedStatus)
 	}
 	s.mu.Unlock()
 	sort.Strings(existingIDs)
+	// One that fails to stop does not keep the others from being stopped.
+	var failed []error
 	for _, runtimeID := range existingIDs {
 		if _, ok := desiredMap[runtimeID]; ok {
 			continue
@@ -735,22 +821,25 @@ func (s *phpRuntimeSupervisor) reconcile(desired []PHPRuntimeMaterializedStatus)
 		delete(s.manuallyStopped, runtimeID)
 		s.mu.Unlock()
 		if err := s.stop(runtimeID, true); err != nil {
-			return err
+			failed = append(failed, fmt.Errorf("php runtime %q: %w", runtimeID, err))
 		}
 	}
 
+	// A runtime that cannot be started does not keep the runtimes after it from
+	// being tried. ensureRuntime has recorded in the status why it is down.
 	for _, runtimeID := range runtimeIDs {
 		mat := desiredMap[runtimeID]
 		if err := s.ensureRuntime(mat); err != nil {
-			return err
+			failed = append(failed, fmt.Errorf("php runtime %q: %w", runtimeID, err))
 		}
 	}
-	return nil
+	return errors.Join(failed...)
 }
 
 func (s *phpRuntimeSupervisor) shutdown() error {
 	s.opMu.Lock()
 	defer s.opMu.Unlock()
+	s.closed = true
 	s.mu.Lock()
 	runtimeIDs := make([]string, 0, len(s.processes))
 	for runtimeID := range s.processes {
@@ -758,12 +847,13 @@ func (s *phpRuntimeSupervisor) shutdown() error {
 	}
 	s.mu.Unlock()
 	sort.Strings(runtimeIDs)
+	var failed []error
 	for _, runtimeID := range runtimeIDs {
 		if err := s.stop(runtimeID, true); err != nil {
-			return err
+			failed = append(failed, fmt.Errorf("php runtime %q: %w", runtimeID, err))
 		}
 	}
-	return nil
+	return errors.Join(failed...)
 }
 
 func (s *phpRuntimeSupervisor) ensureRuntime(mat PHPRuntimeMaterializedStatus) error {
@@ -872,6 +962,9 @@ func (s *phpRuntimeSupervisor) reloadRuntime(runtimeID string) error {
 }
 
 func (s *phpRuntimeSupervisor) start(mat PHPRuntimeMaterializedStatus, signature string, identity phpRuntimeResolvedIdentity) error {
+	if s.closed {
+		return fmt.Errorf("php runtime supervisor is closed")
+	}
 	if strings.TrimSpace(mat.BinaryPath) == "" {
 		return fmt.Errorf("runtime %q binary_path is empty", mat.RuntimeID)
 	}
@@ -896,6 +989,8 @@ func (s *phpRuntimeSupervisor) start(mat PHPRuntimeMaterializedStatus, signature
 			},
 		}
 	}
+	// Its own process group, so that workers cannot outlive a master that was killed.
+	procgroup.Own(cmd)
 	if err := cmd.Start(); err != nil {
 		_ = logFile.Close()
 		return err
@@ -916,7 +1011,7 @@ func (s *phpRuntimeSupervisor) start(mat PHPRuntimeMaterializedStatus, signature
 	s.mu.Unlock()
 
 	go func() {
-		err := cmd.Wait()
+		err := procgroup.Wait(cmd)
 		proc.done <- err
 		close(proc.done)
 		s.handleExit(mat, proc, err)
@@ -953,11 +1048,9 @@ func (s *phpRuntimeSupervisor) stop(runtimeID string, deleteStatus bool) error {
 		}
 	}
 
+	// The process was asked to end, so it counts as stopped whatever it ends with.
 	select {
-	case err, ok := <-done:
-		if ok && err != nil && !strings.Contains(strings.ToLower(err.Error()), "signal: terminated") {
-			return err
-		}
+	case <-done:
 	case <-time.After(5 * time.Second):
 		if cmd.Process != nil {
 			if err := cmd.Process.Kill(); err != nil && !strings.Contains(strings.ToLower(err.Error()), "finished") {
@@ -1101,7 +1194,7 @@ func phpRuntimeMaterializationSignature(mat PHPRuntimeMaterializedStatus) (strin
 	sum.Write([]byte{0})
 	sum.Write([]byte(mat.RunGroup))
 	sum.Write([]byte{0})
-	configBody, err := os.ReadFile(mat.ConfigFile)
+	configBody, err := readRuntimeSignatureFile(mat.RuntimeDir, mat.ConfigFile)
 	if err != nil {
 		return "", err
 	}
@@ -1110,7 +1203,7 @@ func phpRuntimeMaterializationSignature(mat PHPRuntimeMaterializedStatus) (strin
 	for _, poolFile := range mat.PoolFiles {
 		sum.Write([]byte(poolFile))
 		sum.Write([]byte{0})
-		body, err := os.ReadFile(poolFile)
+		body, err := readRuntimeSignatureFile(mat.RuntimeDir, poolFile)
 		if err != nil {
 			return "", err
 		}
@@ -1118,6 +1211,25 @@ func phpRuntimeMaterializationSignature(mat PHPRuntimeMaterializedStatus) (strin
 		sum.Write([]byte{0})
 	}
 	return hex.EncodeToString(sum.Sum(nil)), nil
+}
+
+// runtimeSignatureFileMaxBytes caps a file that a signature reads. The files
+// that the Gateway writes there are far smaller.
+const runtimeSignatureFileMaxBytes = 1 << 20
+
+// readRuntimeSignatureFile reads a whole file of a runtime directory for a
+// signature. The runtime user can write there, so the file is read with
+// ReadTail, which does not wait on a pipe left in its place, and one larger
+// than runtimeSignatureFileMaxBytes is refused before it is read.
+func readRuntimeSignatureFile(dir, path string) ([]byte, error) {
+	body, err := runtimefiles.ReadTail(dir, path, runtimeSignatureFileMaxBytes+1)
+	if err != nil {
+		return nil, err
+	}
+	if len(body) > runtimeSignatureFileMaxBytes {
+		return nil, fmt.Errorf("%q is larger than %d bytes", path, runtimeSignatureFileMaxBytes)
+	}
+	return body, nil
 }
 
 func currentMaterializedRuntime(runtimeID string) (PHPRuntimeMaterializedStatus, bool) {
@@ -1177,7 +1289,11 @@ type psgiRuntimeSupervisor struct {
 	mu              sync.Mutex
 	processes       map[string]*psgiRuntimeManagedProcess
 	statuses        map[string]PSGIRuntimeProcessStatus
+	restarts        map[string]phpRuntimeRestartState
 	manuallyStopped map[string]bool
+	// closed is set by shutdown and guarded by opMu. A start that waited for
+	// the shutdown to finish must not leave a process behind.
+	closed bool
 }
 
 var (
@@ -1189,6 +1305,7 @@ func InitPSGIRuntimeSupervisor() error {
 	sup := &psgiRuntimeSupervisor{
 		processes:       map[string]*psgiRuntimeManagedProcess{},
 		statuses:        map[string]PSGIRuntimeProcessStatus{},
+		restarts:        map[string]phpRuntimeRestartState{},
 		manuallyStopped: map[string]bool{},
 	}
 	psgiRuntimeSupervisorMu.Lock()
@@ -1256,7 +1373,7 @@ func localReconcilePSGIRuntimeSupervisor() error {
 	if sup == nil {
 		return nil
 	}
-	return sup.reconcile(PSGIRuntimeMaterializationSnapshot())
+	return asRuntimeStartFailure(sup.reconcile(PSGIRuntimeMaterializationSnapshot()))
 }
 
 func localStartPSGIProcess(vhostName string) error {
@@ -1309,6 +1426,8 @@ func (s *psgiRuntimeSupervisor) reconcile(desired []PSGIRuntimeMaterializedStatu
 	}
 	s.mu.Unlock()
 	sort.Strings(existingIDs)
+	// One that fails to stop does not keep the others from being stopped.
+	var failed []error
 	for _, processID := range existingIDs {
 		if _, ok := desiredMap[processID]; ok {
 			continue
@@ -1317,22 +1436,25 @@ func (s *psgiRuntimeSupervisor) reconcile(desired []PSGIRuntimeMaterializedStatu
 		delete(s.manuallyStopped, processID)
 		s.mu.Unlock()
 		if err := s.stop(processID, true); err != nil {
-			return err
+			failed = append(failed, fmt.Errorf("psgi process %q: %w", processID, err))
 		}
 	}
 
+	// A process that cannot be started does not keep the processes after it from
+	// being tried. ensureProcess has recorded in the status why it is down.
 	for _, processID := range processIDs {
 		mat := desiredMap[processID]
 		if err := s.ensureProcess(mat); err != nil {
-			return err
+			failed = append(failed, fmt.Errorf("psgi process %q: %w", processID, err))
 		}
 	}
-	return nil
+	return errors.Join(failed...)
 }
 
 func (s *psgiRuntimeSupervisor) shutdown() error {
 	s.opMu.Lock()
 	defer s.opMu.Unlock()
+	s.closed = true
 	s.mu.Lock()
 	processIDs := make([]string, 0, len(s.processes))
 	for processID := range s.processes {
@@ -1340,12 +1462,13 @@ func (s *psgiRuntimeSupervisor) shutdown() error {
 	}
 	s.mu.Unlock()
 	sort.Strings(processIDs)
+	var failed []error
 	for _, processID := range processIDs {
 		if err := s.stop(processID, true); err != nil {
-			return err
+			failed = append(failed, fmt.Errorf("psgi process %q: %w", processID, err))
 		}
 	}
-	return nil
+	return errors.Join(failed...)
 }
 
 func (s *psgiRuntimeSupervisor) ensureProcess(mat PSGIRuntimeMaterializedStatus) error {
@@ -1498,6 +1621,9 @@ func (s *psgiRuntimeSupervisor) waitForExplicitStartup(mat PSGIRuntimeMaterializ
 }
 
 func (s *psgiRuntimeSupervisor) start(mat PSGIRuntimeMaterializedStatus, signature string, identity phpRuntimeResolvedIdentity) error {
+	if s.closed {
+		return fmt.Errorf("psgi runtime supervisor is closed")
+	}
 	if strings.TrimSpace(mat.StarmanPath) == "" {
 		return fmt.Errorf("psgi process %q starman_path is empty", mat.ProcessID)
 	}
@@ -1523,6 +1649,8 @@ func (s *psgiRuntimeSupervisor) start(mat PSGIRuntimeMaterializedStatus, signatu
 			},
 		}
 	}
+	// Its own process group, so that workers cannot outlive a master that was killed.
+	procgroup.Own(cmd)
 	if err := cmd.Start(); err != nil {
 		_ = logFile.Close()
 		return err
@@ -1546,7 +1674,7 @@ func (s *psgiRuntimeSupervisor) start(mat PSGIRuntimeMaterializedStatus, signatu
 	go s.monitorStartupReadiness(mat, identity, proc)
 
 	go func() {
-		err := cmd.Wait()
+		err := procgroup.Wait(cmd)
 		proc.done <- err
 		close(proc.done)
 		s.handleExit(mat, proc, err)
@@ -1619,6 +1747,7 @@ func (s *psgiRuntimeSupervisor) stop(processID string, deleteStatus bool) error 
 	if proc == nil {
 		if deleteStatus {
 			delete(s.statuses, processID)
+			delete(s.restarts, processID)
 			delete(s.manuallyStopped, processID)
 		}
 		s.mu.Unlock()
@@ -1640,11 +1769,9 @@ func (s *psgiRuntimeSupervisor) stop(processID string, deleteStatus bool) error 
 		}
 	}
 
+	// The process was asked to end, so it counts as stopped whatever it ends with.
 	select {
-	case err, ok := <-done:
-		if ok && err != nil && !strings.Contains(strings.ToLower(err.Error()), "signal: terminated") {
-			return err
-		}
+	case <-done:
 	case <-time.After(5 * time.Second):
 		if cmd.Process != nil {
 			if err := cmd.Process.Kill(); err != nil && !strings.Contains(strings.ToLower(err.Error()), "finished") {
@@ -1661,6 +1788,7 @@ func (s *psgiRuntimeSupervisor) stop(processID string, deleteStatus bool) error 
 	if deleteStatus {
 		s.mu.Lock()
 		delete(s.statuses, processID)
+		delete(s.restarts, processID)
 		delete(s.manuallyStopped, processID)
 		s.mu.Unlock()
 	} else {
@@ -1706,21 +1834,47 @@ func (s *psgiRuntimeSupervisor) handleExit(mat PSGIRuntimeMaterializedStatus, pr
 		s.statuses[mat.ProcessID] = status
 	}
 	delete(s.processes, mat.ProcessID)
+	var delay time.Duration
+	if restart {
+		var limited bool
+		if delay, limited = s.restartDelayLocked(mat.ProcessID); limited {
+			status := s.statuses[mat.ProcessID]
+			status.LastAction = "restart_limited"
+			status.LastError = fmt.Sprintf("psgi process restart limit reached, next start in %s", delay.Round(time.Second))
+			s.statuses[mat.ProcessID] = status
+		}
+	}
 	s.mu.Unlock()
 
 	if restart {
-		_ = ReconcilePSGIRuntimeSupervisor()
+		go func() {
+			time.Sleep(delay)
+			_ = ReconcilePSGIRuntimeSupervisor()
+		}()
 	}
+}
+
+// restartDelayLocked returns how long to wait before the next start, with the
+// same limit as for php-fpm.
+func (s *psgiRuntimeSupervisor) restartDelayLocked(processID string) (time.Duration, bool) {
+	now := time.Now()
+	state := s.restarts[processID]
+	if now.Sub(state.windowStart) >= phpRuntimeRestartWindow {
+		state = phpRuntimeRestartState{windowStart: now}
+	}
+	state.count++
+	s.restarts[processID] = state
+	if state.count <= phpRuntimeMaxRestart {
+		return phpRuntimeRestartDelay, false
+	}
+	return max(phpRuntimeRestartWindow-now.Sub(state.windowStart), phpRuntimeRestartDelay), true
 }
 
 func psgiRuntimeLogErrorSummary(runtimeDir string, fallback string) string {
 	logPath := filepath.Join(runtimeDir, "starman-supervisor.log")
-	body, err := os.ReadFile(logPath)
+	body, err := runtimefiles.ReadTail(runtimeDir, logPath, 64*1024)
 	if err != nil || len(body) == 0 {
 		return trimStatusError(fallback)
-	}
-	if len(body) > 64*1024 {
-		body = body[len(body)-64*1024:]
 	}
 	lines := strings.Split(string(body), "\n")
 	patterns := []string{"error while loading", "can't locate", "compilation failed"}
@@ -2001,7 +2155,7 @@ func psgiRuntimeMaterializationSignature(mat PSGIRuntimeMaterializedStatus) (str
 		writeHashPart(key)
 		writeHashPart(mat.Env[key])
 	}
-	manifest, err := os.ReadFile(mat.ManifestFile)
+	manifest, err := readRuntimeSignatureFile(mat.RuntimeDir, mat.ManifestFile)
 	if err != nil {
 		return "", err
 	}

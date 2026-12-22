@@ -22,7 +22,9 @@ listener 関連の挙動を tune したくなったときに、最初に立ち�
   にする
 
 つまり、`tukuyomi` に **lower-level な listener fan-out knob は追加しない**
-というのが現時点の答えです。
+というのが現時点の答えです。ここで採用しないのは、同じ address を複数の
+socket で受ける構成（fan-out）です。`server.public_listeners` のように、別の
+address の待ち受けを複数持つ構成は、この判断の対象外です。
 
 ## 14.2　評価止まりにした理由
 
@@ -234,7 +236,7 @@ listener fan-out を再開してよいのは、次を **すべて満たした時
 
 ## 14.10　次章への橋渡し
 
-listener topology を理解したので、次は **「その single listener が、HTTPS
-や HTTP/3 をどう扱うか」** を見ていきます。第15章では、built-in TLS
+listener topology を理解したので、次は **「その single listener が、TLS・
+HTTP/2・HTTP/3 をどう扱うか」** を見ていきます。第15章では、built-in TLS
 termination、ACME 自動更新、HTTP/3 専用 UDP listener、HTTP/3 public-entry
 smoke を扱います。

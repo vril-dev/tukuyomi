@@ -51,8 +51,7 @@ build: "Chrome headless で表紙の画像、pandoc → HTML → Chrome headless
   runtime 操作。
   （source: README.ja.md, operator-reference.ja.md の Proxy セクション）
 - **第6章　Upstream HTTP/2 と h2c** — `force_http2` / `h2c_upstream` の意味、
-  混在 topology の設計、TLS 制御と direct route target の扱い、runtime で
-  見える項目。
+  混在 topology の設計、TLS 制御、runtime で見える項目。
   （source: docs/operations/upstream-http2.ja.md）
 
 ### 第IV部　WAF と Request Security
@@ -61,7 +60,7 @@ build: "Chrome headless で表紙の画像、pandoc → HTML → Chrome headless
   （managed bypass）、CRS 設定の見直し、検証、変更管理。
   （source: docs/operations/waf-tuning.ja.md）
 - **第8章　FP Tuner API と AI 連携** — Propose / Apply エンドポイントの契約、
-  simulate と real apply、関連 env、OpenAI 互換 / Claude Messages の Command
+  simulate と real apply、関連設定、OpenAI 互換 / Claude Messages の Command
   Provider。
   （source: docs/operations/fp-tuner-api.ja.md）
 - **第9章　Request-Time Security Plugins** — metadata resolver と request-security

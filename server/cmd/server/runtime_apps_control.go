@@ -117,13 +117,13 @@ func initRuntimeAppsProcessOwner() error {
 			return fmt.Errorf("initialize runtime apps: %w", err)
 		}
 	}
-	if err := handler.InitPHPRuntimeSupervisor(); err != nil {
+	if err := handler.InitPHPRuntimeSupervisor(); handler.WarnRuntimeStartFailure("php runtime supervisor", err) != nil {
 		if shutdownErr := handler.ShutdownPHPRuntimeSupervisor(); shutdownErr != nil {
 			log.Printf("[RUNTIME_APPS][WARN] shutdown php runtime supervisor after owner init failure: %v", shutdownErr)
 		}
 		return fmt.Errorf("initialize php runtime supervisor: %w", err)
 	}
-	if err := handler.InitPSGIRuntimeSupervisor(); err != nil {
+	if err := handler.InitPSGIRuntimeSupervisor(); handler.WarnRuntimeStartFailure("psgi runtime supervisor", err) != nil {
 		if shutdownErr := handler.ShutdownPSGIRuntimeSupervisor(); shutdownErr != nil {
 			log.Printf("[RUNTIME_APPS][WARN] shutdown psgi runtime supervisor after owner init failure: %v", shutdownErr)
 		}
@@ -132,7 +132,7 @@ func initRuntimeAppsProcessOwner() error {
 		}
 		return fmt.Errorf("initialize psgi runtime supervisor: %w", err)
 	}
-	if err := handler.InitDaemonRuntimeSupervisor(); err != nil {
+	if err := handler.InitDaemonRuntimeSupervisor(); handler.WarnRuntimeStartFailure("daemon runtime supervisor", err) != nil {
 		if shutdownErr := handler.ShutdownDaemonRuntimeSupervisor(); shutdownErr != nil {
 			log.Printf("[RUNTIME_APPS][WARN] shutdown daemon runtime supervisor after owner init failure: %v", shutdownErr)
 		}
@@ -194,7 +194,14 @@ func (s *runtimeAppsControlServer) handlePHPReconcile(w http.ResponseWriter, r *
 		respondRuntimeAppsControlError(w, http.StatusMethodNotAllowed, "method not allowed")
 		return
 	}
+	// The refresh starts what it can and goes on when some runtimes are down.
+	// This request is a save of the configuration or a worker's startup: it
+	// answers 422 when runtimes are down, and 500 when the refresh itself failed.
 	if err := refreshRuntimeAppsProcessOwnerState(); err != nil {
+		respondRuntimeAppsControlError(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+	if err := handler.ReconcilePHPRuntimeSupervisor(); err != nil {
 		respondRuntimeAppsControlError(w, http.StatusUnprocessableEntity, err.Error())
 		return
 	}
@@ -251,7 +258,14 @@ func (s *runtimeAppsControlServer) handlePSGIReconcile(w http.ResponseWriter, r 
 		respondRuntimeAppsControlError(w, http.StatusMethodNotAllowed, "method not allowed")
 		return
 	}
+	// The refresh starts what it can and goes on when some runtimes are down.
+	// This request is a save of the configuration or a worker's startup: it
+	// answers 422 when runtimes are down, and 500 when the refresh itself failed.
 	if err := refreshRuntimeAppsProcessOwnerState(); err != nil {
+		respondRuntimeAppsControlError(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+	if err := handler.ReconcilePSGIRuntimeSupervisor(); err != nil {
 		respondRuntimeAppsControlError(w, http.StatusUnprocessableEntity, err.Error())
 		return
 	}
@@ -331,7 +345,14 @@ func (s *runtimeAppsControlServer) handleDaemonReconcile(w http.ResponseWriter, 
 		respondRuntimeAppsControlError(w, http.StatusMethodNotAllowed, "method not allowed")
 		return
 	}
+	// The refresh starts what it can and goes on when some runtimes are down.
+	// This request is a save of the configuration or a worker's startup: it
+	// answers 422 when runtimes are down, and 500 when the refresh itself failed.
 	if err := refreshRuntimeAppsProcessOwnerState(); err != nil {
+		respondRuntimeAppsControlError(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+	if err := handler.ReconcileDaemonRuntimeSupervisor(); err != nil {
 		respondRuntimeAppsControlError(w, http.StatusUnprocessableEntity, err.Error())
 		return
 	}

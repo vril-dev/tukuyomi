@@ -54,8 +54,8 @@ can read it from cover to cover.
   the `Backends` panel, and runtime operations on direct named upstreams.
   (sources: README.md, docs/operations/operator-reference.md)
 - **Chapter 6. Upstream HTTP/2 and h2c** — `force_http2` / `h2c_upstream`
-  semantics, mixed topologies, TLS controls, and how direct route targets
-  behave. (source: docs/operations/upstream-http2.md)
+  semantics, mixed topologies, TLS controls, and runtime visibility.
+  (source: docs/operations/upstream-http2.md)
 
 ### Part IV — WAF and request security
 
@@ -63,7 +63,7 @@ can read it from cover to cover.
   impact, narrow mitigations (managed bypass), CRS review, validation,
   change management. (source: docs/operations/waf-tuning.md)
 - **Chapter 8. FP Tuner API and AI integration** — Propose / Apply contract,
-  simulate vs. real apply, related env, OpenAI- / Claude Messages-compatible
+  simulate vs. real apply, related settings, OpenAI- / Claude Messages-compatible
   command providers. (source: docs/operations/fp-tuner-api.md)
 - **Chapter 9. Request-time security plugins** — The boundary between metadata
   resolvers and request-security plugins, the `SecurityEvent` contract,

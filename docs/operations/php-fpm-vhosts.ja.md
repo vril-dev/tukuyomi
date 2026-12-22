@@ -16,9 +16,9 @@
   - web runtime app 向け生成バックエンドの管理
 - `/proxy-rules`
   - Runtime Apps が管理しない直接接続バックエンド、バックエンドプール、明示的なルートの管理
-  - PHP-FPM アプリケーションの接続先設定は `/runtime-apps` 側で管理する
+  - PHP-FPM のプロセスや pool の設定は `/runtime-apps` 側で管理する
   - 設定済み upstream URL は `/runtime-apps` によって書き換えられない
-  - 生の `fcgi://` 転送指定を通常の運用入口にしない
+  - Runtime App を公開するときだけ、その待ち受け先を指す upstream（`fcgi://` や `psgi://`）を追加する（[Runtime App の公開](#runtime-app-の公開)を参照）
 
 ## データ配置
 
@@ -80,14 +80,14 @@ sudo make php-fpm-prune RUNTIME=php83
    - 実行ユーザー / グループ
    - 生成済みターゲットの参照数
    - ランタイムプロセス状態
-4. `Load` を実行し、一覧を更新する
 
-`data/php-fpm/binaries/<runtime_id>/` を削除すると、そのランタイムは次回の読み込み時に `/options` から消えます。
+一覧は、`/options` を開いている間、数秒ごとに自動で更新されます。
+`data/php-fpm/binaries/<runtime_id>/` を削除すると、そのランタイムは数秒以内に `/options` から消えます。
 
 補足:
 
 - `php-fpm-copy` の既定配置先は `/opt/tukuyomi` です。別の配置先にする場合は、`DEST=/srv/tukuyomi` のように指定します
-- `php-fpm-prune` も既定配置先は `/opt/tukuyomi` です。配置済み `vhosts.json` 内の Runtime App 参照と実行中 pid を確認してから削除します
+- `php-fpm-prune` も既定配置先は `/opt/tukuyomi` です。確認するのは、配置先の `vhosts.json` 内の Runtime App 参照と実行中 pid だけです。DB 上の参照は確認しないので、先に `/runtime-apps` を開き、そのランタイムを使う Runtime App が無いことを確かめてから削除します
 - Docker が必要なのはランタイムバンドルのビルド時だけです。バンドル配置後の実行時には Docker に依存しません。ビルドのたびに公式 PHP ベースイメージの最新版を取得する（`docker build --pull`）ため、ビルドするホストからコンテナーレジストリ（既定では Docker Hub）へ接続できる必要があります
 - PHP、ベースイメージのライブラリ、PECL 拡張のセキュリティ更新は運用者が管理します。必要に応じてバンドルを再ビルドし、再配置します。再ビルド後は `data/php-fpm/binaries/<runtime_id>/runtime.json` の `detected_version` で PHP のバージョンを確認します
 - 同梱ランタイムには、SQLite / MySQL(MariaDB) / PostgreSQL の主要 DB 用拡張を標準で含めます
@@ -100,7 +100,7 @@ sudo make php-fpm-prune RUNTIME=php83
 
 管理対象のアプリケーション定義は `/runtime-apps` で管理します。
 
-`/runtime-apps` は、PHP-FPM / PSGI のビルド済みランタイムが 1 つ以上検出されている場合、または daemon Runtime App が設定されている場合に表示されます。
+サイドバーには `/runtime-apps` が常に表示されます。PSGI や daemon だけを使う場合も同じです。
 
 PHP-FPM Runtime App の必須項目は次のとおりです。
 
@@ -109,6 +109,7 @@ PHP-FPM Runtime App の必須項目は次のとおりです。
 - `listen_port`
 - `document_root`
 - `runtime_id`
+- `mode`（PHP-FPM は `php-fpm`。省くと `static` になり、PHP は実行されず、`runtime_id` は無視されます）
 
 任意項目は次のとおりです。
 
@@ -121,6 +122,8 @@ PHP-FPM Runtime App の必須項目は次のとおりです。
 - `php_admin_value`
 - `max_request_body_bytes`
 - allowlist された PHP-FPM pool tuning 用 `php_fpm_pool_settings`
+
+Basic 認証の利用者のパスワードハッシュは、bcrypt のコストをそろえてください。設定に無い利用者名は、コストが最も大きいハッシュで照合するので、設定にある利用者名と同じだけ時間がかかります。コストの小さいハッシュの利用者はそれより早く答えるため、その名前があることが分かってしまいます。
 
 `try_files` を省略した場合、Tukuyomi は `index.php` へフォールバックしません。
 存在しない静的 path は `404` を返します。front controller 型のアプリでは
@@ -157,6 +160,34 @@ Runtime App の直接配信では、PHP-FPM / PSGI へリクエストを渡す�
   または `0` の場合は 64 MiB、設定できる上限は 2 GiB です
 - `Proxy` リクエストヘッダーは Runtime App backend へ渡さないため、
   PHP-FPM の `HTTP_PROXY` にもなりません
+
+静的ファイルは Gateway 自身が返します。static Runtime App のファイルと、
+PHP-FPM app / PSGI app が `try_files` でドキュメントルートから返すファイルが
+対象です。ファイルを返す応答（200 と 206）には、`ETag`、`Last-Modified`、
+`Accept-Ranges: bytes` を付けます。
+
+- `If-None-Match` と `If-Modified-Since` には 304 を返します
+- `If-Match`（無ければ `If-Unmodified-Since`）がファイルに合わないときは、範囲指定の
+  リクエストでも 412 を返します。静的ファイルの `ETag` は、大きさと更新時刻から作る強い
+  タグなので、`If-Match` には受け取ったままの `ETag` が一致します。弱いタグにしたもの
+  （`W/"..."`）は一致しません
+- 1 つのバイト範囲を求めるリクエスト（`Range: bytes=0-1023`、
+  `bytes=1024-`、`bytes=-500`）には、`Content-Range` を付けて 206 を返します。
+  ファイルの末尾より後ろから始まる範囲には 416 と
+  `Content-Range: bytes */<size>` を返します。末尾より後ろの終了位置は、
+  ファイルの末尾までに切り詰めます
+- `If-Range` は、受け取ったままの `ETag` か、更新時刻（`Last-Modified` の形）で
+  判定します
+- 範囲が複数ある、単位が `bytes` 以外、`If-Range` が一致しない、ファイルが
+  空、のいずれかのときは、200 でファイル全体を返します。HEAD には、ファイル
+  そのもののヘッダーを返します（後で述べるスクリプトを差し込むページでも
+  同じです）
+- 一部だけの応答は、圧縮せず、レスポンスキャッシュにも保存しません。
+  `Range` 付きのリクエストはキャッシュを通りません。Gateway は静的ファイルを
+  圧縮しないため、レスポンス圧縮の対象にもなりません
+- Bot Defense のデバイスシグナル用スクリプトを差し込んだページには、`ETag`、
+  `Last-Modified`、`Accept-Ranges` を付けません。そのページへの範囲指定のリクエストには、
+  スクリプトを入れない、ファイルそのものの範囲を返します
 
 PHP-FPM app では、`php_fpm_pool_settings` に PHP-FPM pool directive を 1 行
 ずつ書けます。ただし raw PHP-FPM passthrough ではありません。tukuyomi は
@@ -202,6 +233,8 @@ daemon Runtime App の必須項目は次のとおりです。
 
 daemon mode では、`hostname`、`listen_port`、`document_root`、rewrite、アクセスルール、Basic 認証などの web runtime 用項目を拒否します。`runtime_id` も空のままです。Gateway は `command` を `app_root` 配下の相対パスとして解決し、シェルを介さずに実行します。絶対パスや `..` による親ディレクトリへの脱出は拒否されます。
 
+2 つの daemon app の名前が、大文字と小文字の違いだけになることは認めません。PSGI app どうしも同じです。プロセス名には app の名前を小文字にしたものを使うためです。このような名前は、検証と保存で拒否します。保存済みの設定にすでにある場合、読み込みはできますが、どちらかの名前を変えるまで保存できません。
+
 daemon Runtime App は generated proxy target や route を作りません。HTTP の管理エンドポイントを公開する場合だけ、Proxy Rules で明示的な upstream と route を作成してください。MQTT など非 HTTP の待ち受けは、プロトコル専用の traffic control layer を設定するまでは、専用のローカルネットワークまたは VLAN に閉じます。
 
 Center Runtime App Deploy では、daemon package は次の場所へ配備されます。
@@ -239,7 +272,7 @@ Gateway はこのログが無制限に増えないようにローテーション
 
 ## Upstreams と Runtime Apps の境界
 
-`tukuyomi` が管理する PHP-FPM アプリケーションは、`Proxy Rules > Upstreams` に直接接続バックエンドとして定義しません。接続先設定は `/runtime-apps` 側へ移します。
+PHP-FPM のプロセスや pool の設定は、`Proxy Rules > Upstreams` に書かず、`/runtime-apps` 側で管理します。Runtime App を公開するときは、その待ち受け先を指す upstream を追加します（[Runtime App の公開](#runtime-app-の公開)を参照）。
 
 - `Proxy Rules > Upstreams`
   - 外部 HTTP/HTTPS サービスなど、Runtime Apps が管理しない直接接続バックエンド用
@@ -254,7 +287,7 @@ Runtime App を保存すると、設定した待ち受け先に対応する生�
 
 Runtime App 保存後の処理は次のとおりです。
 
-- `/runtime-apps` が定義を `data/php-fpm/vhosts.json` へ保存
+- `/runtime-apps` が定義を DB に保存（`data/php-fpm/vhosts.json` は空の DB に取り込むシードで、保存のたびには更新されない）
 - ランタイム層が `data/php-fpm/runtime/<runtime_id>/` に pool / config ファイルを生成
 - 有効なプロキシ実行環境に、`generated_target` 名の内部 target が追加される
 - `Proxy Rules > Upstreams` の設定済み upstream URL は変更されない
@@ -278,6 +311,17 @@ Runtime App 保存後の処理は次のとおりです。
 
 PHP ランタイムの詳細は `/runtime-apps` で管理し、公開トラフィックの振り分けは `Proxy Rules` で管理します。generated Runtime App target は route から直接選択しません。
 
+## Runtime App の公開
+
+Runtime App を保存しただけでは、外からのリクエストは届きません。`Proxy Rules` に、その Runtime App の待ち受け先を指す upstream と、その upstream を選ぶ route を追加します。generated target の名前は route から選べません。
+
+1. `/runtime-apps` で Runtime App を保存し（`Validate` のあと `Apply`）、`Listen Host` と `Listen Port` を控えます
+2. `/proxy-rules` の `Upstreams` で `Add upstream` を押し、`URL` に `fcgi://<hostname>:<listen_port>`（PHP-FPM。例: `fcgi://127.0.0.1:9400`）または `psgi://<hostname>:<listen_port>`（PSGI）を入力します。host と port は、Runtime App の `hostname` と `listen_port` に一致させます。一致しないとリクエストは失敗し（既定は 502）、ログに `no Runtime App metadata found for selected upstream` が出ます
+3. `Add route`（または `Add default route`）で、Host などの条件とこの upstream を指定して `Save` します
+4. Sites の `default_upstream` に同じ URL を書く方法もあります。明示した route に一致しなかったリクエストのうち、その Site の hosts に一致するものが Runtime App に届きます
+
+API で行う場合は、`PUT /tukuyomi-api/runtime-apps` と `PUT /tukuyomi-api/proxy-rules` に、直前の GET で得た etag を `If-Match` に付けて、`{"raw": "<JSON を文字列にしたもの>"}` を送ります。
+
 ## プロセスライフサイクル
 
 有効な `php-fpm` Runtime App がある場合、tukuyomi は有効な `runtime_id` ごとに 1 つの `php-fpm` master process を監視します。
@@ -287,6 +331,8 @@ PHP ランタイムの詳細は `/runtime-apps` で管理し、公開トラフ�
 - ランタイムの状態は `/options` で確認できる
 - slow request logging が有効な場合、生成された slowlog path も runtime state から確認できる
 - `php-fpm` master が自分で終了した場合、tukuyomi は 2 秒待ってから起動し直す。1 分間に 5 回起動し直しても終了するときは、ランタイムの状態が `restart_limited` になり、その 1 分が過ぎてから次の起動を試みる。原因を直した後は、`make php-fpm-up` ですぐに起動できる。次の起動を待っているランタイムには `make php-fpm-reload` も同じように働くが、`make php-fpm-down` で止めたランタイムは起動しない。master 自身の出力は、ランタイムのディレクトリにある `php-fpm-supervisor.log` に残る
+- `php-fpm` master は、それぞれ独立したプロセスグループで起動する。master が終了した後にまだ動いている worker は、tukuyomi が `SIGKILL` で終了させる。worker だけが残ると、worker が待ち受けポートを持ったままになり、ランタイムを起動し直せなくなるため。`make php-fpm-down` や reload のときは、master 自身が worker を終了させるので、終了させるものは残っていない。Gateway がコンテナーの PID 1 の場合、終了させた worker は、コンテナーが止まるまで defunct（ゾンビ）としてプロセステーブルに残る。Gateway は、自分で起動していないプロセスを回収しないため。init プロセスを付けてコンテナーを起動する（`docker run --init`、Compose では `init: true`）
+- 応答を書いている途中で worker が終了したときなど、PHP-FPM がリクエストの終了を知らせる前に接続が閉じた場合、クライアントには、届いた分ではなくプロキシのエラー応答（既定は `502`）を返す
 
 必要なら明示的に制御できます。
 
@@ -296,7 +342,7 @@ make php-fpm-reload RUNTIME=php83
 make php-fpm-down RUNTIME=php83
 ```
 
-これらの `make` ターゲットは、`WAF_ADMIN_USERNAME` と `WAF_ADMIN_PASSWORD` で管理 API にサインインします。その管理者がまだ初期パスワードのときは、そこで停止し、先に管理画面でパスワードを変更するよう表示します。変更後は `WAF_ADMIN_PASSWORD` を新しいパスワードに設定してください。
+これらの `make` ターゲットは、`WAF_ADMIN_USERNAME` と `WAF_ADMIN_PASSWORD` で管理 API にサインインします。その管理者がまだ初期パスワードのときは、そこで停止し、先に管理画面でパスワードを変更するよう表示します。変更後は `WAF_ADMIN_PASSWORD` を新しいパスワードに設定してください。接続先は `http://127.0.0.1:9090/tukuyomi-api` で、ポートは `CORAZA_PORT` で変えられます。管理リスナーが TLS のとき、または API の base path を変えているときは、`PHP_FPM_API_BASE` に接続先の URL を指定してください。
 
 参照されていないランタイムバンドルを削除する場合:
 
@@ -309,6 +355,8 @@ make php-fpm-remove RUNTIME=php83
 このとき Gateway は、ランタイムの起動時に、生成したランタイムのディレクトリ（`data/.../runtime/<id>`）もそのユーザーに渡し、ディレクトリの外へ出られないパスだけで中を読み書きします。ランタイムのユーザーが置いたシンボリックリンクは、生成ファイルを書き直すときに置き換えられます。`php-fpm-supervisor.log` や `starman-supervisor.log` がディレクトリ外のファイルへのリンクになっているランタイムは起動しません。ディレクトリの外は何も変更されません。
 
 daemon Runtime App は `name` 単位で監視されます。`/runtime-apps` から `Start`、`Restart`、`Stop` を実行できます。App Deploy の restart behavior から、package 切り替え後に daemon を reload / restart することもできます。
+
+daemon はフォアグラウンドで動き続ける必要があります。起動したプロセスが終了すると、app は停止したものとして扱われます。daemon は独立したプロセスグループで動き、終了または停止した後にそのグループでまだ動いている子プロセスは、tukuyomi が `SIGKILL` で終了させます。停止のときの `SIGTERM` は、起動したプロセスにだけ送られます。ラッパースクリプトを使う場合は、`exec` でプログラムを起動するか、シグナルをプログラムに渡してください。そうしないと、プログラムは graceful stop なしで終了します。停止を要求した後は、プロセスがどの終了コードやシグナルで終わっても、停止したものとして扱います。
 
 ## テスト / スモークテスト
 

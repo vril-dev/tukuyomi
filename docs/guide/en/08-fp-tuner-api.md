@@ -9,7 +9,7 @@ Coraza exclusion rules**, and applies them under operator approval.
 
 The contract here is v1: the HTTP-provider Coraza false-positive
 exclusion tuning flow. We cover the Propose and Apply endpoints, the
-approval token, audit trail, related env vars, and the OpenAI- /
+approval token, audit trail, related settings, and the OpenAI- /
 Claude-Messages-compatible command providers.
 
 ## 8.1 Why FP Tuner exists
@@ -163,10 +163,10 @@ Notes:
 
 - **`simulate` defaults to `true`.** The change does not reach
   production unless you set it to `false` explicitly.
-- `rule_line` is validated against a **strict allow-list pattern**;
+- `rule_line` is validated against a **strict allowlist pattern**;
   only scoped exclusion shapes are permitted. You cannot inject
   arbitrary `SecRule`s through this endpoint.
-- When `WAF_FP_TUNER_REQUIRE_APPROVAL=true` and `simulate=false`, an
+- When `fp_tuner.require_approval=true` and `simulate=false`, an
   **`approval_token` is required**.
 
 ### 8.4.2 Response (simulate)
@@ -220,20 +220,35 @@ Safe-side behaviors of FP Tuner:
 - **Apply only accepts the scoped exclusion form.** Arbitrary rule
   insertion is impossible.
 - Propose / apply actions are **appended to
-  `WAF_FP_TUNER_AUDIT_FILE`** (default
+  `fp_tuner.audit_file`** (default
   `audit/fp-tuner-audit.ndjson`).
 - The audit path must be writable by the runtime UID / GID
   (`PUID` / `GUID`).
 
-## 8.6 Related env vars
+## 8.6 Related settings
 
-The three relevant environment variables:
+To use propose, set the provider URL in `FP Tuner Endpoint`
+(`fp_tuner.endpoint`) on the `Settings` screen, save, and restart the Gateway.
+It is empty by default, and propose returns `502` while it is empty. If the
+provider needs authentication, set `FP Tuner API Key` (`fp_tuner.api_key`) on
+the same screen; it is sent as a Bearer token. `fp_tuner.model` is the model
+name and `fp_tuner.timeout_sec` is the timeout toward the provider (default
+15 seconds, 1 to 300). To use the OpenAI or Claude scripts in §8.8, start
+`scripts/fp_tuner_provider_bridge.py` with `FP_TUNER_BRIDGE_MODE=command` and
+`FP_TUNER_BRIDGE_COMMAND` set to the script, set the environment variables of
+§8.8.1 or §8.8.2 in the same environment, and set the bridge URL (by default
+`http://127.0.0.1:18091/propose`) as the endpoint. Without
+`FP_TUNER_BRIDGE_MODE=command` the bridge runs in its fixture mode and does not
+call the script.
 
-| Variable | Default | Purpose |
+The approval and audit settings are the following three, in the `fp_tuner`
+block of DB `app_config`:
+
+| Setting | Default | Purpose |
 |---|---|---|
-| `WAF_FP_TUNER_REQUIRE_APPROVAL` | `true` | Whether apply requires an approval token |
-| `WAF_FP_TUNER_APPROVAL_TTL_SEC` | `600` | Lifetime of an approval token (seconds) |
-| `WAF_FP_TUNER_AUDIT_FILE` | `audit/fp-tuner-audit.ndjson` | Audit log destination |
+| `fp_tuner.require_approval` | `true` | Whether apply requires an approval token |
+| `fp_tuner.approval_ttl_sec` | `600` | Lifetime of an approval token (seconds, 10 to 86400) |
+| `fp_tuner.audit_file` | `audit/fp-tuner-audit.ndjson` | Audit log destination |
 
 Disabling the approval token would let an operator apply changes
 without explicit approval. Production keeps it at `true` as the
@@ -301,9 +316,9 @@ shipped:
 - Script: `scripts/fp_tuner_provider_claude.sh`
 - Required env:
   - `FP_TUNER_CLAUDE_API_KEY` (or `ANTHROPIC_API_KEY`)
-  - `FP_TUNER_CLAUDE_MODEL` (or `ANTHROPIC_MODEL`, or the request's
-    `model`)
 - Optional env:
+  - `FP_TUNER_CLAUDE_MODEL` (or `ANTHROPIC_MODEL`, or the request's
+    `model`; without any of them, the default in the script is used)
   - `FP_TUNER_CLAUDE_BASE_URL` (default `https://api.anthropic.com`)
   - `FP_TUNER_CLAUDE_ENDPOINT` (override the full endpoint URL;
     default `/v1/messages`)
@@ -320,7 +335,7 @@ scripts/test_fp_tuner_claude_command.sh
 
 In both cases, the `proposal.rule_line` emitted by the provider obeys
 the contracts we already covered (scoped exclusion shape, strict
-allow-list, approval token). **The safety boundary of FP Tuner is the
+allowlist, approval token). **The safety boundary of FP Tuner is the
 same regardless of provider type** — that is the design point of this
 chapter.
 
@@ -328,12 +343,12 @@ chapter.
 
 - FP Tuner is the flow where **the AI drafts an exclusion proposal,
   the operator approves, and the system applies**.
-- The propose / apply pair is hardened by **a strict allow-list, an
+- The propose / apply pair is hardened by **a strict allowlist, an
   approval token, and an audit log**.
 - Providers are pluggable via a command-provider format — OpenAI,
   Claude, and so on.
 - The safe-side defaults are `simulate=true` and
-  `WAF_FP_TUNER_REQUIRE_APPROVAL=true`.
+  `fp_tuner.require_approval=true`.
 
 ## 8.10 Bridge to the next chapter
 

@@ -43,6 +43,7 @@ make http3-public-entry-smoke
 
 - Go ツールチェーン
 - Docker は不要
+- `make`、Node.js と npm（UI のビルドに使います。npm のレジストリに接続できること。`HTTP3_SMOKE_SKIP_BUILD=1` でビルドを省略できます）
 - `curl`, `jq`, `python3`, `rsync`, `install`
 - ローカル UDP loopback が使えること
 

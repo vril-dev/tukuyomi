@@ -10,10 +10,12 @@
 変更後のパスワードを環境変数 `WAF_ADMIN_PASSWORD` に設定してください。
 この環境にサインインするほかのスクリプト（FP tuner の試験、PHP-FPM と PSGI の実行環境の操作）にも、同じ変数が必要です。
 
+`make smoke` は、同じチェックアウトの compose 環境をそのまま使い（動いている場合も同じ）、終了時に `docker compose down` で削除します。
+
 | コマンド | 主目的 | 使いどころ |
 | --- | --- | --- |
 | `make smoke` | 通常 compose 構成に対する高速な管理画面 / routed-proxy 回帰テスト | 日常的な commit や config 変更前 |
-| `make deployment-smoke` | `docs/build` に書いた binary/systemd と sample container 手順の再現 | `docs/build`、packaging、runtime layout を変更した後 |
+| `make deployment-smoke` | `docs/build` に書いた binary 配置と sample container 手順の再現（systemd の unit は起動しない） | `docs/build`、packaging、runtime layout を変更した後 |
 | `make release-binary-smoke` | 公開 tarball を build / extract し、bundle local の Docker smoke を実行 | binary artifact を公開する前 |
 | `make http3-public-entry-smoke` | built-in HTTPS + HTTP/3 listener を live runtime で確認 | TLS/HTTP/3 listener を変更した後、または direct H3 ingress を案内する前 |
 | `make smoke-extended` | `smoke` + `deployment-smoke` | runtime と deployment docs の両方を変更した時、または release 前 |
@@ -41,14 +43,14 @@ benchmark target は、この決定的な確認範囲マトリクスからは意
 | login 後に session status を取得できる | yes | yes | yes | no | yes | yes | yes | no |
 | logout でブラウザー認証状態が無効化される | yes | yes | yes | no | yes | yes | yes | no |
 | session ベースの変更系 admin API に CSRF token が付く | yes | yes | yes | no | yes | yes | yes | no |
-| 埋め込み Admin UI に到達できる | yes | yes | no | no | yes | yes | yes | no |
+| 埋め込み Admin UI に到達できる | yes | yes | yes | no | yes | yes | yes | no |
 | routed proxy の host/path/query/header rewrite | yes | yes | yes | yes | yes | yes | yes | no |
 | client-facing gzip response compression | yes | yes | yes | no | yes | yes | yes | no |
 | built-in HTTPS listener が manual certificate で起動する | no | no | no | yes | no | no | no | no |
 | HTTPS 応答に `Alt-Svc` が付く | no | no | no | yes | no | no | no | no |
 | actual HTTP/3 request over UDP が成功する | no | no | no | yes | no | no | no | no |
 | release fixture に対する再現可能な WAF block | no | no | yes | no | no | no | no | yes |
-| binary / systemd deployment guide の妥当性 | no | yes | no | no | yes | no | yes | no |
+| binary deployment guide の妥当性（systemd の unit を除く） | no | yes | no | no | yes | no | yes | no |
 | container deployment guide の妥当性 | no | yes | no | no | yes | no | yes | no |
 | release-binary runtime layout と writable path | no | no | yes | no | no | no | no | no |
 | より広い attack suite に対する WAF の検知効果 | no | no | no | no | no | no | no | yes |
@@ -60,7 +62,7 @@ benchmark target は、この決定的な確認範囲マトリクスからは意
 通常 compose 構成向けの最速の回帰テストです。以下を確認します。
 
 - 埋め込み Admin UI が配信される
-- login 後、browser が API key bootstrap から signed session cookie に切り替わる
+- login で signed session cookie が発行される
 - `/auth/session` と `/auth/logout` が正しく動く
 - session ベースの admin mutation に `X-CSRF-Token` が付く
 - routed proxy rule が validate / dry-run / apply でき、実トラフィックに反映される
@@ -97,7 +99,7 @@ runtime と operator docs の整合をまとめて確認したい時に使いま
 - release tarball を build / extract できる
 - 展開 bundle に実行可能な `testenv/release-binary/` が入っている
 - bundle local の setup / smoke script が動く
-- 公開 artifact から admin session、routed proxy、gzip、再現可能な WAF block が通る
+- 公開 artifact から埋め込み Admin UI、admin session、routed proxy、gzip、再現可能な WAF block が通る
 
 binary asset を upload する前、または `[release]` に公開する前に使います。
 
@@ -185,7 +187,7 @@ performance に敏感な release 前、または proxy transport と WAF inspect
 現時点で通常の検証コマンドから漏れているもの:
 
 - 任意の workstation 1 台からの完全な multi-arch public tarball smoke
-  - `release-binary-smoke` は host-native を既定にしていますが、非 native artifact には対応 hardware、release host、または emulation 方針が別途必要です
+  - `release-binary-smoke` の既定の対象は `amd64` です。host と違う CPU の artifact には、その CPU の host か、emulation 方針が別途必要です
   - リリースのワークフロー（`.github/workflows/release.yml`）は、リリースのタグごとに両方のアーキテクチャーで実行します
 
 ## 関連ドキュメント

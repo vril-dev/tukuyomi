@@ -15,7 +15,7 @@ ABI を超えた拡張ではなく、source レベルでの「internal extension
 最初に、`request_security_plugins` が **どこに座っているか** を確認しておき
 ます。これはもはや「最初の request 拡張層」ではありません。
 
-request-security plugin が動く前に、`[proxy]` は **`request_metadata_resolvers`**
+request-security plugin が動く前に、proxy は **`request_metadata_resolvers`**
 を実行します。これは enrichment-only な phase で、次のような typed request
 metadata を正規化する責務を持ちます。
 
@@ -28,8 +28,8 @@ metadata を正規化する責務を持ちます。
 1. proxy request entry
 2. **request metadata resolvers**
 3. country block
-4. rate limit
-5. **request-security plugins**
+4. **request-security plugins**
+5. rate limit
 6. WAF / CRS
 
 ルールはきれいに整理されています。
@@ -50,13 +50,14 @@ type requestSecurityPlugin interface {
     Name() string
     Phase() requestSecurityPluginPhase
     Enabled() bool
-    Handle(c *gin.Context, ctx *requestSecurityPluginContext) bool
+    Handle(c *proxyServeContext, ctx *requestSecurityPluginContext) bool
 }
 ```
 
-- `Phase()` の戻り値は次のいずれか:
-  - `requestSecurityPluginPhasePreWAF`
-  - `requestSecurityPluginPhasePostWAF`
+- `Phase()` が返す値は `requestSecurityPluginPhasePreWAF` です。
+  `requestSecurityPluginPhasePostWAF` という定数もありますが、現在の proxy は
+  この phase の plugin を呼び出さないため、`PostWAF` を返す plugin は実行
+  されません
 - `Handle(...)` の戻り値:
   - `true`: 次の plugin へ進む
   - `false`: request は処理済みまたは blocked とみなし、chain を止める
@@ -198,8 +199,6 @@ my_feature_request_security_plugin.go
 ```go
 package handler
 
-import "github.com/gin-gonic/gin"
-
 type sampleRequestSecurityPlugin struct{}
 
 func init() {
@@ -222,7 +221,7 @@ func (p *sampleRequestSecurityPlugin) Enabled() bool {
     return true
 }
 
-func (p *sampleRequestSecurityPlugin) Handle(c *gin.Context, ctx *requestSecurityPluginContext) bool {
+func (p *sampleRequestSecurityPlugin) Handle(c *proxyServeContext, ctx *requestSecurityPluginContext) bool {
     if c.GetHeader("X-Tukuyomi-Sample-Block") == "1" {
         c.AbortWithStatus(451)
         return false
@@ -272,7 +271,7 @@ PR にします。
 - `request_security_plugins` は decision layer。enrichment は metadata
   resolver の責務。
 - plugin interface は `Name / Phase / Enabled / Handle` の 4 メソッド。
-  `Phase` は preWAF / postWAF。
+  `Phase` は preWAF（postWAF は定義だけで未使用）。
 - 同一 request 内で `SecurityEvent` を bus に流して plugin 同士が協調できる。
 - dry_run / enforced を区別し、feedback は bounded に。
 - 登録は `init()` で `registerRequestSecurityPlugin(...)`、配置は

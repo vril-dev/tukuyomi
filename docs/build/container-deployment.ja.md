@@ -89,9 +89,9 @@
 コンテナ内でプロセスを再 exec するのではなく、プラットフォームのロールアウトとして扱います。
 
 - レディネスは公開リスナーで判定する
-- 旧タスク／Pod を外す前に新タスク／Pod を起動する
+- フロントエンドを複製する構成では、旧タスク／Pod を外す前に新タスク／Pod を起動する。シングルインスタンス構成ではリビジョンを重ねられないので、旧タスク／Pod を先に止める
 - ingress ／ロードバランサから旧タスク／Pod への新規コネクションを止める
-- 旧タスク／Pod は少なくとも `server.graceful_shutdown_timeout_sec` 以上は残す
+- 旧タスク／Pod は少なくとも `server.graceful_shutdown_timeout_sec` 以上は残す。コンテナ内で supervisor を動かす場合（`runtime.process_model` が `supervised`）は、さらに 5 秒を足す。プラットフォームの停止タイムアウト（Compose の `stop_grace_period` など）もこれに合わせて長くする。このタイムアウトが尽きると、設定値にかかわらずプラットフォームがコンテナを終了させる
 - 通常の Docker ／ Kubernetes コンテナでは、systemd のソケットアクティベーションには依存しない
 - HTTP/3 はプロセス入れ替えをまたいだ QUIC コネクションの継続性を保証しないため、タスク／Pod 入れ替え中にクライアント側で再接続が発生し得ます
 
@@ -141,6 +141,8 @@ docker build -f server/Dockerfile -t tukuyomi:local server
 
 - [Dockerfile.example](Dockerfile.example)
 
+このビルドは途中で DB を作るので、先に `data/conf/config.json` の `admin.session_secret` に 16 文字以上の乱数を設定してください。リポジトリにはこの値が無く、無いままだとビルドが止まります。設定した値はイメージに入るので、本番では配備時に生成した `config.json` で置き換えます。
+
 ビルド:
 
 ```bash
@@ -176,6 +178,9 @@ make deploy-render TARGET=azure-container-apps IMAGE_URI=registry.example.com/tu
 - `/app/data/scheduled-tasks`
 - `/app/audit`
 - `/app/data/persistent`（`persistent_storage.backend=local` の場合）
+- `/app/db`（`storage.db_driver=sqlite` の場合。既定）
+
+`/app/db/tukuyomi.db` はイメージの中に作られます。`/app/db` をマウントせず、MySQL／PostgreSQL も使わないと、タスクや Pod を置き換えるたびに、管理ユーザー、プロキシ設定、WAF ルールの変更がイメージを作ったときの状態に戻ります。サンプルは `/app/db` をマウントしていません。
 
 一時的なローカル状態を許容しない場合は、これらをプラットフォーム側でマウントしてください。
 
@@ -366,7 +371,7 @@ Azure Container Apps のサンプルは、引き続きプライマリ ingress �
 
 ### ローカル検証 ／ オペレーターリファレンス
 
-リポジトリ同梱の compose 導線は、同じトポロジをローカルで確認するためのリファレンスとして残しています。
+リポジトリ同梱の compose 導線は、同じトポロジをローカルで確認するためのリファレンスとして残しています。イメージのビルドと同じく、先に `data/conf/config.json` の `admin.session_secret` を設定してください。
 
 ```bash
 make compose-up
@@ -388,7 +393,7 @@ make compose-up
 
 - 埋め込みの Gateway ／ Center UI はイメージビルド時に生成され、ランタイムでビルドされることはありません
 - `scripts/install_crs.sh` は、イメージビルド時にも起動時にも実行できます。1 番目の引数で別のタグを渡さない限り、既定のバージョンの CRS をインストールします
-- ランタイムでポリシーファイルを変更したい場合は `/app/conf` をマウントしてください。WAF／CRS アセットは `/app/data/tmp` のステージングから DB へインポートします
+- ポリシーファイルの初期値をイメージに入れずに渡したい場合は `/app/conf` をマウントしてください。読み込むのは `db-import` を実行したときだけで、そのとき DB の内容を JSON の値で置き換えます。稼働中の変更は管理 UI か API で行います。WAF／CRS アセットは `/app/data/tmp` のステージングから DB へインポートします
 - リポジトリ同梱の `docker-compose.yml` には、`scheduled-tasks` プロファイル配下に `scheduled-task-runner` サイドカーが含まれます
 - 現在のサイドカー実装は明示的です。イメージ内のプロキシバイナリを `run-scheduled-tasks` 付きで呼び出し、次の minute 境界までスリープします
 - 障害時のポリシーも明示的です。`run-scheduled-tasks` が non-zero を返した場合は、サイドカーも non-zero で終了し、障害を握り潰さずにコンテナの再起動ポリシーへ委ねます
@@ -400,14 +405,14 @@ make compose-up
 make compose-up
 ```
 
-- `make compose-up` は、`coraza` と一緒に `scheduled-task-runner` を起動します。起動の前に組み込みの archive task を一度だけ登録する（`bootstrap-scheduled-task-defaults`）ので、先に `make db-import` を実行してください。生のコマンドもこの順番を守ります。`coraza` は起動時にスケジュールタスクを読むので、タスクの登録はサービスの起動前に行い、動いている間には行いません。
+- `make compose-up` は、`coraza` と一緒に `scheduled-task-runner` を起動します。起動の前に組み込みの archive task を一度だけ登録する（`bootstrap-scheduled-task-defaults`）ので、初回だけ、先に `make db-import` を実行してください（実行するたびに DB の設定がシードの内容に置き換わります）。生のコマンドもこの順番を守ります。`coraza` は起動時にスケジュールタスクを読むので、タスクの登録はサービスの起動前に行い、動いている間には行いません。
 - 生の compose コマンドは次のとおりです。
 
 ```bash
 PUID="$(id -u)" GUID="$(id -g)" docker compose build coraza
 PUID="$(id -u)" GUID="$(id -g)" docker compose --profile scheduled-tasks stop coraza scheduled-task-runner
 PUID="$(id -u)" GUID="$(id -g)" docker compose run --rm --no-deps coraza /app/server bootstrap-scheduled-task-defaults
-PUID="$(id -u)" GUID="$(id -g)" docker compose --profile scheduled-tasks up -d coraza scheduled-task-runner
+PUID="$(id -u)" GUID="$(id -g)" docker compose --profile scheduled-tasks up -d --build coraza scheduled-task-runner
 ```
 
 - `artisan schedule:run` のようなアプリケーションコマンドを動かすには、アプリケーションツリーを `coraza` と `scheduled-task-runner` の両方にマウントする必要があります

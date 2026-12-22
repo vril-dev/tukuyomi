@@ -26,7 +26,7 @@ tukuyomi の `Proxy Rules` 画面は、operator workflow を次の順で見せ�
 です。各行は次のいずれかを使います。
 
 - 静的な `url`（例: `http://app.internal:8080`）
-- DNS による `discovery`（次節で扱います）
+- DNS による `discovery`（5.5 節で扱います）
 
 各 upstream は `name` を持ち、これが Backend Pool や Route から参照される
 **唯一の identifier** になります。
@@ -72,8 +72,12 @@ Apps` 側が server-owned で生成する **generated backend** として登場�
 }
 ```
 
-`strategy` には `round_robin` / `least_conn` / `hash` などが用意されます。
-hash strategy では `hash_policy` と `hash_key` を組み合わせて使います。
+`strategy` は `round_robin` か `least_conn` です。同じ key の request を同じ
+backend に振り分けたいときは、pool に `hash_policy`（`client_ip` / `header` /
+`cookie` / `jwt_sub`）を書きます。`header` と `cookie` では、読む名前を
+`hash_key` に書きます。`hash_policy` を書くと、`round_robin` の代わりに hash
+で選びます。`least_conn` と併用した場合は `least_conn` が先に働き、
+`hash_policy` は使われません。
 
 ### 5.1.3　Routes と Default route
 
@@ -148,7 +152,11 @@ route の match と binding をどう書くかを理解するうえで、request
 tukuyomi 内部で辿る順序を押さえておきます。
 
 1. **request metadata resolution**
-   - country / IP reputation / 各種 header から resolved metadata を作る
+   - country など、request の付帯情報（resolved metadata）を決める。
+     country は、`header` mode では信頼する proxy から届いた
+     `X-Country-Code`、`mmdb` mode では MMDB の結果を使う（付録 A.5.2）
+   - IP reputation はここでは決めず、手順 4 の request-security plugin の
+     1 つが評価する
 2. **route classification と rewrite planning**
    - `routes[]` の first-match を決定し、host / path / query rewrite を
      計画する
@@ -167,21 +175,23 @@ tukuyomi 内部で辿る順序を押さえておきます。
    - 選ばれた target に対して proxy するか、static / PHP-FPM へ直接 serving
      する
 
-`proxy_access` と post-selection の transport log は、4 で final target が
+`proxy_access` と post-selection の transport log は、5 で final target が
 確定したあとに `selected_upstream` / `selected_upstream_url` を出します。
 **route 段階の log（`proxy_route`）と、target 確定後の log（`proxy_access`）
 は意味が違う** という点に注意してください。
 
 ### 5.2.1　Upstream failure 時の応答
 
-upstream の failure 時に何を返すかは、route の `error_html_file` と
-`error_redirect_url` の有無で変わります。
+upstream の failure 時に何を返すかは、proxy 全体の設定である
+`error_html_file` と `error_redirect_url` の有無で変わります。route ごとには
+指定できません。
 
 - 両方未設定: 既定の `502 Bad Gateway`
 - `error_html_file` 設定時: HTML client にはメンテナンスページ、その他は
   plain text の `503`
-- `error_redirect_url` 設定時: `GET` / `HEAD` を redirect、その他は
-  plain text の `503`
+- `error_redirect_url` 設定時: `GET` / `HEAD` を redirect、その他は、HTML を
+  受け付ける client には組み込みの HTML の `503`、それ以外には plain text の
+  `503`
 
 `error_html_file` には、名前が `.html` または `.htm` で終わり（大文字小文字は
 問いません）、大きさが 1 MiB 以下の通常のファイルを指定します。シンボリック
@@ -199,6 +209,13 @@ HTTP/1 の client は、Gateway が request の body を読み終えた後なら
 接続を切って upstream への request や接続待ちを取り消せます。body が
 なければ、header を読み終えた時点から取り消せます。送信側だけを
 閉じた場合も同じです。
+
+`max_response_buffer_bytes` が `0` より大きいと、Gateway は upstream の
+response をこの大きさまで buffer してから返します。超える response（`HEAD` を
+除く）は upstream の failure として扱い、上のとおりに応答します。seed の既定は `0` で、大きな
+response（download など）も通ります。response compression を使うには `0` より
+大きい値が必要です。これは proxy 全体の設定です。`0` にすると buffer せずに流し、途中で切れた response は次の段落の
+とおりに扱います。
 
 宣言した `Content-Length` より body が短い、または chunked body が終わり
 まで届かない upstream の response も、response を buffer する構成
@@ -238,18 +255,38 @@ override が無い backend は、DB `proxy_rules` の設定どおりに動きま
 | static direct upstream（`Upstreams` 行） | できる |
 | DNS discovery で materialize された target | できる |
 | Runtime App generated target | **できない**（`Runtime Apps` 側で扱う） |
-| route 直書きの URL | できない |
 
 つまり、Runtime Apps が動的に生成した backend は `Backends` には現れず、
-`Runtime Apps` 画面の Process Lifecycle 制御がそれに相当します。route の
-`action.upstream` に **直書きで URL を入れた** 場合も runtime 操作対象外で、
-proxy rule 自体を編集することになります。
+`Runtime Apps` 画面の Process Lifecycle 制御がそれに相当します。
 
 ### 5.3.1　drain / disable / unhealthy の扱い
 
 `draining` / `disabled` / `unhealthy` のどれかに該当する backend は、
 **新規 target selection から外れます**。すでに張られている inflight な
 connection はそのまま流れ、新規だけが他 backend に振り分けられます。
+例外は、次に説明する試行の 1 request だけです。
+
+passive health（`passive_health_enabled`）が `unhealthy` にした backend は、
+次のように戻ります。
+
+- active health check がない（`health_check_path` が未設定の）場合は、
+  待ち時間の後に 1 request だけをその backend に送ります。成功すれば
+  backend は再び使われ、失敗すれば `unhealthy` のまま次の待ち時間に
+  入ります。応答が返るまで、ほかの request は送りません。client が途中で
+  cancel した request は成功にも失敗にも数えず、次の request が改めて
+  試します。
+- 待ち時間は `circuit_breaker_open_sec` です（未設定なら 30 秒、上限は
+  3600 秒）。circuit breaker の有効・無効にかかわらず使います。
+  `circuit_breaker_half_open_requests` が 2 以上でも、送るのは
+  1 request です。
+- 試行に使うのは、通常の client request です。backend がまだ停止して
+  いると、retry で別の backend に回らない限り、その request はエラーに
+  なります。
+- `health_check_path` を設定している場合は、active health check が
+  backend を戻します。
+
+待ち時間を過ぎると、次の request が試すまでの間、`Backends` ではその
+backend が `unhealthy` かつ selectable と表示されます。
 
 `proxy_access` log には、selected backend の runtime state として次の field
 が出ます。
@@ -280,10 +317,11 @@ block された request には、これらの selected-backend 系 field は **�
 これは内部 observability 用の header です。挙動には次の安全側仕様が入って
 います。
 
-- `[proxy]` は inbound 側の同名 header を **一度除去** してから付け直す
-- 最終 target が **`Proxy Rules > Upstreams` の configured named upstream で
-  あったとき** だけ付与される
-- direct route URL や Runtime App generated target には **付与しない**
+- proxy は inbound 側の同名 header を **一度除去** してから付け直す
+- 最終 target が **`Proxy Rules > Upstreams` の configured named upstream、
+  または Sites の `default_upstream` から生成された target（名前は
+  `site:<site 名>`）であったとき** だけ付与される
+- Runtime App generated target には **付与しない**
 - route-level の `request_headers` から **上書きできない**
 
 これらの runtime 管理 header は、route-level `request_headers` で override
@@ -381,14 +419,16 @@ discovery のルールは次のとおりです。
 - 有効な sticky Cookie は、**round-robin / least-conn / hash selection より
   優先**されます。
 - 次のいずれかに該当する sticky target は無視されます: invalid / expired /
-  tampered / unknown / disabled / draining / unhealthy。
+  tampered / unknown / disabled / draining / unhealthy。ただし、passive health
+  が外した backend は、待ち時間を過ぎると、その sticky Cookie を持つ request
+  が、もう一度試す 1 request になることがあります（5.3.1 節）。
 - Cookie 値は署名され、selected target identifier と expiry **だけ** を保持
   します。**backend URL は含めません**。
 - 署名 key は **process-local** で起動時に生成されます。restart 後の古い
   Cookie は安全に拒否され、次の応答で更新されます。
 - `same_site=none` を選ぶ場合は `secure=true` が必須です。
 
-route から sticky pool を使う側の例は、第5.1 節の最小例どおりに `action.backend_pool`
+route から sticky pool を使う側の例は、5.1.4 節の最小例どおりに `action.backend_pool`
 を pool 名に向けるだけです。
 
 ## 5.7　Rewrite と route action の使い分け
@@ -426,18 +466,24 @@ rewrite と header 制御を組み合わせると、たとえば次のような 
 proxy rule に手を入れる前後で、**特定の host / path がどの route に
 classify されるか** を試すには、`/tukuyomi-api/proxy-rules/dry-run` を使います。
 
+管理 UI の `User` 画面で、権限を `Read and write` にした personal access token
+を作り、環境変数 `WAF_ADMIN_TOKEN` に入れておきます（`POST` を送るため、既定の
+`Read only` では 403 になります）。次の例は、既定の `:9090` で待ち受けている
+Gateway に送ります。
+
 ```bash
 curl -sS \
   -H "Authorization: Bearer ${WAF_ADMIN_TOKEN}" \
   -H "Content-Type: application/json" \
   -X POST \
   --data '{"host":"api.example.com","path":"/servicea/users"}' \
-  http://127.0.0.1:8080/tukuyomi-api/proxy-rules/dry-run
+  http://127.0.0.1:9090/tukuyomi-api/proxy-rules/dry-run
 ```
 
-`dry-run` は実際には request を流さず、route classification のみを試した
-結果を返します。本番 traffic を流す前に、新しい route や rewrite が
-意図どおりに当たるかを確認するのに有効です。
+`dry-run` は実際には request を流さず、どの route に当たるか、rewrite 後の
+host / path / query、選ばれる upstream、最終的な URL を返します。本番
+traffic を流す前に、新しい route や rewrite が意図どおりに当たるかを確認する
+のに有効です。
 
 `dry-run` に関連して、route 周りの主な log field は次のとおりです。
 

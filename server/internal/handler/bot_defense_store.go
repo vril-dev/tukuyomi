@@ -774,6 +774,9 @@ func buildBotDefenseRuntimeFromRaw(raw []byte) (*runtimeBotDefenseConfig, error)
 		if err != nil {
 			return nil, fmt.Errorf("hosts[%q]: %w", rawHost, err)
 		}
+		if _, exists := rt.Hosts[hostKey]; exists {
+			return nil, fmt.Errorf("hosts[%q]: duplicate normalized host scope %q", rawHost, hostKey)
+		}
 		hostObject, err := decodeBotDefenseObjectValue(rawScope, fmt.Sprintf("hosts[%q]", rawHost))
 		if err != nil {
 			return nil, err

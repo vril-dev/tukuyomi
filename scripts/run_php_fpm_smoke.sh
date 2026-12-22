@@ -182,12 +182,12 @@ for uri in "/missing/path?a=b" "/missing%2Fpath%3Fx?a=b"; do
   fi
 done
 
-# A crashed runtime is started again by the supervisor, after a delay. The
-# master and its workers are killed together: a worker that outlives the master
-# keeps the listen port and no start can succeed.
+# A crashed runtime is started again by the supervisor, after a delay. Only the
+# master is killed: the supervisor kills the workers that outlive it, which would
+# keep the listen port so that no start could succeed.
 old_pid="$(php_runtime_pid)"
 started="$(date +%s.%N)"
-docker compose exec -T coraza sh -c 'kill -9 $(ps -o pid,args | awk "/php-fpm\/binaries/ && !/awk/ { print \$1 }")'
+docker compose exec -T coraza sh -c 'kill -9 "$1"' sh "${old_pid}"
 new_pid=""
 for _ in $(seq 1 300); do
   new_pid="$(php_runtime_pid)"

@@ -1,8 +1,10 @@
 package waf
 
 import (
+	"bytes"
 	"errors"
 	"io"
+	"log"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -12,6 +14,8 @@ import (
 	"strings"
 	"testing"
 	"testing/iotest"
+
+	"github.com/corazawaf/coraza/v3"
 
 	"tukuyomi/internal/config"
 )
@@ -371,6 +375,78 @@ SecRule ARGS "@contains attack" "id:100006,phase:2,deny,status:403,log,msg:'atta
 	}
 }
 
+func TestSeedBaseRules(t *testing.T) {
+	w, err := buildWAF([]string{filepath.Join("..", "..", "..", "seeds", "waf", "rules", "tukuyomi.conf")})
+	if err != nil {
+		t.Fatalf("buildWAF() error = %v", err)
+	}
+	tests := []struct {
+		method string
+		target string
+		ruleID int
+	}{
+		{"TRACE", "/", 100001},
+		{"GET", "/.env", 100002},
+		{"GET", "/app/.env?x=1", 100002},
+		{"GET", "/%2eenv", 100002},
+		{"GET", "/.git/config", 100002},
+		{"GET", "/a/../../etc/passwd", 100003},
+		{"GET", "/static/%2e%2e/%2e%2e/etc/passwd", 100003},
+		{"GET", "/static/.%2e/.%2e/etc/passwd", 100003},
+		{"GET", "/static/%2e./etc/passwd", 100003},
+		{"GET", "/static/%2E%2E/etc/passwd", 100003},
+		{"GET", "/static/..%2f..%2fetc/passwd", 100003},
+		{"GET", "/static/..%5c..%5cetc/passwd", 100003},
+		{"GET", "/static/%2e%2e", 100003},
+		{"GET", "/blog/loading.../post", 0},
+		{"GET", "/a/....//b", 0},
+		{"GET", "/a/.../b", 0},
+		{"GET", "/a?f=../../etc/passwd", 100008},
+		{"GET", "/a?f=..%5C..%5Cwindows", 100008},
+		{"GET", "/a?f=%252e%252e%252f%252e%252e%252fx", 100008},
+		{"GET", "/a?f=%252e%252e%252fx", 0},
+		{"GET", "/a?f=.././../x", 100008},
+		{"GET", "/a?f=..//..//etc/passwd", 100008},
+		{"GET", "/a?f=..%2f%2f..%2fx", 100008},
+		{"GET", "/a?f=%2e%2e%2f/%2e%2e%2f/x", 100008},
+		{"GET", "/a?f=..%5c.%5c..%5cx", 100008},
+		{"GET", "/a?text=see+./../images/a.png", 0},
+		{"GET", "/a?text=see+..//images/a.png", 0},
+		{"GET", "/a?text=see+../images/a.png", 0},
+		{"GET", "/a?range=1..%2F2", 0},
+		{"GET", "/a?onError=continue", 0},
+		{"GET", "/a?onload=cb", 0},
+		{"GET", "/a?autoonload=1", 0},
+		{"GET", "/a?q=1+union+select+1", 100004},
+		{"GET", "/a?q=%3Cscript%3Ealert(1)%3C/script%3E", 100005},
+		{"GET", "/a?q=javascript:x", 100006},
+		{"GET", "/a?q=onload+=", 0},
+		{"GET", "/wp-login.php", 0},
+		{"GET", "/xmlrpc.php", 0},
+		{"GET", "/environment/.well-known/x", 0},
+		{"GET", "/docs/a.git", 0},
+		{"GET", "/a?next=/.env", 0},
+		{"GET", "/a?q=select+a+seat+from+the+list", 0},
+		{"GET", "/a?q=1...2", 0},
+	}
+	for _, tt := range tests {
+		t.Run(tt.method+" "+tt.target, func(t *testing.T) {
+			req := httptest.NewRequest(tt.method, tt.target, nil)
+			decision, err := corazaEngine{w: w}.InspectRequest(req)
+			if err != nil {
+				t.Fatalf("InspectRequest() error = %v", err)
+			}
+			got := 0
+			if decision.Interruption != nil {
+				got = decision.Interruption.RuleID
+			}
+			if got != tt.ruleID {
+				t.Fatalf("interruption rule=%d want=%d", got, tt.ruleID)
+			}
+		})
+	}
+}
+
 func TestEngineSelectionRejectsCorazaExtraRulesForNonCorazaMode(t *testing.T) {
 	oldMode := config.WAFEngineMode
 	config.WAFEngineMode = "mod_security"
@@ -383,6 +459,51 @@ func TestEngineSelectionRejectsCorazaExtraRulesForNonCorazaMode(t *testing.T) {
 	}
 	if _, err := GetEngineForExtraRule("custom.conf"); err == nil || !strings.Contains(err.Error(), "mod_security") {
 		t.Fatalf("GetEngineForExtraRule() error=%v, want mod_security availability error", err)
+	}
+}
+
+func TestBlockedLogLineIsReadableAndStaysOnOneLine(t *testing.T) {
+	const rules = "SecRuleEngine On\n" +
+		"SecRule ARGS \"@contains attack\" \"id:1,phase:1,deny,status:403,log,msg:'test attack'\""
+
+	path := filepath.Join(t.TempDir(), "rules.conf")
+	mustWrite(t, path, rules)
+
+	builders := map[string]func() (coraza.WAF, error){
+		"files":      func() (coraza.WAF, error) { return buildWAF([]string{path}) },
+		"directives": func() (coraza.WAF, error) { return buildWAFWithDirectives([]byte(rules)) },
+	}
+	for name, build := range builders {
+		t.Run(name, func(t *testing.T) {
+			w, err := build()
+			if err != nil {
+				t.Fatalf("build waf: %v", err)
+			}
+
+			var buf bytes.Buffer
+			prev := log.Writer()
+			log.SetOutput(&buf)
+			defer log.SetOutput(prev)
+
+			tx := w.NewTransaction()
+			defer tx.Close()
+			tx.ProcessURI("/search?q=attack%0asecond", http.MethodGet, "HTTP/1.1")
+			tx.ProcessRequestHeaders()
+
+			got := buf.String()
+			for _, want := range []string{
+				"URI=/search?q=attack%0asecond",
+				`MSG="test attack"`,
+				`"ARGS" "q" "attack\nsecond"`,
+			} {
+				if !strings.Contains(got, want) {
+					t.Fatalf("log %q does not contain %q", got, want)
+				}
+			}
+			if strings.Contains(got, "%!") || strings.Count(got, "\n") != 1 {
+				t.Fatalf("log is not one readable line: %q", got)
+			}
+		})
 	}
 }
 

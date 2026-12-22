@@ -19,6 +19,7 @@ import (
 	"time"
 
 	"github.com/gin-gonic/gin"
+	"github.com/quic-go/quic-go/http3"
 
 	"tukuyomi/internal/bypassconf"
 	"tukuyomi/internal/config"
@@ -208,6 +209,81 @@ func TestProxyHandlerHTTP2AccessLogUsesActualResponseStatus(t *testing.T) {
 	}
 }
 
+// The public listener serves the proxy without gin, whose writer would know the
+// status by itself.
+func TestProxyHandlerHTTP3AccessLogUsesActualResponseStatus(t *testing.T) {
+	initConfigDBStoreForTest(t)
+
+	const responseBody = "missing"
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.WriteHeader(http.StatusNotFound)
+		_, _ = w.Write([]byte(responseBody))
+	}))
+	defer upstream.Close()
+
+	proxyCfgPath := filepath.Join(t.TempDir(), "proxy.json")
+	raw := `{
+  "upstreams": [
+    { "name": "primary", "url": ` + strconv.Quote(upstream.URL) + `, "weight": 1, "enabled": true }
+  ],
+  "default_route": {"name":"fallback","action":{"upstream":"primary"}}
+}`
+	if err := os.WriteFile(proxyCfgPath, []byte(raw), 0o600); err != nil {
+		t.Fatalf("write proxy config: %v", err)
+	}
+	importProxyRuntimeDBForTest(t, raw)
+	if err := InitProxyRuntime(proxyCfgPath, 2); err != nil {
+		t.Fatalf("InitProxyRuntime: %v", err)
+	}
+
+	pc, err := net.ListenPacket("udp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatalf("ListenPacket: %v", err)
+	}
+	defer pc.Close()
+	srv := &http3.Server{
+		TLSConfig: &tls.Config{Certificates: []tls.Certificate{nativeHTTP1TestCertificate(t)}},
+		Handler:   WithProxyResponseAbort(httpHandlerFunc(ServeProxyHTTP)),
+	}
+	go func() { _ = srv.Serve(pc) }()
+	defer srv.Close()
+
+	tr := &http3.Transport{TLSClientConfig: &tls.Config{InsecureSkipVerify: true}}
+	defer tr.Close()
+	req, err := http.NewRequest(http.MethodGet, "https://"+pc.LocalAddr().String()+"/robots.txt", nil)
+	if err != nil {
+		t.Fatalf("NewRequest: %v", err)
+	}
+	res, err := tr.RoundTrip(req)
+	if err != nil {
+		t.Fatalf("RoundTrip: %v", err)
+	}
+	body, _ := io.ReadAll(res.Body)
+	_ = res.Body.Close()
+	if got := res.StatusCode; got != http.StatusNotFound {
+		t.Fatalf("status=%d want=%d body=%q", got, http.StatusNotFound, string(body))
+	}
+
+	// The handler logs the request after it has written the response.
+	var evt map[string]any
+	for deadline := time.Now().Add(5 * time.Second); ; time.Sleep(10 * time.Millisecond) {
+		events := readProxyLogEvents(t)
+		if countProxyLogEvents(events, "proxy_access") > 0 {
+			evt = findLastProxyLogEvent(t, events, "proxy_access")
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatal("no proxy_access event")
+		}
+	}
+	if got := intValue(evt["status"]); got != http.StatusNotFound {
+		t.Fatalf("proxy_access status=%d want=%d", got, http.StatusNotFound)
+	}
+	if got := intValue(evt["response_body_bytes"]); got != len(responseBody) {
+		t.Fatalf("proxy_access response_body_bytes=%d want=%d", got, len(responseBody))
+	}
+}
+
 func TestEmitProxyAccessLogMinimalSkipsExpandedFields(t *testing.T) {
 	initConfigDBStoreForTest(t)
 
@@ -267,6 +343,130 @@ func TestEmitProxyAccessLogCanceledRequestWithoutResponseUses499(t *testing.T) {
 	}
 	if got := anyToString(evt["path"]); got != "/favicon.ico" {
 		t.Fatalf("proxy_access path=%q want=/favicon.ico", got)
+	}
+}
+
+func TestProxyAccessLogStatusAfterClientClosesOnNativeHTTP1(t *testing.T) {
+	cases := []struct {
+		name       string
+		answer     bool
+		wantStatus int
+	}{
+		{"closed after the full answer", true, http.StatusOK},
+		{"closed before any answer", false, proxyStatusClientClosedRequest},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			statuses := make(chan int, 1)
+			handler := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				if tc.answer {
+					w.Header().Set("Content-Length", "2")
+					_, _ = w.Write([]byte("ok"))
+				}
+				// The server cancels the request when the client closes the connection.
+				<-r.Context().Done()
+				statuses <- proxyAccessLogStatus(r, w)
+			})
+			srv, addr := nativeHTTP1StartConfiguredTestServer(t, &nativeHTTP1Server{Handler: handler})
+			defer srv.Close()
+
+			conn, err := net.Dial("tcp", addr)
+			if err != nil {
+				t.Fatalf("Dial: %v", err)
+			}
+			defer conn.Close()
+			if _, err := io.WriteString(conn, "GET / HTTP/1.1\r\nHost: proxy.local\r\n\r\n"); err != nil {
+				t.Fatalf("write request: %v", err)
+			}
+			if tc.answer {
+				if _, err := io.ReadFull(conn, make([]byte, len("HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok"))); err != nil {
+					t.Fatalf("read answer: %v", err)
+				}
+			}
+			_ = conn.Close()
+
+			select {
+			case got := <-statuses:
+				if got != tc.wantStatus {
+					t.Fatalf("access log status=%d want=%d", got, tc.wantStatus)
+				}
+			case <-time.After(5 * time.Second):
+				t.Fatal("the request was not canceled after the client closed the connection")
+			}
+		})
+	}
+}
+
+// A 101 goes out on the connection that the proxy takes over, past the response
+// writer. The public listener serves the proxy without gin, whose writer would
+// count such a connection as answered.
+func TestProxyHandlerAccessLogRecordsUpgradeAs101(t *testing.T) {
+	setProxyEngineModeForTest(t, config.ProxyEngineModeTukuyomiProxy)
+	for _, tc := range []struct {
+		name        string
+		afterSwitch func(net.Conn)
+	}{
+		{"upstream closes first", func(conn net.Conn) {
+			defer conn.Close()
+			_, _ = io.WriteString(conn, "ping")
+		}},
+		{"client closes first", func(conn net.Conn) {
+			defer conn.Close()
+			_, _ = io.WriteString(conn, "ping")
+			_, _ = io.Copy(io.Discard, conn)
+		}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			initConfigDBStoreForTest(t)
+			upstream := newRawUpgradeServer(t, "websocket", tc.afterSwitch)
+			defer upstream.Close()
+
+			proxyCfgPath := filepath.Join(t.TempDir(), "proxy.json")
+			raw := `{
+  "upstreams": [
+    { "name": "primary", "url": ` + strconv.Quote(upstream.URL) + `, "weight": 1, "enabled": true }
+  ],
+  "default_route": {"name":"fallback","action":{"upstream":"primary"}}
+}`
+			if err := os.WriteFile(proxyCfgPath, []byte(raw), 0o600); err != nil {
+				t.Fatalf("write proxy config: %v", err)
+			}
+			importProxyRuntimeDBForTest(t, raw)
+			if err := InitProxyRuntime(proxyCfgPath, 2); err != nil {
+				t.Fatalf("InitProxyRuntime: %v", err)
+			}
+
+			srv, addr := nativeHTTP1StartTestServer(t, httpHandlerFunc(ServeProxyHTTP))
+			defer srv.Close()
+
+			res := doUpgradeRequestWithClient(t, "http://"+addr+"/ws", "websocket", &http.Client{})
+			defer res.Body.Close()
+			if res.StatusCode != http.StatusSwitchingProtocols {
+				t.Fatalf("status=%d want=101", res.StatusCode)
+			}
+			if _, err := io.ReadFull(res.Body, make([]byte, len("ping"))); err != nil {
+				t.Fatalf("read tunnel: %v", err)
+			}
+			if err := res.Body.Close(); err != nil {
+				t.Fatalf("close tunnel: %v", err)
+			}
+
+			// The handler logs the request when the tunnel has ended.
+			var evt map[string]any
+			for deadline := time.Now().Add(5 * time.Second); ; time.Sleep(10 * time.Millisecond) {
+				events := readProxyLogEvents(t)
+				if countProxyLogEvents(events, "proxy_access") > 0 {
+					evt = findLastProxyLogEvent(t, events, "proxy_access")
+					break
+				}
+				if time.Now().After(deadline) {
+					t.Fatal("no proxy_access event")
+				}
+			}
+			if got := intValue(evt["status"]); got != http.StatusSwitchingProtocols {
+				t.Fatalf("proxy_access status=%d want=101", got)
+			}
+		})
 	}
 }
 
@@ -1153,6 +1353,30 @@ func TestProxyHandlerRetriesAndCachesBodylessHTTP3WithoutWAF(t *testing.T) {
 		ServeProxyHTTP(rec, req)
 		if rec.Code != http.StatusOK || rec.Body.String() != tc.body || rec.Header().Get(proxyResponseCacheHeader) != tc.cache || attempts != tc.attempts {
 			t.Fatalf("%s: status=%d body=%q cache=%q attempts=%d, want 200 %q %q %d", tc.path, rec.Code, rec.Body.String(), rec.Header().Get(proxyResponseCacheHeader), attempts, tc.body, tc.cache, tc.attempts)
+		}
+	}
+}
+
+// A response to HEAD has no body, even when the handler writes one, as the
+// proxy error response does. HTTP/2 and HTTP/3 drop what is written, and the
+// access log must not count it.
+func TestProxyObservedResponseWriterCountsNoBodyForHead(t *testing.T) {
+	for _, method := range []string{http.MethodGet, http.MethodHead} {
+		ctx, _ := withNewProxyRequestContextState(context.Background())
+		w := newProxyObservedResponseWriter(httptest.NewRecorder(), ctx, method)
+		http.Error(w, "Bad Gateway", http.StatusBadGateway)
+		if _, err := w.ReadFrom(strings.NewReader("more")); err != nil {
+			t.Fatalf("%s ReadFrom: %v", method, err)
+		}
+		want := int64(len("Bad Gateway\n") + len("more"))
+		if method == http.MethodHead {
+			want = 0
+		}
+		if got := proxyContextResponseBytes(ctx); got != want {
+			t.Fatalf("%s logged bytes=%d want %d", method, got, want)
+		}
+		if got := int64(w.Size()); got != want {
+			t.Fatalf("%s size=%d want %d", method, got, want)
 		}
 	}
 }

@@ -53,7 +53,7 @@ jobs:
 
   mysql-logstore-test:
     runs-on: ubuntu-latest
-    timeout-minutes: 20
+    timeout-minutes: 40
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -66,8 +66,17 @@ jobs:
       - name: Prepare env file
         run: cp .env.example .env
 
+      # The store tests create the schema many times, which can outlast their time
+      # limit on disk, so this job keeps the MySQL data in memory.
       - name: Start MySQL container
-        run: docker compose --profile mysql up -d mysql
+        run: |
+          docker compose -f docker-compose.yml -f - --profile mysql up -d mysql <<'EOF'
+          services:
+            mysql:
+              volumes:
+                - type: tmpfs
+                  target: /var/lib/mysql
+          EOF
 
       - name: Wait for MySQL healthy
         run: |
@@ -88,6 +97,12 @@ jobs:
         env:
           WAF_TEST_MYSQL_DSN: tukuyomi:tukuyomi@tcp(127.0.0.1:13306)/tukuyomi?charset=utf8mb4&parseTime=true
         run: go test ./internal/handler -run TestLogsStatsMySQLStoreAggregatesAndIngestsIncrementally -count=1
+
+      - name: Run the Center and Gateway store tests on MySQL
+        working-directory: server
+        env:
+          WAF_TEST_MYSQL_DSN: root:tukuyomi-root@tcp(127.0.0.1:13306)/tukuyomi?charset=utf8mb4&parseTime=true
+        run: go test ./internal/center ./internal/handler -count=1 -timeout 25m
 
       - name: Tear down MySQL container
         if: always()

@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"errors"
+	"fmt"
 	"io"
 	"net"
 	"net/http"
@@ -15,6 +16,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/gin-gonic/gin"
 	"golang.org/x/net/http2"
 	"golang.org/x/net/http2/h2c"
 	"golang.org/x/net/http2/hpack"
@@ -356,6 +358,78 @@ func TestNativeHTTP2SessionCapacityZeroDrainsPool(t *testing.T) {
 	}
 }
 
+// The Gateway calls CloseIdleConnections on a transport that it stops using,
+// as when the configuration is applied. A connection that has requests then
+// serves them and closes when the last one has ended.
+func TestNativeHTTP2CloseIdleConnectionsClosesBusyConnectionLater(t *testing.T) {
+	arrived := make(chan struct{}, 2)
+	release := make(chan struct{})
+	rt, rawURL, _ := nativeHTTP2SharedSessionForTest(t, ProxyRulesConfig{}, func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/held" {
+			arrived <- struct{}{}
+			<-release
+		}
+		_, _ = io.WriteString(w, "done")
+	})
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	get := func(path string) error {
+		req, err := http.NewRequestWithContext(ctx, http.MethodGet, rawURL+path, nil)
+		if err != nil {
+			return err
+		}
+		resp, err := rt.RoundTrip(req)
+		if err != nil {
+			return err
+		}
+		defer resp.Body.Close()
+		body, err := io.ReadAll(resp.Body)
+		if err == nil && string(body) != "done" {
+			err = fmt.Errorf("body = %q", body)
+		}
+		return err
+	}
+	// Open the one connection that the two held requests then share.
+	if err := get("/first"); err != nil {
+		t.Fatalf("first request: %v", err)
+	}
+	results := make(chan error, 2)
+	for range 2 {
+		go func() { results <- get("/held") }()
+	}
+	for range 2 {
+		select {
+		case <-arrived:
+		case <-ctx.Done():
+			t.Fatal("the upstream did not get the requests")
+		}
+	}
+
+	rt.CloseIdleConnections()
+	for range 2 {
+		select {
+		case release <- struct{}{}:
+		case <-ctx.Done():
+			t.Fatal("no request is waiting for its answer")
+		}
+		if err := <-results; err != nil {
+			t.Fatalf("request in progress: %v", err)
+		}
+	}
+	if !waitNativeHTTP2TransportDrained(rt, time.Second) {
+		t.Fatal("the connection stayed open after its last request")
+	}
+
+	// A request that took the transport before it was replaced may still
+	// open a connection.
+	if err := get("/late"); err != nil {
+		t.Fatalf("late request: %v", err)
+	}
+	if !waitNativeHTTP2TransportDrained(rt, time.Second) {
+		t.Fatal("the connection of the late request stayed open")
+	}
+}
+
 func TestNativeHTTP2TrailerStateRejectsTrailingHeadersWithoutEndStream(t *testing.T) {
 	rawURL := nativeHTTP2RawServerURL(t, func(fr *http2.Framer, streamID uint32) {
 		nativeHTTP2RawWriteHeaders(t, fr, streamID, false,
@@ -430,6 +504,153 @@ func TestNativeHTTP2RapidResetBurstClosesSession(t *testing.T) {
 	var rapid nativeHTTP2RapidResetError
 	if !errors.As(lastErr, &rapid) {
 		t.Fatalf("last err=%v want nativeHTTP2RapidResetError", lastErr)
+	}
+}
+
+// REFUSED_STREAM says that the upstream did not process a request, which is
+// why it does not count toward the rapid-reset limit. After the response has
+// begun it is a plain reset and counts like any other.
+func TestNativeHTTP2RefusedStreamAfterResponseCountsAsReset(t *testing.T) {
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = ln.Close() })
+	var conns atomic.Int32
+	go func() {
+		for {
+			conn, err := ln.Accept()
+			if err != nil {
+				return
+			}
+			conns.Add(1)
+			go func() {
+				defer conn.Close()
+				fr := nativeHTTP2RawHandshake(t, conn)
+				for {
+					frame, err := fr.ReadFrame()
+					if err != nil {
+						return
+					}
+					headers, ok := frame.(*http2.HeadersFrame)
+					if !ok {
+						continue
+					}
+					nativeHTTP2RawWriteHeaders(t, fr, headers.StreamID, false, hpack.HeaderField{Name: ":status", Value: "200"})
+					if err := fr.WriteRSTStream(headers.StreamID, http2.ErrCodeRefusedStream); err != nil {
+						return
+					}
+				}
+			}()
+		}
+	}()
+	rt, err := buildProxyNativeHTTP2Transport(normalizeProxyRulesConfig(ProxyRulesConfig{}), proxyTransportProfile{}, proxyHTTP2ModeH2C)
+	if err != nil {
+		t.Fatalf("buildProxyNativeHTTP2Transport: %v", err)
+	}
+	defer rt.CloseIdleConnections()
+	rawURL := "http://" + ln.Addr().String() + "/"
+	for i := 0; i < 2*nativeHTTP2RapidResetLimit; i++ {
+		ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+		req, _ := http.NewRequestWithContext(ctx, http.MethodGet, rawURL+"?n="+strconv.Itoa(i), nil)
+		resp, err := rt.RoundTrip(req)
+		if err == nil {
+			_, _ = io.Copy(io.Discard, resp.Body)
+			_ = resp.Body.Close()
+		}
+		cancel()
+	}
+	if got := conns.Load(); got < 2 {
+		t.Fatalf("upstream connections=%d: resets after the response did not close the connection", got)
+	}
+}
+
+// Refusals of more requests than the rapid-reset limit allows resets do not
+// close the connection, on which the upstream still works on another request.
+func TestNativeHTTP2RefusedStreamsKeepSession(t *testing.T) {
+	const refused = nativeHTTP2RapidResetLimit/(nativeHTTP2MaxRetries+1) + 1
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = ln.Close() })
+	arrived := make(chan struct{})
+	// The first connection holds its first request until it has refused all
+	// attempts of the others. Every other request is refused.
+	serve := func(conn net.Conn, holds bool) {
+		defer conn.Close()
+		fr := nativeHTTP2RawHandshake(t, conn)
+		var held uint32
+		refusals := 0
+		for {
+			frame, err := fr.ReadFrame()
+			if err != nil {
+				return
+			}
+			headers, ok := frame.(*http2.HeadersFrame)
+			if !ok {
+				continue
+			}
+			if holds && held == 0 {
+				held = headers.StreamID
+				close(arrived)
+				continue
+			}
+			if err := fr.WriteRSTStream(headers.StreamID, http2.ErrCodeRefusedStream); err != nil {
+				return
+			}
+			if refusals++; holds && refusals == refused*(nativeHTTP2MaxRetries+1) {
+				nativeHTTP2RawWriteHeaders(t, fr, held, true, hpack.HeaderField{Name: ":status", Value: "204"})
+			}
+		}
+	}
+	go func() {
+		for holds := true; ; holds = false {
+			conn, err := ln.Accept()
+			if err != nil {
+				return
+			}
+			go serve(conn, holds)
+		}
+	}()
+	rt, err := buildProxyNativeHTTP2Transport(normalizeProxyRulesConfig(ProxyRulesConfig{}), proxyTransportProfile{}, proxyHTTP2ModeH2C)
+	if err != nil {
+		t.Fatalf("buildProxyNativeHTTP2Transport: %v", err)
+	}
+	defer rt.CloseIdleConnections()
+	rt.retryWait = time.Millisecond
+	rawURL := "http://" + ln.Addr().String() + "/"
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+
+	posted := make(chan error, 1)
+	go func() {
+		req, _ := http.NewRequestWithContext(ctx, http.MethodPost, rawURL, strings.NewReader("order"))
+		resp, err := rt.RoundTrip(req)
+		if err == nil {
+			_ = resp.Body.Close()
+		}
+		posted <- err
+	}()
+	select {
+	case <-arrived:
+	case <-ctx.Done():
+		t.Fatal("the upstream did not get the POST")
+	}
+	var wg sync.WaitGroup
+	for range refused {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			req, _ := http.NewRequestWithContext(ctx, http.MethodGet, rawURL, nil)
+			if _, err := rt.RoundTrip(req); !nativeHTTP2RequestUnprocessed(err) {
+				t.Errorf("err = %v, want the refusal of the last attempt", err)
+			}
+		}()
+	}
+	wg.Wait()
+	if err := <-posted; err != nil {
+		t.Fatalf("POST on the same connection: %v", err)
 	}
 }
 
@@ -1451,6 +1672,69 @@ func TestNativeHTTP2ConcurrentRequestTrailers(t *testing.T) {
 	}
 }
 
+// An upstream that answers without reading the request body resets the stream
+// with NO_ERROR. Trailers that the client sends later must not go to the closed
+// stream: the upstream would close the connection with the other requests on it.
+func TestNativeHTTP2DoesNotSendTrailersOnClosedStream(t *testing.T) {
+	holdArrived := make(chan struct{})
+	holdRelease := make(chan struct{})
+	rt, rawURL, conns := nativeHTTP2SharedSessionForTest(t, ProxyRulesConfig{}, func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/hold" {
+			close(holdArrived)
+			<-holdRelease
+			_, _ = io.WriteString(w, "held")
+			return
+		}
+		_, _ = io.WriteString(w, "early")
+	})
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+
+	held := make(chan error, 1)
+	go func() {
+		req, _ := http.NewRequestWithContext(ctx, http.MethodGet, rawURL+"/hold", nil)
+		resp, err := rt.RoundTrip(req)
+		if err == nil {
+			var body []byte
+			body, err = io.ReadAll(resp.Body)
+			_ = resp.Body.Close()
+			if err == nil && string(body) != "held" {
+				err = fmt.Errorf("body=%q want held", body)
+			}
+		}
+		held <- err
+	}()
+	<-holdArrived
+
+	bodyReader, bodyWriter := io.Pipe()
+	req, _ := http.NewRequestWithContext(ctx, http.MethodPost, rawURL+"/early", bodyReader)
+	req.ContentLength = -1
+	req.Trailer = http.Header{"X-Sum": nil}
+	go func() { _, _ = bodyWriter.Write([]byte("abc")) }()
+	resp, err := rt.RoundTrip(req)
+	if err != nil {
+		t.Fatalf("RoundTrip: %v", err)
+	}
+	body, err := io.ReadAll(resp.Body)
+	_ = resp.Body.Close()
+	if err != nil || string(body) != "early" {
+		t.Fatalf("body=%q err=%v want early", body, err)
+	}
+	// Let the reset arrive before the client ends its body with the trailer.
+	time.Sleep(200 * time.Millisecond)
+	req.Trailer.Set("X-Sum", "abc-sum")
+	_ = bodyWriter.Close()
+	time.Sleep(200 * time.Millisecond)
+
+	close(holdRelease)
+	if err := <-held; err != nil {
+		t.Fatalf("the other request on the connection failed: %v", err)
+	}
+	if got := conns.Load(); got != 1 {
+		t.Fatalf("upstream connections=%d want 1", got)
+	}
+}
+
 // Frames that were on their way when a request was cancelled are ignored.
 func TestNativeHTTP2IgnoresFramesForCancelledStream(t *testing.T) {
 	cancelled := make(chan struct{})
@@ -1614,5 +1898,470 @@ func TestNativeHTTP2SendsUnprocessedRequestAgain(t *testing.T) {
 				}
 			})
 		}
+	}
+}
+
+// The time that nativeHTTP2RotatingUpstream takes to answer a stream.
+const nativeHTTP2RotatingUpstreamServiceTime = 300 * time.Microsecond
+
+// nativeHTTP2RotatingUpstream answers the first limit streams of a connection,
+// as nginx does with keepalive_requests. It then sends GOAWAY with the last
+// stream that it processed, ignores the streams that follow and ends the
+// connection. refused counts the streams that it ignored and conns the
+// connections that it accepted.
+func nativeHTTP2RotatingUpstream(t *testing.T, limit int) (rawURL string, refused, conns *atomic.Int64) {
+	t.Helper()
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = ln.Close() })
+	refused, conns = new(atomic.Int64), new(atomic.Int64)
+	serve := func(conn net.Conn) {
+		defer conn.Close()
+		fr := nativeHTTP2RawHandshake(t, conn)
+		served, ended := 0, false
+		var last uint32
+		for {
+			frame, err := fr.ReadFrame()
+			if err != nil {
+				return
+			}
+			headers, ok := frame.(*http2.HeadersFrame)
+			if !ok {
+				continue
+			}
+			if served == limit {
+				refused.Add(1)
+				if !ended {
+					ended = true
+					if err := fr.WriteGoAway(last, http2.ErrCodeNo, nil); err != nil {
+						return
+					}
+					// The upstream ends the connection after it answered what it
+					// accepted.
+					_ = conn.SetReadDeadline(time.Now().Add(20 * time.Millisecond))
+				}
+				continue
+			}
+			served++
+			last = headers.StreamID
+			time.Sleep(nativeHTTP2RotatingUpstreamServiceTime)
+			var block bytes.Buffer
+			enc := hpack.NewEncoder(&block)
+			_ = enc.WriteField(hpack.HeaderField{Name: ":status", Value: "200"})
+			if err := fr.WriteHeaders(http2.HeadersFrameParam{StreamID: headers.StreamID, BlockFragment: block.Bytes(), EndStream: true, EndHeaders: true}); err != nil {
+				return
+			}
+		}
+	}
+	go func() {
+		for {
+			conn, err := ln.Accept()
+			if err != nil {
+				return
+			}
+			conns.Add(1)
+			go serve(conn)
+		}
+	}()
+	return "http://" + ln.Addr().String() + "/", refused, conns
+}
+
+// An upstream that ends a connection after a number of requests refuses the
+// requests that are in flight at that moment. They must not all go to the
+// session that is about to end, and every request must be answered.
+func TestNativeHTTP2UpstreamThatRetiresConnectionsOften(t *testing.T) {
+	const workers, perWorker, limit = 48, 100, 20
+	rawURL, refused, conns := nativeHTTP2RotatingUpstream(t, limit)
+	rt, err := buildProxyNativeHTTP2Transport(normalizeProxyRulesConfig(ProxyRulesConfig{}), proxyTransportProfile{}, proxyHTTP2ModeH2C)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer rt.CloseIdleConnections()
+	rt.retryWait = time.Millisecond
+	var failed atomic.Int64
+	var wg sync.WaitGroup
+	for range workers {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			for range perWorker {
+				req, _ := http.NewRequest(http.MethodGet, rawURL, nil)
+				resp, err := rt.RoundTrip(req)
+				if err != nil {
+					failed.Add(1)
+					continue
+				}
+				_, _ = io.Copy(io.Discard, resp.Body)
+				_ = resp.Body.Close()
+				if resp.StatusCode != http.StatusOK {
+					failed.Add(1)
+				}
+			}
+		}()
+	}
+	wg.Wait()
+	requests := int64(workers * perWorker)
+	// With the retries sent to the next oldest session, about 12 % of the
+	// requests failed in this setup, and with the sessions used in turn a few at
+	// most.
+	if failed.Load()*20 > requests {
+		t.Fatalf("%d of %d requests failed (the upstream refused %d streams on %d connections)", failed.Load(), requests, refused.Load(), conns.Load())
+	}
+}
+
+func TestNativeHTTP2RetryPause(t *testing.T) {
+	const wait = time.Second
+	for attempt, base := range []time.Duration{0, wait, 2 * wait, 4 * wait, 8 * wait, 16 * wait, 32 * wait} {
+		for range 50 {
+			if got := nativeHTTP2RetryPause(wait, attempt); got < base || got > base+base/10 {
+				t.Fatalf("pause after attempt %d is %v, want %v to %v", attempt, got, base, base+base/10)
+			}
+		}
+	}
+
+	// An upstream that refuses everything must not hold a request for long.
+	var total time.Duration
+	for attempt := range nativeHTTP2MaxRetries {
+		total += nativeHTTP2RetryPause(nativeHTTP2RetryWait, attempt)
+	}
+	if total >= time.Second {
+		t.Fatalf("the pauses before the retries add up to %v, want less than 1s", total)
+	}
+}
+
+// nativeHTTP2RefusingUpstream refuses every stream with REFUSED_STREAM, or
+// with GOAWAY when goAway is set, and reports each one on refusals.
+func nativeHTTP2RefusingUpstream(t *testing.T, goAway *http2.ErrCode) (rawURL string, refusals chan uint32) {
+	t.Helper()
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = ln.Close() })
+	refusals = make(chan uint32, 64)
+	go func() {
+		for {
+			conn, err := ln.Accept()
+			if err != nil {
+				return
+			}
+			go func() {
+				defer conn.Close()
+				fr := nativeHTTP2RawHandshake(t, conn)
+				for {
+					frame, err := fr.ReadFrame()
+					if err != nil {
+						return
+					}
+					headers, ok := frame.(*http2.HeadersFrame)
+					if !ok {
+						continue
+					}
+					if goAway != nil {
+						err = fr.WriteGoAway(0, *goAway, nil)
+					} else {
+						err = fr.WriteRSTStream(headers.StreamID, http2.ErrCodeRefusedStream)
+					}
+					if err != nil {
+						return
+					}
+					refusals <- headers.StreamID
+				}
+			}()
+		}
+	}()
+	return "http://" + ln.Addr().String() + "/", refusals
+}
+
+// Requests that the upstream did not process are sent again seven times and
+// then fail.
+func TestNativeHTTP2UnprocessedRequestRetryLimit(t *testing.T) {
+	rawURL, refusals := nativeHTTP2RefusingUpstream(t, nil)
+	rt, err := buildProxyNativeHTTP2Transport(normalizeProxyRulesConfig(ProxyRulesConfig{}), proxyTransportProfile{}, proxyHTTP2ModeH2C)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer rt.CloseIdleConnections()
+	rt.retryWait = time.Millisecond
+	req, _ := http.NewRequest(http.MethodGet, rawURL, nil)
+	if _, err := rt.RoundTrip(req); !nativeHTTP2RequestUnprocessed(err) {
+		t.Fatalf("err = %v, want the refusal of the last attempt", err)
+	}
+	if got := len(refusals); got != 8 {
+		t.Fatalf("the upstream saw %d attempts, want 8", got)
+	}
+}
+
+// A request that waits to be sent again leaves when its context ends.
+func TestNativeHTTP2RetryPauseEndsWithContext(t *testing.T) {
+	rawURL, refusals := nativeHTTP2RefusingUpstream(t, nil)
+	rt, err := buildProxyNativeHTTP2Transport(normalizeProxyRulesConfig(ProxyRulesConfig{}), proxyTransportProfile{}, proxyHTTP2ModeH2C)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer rt.CloseIdleConnections()
+	rt.retryWait = time.Hour
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	done := make(chan error, 1)
+	go func() {
+		req, _ := http.NewRequestWithContext(ctx, http.MethodGet, rawURL, nil)
+		_, err := rt.RoundTrip(req)
+		done <- err
+	}()
+	// The first retry follows at once. The pause is after the second refusal.
+	<-refusals
+	<-refusals
+	cancel()
+	// The context may also end just before the pause; then the request fails
+	// with the refusal. Without the check of the context it would wait an hour.
+	if err := <-done; !errors.Is(err, context.Canceled) && !nativeHTTP2RequestUnprocessed(err) {
+		t.Fatalf("err = %v, want context.Canceled or the refusal", err)
+	}
+	if got := len(refusals); got != 0 {
+		t.Fatalf("%d more attempts after the context ended", got)
+	}
+}
+
+// The first request of a connection is not sent again after an error: x/net
+// does not, because a new connection is not likely to be better.
+func TestNativeHTTP2GoAwayWithErrorOnFirstStream(t *testing.T) {
+	for _, code := range []http2.ErrCode{http2.ErrCodeNo, http2.ErrCodeInternal} {
+		t.Run(code.String(), func(t *testing.T) {
+			rawURL, refusals := nativeHTTP2RefusingUpstream(t, &code)
+			rt, err := buildProxyNativeHTTP2Transport(normalizeProxyRulesConfig(ProxyRulesConfig{}), proxyTransportProfile{}, proxyHTTP2ModeH2C)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer rt.CloseIdleConnections()
+			rt.retryWait = time.Millisecond
+			req, _ := http.NewRequest(http.MethodGet, rawURL, nil)
+			_, err = rt.RoundTrip(req)
+			want := 8
+			if code != http2.ErrCodeNo {
+				want = 1
+			}
+			if got := len(refusals); got != want || err == nil {
+				t.Fatalf("attempts = %d err = %v, want %d attempts and an error", got, err, want)
+			}
+		})
+	}
+}
+
+// An upstream may end a connection before a request reaches it. The request
+// may or may not have been processed, so it is sent again only as net/http
+// does: the connection was used before, the request has no body, and its method
+// is safe or the client marked it as idempotent. Then it is sent once.
+func TestNativeHTTP2SendsRequestAgainAfterConnectionEnded(t *testing.T) {
+	for _, tc := range []struct {
+		name   string
+		method string
+		header string
+		body   string
+		reused bool
+		again  bool
+		hints  bool // the upstream sends 103 before the connection ends
+	}{
+		{"GET on a used connection", http.MethodGet, "", "", true, true, false},
+		{"HEAD on a used connection", http.MethodHead, "", "", true, true, false},
+		{"GET on a new connection", http.MethodGet, "", "", false, false, false},
+		{"POST", http.MethodPost, "", "", true, false, false},
+		{"POST with a body", http.MethodPost, "", "x", true, false, false},
+		{"POST with an idempotency key", http.MethodPost, "Idempotency-Key", "", true, true, false},
+		{"PUT", http.MethodPut, "", "", true, false, false},
+		{"GET with a body", http.MethodGet, "", "x", true, false, false},
+		{"GET after an informational response", http.MethodGet, "", "", true, false, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ln, err := net.Listen("tcp", "127.0.0.1:0")
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer ln.Close()
+			// The first connection ends at the stream that is under test: the
+			// second one after a request that used it, else the first.
+			endAt := 1
+			if tc.reused {
+				endAt = 2
+			}
+			streams := make(chan uint32, 8)
+			go func() {
+				for first := true; ; first = false {
+					conn, err := ln.Accept()
+					if err != nil {
+						return
+					}
+					go func(first bool) {
+						defer conn.Close()
+						fr := nativeHTTP2RawHandshake(t, conn)
+						count := 0
+						for {
+							frame, err := fr.ReadFrame()
+							if err != nil {
+								return
+							}
+							headers, ok := frame.(*http2.HeadersFrame)
+							if !ok {
+								continue
+							}
+							count++
+							streams <- headers.StreamID
+							if first && count == endAt {
+								if tc.hints {
+									nativeHTTP2RawWriteHeaders(t, fr, headers.StreamID, false, hpack.HeaderField{Name: ":status", Value: "103"})
+								}
+								return
+							}
+							nativeHTTP2RawWriteHeaders(t, fr, headers.StreamID, true, hpack.HeaderField{Name: ":status", Value: "204"})
+						}
+					}(first)
+				}
+			}()
+			rt, err := buildProxyNativeHTTP2Transport(normalizeProxyRulesConfig(ProxyRulesConfig{}), proxyTransportProfile{}, proxyHTTP2ModeH2C)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer rt.CloseIdleConnections()
+			rt.retryWait = time.Millisecond
+			rawURL := "http://" + ln.Addr().String() + "/"
+			if tc.reused {
+				req, _ := http.NewRequest(http.MethodGet, rawURL, nil)
+				resp, err := rt.RoundTrip(req)
+				if err != nil {
+					t.Fatal(err)
+				}
+				_ = resp.Body.Close()
+				<-streams
+			}
+			var body io.Reader
+			if tc.body != "" {
+				body = strings.NewReader(tc.body)
+			}
+			req, _ := http.NewRequest(tc.method, rawURL, body)
+			if tc.header != "" {
+				req.Header.Set(tc.header, "key")
+			}
+			resp, err := rt.RoundTrip(req)
+			if tc.again {
+				if err != nil || resp.StatusCode != http.StatusNoContent {
+					t.Fatalf("response = %v, err = %v, want 204", resp, err)
+				}
+				_ = resp.Body.Close()
+			} else if err == nil {
+				t.Fatal("the request was sent again")
+			}
+			want := 1
+			if tc.again {
+				want = 2
+			}
+			if got := len(streams); got != want {
+				t.Fatalf("the upstream saw %d attempts, want %d", got, want)
+			}
+		})
+	}
+}
+
+// A new request tries the sessions to an upstream oldest first. A request that
+// is sent again starts at the next session each time, so that the requests that
+// one session refused do not all go to the session that the upstream ends next.
+func TestNativeHTTP2SessionOrder(t *testing.T) {
+	rt := &nativeHTTP2Transport{sessions: map[nativeHTTP2ConnKey][]*nativeHTTP2Session{}}
+	key := nativeHTTP2ConnKey{address: "upstream.test:80"}
+	if got := rt.snapshotSessions(key, true); len(got) != 0 {
+		t.Fatalf("sessions of an unknown upstream: %v", got)
+	}
+	list := []*nativeHTTP2Session{{}, {}, {}}
+	rt.sessions[key] = list
+	for range 4 {
+		if got := rt.snapshotSessions(key, false); got[0] != list[0] || got[1] != list[1] || got[2] != list[2] {
+			t.Fatalf("a new request does not try the oldest session first: %v", got)
+		}
+	}
+	for i := range 7 {
+		got := rt.snapshotSessions(key, true)
+		for j := range list {
+			if got[j] != list[(i+j)%len(list)] {
+				t.Fatalf("request %d that is sent again tries %v, want the sessions from %d on", i, got, i%len(list))
+			}
+		}
+	}
+}
+
+// A request that the Gateway sends again after GOAWAY is still one request to
+// the upstream: one attempt in the transport metrics, no failure in the passive
+// health record, and nothing left in flight.
+func TestProxyUnprocessedRequestSentAgainIsCountedOnce(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+	initConfigDBStoreForTest(t)
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer ln.Close()
+	go func() {
+		// The first connection ends the first request with GOAWAY before it
+		// processed anything. The next ones answer.
+		for first := true; ; first = false {
+			conn, err := ln.Accept()
+			if err != nil {
+				return
+			}
+			go func(first bool) {
+				defer conn.Close()
+				fr := nativeHTTP2RawHandshake(t, conn)
+				for {
+					frame, err := fr.ReadFrame()
+					if err != nil {
+						return
+					}
+					headers, ok := frame.(*http2.HeadersFrame)
+					if !ok {
+						continue
+					}
+					if first {
+						_ = fr.WriteGoAway(0, http2.ErrCodeNo, nil)
+						continue
+					}
+					nativeHTTP2RawWriteHeaders(t, fr, headers.StreamID, true, hpack.HeaderField{Name: ":status", Value: "204"})
+				}
+			}(first)
+		}
+	}()
+	raw := `{
+  "upstreams": [{ "name": "a", "url": ` + strconv.Quote("http://"+ln.Addr().String()) + `, "weight": 1, "enabled": true, "http2_mode": "h2c_prior_knowledge" }],
+  "default_route": {"name":"fallback","action":{"upstream":"a"}},
+  "passive_health_enabled": true,
+  "passive_failure_threshold": 1,
+  "circuit_breaker_enabled": true,
+  "circuit_breaker_open_sec": 30
+}`
+	importProxyRuntimeDBForTest(t, raw)
+	initProxyRuntimeForShortBodyTest(t, raw)
+	r := gin.New()
+	r.NoRoute(ProxyHandler)
+	front := httptest.NewServer(r)
+	defer front.Close()
+	resp, err := http.Get(front.URL + "/")
+	if err != nil {
+		t.Fatal(err)
+	}
+	_ = resp.Body.Close()
+	if resp.StatusCode != http.StatusNoContent {
+		t.Fatalf("status = %d, want 204", resp.StatusCode)
+	}
+	var attempts, errors uint64
+	for _, u := range ProxyTransportMetricsSnapshot().Upstreams {
+		attempts += u.RequestsTotal
+		errors += u.ErrorsTransportTotal
+	}
+	_, _, _, health, _ := ProxyRulesSnapshot()
+	inflight := 0
+	for _, b := range health.Backends {
+		inflight += b.InFlight
+	}
+	if failures, open := proxyBackendHealthForTest(t); attempts != 1 || errors != 0 || failures != 0 || open || inflight != 0 {
+		t.Fatalf("attempts=%d transport errors=%d passive failures=%d open circuit=%v in flight=%d, want 1, 0, 0, none and 0", attempts, errors, failures, open, inflight)
 	}
 }

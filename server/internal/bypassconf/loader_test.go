@@ -2,6 +2,7 @@ package bypassconf
 
 import (
 	"net/url"
+	"strings"
 	"testing"
 
 	"tukuyomi/internal/requestpath"
@@ -156,6 +157,13 @@ func TestParseJSON(t *testing.T) {
 	}
 	if len(scope.Entries) != 1 || scope.Entries[0].Path != "/admin" || scope.Entries[0].ExtraRule != "conf/rules/admin.conf" {
 		t.Fatalf("host entries = %+v", scope.Entries)
+	}
+}
+
+func TestParseRejectsDuplicateNormalizedHosts(t *testing.T) {
+	_, err := Parse(`{"default":{"entries":[]},"hosts":{"example.com":{"entries":[]},"example.com.":{"entries":[]}}}`)
+	if err == nil || !strings.Contains(err.Error(), `duplicate normalized host scope "example.com"`) {
+		t.Fatalf("Parse() error = %v, want duplicate host scope", err)
 	}
 }
 

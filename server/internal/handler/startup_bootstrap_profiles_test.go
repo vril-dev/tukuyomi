@@ -1,6 +1,8 @@
 package handler
 
 import (
+	"net/http"
+	"net/http/httptest"
 	"path/filepath"
 	"strings"
 	"testing"
@@ -32,6 +34,34 @@ func TestStartupProxySeedRaw_UsesImportProfileDefaults(t *testing.T) {
 			got := startupProxySeedRaw("conf/proxy.json", nil, false)
 			if !strings.Contains(got, tc.want) {
 				t.Fatalf("proxy seed missing %q in %s", tc.want, got)
+			}
+		})
+	}
+}
+
+// An import without a proxy seed file takes the profile's built-in rules, which
+// must send a request somewhere on their own.
+func TestStartupProxySeedRaw_ImportProfilesRouteRequests(t *testing.T) {
+	cases := map[string]string{
+		"api-gateway":    "api",
+		"nextjs":         "nextjs",
+		"wordpress":      "wordpress",
+		"release-binary": "protected-api",
+	}
+	for profile, upstream := range cases {
+		t.Run(profile, func(t *testing.T) {
+			t.Setenv(startupBootstrapProfileEnv, profile)
+			prepared, err := prepareProxyRulesRaw(startupProxySeedRaw("conf/proxy.json", nil, false))
+			if err != nil {
+				t.Fatalf("prepare proxy seed: %v", err)
+			}
+			req := httptest.NewRequest(http.MethodGet, "http://site.example.test/", nil)
+			got, err := resolveProxyRouteClassification(req, prepared.cfg)
+			if err != nil {
+				t.Fatalf("resolve route: %v", err)
+			}
+			if len(got.TargetCandidates) != 1 || got.TargetCandidates[0].Name != upstream {
+				t.Fatalf("targets = %+v, want upstream %q", got.TargetCandidates, upstream)
 			}
 		})
 	}

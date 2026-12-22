@@ -67,8 +67,9 @@ guide_cover_render() (
   # no characters of the checkout path have to be escaped in the CSS.
   cp "$GUIDE_COVER_BACKGROUND" "$work/background.jpg"
 
-  local lang_attr tagline subtitle edition_html corner_html
+  local lang_attr eyebrow tagline subtitle edition_html corner_html
   lang_attr="$(guide_cover_escape "$GUIDE_BOOK_LANG")"
+  eyebrow="$(guide_cover_escape "$GUIDE_BOOK_COVER_EYEBROW")"
   tagline="$(guide_cover_escape "$GUIDE_BOOK_COVER_TAGLINE")"
   subtitle="$(guide_cover_escape "$GUIDE_BOOK_SUBTITLE")"
   edition_html="$(guide_cover_escape "$edition")"
@@ -118,7 +119,7 @@ h1 { font-size: calc(250px * var(--s)); margin: calc(70px * var(--s)) 0 0 calc(-
 </head>
 <body><section class="cover"><div class="shade"></div>
 <div class="text">
-<div class="eyebrow">Operation Guide</div>
+<div class="eyebrow">${eyebrow}</div>
 <h1>tukuyomi</h1>
 <div class="tagline">${tagline}</div>
 <div class="subtitle">${subtitle}</div>

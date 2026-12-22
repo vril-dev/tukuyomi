@@ -32,6 +32,11 @@ PHP-FPM が `runtime_id` 単位で master を持ち、その下に複数 vhost �
 これは Perl/Starman 系の memory 利用が大きいことと、worker tuning を vhost
 ごとに行いたいことを考えての設計差分です。
 
+process の名前には app の名前を小文字にしたものを使うため、大文字と小文字の
+違いだけの名前を持つ PSGI app は 2 つ登録できません。検証と保存で拒否します。
+保存済みの設定にすでにある場合、読み込みはできますが、どちらかの名前を変える
+まで保存できません。
+
 ## 11.2　Movable Type の形
 
 Movable Type を tukuyomi の PSGI Runtime App に乗せるときの典型形は次の
@@ -67,7 +72,8 @@ tukuyomi の役割は、
 までです。`mt-config.cgi` のミスは Starman の起動時に出るログで追います。
 
 公開 traffic の routing は、PHP-FPM と同じ形になります。すなわち、
-**`Proxy Rules` から generated PSGI upstream target へ routing** します。
+**`Proxy Rules > Upstreams` に `psgi://<hostname>:<listen_port>` の upstream
+を置き、route から選びます**（第10章 10.5.1 節）。
 Runtime App の `hostname` は **Starman の待ち受け host / address** であり、
 公開 VirtualHost 名ではない、という点も PHP-FPM 章と共通です。
 
@@ -87,12 +93,31 @@ make psgi-down   RUNTIME_APP=mt-site
 これらの `make` target は、`WAF_ADMIN_USERNAME` と `WAF_ADMIN_PASSWORD` で admin API に
 sign in します。その管理者がまだ初期パスワードのときは、そこで止まり、先に管理画面で
 パスワードを変更するよう表示します。変更後は `WAF_ADMIN_PASSWORD` を新しいパスワードに
-設定してください。
+設定してください。接続先は `http://127.0.0.1:9090/tukuyomi-api` で、port は
+`CORAZA_PORT` で変えられます。管理 listener が TLS のとき、または API の
+base path を変えているときは、この target では接続できません。
 
 PHP-FPM では `make php-fpm-up RUNTIME=php83` のように **runtime（言語版）
 単位** で制御するのに対し、PSGI では **Runtime App 単位** で制御するのが
 違いです。Movable Type 1 サイトに対して 1 Starman process が紐づくので、
 複数サイトを同居させる場合はそれぞれの `RUNTIME_APP=...` で個別に動かします。
+
+Starman process は、それぞれ独立したプロセスグループで起動します。Starman master が
+終了した後にまだ動いている worker は、tukuyomi が `SIGKILL` で終了させます。
+worker だけが残ると、worker が待ち受けポートを持ったままになり、process を
+起動し直せなくなるためです。ターミナルで Gateway をフォアグラウンドで動かして
+いるときの Ctrl-C は Gateway にだけ届き、Gateway が終了処理の中で Starman を
+止めます。Gateway がコンテナーの PID 1 の場合の defunct（ゾンビ）については、
+10.7 節の注記を参照してください。
+
+Starman master が接続を受け付け始めた後に自分で終了した場合、tukuyomi は
+2 秒待ってから起動し直します。1 分間に 5 回起動し直しても終了するときは、
+process の状態が `restart_limited` になり、その 1 分が過ぎてから次の起動を
+試みます。接続を受け付ける前に終了した場合は `start_failed` になり、起動し
+直しは予約しません。原因を直した後は、`make psgi-up` ですぐに起動できます。
+次の起動を待っている process には `make psgi-reload` も同じように働きますが、
+`make psgi-down` で止めた process は起動しません。Starman の出力は、runtime の
+ディレクトリにある `starman-supervisor.log` に残ります。
 
 ## 11.4　Build
 

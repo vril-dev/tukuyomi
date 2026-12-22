@@ -7,7 +7,6 @@
 
 - `force_http2` / `h2c_upstream` という runtime-wide のスイッチ
 - `upstreams[].http2_mode` による named upstream 単位の制御
-- direct route target に対する `action.upstream_http2_mode`
 - HTTP / HTTPS が混在する topology の作り方
 
 を順に整理します。HTTP/2 を「どこまで強く要求するか」「cleartext で話すか
@@ -27,7 +26,8 @@ model では、次の 3 種類のモードを使い分けます。
   **HTTP/1.1 のまま**
 - HTTP upstream は HTTP/1.1 のまま
 
-つまり「runtime-wide では HTTP/2 を要求しない」状態の既定値です。
+つまり「runtime-wide では HTTP/2 を要求しない」状態で、key を書かないときは
+この値になります。同梱の seed の設定は `force_http2=true` です。
 
 ### 6.1.2　`force_http2=true`
 
@@ -50,10 +50,10 @@ HTTP/1.1」の挙動です。
 - 影響対象は **runtime 配下の upstream traffic 全体**
   - primary upstream
   - named upstream
-  - route に直接書いた upstream URL
   - active health check
 - 設定される upstream は **すべて `http://` scheme** である必要がある
-- `tls_client_cert` / `tls_client_key` とは併用できない
+- upstream の TLS 設定（runtime-wide と per-upstream の両方）や
+  `upstreams[].http2_mode` とは併用できない
 - 1 つの runtime で `http://` と `https://` を混在させる topology は
   **サポートしません**
 
@@ -92,6 +92,9 @@ named upstream の mode は、active health check、passive health、retry、
 `/status` の backend 情報まで一貫して追従します。`health_check_headers` や
 `health_check_expected_body` / `health_check_expected_body_regex` を使う
 active health check も、選ばれた backend と同じ mode に従います。
+
+mode は route ではなく upstream に指定します。`action.upstream_http2_mode` に
+`default` 以外を指定した route は、検証で拒否されます。
 
 ### 6.2.2　upstream TLS 制御
 
@@ -147,43 +150,8 @@ TLS 設定の前提は次のとおりです。
 - runtime-wide TLS default は HTTPS upstream に適用され、named upstream の
   設定があればそれで上書きされる
 - per-upstream TLS 設定は **`https://` upstream にだけ有効**
-- この slice では direct absolute route target は runtime-wide TLS だけを
-  使い、**per-route TLS override は未対応**
 - `h2c_prior_knowledge` は引き続き `http://` 専用で、upstream TLS 設定は
   使わない
-
-### 6.2.3　direct route target の `upstream_http2_mode`
-
-route の target が **direct absolute upstream URL** のときだけ、
-`action.upstream_http2_mode` または `action.canary_upstream_http2_mode` を
-使います。
-
-```json
-{
-  "routes": [
-    {
-      "name": "h2c-direct",
-      "match": { "path": { "type": "prefix", "value": "/bench" } },
-      "action": {
-        "upstream": "http://h2c-direct.internal:8080",
-        "upstream_http2_mode": "h2c_prior_knowledge"
-      }
-    }
-  ]
-}
-```
-
-direct route target に関する制約:
-
-- route-level override は **named upstream reference には適用しない**
-- direct route target は request 単位の扱いで、active health や
-  `/status.backends` 用の managed backend state は作らない
-- health 管理された混在 topology と安定した observability が必要なら、
-  direct URL ではなく **named upstream** を使う
-
-「実験的に 1 経路だけ h2c で叩きたい」というユースケースには direct route
-target が便利ですが、本番運用で health と observability を求めるなら named
-upstream に寄せるのが基本方針です。
 
 ## 6.3　Runtime で見える項目
 
@@ -211,10 +179,6 @@ Status API では、現在の HTTP/2 / h2c 関連設定を次の field で確認
   に対応しているとき** だけ使う
 - HTTP と HTTPS が混在する upstream topology では、`h2c_upstream=false` を
   維持し、**`upstreams[].http2_mode` を使う**
-- direct absolute HTTPS route target の TLS は runtime-wide default を使う。
-  per-upstream TLS override は named upstream 向け
-- route-level `*_http2_mode` は named upstream reference ではなく
-  **direct absolute upstream URL 用**
 - retry、passive health、active health check、header 付き / body match 付き
   health check は、選ばれた live target と同じ transport mode に追従する
 - `upstream_keepalive_sec` で HTTP/1.1 / HTTPS / h2c upstream dial の TCP
@@ -225,20 +189,42 @@ Status API では、現在の HTTP/2 / h2c 関連設定を次の field で確認
   が閉じた connection や、NAT や firewall が黙って切った connection は、なお
   失敗しうる。`idle_conn_timeout`（既定 90 秒）は upstream の keep-alive の
   timeout より短くし、TCP keepalive は有効のままにすること
-- retry（`retry_attempts`、`retry_methods`）で request を送り直すのは、body
-  をもう一度読める場合だけ。`buffer_request_body` を有効にした route か、body
-  の無い request が当たる。それ以外は 1 回だけ送り、最初の response を返す。
+- retry（`retry_attempts`、`retry_methods`）は、pool の中の別の target に
+  1 回ずつ送り直す。upstream が 1 つの route では再送しない。また、送り直す
+  のは body をもう一度読める場合だけ。`buffer_request_body`（proxy 全体の
+  設定）を有効にしているときか、body の無い request が当たる。それ以外は
+  1 回だけ送り、最初の response を返す。
   1.7.3 からは、`Content-Length` も `Content-Type` も付けない HTTP/3 の
   request（browser の `GET` など）に body が無ければ、その path を WAF が
   検査するかどうかにかかわらず、body の無い request として扱う。送り直す
   ことも、response cache を使うこともできる
+- HTTP/2 の upstream が GOAWAY または `REFUSED_STREAM` で「処理していない」と
+  知らせた request は、`retry_attempts` の設定が無くても送り直す。
+  1 回目はすぐに、その後は 10 ミリ秒、20 ミリ秒、40 ミリ秒…の間隔を空けて、
+  最大 7 回。間隔の合計は 1 秒に満たない。body をもう一度読めない request と、
+  エラーコード付きの GOAWAY を受けた connection の最初の request は送り直さない。
+  upstream が処理したかもしれない request は、`net/http` と同じく、次をすべて
+  満たす場合だけ 1 回送り直す。その connection で先に別の request を送っていた
+  こと、response が 1 バイトも届く前に connection が終わったこと、body が無い
+  こと、method が `GET`・`HEAD`・`OPTIONS`・`TRACE` のどれかであるか
+  `Idempotency-Key`・`X-Idempotency-Key` header が付いていること。新しい request
+  は、開いている HTTP/2 の connection を古いものから順に試す。送り直しで最初に
+  試す connection は、送り直し 1 回ごとに（ほかの request の分も数えて）1 つずつ
+  ずらす。nginx の `keepalive_requests` のように一定数の request で connection を
+  閉じる upstream でも、断られた request が、次に閉じられる connection へ
+  集中しないようにするため
 - body の無い request は、body の framing を付けずに upstream へ送る。
   HTTP/1 の upstream には空の chunked body を送らず、HTTP/2 の upstream には
   空の DATA frame を送らない。body の無い `POST`、`PUT`、`PATCH` には
   `Content-Length: 0` を付ける
-- HTTP/2 または HTTP/3 の client から届いた、trailer だけで body のデータが
-  無い request は、HTTP/2 と HTTP/1 のどちらの upstream にも、trailer を
-  付けたまま転送する
+- HTTP/2 または HTTP/3 の client が `Trailer` header で予告した trailer は、
+  body のデータの有無にかかわらず、HTTP/2 と HTTP/1 のどちらの upstream へも
+  転送する。値は body の終わりで読むので、client が最後にしか分からない値
+  （チェックサムや最終ステータスなど）も届く。trailer を予告した request は、
+  HTTP/1 の upstream へは chunked body で、HTTP/2 の upstream へは
+  `content-length` 無しで送る。予告の無い trailer は、upstream に届かないことが
+  ある。trailer を予告しない request は、client が送った framing のまま送る。HTTP/1 の
+  client の trailer は転送しない
 
 ## 6.5　次章への橋渡し
 

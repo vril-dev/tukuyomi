@@ -23,7 +23,9 @@ State the conclusions up front:
   control-plane server path.
 
 In short, **lower-level listener fan-out knobs are not added** to
-`tukuyomi`.
+`tukuyomi`. What is not adopted is receiving on one address through
+several sockets (fan-out). Having several listeners on different
+addresses, as with `server.public_listeners`, is outside this decision.
 
 ## 14.2 Why we parked it at evaluation
 
@@ -47,7 +49,7 @@ supported runtime** today.
 ### 14.2.1 The Docker published-port symptom
 
 While the experimental listener fan-out was enabled, simple health
-probes against a Docker port-published runtime **failed**:
+probes against a Docker port-published runtime **could fail**.
 
 The probe used:
 
@@ -169,12 +171,12 @@ Current policy:
   product requirement, that is a **separate task with its own smoke
   contract**.
 
-In other words, **the local-DX needs of Docker should not pull
+In other words, **the local-DX needs of Docker should not drive
 production-grade listener decisions**.
 
 ## 14.6 Benchmark gate shape (for reopening)
 
-A future reopen requires **a comparison against the existing benchmark
+A future reopen requires **a comparison run on the existing benchmark
 harness with a fixed recipe**.
 
 The base command is the one from §14.2.2. The comparison is
@@ -229,7 +231,7 @@ satisfied**:
   Single-listener is the supported runtime.
 - The evaluation found Docker published-port `connection reset` and
   large fail-rate increases in benchmarks.
-- Bottleneck evidence sits with WAF / routing / cache, so we
+- The bottleneck may also lie in WAF / routing / cache, so we
   prioritize upstream transport tuning, metrics, backpressure, cache,
   and compression first.
 - Reopening is gated on **Tier A benchmark improvements + clean smoke
@@ -238,6 +240,6 @@ satisfied**:
 ## 14.10 Bridge to the next chapter
 
 We have framed the listener topology. Chapter 15 covers what runs on
-that single listener — **HTTPS and HTTP/3** — including built-in TLS
+that single listener — **TLS, HTTP/2 and HTTP/3** — including built-in TLS
 termination, ACME automatic refresh, the dedicated UDP listener for
 HTTP/3, and HTTP/3 public-entry smoke.

@@ -348,15 +348,15 @@ func Parse(compressed []byte) (Parsed, error) {
 			}
 			continue
 		}
+		if hdr.Size > MaxUncompressedBytes-uncompressedSize {
+			return Parsed{}, fmt.Errorf("runtime artifact exceeds %d uncompressed bytes", MaxUncompressedBytes)
+		}
 		actual, err := hashEntry(tr, hdr.Size, int64(hdr.Mode)&0o777, keepMetadataBody(name))
 		if err != nil {
 			return Parsed{}, err
 		}
 		filesByArchivePath[name] = actual
 		uncompressedSize += actual.SizeBytes
-		if uncompressedSize > MaxUncompressedBytes {
-			return Parsed{}, fmt.Errorf("runtime artifact exceeds %d uncompressed bytes", MaxUncompressedBytes)
-		}
 		if len(filesByArchivePath) > MaxFiles {
 			return Parsed{}, fmt.Errorf("runtime artifact exceeds %d files", MaxFiles)
 		}

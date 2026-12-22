@@ -96,7 +96,19 @@ type httpTracingStatusWriter struct {
 	status int
 }
 
+// Unwrap lets the proxy and http.ResponseController reach the wrapped writer,
+// which knows whether the response has been sent.
+func (w *httpTracingStatusWriter) Unwrap() http.ResponseWriter {
+	return w.ResponseWriter
+}
+
 func (w *httpTracingStatusWriter) WriteHeader(status int) {
+	// An informational response such as 103 Early Hints or 100 Continue goes
+	// before the final one, which must still be written and recorded.
+	if status >= 100 && status < 200 && status != http.StatusSwitchingProtocols {
+		w.ResponseWriter.WriteHeader(status)
+		return
+	}
 	if w.status != 0 {
 		return
 	}

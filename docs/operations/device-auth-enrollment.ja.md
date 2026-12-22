@@ -43,6 +43,8 @@ Center でデバイスを承認した後、Gateway は Center をポーリング
 
 Center runtime build は、Center host 側の builder support を前提にします。たとえば Docker を使う PHP-FPM ／ PSGI build flow です。Center deployment のために Gateway 側へ Docker は不要です。Gateway はポーリングで pending request を受け取り、artifact metadata と target を検証し、圧縮済み artifact をダウンロードして Gateway ローカルの runtime をインストールまたは削除します。
 
+Center は、artifact のアーカイブを DB のレコードとは別のファイルとして保持します（既定では `data/persistent/center/runtime-artifacts/` の下）。このファイルが無い artifact はインストールできないので、DB と一緒にバックアップしてください。ファイルが失われても、保存したときと同じアーカイブが手元にあれば、`POST /center-api/runtime-artifacts/import`（JSON の `artifact_b64` にアーカイブを入れる）でもう一度 import すると、Center がファイルを書き直します。レコードは残っているため、応答の status は `duplicate` になります。ビルドし直したアーカイブはハッシュが異なるため、代わりには使えません。Center UI には import がなく、Center 自身がビルドした artifact をダウンロードする機能もないため、その artifact を元に戻す方法はバックアップだけです。
+
 runtime request は配信キューです。Gateway が取得する前であれば取り消せます。dispatch 後は、Gateway 側の apply status と runtime inventory を正とします。runtime 削除は Center と Gateway の両側で安全確認を行います。Center は最新の usage state から削除可能な場合だけ操作を有効化し、Gateway も local runtime file を削除する直前に Runtime App 参照と実行中プロセスを再確認します。
 
 runtime が稼働中のとき、Gateway はインストールのために一度停止し、完了後に起動し直します。停止後にインストールが失敗した場合も runtime を起動し直し、失敗は apply status として報告します。
@@ -117,7 +119,7 @@ Docker ランタイムが `host.docker.internal` を提供しない場合は、�
 
 ## Center URL のルール
 
-Gateway が受け付ける Center URL は HTTP または HTTPS です。userinfo のクレデンシャルは指定できません。パスは空、`/`、または `/v1/enroll` のいずれかのみ受け付けます。
+Gateway が受け付ける Center URL は HTTP または HTTPS です。userinfo のクレデンシャルは指定できません。パスは、空、`/`、`/v1/enroll` のほか、Center の Gateway 向け API の基底パス（既定は `/center-api`）や、手前のリバースプロキシで付けた基底パスも指定できます。末尾が `/v1/enroll` なら取り除いて扱います。クエリとフラグメントは指定できません。
 Gateway は登録申請の送信先を、Center の `/v1/enroll` へ正規化します。
 
 Gateway がたどるリダイレクトは、Center URL とスキーム、ホスト、ポートが同じものだけです。それ以外のリダイレクトでは登録に失敗します。`http://` のアドレスが `https://` へリダイレクトする場合は、最初から `https://` の URL を指定してください。
@@ -150,9 +152,9 @@ Gateway は現在、1 つのローカルデバイス識別子のみを所有し�
 ## トークンの取り扱い
 
 - 登録トークンはシークレットとして扱ってください
-- 出荷バッチやロールアウトバッチでは、有効期限が短い、もしくは利用回数が少ないトークンを推奨します
-- ロールアウトのウィンドウが終了したトークンは revoke してください
-- 登録トークンを revoke すると、そのトークンで承認済みとなった登録済みデバイスも `revoked` になります。Center は監査用にデバイスレコードを残しますが、Gateway は次回の `Check Center status` 後にプロキシのトラフィックをロックします。同じトークンに紐づく保留中の登録申請も同時に reject されるため、後から承認されることはありません
+- 出荷バッチやロールアウトバッチでは、`Expires at` を必ず入れ、利用回数も台数に合わせて絞ったトークンを使ってください。Center の既定では、`Expires at` を入れないトークンに期限はありません（Center の `Settings` の `Enrollment token defaults` にある `Default token TTL days` を設定すると、期限が付きます）
+- 期限が切れたトークンや、利用回数を使い切ったトークンは、revoke せずにそのまま置いてください。新しい登録には使えず、画面には `Cannot enroll` と表示されます。revoke するのは、トークンが漏れたなど、登録を止める必要があるときだけにしてください
+- 登録トークンを revoke すると、そのトークンで承認済みとなった登録済みデバイスも `revoked` になります。Center は監査用にデバイスレコードを残しますが、Gateway は次回の `Check Center status` 後にプロキシのトラフィックをロックします。同じトークンに紐づく保留中の登録申請も同時に reject されるため、後から承認されることはありません。そのデバイスの待機中と実行中の Remote SSH セッションもすぐに終了します。revoke されたデバイスは、新しいトークンを作り、各 Gateway の `Center Enrollment` で承認を申請し直し、Center で承認するまで戻りません
 - revoke または archive 済みのデバイスは、ステータス要求への応答で自分の状態を受け取れますが、Center は報告内容を保存しなくなります。最終確認時刻、プラットフォームとランタイムの一覧、プロキシルール・WAF ルール・アプリ配布の適用ステータスは、revoke した時点のまま変わりません
 - Gateway は Center URL とローカルの識別子状態を保存しますが、登録トークンは保存しません
 - 登録トークンは登録時の証明用です。実行時の認可は、Gateway がキャッシュしている Center のデバイスステータスで判定します
@@ -226,7 +228,7 @@ Center が同時に読むアップロードは、設定スナップショット�
 - `edge device authentication is not enabled in the running process`: `IoT / Edge Mode` を保存後に、Gateway を再起動してください
 - `enrollment token is required`: Center で作成したトークンを、Gateway の `Center Enrollment` に貼り付けてください
 - `invalid enrollment token`: トークンが誤っている、revoke 済み、期限切れ、利用回数の上限に到達済み、または別の Center DB のトークンです
-- `local device identity already exists with a different device_id/key_id`: 既存のローカル識別子の値を使うか、意図的にローカル Gateway の識別子状態をリセットしてください
+- `local device identity already exists with a different device_id`（`key_id` が違う場合は末尾が `different key_id`）: 既存のローカル識別子の値を使うか、意図的にローカル Gateway の識別子状態をリセットしてください
 - `center status response exceeds the size limit`: Gateway が読むステータス応答は最大 2 MiB です。全体を読めなかった応答の割り当ては適用しません。Center が送る応答はこれよりずっと小さく、アプリ配布の切り替え前後のスクリプトは各 64 KiB までです。Gateway と Center の間にある機器と、Gateway が Runtime App について報告するルートの大きさを確認してください
 
 通常の外部 Center 登録でサポートしているオペレーターの操作起点は、Gateway の `Options > Center Enrollment`、またはその画面が使用する管理 API です。`INSTALL_ROLE=center-protected` と `CENTER_PROTECTED_PREVIEW=1` は同一 owner のローカル構成だけの例外で、enrollment token なしに Gateway identity と Center 承認を bootstrap します。

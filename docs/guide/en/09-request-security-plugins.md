@@ -15,7 +15,7 @@ not for crossing an ABI.
 Start with **where `request_security_plugins` sits**. It is no longer
 the first request-extension layer.
 
-Before request-security plugins run, `[proxy]` runs
+Before request-security plugins run, the proxy runs
 **`request_metadata_resolvers`**. This is an enrichment-only phase
 responsible for normalizing typed request metadata such as:
 
@@ -28,8 +28,8 @@ The current ordering is:
 1. Proxy request entry
 2. **Request metadata resolvers**
 3. Country block
-4. Rate limit
-5. **Request-security plugins**
+4. **Request-security plugins**
+5. Rate limit
 6. WAF / CRS
 
 The rules are clean:
@@ -53,13 +53,14 @@ type requestSecurityPlugin interface {
     Name() string
     Phase() requestSecurityPluginPhase
     Enabled() bool
-    Handle(c *gin.Context, ctx *requestSecurityPluginContext) bool
+    Handle(c *proxyServeContext, ctx *requestSecurityPluginContext) bool
 }
 ```
 
-- `Phase()` returns one of:
-  - `requestSecurityPluginPhasePreWAF`
-  - `requestSecurityPluginPhasePostWAF`
+- `Phase()` returns `requestSecurityPluginPhasePreWAF`. A constant
+  `requestSecurityPluginPhasePostWAF` also exists, but the proxy does not run
+  plugins of that phase today, so a plugin that returns `PostWAF` is never
+  called.
 - The return of `Handle(...)`:
   - `true`: continue to the next plugin.
   - `false`: the request is considered handled or blocked; stop the
@@ -209,8 +210,6 @@ A minimal plugin that aborts with `451` whenever it sees
 ```go
 package handler
 
-import "github.com/gin-gonic/gin"
-
 type sampleRequestSecurityPlugin struct{}
 
 func init() {
@@ -233,7 +232,7 @@ func (p *sampleRequestSecurityPlugin) Enabled() bool {
     return true
 }
 
-func (p *sampleRequestSecurityPlugin) Handle(c *gin.Context, ctx *requestSecurityPluginContext) bool {
+func (p *sampleRequestSecurityPlugin) Handle(c *proxyServeContext, ctx *requestSecurityPluginContext) bool {
     if c.GetHeader("X-Tukuyomi-Sample-Block") == "1" {
         c.AbortWithStatus(451)
         return false
@@ -283,7 +282,7 @@ To close, the rules to keep in mind when writing a plugin:
 - `request_security_plugins` is the decision layer. Enrichment is the
   metadata resolver's responsibility.
 - The plugin interface has four methods — `Name / Phase / Enabled /
-  Handle`. `Phase` is preWAF or postWAF.
+  Handle`. `Phase` is preWAF (postWAF is defined but unused).
 - Plugins cooperate within a single request by publishing
   `SecurityEvent` on the bus.
 - Distinguish dry_run from enforced; keep feedback bounded.

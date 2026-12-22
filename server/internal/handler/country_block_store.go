@@ -324,6 +324,9 @@ func parseCountryBlockJSON(raw string) (countryBlockFile, error) {
 		if err != nil {
 			return countryBlockFile{}, fmt.Errorf("hosts[%q]: %w", rawHost, err)
 		}
+		if _, exists := next.Hosts[hostKey]; exists {
+			return countryBlockFile{}, fmt.Errorf("hosts[%q]: duplicate normalized host scope %q", rawHost, hostKey)
+		}
 		codes, err := normalizeCountryCodes(scope.BlockedCountries, fmt.Sprintf("hosts[%q].blocked_countries", rawHost))
 		if err != nil {
 			return countryBlockFile{}, err

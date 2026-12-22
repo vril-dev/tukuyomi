@@ -22,17 +22,31 @@ type testAdminAuditEntry struct {
 	Count   int    `json:"count"`
 }
 
-func TestAdminAuditActorPrefersOperatorIdentity(t *testing.T) {
+func TestAdminAuditActorIgnoresActorHeader(t *testing.T) {
 	gin.SetMode(gin.TestMode)
 
-	rec := httptest.NewRecorder()
-	c, _ := gin.CreateTestContext(rec)
-	req := httptest.NewRequest(http.MethodGet, "/", nil)
-	req.Header.Set("X-Tukuyomi-Actor", "alice@example.com")
-	c.Request = req
+	for _, tc := range []struct {
+		name          string
+		authenticated string
+		want          string
+	}{
+		{name: "authenticated name", authenticated: "operator-user", want: "operator-user"},
+		{name: "no authenticated name", want: "unknown"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			rec := httptest.NewRecorder()
+			c, _ := gin.CreateTestContext(rec)
+			req := httptest.NewRequest(http.MethodPut, "/", nil)
+			req.Header.Set("X-Tukuyomi-Actor", "owner")
+			c.Request = req
+			if tc.authenticated != "" {
+				c.Set("tukuyomi.admin_auth_fallback_actor", tc.authenticated)
+			}
 
-	if got := adminAuditActor(c); got != "alice@example.com" {
-		t.Fatalf("actor=%q want=%q", got, "alice@example.com")
+			if got := adminAuditActor(c); got != tc.want {
+				t.Fatalf("actor=%q want=%q", got, tc.want)
+			}
+		})
 	}
 }
 
@@ -91,7 +105,7 @@ func TestAppendAndReadAdminAuditLatest(t *testing.T) {
 	rec := httptest.NewRecorder()
 	c, _ := gin.CreateTestContext(rec)
 	req := httptest.NewRequest(http.MethodGet, "/", nil)
-	req.Header.Set("X-Tukuyomi-Actor", "alice@example.com")
+	c.Set("tukuyomi.admin_auth_fallback_actor", "alice@example.com")
 	req.RemoteAddr = "198.51.100.30:4000"
 	req.Header.Set("X-Real-IP", "203.0.113.7")
 	req.Header.Set("X-Forwarded-For", "203.0.113.8")
@@ -165,5 +179,78 @@ func TestReadAdminAuditLatestDecodeErrorIsLabeled(t *testing.T) {
 	}
 	if !strings.Contains(err.Error(), "decode proxy audit entry") {
 		t.Fatalf("err=%v", err)
+	}
+}
+
+func TestConfigVersionsRecordTheSignedInUser(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+	restoreSites := setSiteTLSGlobalsForTest(t)
+	defer restoreSites()
+	restore := resetPHPProxyFoundationForTest(t)
+	defer restore()
+	t.Chdir(t.TempDir())
+
+	site := func(upstream string) string {
+		return `{"sites":[{"name":"a","hosts":["a.example.com"],"default_upstream":"` + upstream + `","tls":{"mode":"legacy"}}]}`
+	}
+	app := func(port string) string {
+		return `{"vhosts":[{"name":"s1","mode":"static","hostname":"127.0.0.1","listen_port":` + port + `,"document_root":"data/runtime-sites/s1/public"}]}`
+	}
+	task := func(command string) string {
+		return `{"tasks":[{"name":"a","enabled":true,"schedule":"* * * * *","timezone":"UTC","command":"` + command + `"}]}`
+	}
+
+	siteETag, _, _ := initSiteAndProxyRuntimeForTest(t, site("http://127.0.0.1:8081"))
+	inventoryPath := filepath.Join("data", "php-fpm", "inventory.json")
+	inventory := importPHPRuntimeInventoryDBForTest(t, defaultPHPRuntimeInventoryRaw, inventoryPath)
+	importVhostRuntimeDBForTest(t, app("9401"), inventory)
+	if err := InitPHPRuntimeInventoryRuntime(inventoryPath, 2); err != nil {
+		t.Fatalf("InitPHPRuntimeInventoryRuntime: %v", err)
+	}
+	if err := InitVhostRuntime(filepath.Join("data", "php-fpm", "vhosts.json"), 2); err != nil {
+		t.Fatalf("InitVhostRuntime: %v", err)
+	}
+	if _, err := getLogsStatsStore().writeScheduledTaskConfigVersion("", ScheduledTaskConfigFile{}, configVersionSourceImport, "", "test scheduled tasks import", 0); err != nil {
+		t.Fatalf("writeScheduledTaskConfigVersion: %v", err)
+	}
+	if err := InitScheduledTaskRuntime(filepath.Join("data", "scheduled-tasks.json"), 2); err != nil {
+		t.Fatalf("InitScheduledTaskRuntime: %v", err)
+	}
+	_, vhostETag, _, _ := VhostConfigSnapshot()
+	_, taskETag, _, _, _ := ScheduledTaskConfigSnapshot()
+
+	for _, tc := range []struct {
+		domain   string
+		put      gin.HandlerFunc
+		rollback gin.HandlerFunc
+		etag     string
+		raw      string
+	}{
+		{domain: siteConfigDomain, put: PutSites, rollback: RollbackSites, etag: siteETag, raw: site("http://127.0.0.1:8082")},
+		{domain: vhostConfigDomain, put: PutRuntimeApps, rollback: RollbackRuntimeApps, etag: vhostETag, raw: app("9402")},
+		{domain: scheduledTaskConfigDomain, put: PutScheduledTasks, rollback: RollbackScheduledTasks, etag: taskETag, raw: task("/usr/bin/env true")},
+	} {
+		for _, step := range []struct {
+			handler gin.HandlerFunc
+			user    string
+		}{{handler: tc.put, user: "alice"}, {handler: tc.rollback, user: "bob"}} {
+			rec := httptest.NewRecorder()
+			c, _ := gin.CreateTestContext(rec)
+			c.Request = httptest.NewRequest(http.MethodPut, "/", strings.NewReader(mustJSON(map[string]string{"raw": tc.raw})))
+			c.Request.Header.Set("Content-Type", "application/json")
+			c.Request.Header.Set("If-Match", tc.etag)
+			c.Set("tukuyomi.admin_auth_fallback_actor", step.user)
+			step.handler(c)
+			if rec.Code != http.StatusOK {
+				t.Fatalf("%s by %s: status=%d body=%s", tc.domain, step.user, rec.Code, rec.Body.String())
+			}
+			version, found, err := getLogsStatsStore().loadActiveConfigVersion(tc.domain)
+			if err != nil || !found {
+				t.Fatalf("%s: load version found=%v err=%v", tc.domain, found, err)
+			}
+			if version.Actor != step.user {
+				t.Errorf("%s %s: actor=%q want %q", tc.domain, version.Source, version.Actor, step.user)
+			}
+		}
 	}
 }

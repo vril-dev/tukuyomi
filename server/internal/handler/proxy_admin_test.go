@@ -112,9 +112,9 @@ func TestPutProxyRulesAppendsAuditEntry(t *testing.T) {
 	req := httptest.NewRequest(http.MethodPut, "/proxy-rules", bytes.NewReader(body))
 	req.Header.Set("Content-Type", "application/json")
 	req.Header.Set("If-Match", etag)
-	req.Header.Set("X-Tukuyomi-Actor", "alice@example.com")
 	req.Header.Set("X-Real-IP", "203.0.113.10")
 	c.Request = req
+	c.Set("tukuyomi.admin_auth_fallback_actor", "alice@example.com")
 
 	PutProxyRules(c)
 
@@ -184,9 +184,9 @@ func TestRollbackProxyRulesAppendsAuditEntry(t *testing.T) {
 	rec := httptest.NewRecorder()
 	c, _ := gin.CreateTestContext(rec)
 	req := httptest.NewRequest(http.MethodPost, "/proxy-rules/rollback", nil)
-	req.Header.Set("X-Tukuyomi-Actor", "ops@example.com")
 	req.Header.Set("X-Real-IP", "198.51.100.44")
 	c.Request = req
+	c.Set("tukuyomi.admin_auth_fallback_actor", "ops@example.com")
 
 	RollbackProxyRulesHandler(c)
 
@@ -252,8 +252,8 @@ func TestGetProxyRulesAuditHandlerReadsDBApplyAndRollback(t *testing.T) {
 	putReq := httptest.NewRequest(http.MethodPut, "/proxy-rules", bytes.NewReader(putBody))
 	putReq.Header.Set("Content-Type", "application/json")
 	putReq.Header.Set("If-Match", etag)
-	putReq.Header.Set("X-Tukuyomi-Actor", "alice@example.com")
 	putCtx.Request = putReq
+	putCtx.Set("tukuyomi.admin_auth_fallback_actor", "alice@example.com")
 	PutProxyRules(putCtx)
 	if putRec.Code != http.StatusOK {
 		t.Fatalf("put status=%d body=%s", putRec.Code, putRec.Body.String())
@@ -262,8 +262,8 @@ func TestGetProxyRulesAuditHandlerReadsDBApplyAndRollback(t *testing.T) {
 	rollbackRec := httptest.NewRecorder()
 	rollbackCtx, _ := gin.CreateTestContext(rollbackRec)
 	rollbackReq := httptest.NewRequest(http.MethodPost, "/proxy-rules/rollback", nil)
-	rollbackReq.Header.Set("X-Tukuyomi-Actor", "ops@example.com")
 	rollbackCtx.Request = rollbackReq
+	rollbackCtx.Set("tukuyomi.admin_auth_fallback_actor", "ops@example.com")
 	RollbackProxyRulesHandler(rollbackCtx)
 	if rollbackRec.Code != http.StatusOK {
 		t.Fatalf("rollback status=%d body=%s", rollbackRec.Code, rollbackRec.Body.String())

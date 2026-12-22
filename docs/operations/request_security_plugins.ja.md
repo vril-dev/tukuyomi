@@ -23,8 +23,8 @@
 1. プロキシのリクエスト受け付け
 2. リクエストメタデータリゾルバ
 3. 国別ブロック
-4. レート制限
-5. リクエストセキュリティプラグイン
+4. リクエストセキュリティプラグイン
+5. レート制限
 6. WAF ／ CRS
 
 ルール:
@@ -45,13 +45,11 @@ type requestSecurityPlugin interface {
     Name() string
     Phase() requestSecurityPluginPhase
     Enabled() bool
-    Handle(c *gin.Context, ctx *requestSecurityPluginContext) bool
+    Handle(c *proxyServeContext, ctx *requestSecurityPluginContext) bool
 }
 ```
 
-- `Phase()`:
-  - `requestSecurityPluginPhasePreWAF`
-  - `requestSecurityPluginPhasePostWAF`
+- `Phase()`: `requestSecurityPluginPhasePreWAF` を返します。`requestSecurityPluginPhasePostWAF` という定数もありますが、現在のプロキシはこのフェーズのプラグインを呼び出さないため、`PostWAF` を返すプラグインは実行されません。
 - `Handle(...)` の戻り値:
   - `true`: 次のプラグインへ処理を進める
   - `false`: リクエストは処理済みまたはブロック済みとみなし、チェーンを停止する
@@ -165,8 +163,6 @@ type requestSecurityPluginFactory func() requestSecurityPlugin
 ```go
 package handler
 
-import "github.com/gin-gonic/gin"
-
 type sampleRequestSecurityPlugin struct{}
 
 func init() {
@@ -189,7 +185,7 @@ func (p *sampleRequestSecurityPlugin) Enabled() bool {
     return true
 }
 
-func (p *sampleRequestSecurityPlugin) Handle(c *gin.Context, ctx *requestSecurityPluginContext) bool {
+func (p *sampleRequestSecurityPlugin) Handle(c *proxyServeContext, ctx *requestSecurityPluginContext) bool {
     if c.GetHeader("X-Tukuyomi-Sample-Block") == "1" {
         c.AbortWithStatus(451)
         return false

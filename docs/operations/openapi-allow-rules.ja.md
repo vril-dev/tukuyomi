@@ -215,7 +215,7 @@ Center を使わない場合は、1.7.1 の `tukuyomi openapi-rules` で、同�
 - ヘッダー、パス、クッキーの配列と、`explode: true` の `form` でないクエリパラメーターの配列は、一つの文字列として検査します。
 - 小数を取る `number` の範囲は検査しません。Coraza の `@lt` と `@gt` が整数で比べるためです。
 - パスや操作に書いた `servers` は無視します。
-- Center はルールセットをデータベースに保存します。Center の WAF rule 配布と同じく、SQLite と PostgreSQL で動きます。
+- Center はルールセットをデータベースに保存します。Center の WAF rule 配布と同じく、SQLite、MySQL、PostgreSQL で動きます。
 
 ## 警告のコード
 

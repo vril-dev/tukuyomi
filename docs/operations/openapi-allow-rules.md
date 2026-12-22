@@ -394,7 +394,7 @@ the appendix. Until then the same `404` applies.
   `@lt` and `@gt` compare integers.
 - `servers` on a path or an operation are ignored.
 - Center keeps rule sets in its database. Like the rest of Center WAF rule
-  distribution, this works with SQLite and PostgreSQL.
+  distribution, this works with SQLite, MySQL and PostgreSQL.
 
 ## Warning codes
 

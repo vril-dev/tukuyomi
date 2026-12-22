@@ -156,14 +156,14 @@ make compose-up
 PUID="$(id -u)" GUID="$(id -g)" docker compose build coraza
 PUID="$(id -u)" GUID="$(id -g)" docker compose --profile scheduled-tasks stop coraza scheduled-task-runner
 PUID="$(id -u)" GUID="$(id -g)" docker compose run --rm --no-deps coraza /app/server bootstrap-scheduled-task-defaults
-PUID="$(id -u)" GUID="$(id -g)" docker compose --profile scheduled-tasks up -d coraza scheduled-task-runner
+PUID="$(id -u)" GUID="$(id -g)" docker compose --profile scheduled-tasks up -d --build coraza scheduled-task-runner
 ```
 
 `artisan schedule:run` のようなアプリケーション側ジョブは、アプリケーションツリーを `coraza` と `scheduled-task-runner` の両方へマウントする必要があります。配置環境ごとの上書きファイルとして [docs/build/docker-compose.scheduled-tasks.app.example.yml](../build/docker-compose.scheduled-tasks.app.example.yml) を使ってください。
 
 現在の sidecar 実行モデルは明示的です。shell loop がイメージ内のプロキシバイナリを `run-scheduled-tasks` 付きで呼び出し、次の分境界まで sleep します。
 
-障害時の扱いも明示的です。`run-scheduled-tasks` が non-zero を返した場合、sidecar も non-zero で終了し、障害を握り潰さずにコンテナの restart policy へ渡します。
+障害時の扱いも明示的です。`run-scheduled-tasks` が non-zero を返した場合、sidecar も non-zero で終了し、障害を握り潰さずにコンテナの restart policy へ渡します。タスクのコマンドが 0 以外で終了したときも、`run-scheduled-tasks` は終了コード 1 で終わります。その場合も sidecar は再起動し、systemd の service は failed になります。
 
 リクエストを処理するメインのプロキシコンテナに `crond` を同居させるより、scheduler を分離する構成を推奨します。`make gateway-preview-up` でも preview 専用の scheduler sidecar を起動します。継続的な scheduler 障害は、sidecar のログと restart 回数で確認してください。
 

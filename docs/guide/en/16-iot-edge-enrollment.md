@@ -1,6 +1,6 @@
 # Chapter 16. IoT / Edge device enrollment
 
-The closing chapter of Part VI covers the optional **IoT / Edge device
+This chapter covers the optional **IoT / Edge device
 enrollment (`device-auth-enrollment`)** feature. It is the workflow for
 **registering a device identity from Tukuyomi Gateway with Tukuyomi
 Center**, used by deployments that need edge / device controls.
@@ -13,8 +13,8 @@ A note up front:
 > deployment.**
 
 Normal Web / VPS deployments can leave `IoT / Edge Mode` **OFF**.
-Device authentication / Center approval covered here is the feature
-for **wanting a device identity confirmed centrally per deployment** —
+Device authentication / Center approval covered here is for deployments
+that need **a device identity confirmed centrally** —
 
 - An **edge gateway** that obtains its identity at install time at the
   field site after factory shipment.
@@ -148,6 +148,17 @@ target, store it as a compressed artifact, and assign it to the
 Gateway. Each build pulls the current official base image, so the
 Center host needs access to the container registry (Docker Hub by
 default). Existing compatible artifacts can also be assigned directly.
+
+Center keeps the archive of each artifact as a file next to its database
+record, by default under `data/persistent/center/runtime-artifacts/`. Back up
+these files together with the database: without its file, an artifact cannot be
+installed any more. If you still have the archive that was
+stored, import it again with `POST /center-api/runtime-artifacts/import` (JSON
+body with the archive in `artifact_b64`), and Center writes the missing file
+again. The answer has the status `duplicate`, because the record exists. An
+archive that was built again has another hash and cannot replace the file. The
+Center UI has no import, and it offers no download of an artifact that Center
+built itself, so for those the backup is the only way back.
 
 Runtime changes are not applied by the Center HTTP request itself.
 They become **pending runtime requests**. The Gateway receives those
@@ -303,10 +314,10 @@ CENTER_PREVIEW_PERSIST=1 \
 make fleet-preview-up
 ```
 
-In that mode, Center still runs separately, while Gateway seeds `/center-ui`,
-the operator-facing `/center-manage-api`, and the Gateway/device-facing
-`/center-api` path to Center over the shared Docker preview network. Remote
-Gateways poll below `/center-api/v1`.
+In that mode, Center still runs separately, while Gateway seeds routes for
+`/center-ui`, the operator-facing `/center-manage-api`, and the
+Gateway/device-facing `/center-api` that forward to Center over the shared
+Docker preview network. Remote Gateways poll under `/center-api/v1`.
 Open Center through Gateway at `http://localhost:9090/center-ui`. Protected
 preview also enables Gateway IoT / Edge mode and bootstraps the matching Center
 approval against the preview Center DB.
@@ -339,7 +350,10 @@ The Center URL accepted by the Gateway has constraints:
 
 - **HTTP or HTTPS** only.
 - **No userinfo credentials.**
-- The path must be empty, `/`, or `/v1/enroll`.
+- The path can be empty, `/`, or `/v1/enroll`, or it can be the base path of
+  the Center's Gateway API (`/center-api` by default) or of a reverse proxy
+  in front of the Center. A trailing `/v1/enroll` is removed. A query or a
+  fragment is not accepted.
 - The Gateway **normalizes the enrollment-request destination to
   `/v1/enroll`** on the Center.
 - The Gateway follows a redirect only to the **same scheme, host and
@@ -372,7 +386,7 @@ Ed25519 public key
 ```
 
 That is, it is the **SHA-256 of the PKIX DER public-key bytes (lowercase
-hex), not the raw 32-byte Ed25519**. Both sides compute the fingerprint
+hex), not of the raw 32-byte Ed25519 public key**. Both sides compute the fingerprint
 the same way so it can be confirmed at a glance.
 
 ## 16.7 Local-identity constraint
@@ -390,9 +404,19 @@ key**. This is by design — to prevent an unnoticed key rotation.
 Operating policy for enrollment tokens:
 
 - **Treat enrollment tokens as secrets.**
-- For factory or rollout batches, prefer **short-lived or low-use-count**
-  tokens.
-- **Revoke tokens** once the rollout window is over.
+- For factory or rollout batches, **always set `Expires at`** and limit the
+  use count to the number of devices. Without `Expires at`, Center gives a
+  token no expiry, unless `Default token TTL days` under `Enrollment token
+  defaults` in Center `Settings` is set (`0` by default).
+- **Leave tokens that have expired or used up their count as they are.** They
+  can no longer enroll a device, and the screen shows `Cannot enroll`.
+  **Revoking a token also revokes every device approved with it: those
+  devices change to `revoked`, each Gateway locks its public proxy (`503`) at
+  the next status check, and their Remote SSH sessions end.** Revoke a token
+  only when you must stop enrollment, for example when it has leaked. A
+  revoked device does not come back until you create a new token, request
+  approval again under `Center Enrollment` on that Gateway, and approve it in
+  Center.
 - **The Gateway stores Center URL and local identity state, but does
   not store the enrollment token.**
 - An enrollment token is **proof at registration time** only;
@@ -400,7 +424,9 @@ Operating policy for enrollment tokens:
   Gateway caches**.
 
 In other words, the enrollment token is **a one-shot key for initial
-registration**, and it is not used in ongoing authorization decisions.
+registration**, and it is not used in authorization decisions after
+approval. Note that revoking the token changes the status of every device
+approved with it to `revoked`.
 
 ## 16.9 Troubleshooting
 
@@ -412,7 +438,7 @@ Common errors and fixes seen in real deployments:
 | `edge device authentication is not enabled in the running process` | After saving `IoT / Edge Mode`, you have not **restarted the Gateway**. |
 | `enrollment token is required` | The token created on the Center has not been pasted into **`Center Enrollment`** on the Gateway. |
 | `invalid enrollment token` | The token is wrong, revoked, expired, has hit its use-count limit, or is for a different Center DB. |
-| `local device identity already exists with a different device_id/key_id` | Use the existing local identity values, or **explicitly reset the local Gateway identity state**. |
+| `local device identity already exists with a different device_id` (with a different `key_id`, the message ends in `different key_id`) | Use the existing local identity values, or **explicitly reset the local Gateway identity state**. |
 
 For normal external Center enrollment, the supported operator entrypoint is
 **`Options > Center Enrollment`** on the Gateway, or the admin API behind that

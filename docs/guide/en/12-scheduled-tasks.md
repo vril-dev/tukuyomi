@@ -47,7 +47,7 @@ The default path is governed by the effective DB `app_config`:
 
 - `paths.scheduled_task_config_file`
 
-## 12.2.1 Built-in archive task
+### 12.2.1 Built-in archive task
 
 When `make install` installs a Gateway role with scheduled tasks enabled,
 or `make compose-up` starts the compose stack, it bootstraps one built-in
@@ -82,8 +82,10 @@ date
 ```
 
 stdout / stderr are **automatically saved under
-`data/scheduled-tasks/logs/`**. You do not have to specify a file
-name or a rotation policy.
+`data/scheduled-tasks/logs/`**. The file is named after the task
+(`<task name>.log`) and output is appended to it. tukuyomi neither
+rotates nor deletes it, so manage its size yourself, for example with
+logrotate.
 
 Restricting the task to this shape keeps the model small on purpose:
 
@@ -170,7 +172,7 @@ For container deployment, ownership splits into two shapes.
 
 When the proxy is in the official single-instance mutable topology,
 use a **scheduler sidecar** (this matches the official topology in
-§4.2).
+Chapter 4 §4.2).
 
 Requirements:
 
@@ -195,7 +197,7 @@ The raw compose commands:
 PUID="$(id -u)" GUID="$(id -g)" docker compose build coraza
 PUID="$(id -u)" GUID="$(id -g)" docker compose --profile scheduled-tasks stop coraza scheduled-task-runner
 PUID="$(id -u)" GUID="$(id -g)" docker compose run --rm --no-deps coraza /app/server bootstrap-scheduled-task-defaults
-PUID="$(id -u)" GUID="$(id -g)" docker compose --profile scheduled-tasks up -d coraza scheduled-task-runner
+PUID="$(id -u)" GUID="$(id -g)" docker compose --profile scheduled-tasks up -d --build coraza scheduled-task-runner
 ```
 
 For **application jobs** like `artisan schedule:run`, mount the
@@ -210,7 +212,9 @@ sleeps until the next minute boundary.
 The failure policy is also **explicit**: when
 `run-scheduled-tasks` returns non-zero, the sidecar exits non-zero,
 and the fault is handed to the container restart policy instead of
-swallowed.
+swallowed. A task whose command exits with a non-zero status also makes
+`run-scheduled-tasks` exit with status 1: the sidecar restarts and the
+systemd service is marked failed.
 
 We **prefer separating the scheduler over running `crond`** alongside
 the main proxy container. `make gateway-preview-up` also brings up a
@@ -314,7 +318,7 @@ PostgreSQL out of the box**.
 Refresh of the managed country DB supports both **manual** and
 **scheduled** invocation.
 
-binary / repository wrapper:
+Binary / repository wrapper:
 
 ```bash
 ./scripts/update_country_db.sh
@@ -334,7 +338,7 @@ Container image command:
 
 Operator flow:
 
-1. **`Options → GeoIP Update`** uploads `GeoIP.conf` (in DB mode it
+1. Upload `GeoIP.conf` under **`Options → GeoIP Update`** (in DB mode it
    is stored in the runtime DB authority).
 2. Run **`Update now`** once and confirm success.
 3. Depending on deployment, **add a scheduled task** that calls one

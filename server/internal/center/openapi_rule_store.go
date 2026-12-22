@@ -824,7 +824,22 @@ DELETE FROM center_openapi_rule_set_revisions
 }
 
 func upsertOpenAPIRuleSetDeploymentTx(ctx context.Context, q openAPIRuleExecer, driver string, d OpenAPIRuleSetDeployment) error {
-	_, err := q.ExecContext(ctx, `
+	args := []any{d.RuleSetID, d.DeviceID, d.RevisionID, d.BundleRevision, d.Mode, d.DeployedBy, d.DeployedAtUnix}
+	switch driver {
+	case "mysql":
+		_, err := q.ExecContext(ctx, `
+INSERT INTO center_openapi_rule_set_deployments
+    (rule_set_id, device_id, revision_id, bundle_revision, mode, deployed_by, deployed_at_unix)
+VALUES (`+placeholders(driver, 7, 1)+`)
+ON DUPLICATE KEY UPDATE
+    revision_id = VALUES(revision_id),
+    bundle_revision = VALUES(bundle_revision),
+    mode = VALUES(mode),
+    deployed_by = VALUES(deployed_by),
+    deployed_at_unix = VALUES(deployed_at_unix)`, args...)
+		return err
+	default:
+		_, err := q.ExecContext(ctx, `
 INSERT INTO center_openapi_rule_set_deployments
     (rule_set_id, device_id, revision_id, bundle_revision, mode, deployed_by, deployed_at_unix)
 VALUES (`+placeholders(driver, 7, 1)+`)
@@ -833,9 +848,9 @@ ON CONFLICT (rule_set_id, device_id) DO UPDATE SET
     bundle_revision = excluded.bundle_revision,
     mode = excluded.mode,
     deployed_by = excluded.deployed_by,
-    deployed_at_unix = excluded.deployed_at_unix`,
-		d.RuleSetID, d.DeviceID, d.RevisionID, d.BundleRevision, d.Mode, d.DeployedBy, d.DeployedAtUnix)
-	return err
+    deployed_at_unix = excluded.deployed_at_unix`, args...)
+		return err
+	}
 }
 
 func loadOpenAPIRuleSetTx(ctx context.Context, q queryerWithRows, driver string, ruleSetID int64) (OpenAPIRuleSetRecord, error) {

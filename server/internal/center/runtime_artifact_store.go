@@ -9,6 +9,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"os"
 	"path"
 	"regexp"
 	"sort"
@@ -200,6 +201,14 @@ func StoreRuntimeArtifact(ctx context.Context, in RuntimeArtifactInsert) (Runtim
 		return RuntimeArtifactRecord{}, err
 	}
 	if existingFound {
+		// The archive of the stored hash writes a payload file that has gone
+		// missing again, as an app package import does. A damaged file stays
+		// as it is, and another hash is another archive.
+		if storageState == RuntimeArtifactStorageStored && out.ArtifactHash == normalized.ArtifactHash {
+			if err := restoreMissingRuntimeArtifactPayload(normalized); err != nil {
+				return RuntimeArtifactRecord{}, err
+			}
+		}
 		return out, nil
 	}
 
@@ -267,6 +276,27 @@ func StoreRuntimeArtifact(ctx context.Context, in RuntimeArtifactInsert) (Runtim
 		removeCenterPayloadFile(centerPayloadRuntimeArtifacts, normalized.ArtifactRevision, centerPayloadRuntimeArtifactExt)
 	}
 	return out, err
+}
+
+func restoreMissingRuntimeArtifactPayload(in RuntimeArtifactInsert) error {
+	target, err := centerPayloadFilePath(centerPayloadRuntimeArtifacts, in.ArtifactRevision, centerPayloadRuntimeArtifactExt)
+	if err != nil {
+		return fmt.Errorf("%w: %v", ErrRuntimeArtifactInvalid, err)
+	}
+	if _, err := os.Stat(target); !errors.Is(err, os.ErrNotExist) {
+		return nil
+	}
+	if _, err := writeCenterPayloadFile(
+		centerPayloadRuntimeArtifacts,
+		in.ArtifactRevision,
+		centerPayloadRuntimeArtifactExt,
+		in.ArtifactBytes,
+		in.CompressedSize,
+		in.ArtifactHash,
+	); err != nil {
+		return fmt.Errorf("%w: %v", ErrRuntimeArtifactInvalid, err)
+	}
+	return nil
 }
 
 func StoreRuntimeArtifactBundle(ctx context.Context, compressed []byte, actor string) (RuntimeArtifactRecord, error) {
@@ -808,7 +838,7 @@ func RuntimeArtifactDownloadForDevice(ctx context.Context, deviceID, runtimeFami
 	if err != nil {
 		return RuntimeArtifactRecord{}, nil, ErrRuntimeArtifactNotFound
 	}
-	return out, append([]byte(nil), blob...), nil
+	return out, blob, nil
 }
 
 func loadLegacyRuntimeArtifactBlobAndMigrate(ctx context.Context, rec RuntimeArtifactRecord) ([]byte, error) {

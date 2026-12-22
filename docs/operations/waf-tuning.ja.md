@@ -20,11 +20,11 @@
 
 推奨順序:
 
-1. `Bypass Rules` で対象パスだけに `extra_rule` を指定する。
-2. 必要なら `Rules` > Advanced > `Bypass snippets` で専用の `*.conf` を用意し、対象 Rule だけを `ctl:ruleRemoveById` で無効化する。
+1. `Rules` 画面の基本のルールファイル（`Base WAF rules` の `tukuyomi.conf` など）に `ctl:ruleRemoveById` を書き、対象パスで対象 Rule だけを無効化する。
+2. それで足りなければ、`Bypass Rules` で対象パスだけに `extra_rule` を指定する。そのパスは、基本のルールセットではなく、その snippet のルールだけで検査される。
 3. 最終手段として広いパスのバイパスを使う。期限付きで実施し、後で必ず戻す。
 
-`extra_rule` は、Coraza を前提にしたチューニング用の差し込み設定です。Coraza 以外の WAF engine を使っている場合は、
+`extra_rule` は、Coraza を前提にしたチューニング用の差し込み設定です。`extra_rule` を指定したパスでは、基本のルールセット（CRS と `tukuyomi.conf`）の代わりに、その snippet のルールだけで検査します。CRS はそのパスを検査しないので、そのパスに必要なルールはすべて snippet に書いてください。`Rules` > Advanced > `Bypass snippets` の snippet は、それを指定したパスでしか読み込まれないため、そこに書いた `ctl:ruleRemoveById` では基本のルールセットのルールを外せません。Coraza 以外の WAF engine を使っている場合は、
 Coraza 用 snippet ではなく、full bypass entry か、その engine が提供するチューニング方式を使います。
 
 Bypass Rules の JSON 例:
@@ -59,7 +59,7 @@ SecRule ARGS:q "@rx (?i)(<script|union([[:space:]]+all)?[[:space:]]+select|bench
 
 1.6.0 から、フォーム、multipart、JSON、XML のリクエストボディを検査します（`waf.request_body`）。ボディの引数が原因の遮断では、イベントの `matched_variable` がその引数（`ARGS_POST:comment` や `json.` で始まるキーなど）を指します。ボディの判定で決まったイベントには `request_body_reason` が付きます。
 
-1. まず、その引数を対象に `extra_rule` や `ctl:ruleRemoveTargetById` でルールを調整します
+1. まず、その引数を対象に、基本のルールファイルに書く `ctl:ruleRemoveTargetById` でルールを調整します。`extra_rule` は、そのパスの基本のルールをすべて置き換えるので、この目的には向きません
 2. 大きなアップロードを受けるエンドポイントなど、ボディを検査しないパスには、`"request_body": "skip"` を指定したバイパスエントリを追加します。そのパスの URL、ヘッダー、Cookie の検査は続きます
 3. 調査中は `waf.request_body.mode = detect` にすると、ボディが原因の遮断を止めずに `waf_block_dry_run` イベントとして記録します。全ホストに効くため、期限を決めて使ってください
 4. `waf.request_body.mode = off` はリクエストボディの検査をやめるもので、最終手段です

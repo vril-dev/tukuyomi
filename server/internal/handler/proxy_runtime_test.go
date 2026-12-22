@@ -4,14 +4,20 @@ import (
 	"bytes"
 	"context"
 	"crypto/tls"
+	"errors"
 	"fmt"
+	"io"
 	"net"
 	"net/http"
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
+	"sync"
+	"sync/atomic"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"tukuyomi/internal/proxyaccesslog"
@@ -1350,5 +1356,650 @@ func TestProxyRoundTripperForCandidateDoesNotFallbackToDefaultTransport(t *testi
 	req := httptest.NewRequest(http.MethodGet, "http://backend.example/", nil)
 	if _, err := rt.RoundTrip(req); err == nil {
 		t.Fatal("RoundTrip succeeded for missing proxy transport")
+	}
+}
+
+func TestUpstreamHealthMonitorStatusFollowsRequests(t *testing.T) {
+	cfg := mustValidateProxyRulesRaw(t, `{
+  "passive_health_enabled": true,
+  "passive_failure_threshold": 1,
+  "circuit_breaker_enabled": true,
+  "circuit_breaker_open_sec": 30,
+  "upstreams": [
+    { "name": "a", "url": "http://127.0.0.1:18081", "weight": 1, "enabled": true },
+    { "name": "b", "url": "http://127.0.0.1:18082", "weight": 1, "enabled": true }
+  ]
+}`)
+	tracker := newUpstreamHealthMonitorForTest(t, cfg)
+	keyA := proxyBackendLookupKey("a", "http://127.0.0.1:18081")
+
+	byKey := func(step string) upstreamBackendStatus {
+		t.Helper()
+		backend, ok := tracker.BackendStatusByKey(keyA)
+		if !ok {
+			t.Fatalf("%s: backend status not found", step)
+		}
+		return backend
+	}
+	snapshot := func(step string) upstreamHealthStatus {
+		t.Helper()
+		status := tracker.Snapshot()
+		if len(status.Backends) != 2 || status.Backends[0].Key != keyA {
+			t.Fatalf("%s: backends=%+v", step, status.Backends)
+		}
+		if status.Backends[0] != byKey(step) {
+			t.Fatalf("%s: list entry %+v differs from by-key entry %+v", step, status.Backends[0], byKey(step))
+		}
+		return status
+	}
+
+	if _, ok := tracker.AcquireTarget(keyA); !ok {
+		t.Fatal("AcquireTarget refused a healthy backend")
+	}
+	if got := byKey("acquire"); got.InFlight != 1 || !got.EffectiveSelectable {
+		t.Fatalf("after acquire status=%+v", got)
+	}
+	if got := snapshot("acquire").Backends[0]; got.InFlight != 1 {
+		t.Fatalf("after acquire snapshot in_flight=%d want 1", got.InFlight)
+	}
+
+	tracker.RecordPassiveFailure(keyA, http.StatusServiceUnavailable, nil)
+	if got := byKey("failure"); got.CircuitState != "open" || got.EffectiveSelectable || got.Healthy {
+		t.Fatalf("after failure status=%+v", got)
+	}
+	if got := snapshot("failure"); got.ActiveBackends != 2 || got.HealthyBackends != 1 || got.Status != "disabled" || got.Backends[0].CircuitState != "open" {
+		t.Fatalf("after failure snapshot=%+v", got)
+	}
+
+	tracker.ReleaseTarget(keyA)
+	tracker.RecordPassiveSuccess(keyA, http.StatusOK)
+	if got := byKey("recovery"); got.InFlight != 0 || got.CircuitState != "" || !got.EffectiveSelectable {
+		t.Fatalf("after recovery status=%+v", got)
+	}
+	if got := snapshot("recovery"); got.HealthyBackends != 2 || got.Backends[0].InFlight != 0 {
+		t.Fatalf("after recovery snapshot=%+v", got)
+	}
+	if _, ok := tracker.BackendStatusByKey("missing"); ok {
+		t.Fatal("BackendStatusByKey found a backend that does not exist")
+	}
+}
+
+func TestUpstreamHealthMonitorStatusIsComputedWhenRead(t *testing.T) {
+	cfg := mustValidateProxyRulesRaw(t, `{
+  "circuit_breaker_enabled": true,
+  "circuit_breaker_open_sec": 3600,
+  "upstreams": [
+    { "name": "a", "url": "http://127.0.0.1:18081", "weight": 1, "enabled": true }
+  ]
+}`)
+	tracker := newUpstreamHealthMonitorForTest(t, cfg)
+	key := proxyBackendLookupKey("a", "http://127.0.0.1:18081")
+
+	tracker.RecordPassiveFailure(key, http.StatusServiceUnavailable, nil)
+	tracker.RecordPassiveFailure(key, http.StatusServiceUnavailable, nil)
+	tracker.RecordPassiveFailure(key, http.StatusServiceUnavailable, nil)
+	if got, _ := tracker.BackendStatusByKey(key); got.CircuitState != "open" || got.EffectiveSelectable {
+		t.Fatalf("open circuit status=%+v", got)
+	}
+
+	// The reopen time passes without another request.
+	tracker.mu.Lock()
+	tracker.backends[0].CircuitReopenAt = time.Now().UTC().Add(-time.Second)
+	tracker.mu.Unlock()
+
+	byKey, ok := tracker.BackendStatusByKey(key)
+	if !ok || !byKey.EffectiveSelectable {
+		t.Fatalf("by-key status after the reopen time=%+v ok=%v", byKey, ok)
+	}
+	if list := tracker.Snapshot().Backends; len(list) != 1 || list[0] != byKey {
+		t.Fatalf("snapshot %+v differs from by-key status %+v", list, byKey)
+	}
+}
+
+func TestUpstreamHealthMonitorStatusAggregates(t *testing.T) {
+	cfg := mustValidateProxyRulesRaw(t, `{
+  "passive_health_enabled": true,
+  "passive_failure_threshold": 1,
+  "upstreams": [
+    { "name": "off", "url": "http://127.0.0.1:18081", "weight": 1, "enabled": false },
+    { "name": "a", "url": "http://127.0.0.1:18082", "weight": 1, "enabled": true },
+    { "name": "b", "url": "http://127.0.0.1:18083", "weight": 1, "enabled": true }
+  ]
+}`)
+	tracker := newUpstreamHealthMonitorForTest(t, cfg)
+	keyA := proxyBackendLookupKey("a", "http://127.0.0.1:18082")
+	keyB := proxyBackendLookupKey("b", "http://127.0.0.1:18083")
+
+	tracker.RecordPassiveFailure(keyB, http.StatusBadGateway, nil)
+	got := tracker.Snapshot()
+	// The first enabled backend gives the last-result fields.
+	if got.ActiveBackends != 2 || got.HealthyBackends != 1 || len(got.Backends) != 3 {
+		t.Fatalf("counts: %+v", got)
+	}
+	if got.Endpoint != got.Backends[1].Endpoint || got.LastStatusCode != 0 {
+		t.Fatalf("aggregate fields follow %+v", got.Backends[1])
+	}
+
+	tracker.RecordPassiveFailure(keyA, http.StatusBadGateway, nil)
+	got = tracker.Snapshot()
+	if got.HealthyBackends != 0 || got.LastStatusCode != http.StatusBadGateway || got.LastError == "" {
+		t.Fatalf("after both failed: %+v", got)
+	}
+}
+
+func TestUpstreamHealthMonitorRequestPathDoesNotBuildStatusList(t *testing.T) {
+	const backends = 500
+	var raw strings.Builder
+	raw.WriteString(`{"upstreams": [`)
+	for i := range backends {
+		if i > 0 {
+			raw.WriteString(",")
+		}
+		fmt.Fprintf(&raw, `{ "name": "b%d", "url": "http://127.0.0.1:%d", "weight": 1, "enabled": true }`, i, 20000+i)
+	}
+	raw.WriteString(`]}`)
+	tracker := newUpstreamHealthMonitorForTest(t, mustValidateProxyRulesRaw(t, raw.String()))
+	key := proxyBackendLookupKey("b250", "http://127.0.0.1:20250")
+
+	const cycles = 200
+	var before, after runtime.MemStats
+	runtime.ReadMemStats(&before)
+	for range cycles {
+		tracker.AcquireTarget(key)
+		tracker.RecordPassiveSuccess(key, http.StatusOK)
+		tracker.ReleaseTarget(key)
+		tracker.BackendStatusByKey(key)
+	}
+	runtime.ReadMemStats(&after)
+	// A list of every backend is hundreds of KiB; one request allocates a few bytes.
+	if perCycle := (after.TotalAlloc - before.TotalAlloc) / cycles; perCycle > 16<<10 {
+		t.Fatalf("a request cycle allocated %d bytes with %d backends", perCycle, backends)
+	}
+	if status := tracker.Snapshot(); len(status.Backends) != backends || status.Backends[250].InFlight != 0 {
+		t.Fatalf("snapshot after requests: backends=%d", len(status.Backends))
+	}
+}
+
+func TestUpstreamHealthMonitorConcurrentRequestsAndSnapshots(t *testing.T) {
+	raw := `{
+  "passive_health_enabled": true,
+  "passive_failure_threshold": 2,
+  "circuit_breaker_enabled": true,
+  "upstreams": [
+    { "name": "a", "url": "http://127.0.0.1:18081", "weight": 1, "enabled": true },
+    { "name": "b", "url": "http://127.0.0.1:18082", "weight": 1, "enabled": true }
+  ]
+}`
+	cfg := mustValidateProxyRulesRaw(t, raw)
+	tracker := newUpstreamHealthMonitorForTest(t, cfg)
+	key := proxyBackendLookupKey("a", "http://127.0.0.1:18081")
+
+	var wg sync.WaitGroup
+	for range 4 {
+		wg.Add(2)
+		go func() {
+			defer wg.Done()
+			for i := range 200 {
+				if _, ok := tracker.AcquireTarget(key); !ok {
+					continue
+				}
+				if i%3 == 0 {
+					tracker.RecordPassiveFailure(key, http.StatusBadGateway, nil)
+				} else {
+					tracker.RecordPassiveSuccess(key, http.StatusOK)
+				}
+				tracker.BackendStatusByKey(key)
+				tracker.ReleaseTarget(key)
+			}
+		}()
+		go func() {
+			defer wg.Done()
+			for range 200 {
+				if status := tracker.Snapshot(); len(status.Backends) != 2 {
+					t.Errorf("snapshot has %d backends", len(status.Backends))
+					return
+				}
+			}
+		}()
+	}
+	wg.Wait()
+	if backend, ok := tracker.BackendStatusByKey(key); !ok || backend.InFlight != 0 {
+		t.Fatalf("in flight after all requests finished: %+v ok=%v", backend, ok)
+	}
+}
+
+func TestUpstreamHealthMonitorConcurrentUpdateAndStatusReads(t *testing.T) {
+	cfg := mustValidateProxyRulesRaw(t, `{
+  "upstreams": [
+    { "name": "a", "url": "http://127.0.0.1:18081", "weight": 1, "enabled": true },
+    { "name": "b", "url": "http://127.0.0.1:18082", "weight": 1, "enabled": true }
+  ]
+}`)
+	tracker := newUpstreamHealthMonitorForTest(t, cfg)
+	key := proxyBackendLookupKey("a", "http://127.0.0.1:18081")
+
+	var wg sync.WaitGroup
+	wg.Add(3)
+	go func() {
+		defer wg.Done()
+		for range 20 {
+			if err := tracker.Update(cfg); err != nil {
+				t.Errorf("Update: %v", err)
+				return
+			}
+		}
+	}()
+	go func() {
+		defer wg.Done()
+		for range 200 {
+			tracker.Snapshot()
+		}
+	}()
+	go func() {
+		defer wg.Done()
+		for range 200 {
+			if _, ok := tracker.BackendStatusByKey(key); !ok {
+				t.Error("backend status not found during Update")
+				return
+			}
+		}
+	}()
+	wg.Wait()
+}
+
+// passiveRetryUpstreamForTest answers in the place of the upstream, so that a
+// test can run in a synctest bubble.
+type passiveRetryUpstreamForTest struct {
+	down  atomic.Bool
+	calls atomic.Int32
+	// hold, when set, delays every answer until it is closed.
+	hold chan struct{}
+}
+
+func (u *passiveRetryUpstreamForTest) RoundTrip(req *http.Request) (*http.Response, error) {
+	u.calls.Add(1)
+	if u.hold != nil {
+		select {
+		case <-u.hold:
+		case <-req.Context().Done():
+			return nil, req.Context().Err()
+		}
+	}
+	if u.down.Load() {
+		return nil, errors.New("connection refused")
+	}
+	return &http.Response{StatusCode: http.StatusOK, Header: http.Header{}, Body: io.NopCloser(strings.NewReader("ok")), Request: req}, nil
+}
+
+type passiveRetryProxyForTest struct {
+	cfg       ProxyRulesConfig
+	tracker   *upstreamHealthMonitor
+	transport *dynamicProxyTransport
+	upstream  *passiveRetryUpstreamForTest
+	key       string
+	// prepared sends the request as the proxy engine has rewritten it, which
+	// takes the path for a single target without retries.
+	prepared bool
+}
+
+// newPassiveRetryProxyForTest builds a proxy with one backend, which passive
+// health checks eject after one failure.
+func newPassiveRetryProxyForTest(t *testing.T, settings string) *passiveRetryProxyForTest {
+	t.Helper()
+	cfg := mustValidateProxyRulesRaw(t, `{
+  "passive_health_enabled": true,
+  "passive_failure_threshold": 1,
+  `+settings+`
+  "upstreams": [
+    { "name": "primary", "url": "http://127.0.0.1:18081", "weight": 1, "enabled": true }
+  ],
+  "default_route": { "name": "all", "action": { "upstream": "primary" } }
+}`)
+	tracker := newUpstreamHealthMonitorForTest(t, cfg)
+	upstream := &passiveRetryUpstreamForTest{}
+	return &passiveRetryProxyForTest{
+		cfg:       cfg,
+		tracker:   tracker,
+		transport: &dynamicProxyTransport{transports: map[string]http.RoundTripper{"test": upstream}, tracker: tracker},
+		upstream:  upstream,
+		key:       proxyBackendLookupKey("primary", "http://127.0.0.1:18081"),
+	}
+}
+
+// route selects the targets, as the proxy does before it sends a request.
+func (p *passiveRetryProxyForTest) route(ctx context.Context) (*http.Request, error) {
+	req := httptest.NewRequestWithContext(ctx, http.MethodGet, "http://proxy.local/p", nil)
+	decision, err := resolveProxyRouteDecision(req, p.cfg, p.tracker)
+	if err != nil {
+		return nil, err
+	}
+	req = req.WithContext(withProxyRouteDecision(req.Context(), decision))
+	if p.prepared {
+		req = rewriteTukuyomiProxyRequest(req, req.Clone(req.Context()))
+	}
+	return req, nil
+}
+
+func (p *passiveRetryProxyForTest) roundTrip(req *http.Request) error {
+	resp, err := p.transport.RoundTrip(req)
+	if err != nil {
+		return err
+	}
+	return resp.Body.Close()
+}
+
+func (p *passiveRetryProxyForTest) send() error {
+	req, err := p.route(context.Background())
+	if err != nil {
+		return err
+	}
+	return p.roundTrip(req)
+}
+
+// eject makes one request fail, which ejects the backend.
+func (p *passiveRetryProxyForTest) eject(t *testing.T) {
+	t.Helper()
+	p.upstream.down.Store(true)
+	if err := p.send(); err == nil {
+		t.Fatal("request to a stopped upstream succeeded")
+	}
+	p.expectCalls(t, "eject", 1)
+}
+
+func (p *passiveRetryProxyForTest) expectCalls(t *testing.T, step string, want int32) {
+	t.Helper()
+	if got := p.upstream.calls.Load(); got != want {
+		t.Fatalf("%s: upstream calls=%d want=%d", step, got, want)
+	}
+}
+
+// expectWait fails unless the backend stays ejected for the whole wait and no
+// request reaches the upstream in that time.
+func (p *passiveRetryProxyForTest) expectWait(t *testing.T, step string, wait time.Duration) {
+	t.Helper()
+	calls := p.upstream.calls.Load()
+	for _, sleep := range []time.Duration{0, wait - time.Nanosecond} {
+		time.Sleep(sleep)
+		if err := p.send(); err == nil {
+			t.Fatalf("%s: request succeeded while the backend is ejected", step)
+		}
+		p.expectCalls(t, step, calls)
+	}
+	time.Sleep(time.Nanosecond)
+}
+
+func TestProxyPassiveHealthRetriesEjectedBackend(t *testing.T) {
+	for _, tc := range []struct {
+		name     string
+		prepared bool
+	}{
+		{"retry loop", false},
+		{"single target", true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				p := newPassiveRetryProxyForTest(t, "")
+				p.prepared = tc.prepared
+				p.eject(t)
+				p.expectWait(t, "first wait", 30*time.Second)
+
+				// A failed retry starts the next wait.
+				if err := p.send(); err == nil {
+					t.Fatal("retry of a stopped upstream succeeded")
+				}
+				p.expectCalls(t, "failed retry", 2)
+				p.expectWait(t, "second wait", 30*time.Second)
+
+				p.upstream.down.Store(false)
+				for range 3 {
+					if err := p.send(); err != nil {
+						t.Fatalf("request after the upstream recovered: %v", err)
+					}
+				}
+				p.expectCalls(t, "recovered", 5)
+				status, ok := p.tracker.BackendStatusByKey(p.key)
+				if !ok || !status.Healthy || status.PassiveFailures != 0 || status.InFlight != 0 {
+					t.Fatalf("recovered status=%+v ok=%v", status, ok)
+				}
+			})
+		})
+	}
+}
+
+func TestProxyPassiveHealthRetriesWithOneRequestAtATime(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		p := newPassiveRetryProxyForTest(t, "")
+		p.eject(t)
+		time.Sleep(30 * time.Second)
+
+		// Every request selects the backend before the first one is sent.
+		const requests = 8
+		var routed []*http.Request
+		for range requests {
+			req, err := p.route(context.Background())
+			if err != nil {
+				t.Fatalf("route after the wait: %v", err)
+			}
+			routed = append(routed, req)
+		}
+		p.upstream.down.Store(false)
+		p.upstream.hold = make(chan struct{})
+		var wg sync.WaitGroup
+		var refused atomic.Int32
+		for _, req := range routed {
+			wg.Add(1)
+			go func() {
+				defer wg.Done()
+				if err := p.roundTrip(req); err != nil {
+					refused.Add(1)
+				}
+			}()
+		}
+		synctest.Wait()
+		p.expectCalls(t, "concurrent requests", 2)
+
+		// A retry without an answer yet blocks the next one, however long it takes.
+		time.Sleep(time.Hour)
+		if _, err := p.route(context.Background()); err == nil {
+			t.Fatal("the backend was selected while a retry is in flight")
+		}
+
+		close(p.upstream.hold)
+		wg.Wait()
+		if got := refused.Load(); got != requests-1 {
+			t.Fatalf("refused requests=%d want=%d", got, requests-1)
+		}
+		if err := p.send(); err != nil {
+			t.Fatalf("request after the retry succeeded: %v", err)
+		}
+		p.expectCalls(t, "restored", 3)
+	})
+}
+
+// A retry that ends without saying anything about the upstream leaves the
+// next request to retry.
+func TestProxyPassiveHealthRetryCanceledByClient(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		p := newPassiveRetryProxyForTest(t, "")
+		p.eject(t)
+		time.Sleep(30 * time.Second)
+
+		p.upstream.down.Store(false)
+		p.upstream.hold = make(chan struct{})
+		ctx, cancel := context.WithCancel(context.Background())
+		req, err := p.route(ctx)
+		if err != nil {
+			t.Fatalf("route after the wait: %v", err)
+		}
+		done := make(chan error)
+		go func() { done <- p.roundTrip(req) }()
+		synctest.Wait()
+		cancel()
+		if err := <-done; !errors.Is(err, context.Canceled) {
+			t.Fatalf("canceled retry: %v", err)
+		}
+
+		close(p.upstream.hold)
+		if err := p.send(); err != nil {
+			t.Fatalf("request after a canceled retry: %v", err)
+		}
+		p.expectCalls(t, "retry after cancel", 3)
+	})
+}
+
+// A request sent before the backend was ejected does not end the retry when it
+// is released, and neither does a configuration update.
+func TestProxyPassiveHealthRetryStaysInFlight(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		p := newPassiveRetryProxyForTest(t, "")
+		if retry, ok := p.tracker.AcquireTarget(p.key); retry || !ok {
+			t.Fatalf("request to a healthy backend: retry=%v ok=%v", retry, ok)
+		}
+		p.tracker.RecordPassiveFailure(p.key, http.StatusBadGateway, nil)
+		time.Sleep(30 * time.Second)
+		if retry, ok := p.tracker.AcquireTarget(p.key); !retry || !ok {
+			t.Fatalf("request after the wait: retry=%v ok=%v", retry, ok)
+		}
+		p.tracker.ReleaseTarget(p.key) // the older request
+		if _, ok := p.tracker.AcquireTarget(p.key); ok {
+			t.Fatal("a second retry was allowed after an older request ended")
+		}
+		if err := p.tracker.Update(p.cfg); err != nil {
+			t.Fatalf("Update: %v", err)
+		}
+		if _, ok := p.tracker.AcquireTarget(p.key); ok {
+			t.Fatal("a second retry was allowed after a configuration update")
+		}
+		p.tracker.EndPassiveRetry(p.key)
+		if retry, ok := p.tracker.AcquireTarget(p.key); !retry || !ok {
+			t.Fatalf("request after the retry ended: retry=%v ok=%v", retry, ok)
+		}
+	})
+}
+
+// gatedProxyDNSLookup answers every lookup with one address. While gated it
+// holds a lookup until it is released.
+type gatedProxyDNSLookup struct {
+	gated   atomic.Bool
+	entered chan struct{}
+	release chan struct{}
+}
+
+func (g *gatedProxyDNSLookup) LookupIPAddr(ctx context.Context, host string) ([]net.IPAddr, error) {
+	if g.gated.Load() {
+		g.entered <- struct{}{}
+		select {
+		case <-g.release:
+		case <-ctx.Done():
+			return nil, ctx.Err()
+		}
+	}
+	return []net.IPAddr{{IP: net.ParseIP("127.0.0.10")}}, nil
+}
+
+func (g *gatedProxyDNSLookup) LookupSRV(ctx context.Context, service string, proto string, name string) (string, []*net.SRV, error) {
+	return "", nil, nil
+}
+
+// A configuration update builds the new backend states from a copy that it
+// takes before its lookups. A retry that succeeds in the meantime must not be
+// undone when the update puts the new states in place.
+func TestProxyPassiveHealthRetrySurvivesConcurrentUpdate(t *testing.T) {
+	for name, settings := range map[string]string{
+		"passive only":    ``,
+		"circuit breaker": `"circuit_breaker_enabled": true,`,
+	} {
+		t.Run(name, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				lookup := &gatedProxyDNSLookup{entered: make(chan struct{}), release: make(chan struct{})}
+				withFakeProxyDNSLookup(t, lookup)
+				cfg := mustValidateProxyRulesRaw(t, `{
+  "passive_health_enabled": true,
+  "passive_failure_threshold": 1,
+  `+settings+`
+  "upstreams": [
+    { "name": "app", "enabled": true, "weight": 1,
+      "discovery": { "type": "dns", "hostname": "app.example.test", "scheme": "http", "port": 8080,
+        "record_types": ["A"], "refresh_interval_sec": 3600, "timeout_ms": 1000, "max_targets": 32 } }
+  ],
+  "default_route": { "name": "all", "action": { "upstream": "app" } }
+}`)
+				tracker := newUpstreamHealthMonitorForTest(t, cfg)
+				backends := tracker.Snapshot().Backends
+				if len(backends) != 1 {
+					t.Fatalf("backends=%d want 1", len(backends))
+				}
+				key := backends[0].Key
+				tracker.RecordPassiveFailure(key, http.StatusBadGateway, nil)
+				time.Sleep(30 * time.Second)
+				if retry, ok := tracker.AcquireTarget(key); !retry || !ok {
+					t.Fatalf("request after the wait: retry=%v ok=%v", retry, ok)
+				}
+
+				lookup.gated.Store(true)
+				updated := make(chan error)
+				go func() { updated <- tracker.Update(cfg) }()
+				<-lookup.entered
+				tracker.RecordPassiveSuccess(key, http.StatusOK)
+				tracker.ReleaseTarget(key)
+				tracker.EndPassiveRetry(key)
+				close(lookup.release)
+				if err := <-updated; err != nil {
+					t.Fatalf("Update: %v", err)
+				}
+
+				status, ok := tracker.BackendStatusByKey(key)
+				if !ok || !status.Healthy || status.InFlight != 0 || !status.EffectiveSelectable {
+					t.Fatalf("status after the update=%+v ok=%v", status, ok)
+				}
+				if retry, ok := tracker.AcquireTarget(key); retry || !ok {
+					t.Fatalf("request after the update: retry=%v ok=%v", retry, ok)
+				}
+			})
+		})
+	}
+}
+
+// The wait is circuit_breaker_open_sec, with the circuit breaker on or off.
+func TestProxyPassiveHealthRetryWait(t *testing.T) {
+	for _, tc := range []struct {
+		name     string
+		settings string
+		wait     time.Duration
+	}{
+		{"configured", `"circuit_breaker_open_sec": 5,`, 5 * time.Second},
+		{"with the circuit breaker", `"circuit_breaker_enabled": true, "circuit_breaker_open_sec": 5,`, 5 * time.Second},
+		{"circuit breaker default", `"circuit_breaker_enabled": true,`, 30 * time.Second},
+		{"above the limit", `"circuit_breaker_open_sec": 10000000000,`, time.Hour},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				p := newPassiveRetryProxyForTest(t, tc.settings)
+				p.eject(t)
+				p.expectWait(t, "wait", tc.wait)
+				p.upstream.down.Store(false)
+				if err := p.send(); err != nil {
+					t.Fatalf("retry: %v", err)
+				}
+				status, ok := p.tracker.BackendStatusByKey(p.key)
+				if !ok || !status.Healthy || status.CircuitState != "" {
+					t.Fatalf("recovered status=%+v ok=%v", status, ok)
+				}
+			})
+		})
+	}
+}
+
+// With an active health check, only the check brings an ejected backend back.
+func TestProxyPassiveHealthRetryLeavesActiveHealthChecks(t *testing.T) {
+	backend := &proxyBackendState{Enabled: true, AdminState: upstreamAdminStateEnabled}
+	now := time.Now().UTC()
+	cfg := ProxyRulesConfig{PassiveHealthEnabled: true}
+	if !proxyBackendSelectableLocked(cfg, backend, now) {
+		t.Fatal("ejected backend without an active health check is not retried")
+	}
+	cfg.HealthCheckPath = "/healthz"
+	if proxyBackendSelectableLocked(cfg, backend, now) {
+		t.Fatal("ejected backend with an active health check was selected")
 	}
 }

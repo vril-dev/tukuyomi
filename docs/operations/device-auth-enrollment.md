@@ -73,6 +73,17 @@ deployment: it receives a pending request during polling, validates artifact
 metadata and target, downloads the compressed artifact, and installs or removes
 the runtime locally.
 
+Center keeps the archive of each artifact as a file next to its database
+record, by default under `data/persistent/center/runtime-artifacts/`. Back up
+these files together with the database: without its file, an artifact cannot be
+installed any more. If you still have the archive that was
+stored, import it again with `POST /center-api/runtime-artifacts/import` (JSON
+body with the archive in `artifact_b64`), and Center writes the missing file
+again. The answer has the status `duplicate`, because the record exists. An
+archive that was built again has another hash and cannot replace the file. The
+Center UI has no import, and it offers no download of an artifact that Center
+built itself, so for those the backup is the only way back.
+
 Runtime requests are a delivery queue. A request can be canceled before Gateway
 picks it up; after dispatch, the Gateway-side apply status and runtime
 inventory are authoritative. Runtime removal is guarded on both sides: Center
@@ -190,8 +201,11 @@ preview/container host-gateway mapping or use a reachable Center address.
 ## Center URL Rules
 
 Gateway accepts an HTTP or HTTPS Center URL with no userinfo credentials. The
-path must be empty, `/`, or `/v1/enroll`; Gateway normalizes the enrollment
-request to Center `/v1/enroll`.
+path can be empty, `/`, or `/v1/enroll`, or it can be the base path of the
+Center's Gateway API (`/center-api` by default) or of a reverse proxy in
+front of the Center. A trailing `/v1/enroll` is removed. A query or a fragment
+is not accepted. Gateway normalizes the enrollment request to Center
+`/v1/enroll`.
 
 Gateway follows a redirect only to the same scheme, host and port as the
 Center URL. Any other redirect fails the enrollment, so if an `http://`
@@ -237,13 +251,21 @@ private key.
 ## Token Handling
 
 - Treat enrollment tokens as secrets.
-- Prefer short-lived or low-use tokens for factory or rollout batches.
-- Revoke tokens after the rollout window closes.
+- For factory or rollout batches, always set `Expires at` and limit the use
+  count to the number of devices. Without `Expires at`, Center gives a token no
+  expiry, unless `Default token TTL days` under `Enrollment token defaults` in
+  Center `Settings` is set (`0` by default).
+- Leave tokens that have expired or used up their count as they are. They can
+  no longer enroll a device, and the screen shows `Cannot enroll`. Revoke a
+  token only when you must stop enrollment, for example when it has leaked.
 - Revoking an enrollment token also revokes registered devices that were
   approved through that token. Center keeps those devices as audit records with
   status `revoked`; Gateway locks proxy traffic after the next `Check Center
   status`. Pending enrollment requests from that token are rejected at the same
-  time, so they cannot be approved later.
+  time, so they cannot be approved later. Pending and active Remote SSH
+  sessions of those devices end at once. A revoked device does not come back
+  until you create a new token, request approval again under `Center
+  Enrollment` on that Gateway, and approve it in Center.
 - A revoked or archived device still gets its state in the response to a status
   request, but Center no longer stores anything that it reports: the last seen
   time, the platform and runtime inventory and the apply status of proxy rules,
@@ -378,7 +400,7 @@ again.
   `Center Enrollment`.
 - `invalid enrollment token`: the token is wrong, revoked, expired, exhausted,
   or belongs to a different Center database.
-- `local device identity already exists with a different device_id/key_id`: use
+- `local device identity already exists with a different device_id` (or `different key_id`): use
   the existing local identity values or reset the local Gateway identity state
   intentionally.
 - `center status response exceeds the size limit`: Gateway reads at most 2 MiB

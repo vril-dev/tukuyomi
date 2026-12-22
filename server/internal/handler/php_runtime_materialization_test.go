@@ -5,6 +5,7 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 )
 
 func TestPrepareProxyRulesRawWithSitesAndVhostsAddsGeneratedPHPTargets(t *testing.T) {
@@ -457,6 +458,141 @@ func TestApplyAndRollbackVhostConfigRawMaterializesRuntimeFiles(t *testing.T) {
 	}
 	if len(PHPRuntimeMaterializationSnapshot()) != 0 {
 		t.Fatal("materialization snapshot should be empty after rollback")
+	}
+}
+
+// In the single process model the daemon supervisor is reconciled while apply
+// and rollback hold the lock of the Runtime Apps runtime. None of the paths
+// below may wait for that lock again: apply, an apply that fails and is
+// restored, and a rollback that fails and is restored.
+func TestApplyAndRollbackVhostConfigRawReconcileDaemonSupervisorWithoutWaitingForItsOwnLock(t *testing.T) {
+	restore := resetPHPProxyFoundationForTest(t)
+	defer restore()
+	t.Chdir(t.TempDir())
+
+	tmp := t.TempDir()
+	inventoryPath := filepath.Join(tmp, "inventory.json")
+	vhostPath := filepath.Join(tmp, "vhosts.json")
+	proxyPath := filepath.Join(tmp, "proxy.json")
+	proxyRaw := mustJSON(normalizeProxyRulesConfig(ProxyRulesConfig{
+		Upstreams: []ProxyUpstream{{Name: "primary", URL: "http://127.0.0.1:8080", Weight: 1, Enabled: true}},
+	}))
+	for path, body := range map[string]string{
+		inventoryPath: defaultPHPRuntimeInventoryRaw,
+		vhostPath:     defaultVhostConfigRaw,
+		proxyPath:     proxyRaw,
+	} {
+		if err := os.WriteFile(path, []byte(body), 0o600); err != nil {
+			t.Fatalf("write %s: %v", path, err)
+		}
+	}
+	initConfigDBStoreForTest(t)
+	inventoryCfg := importPHPRuntimeInventoryDBForTest(t, defaultPHPRuntimeInventoryRaw, inventoryPath)
+	importVhostRuntimeDBForTest(t, defaultVhostConfigRaw, inventoryCfg)
+	importProxyRuntimeDBForTest(t, proxyRaw)
+	if err := InitPHPRuntimeInventoryRuntime(inventoryPath, 2); err != nil {
+		t.Fatalf("InitPHPRuntimeInventoryRuntime: %v", err)
+	}
+	if err := InitVhostRuntime(vhostPath, 2); err != nil {
+		t.Fatalf("InitVhostRuntime: %v", err)
+	}
+	if err := InitProxyRuntime(proxyPath, 2); err != nil {
+		t.Fatalf("InitProxyRuntime: %v", err)
+	}
+	if err := InitDaemonRuntimeSupervisor(); err != nil {
+		t.Fatalf("InitDaemonRuntimeSupervisor: %v", err)
+	}
+	defer func() { _ = ShutdownDaemonRuntimeSupervisor() }()
+
+	script := filepath.Join("data", "runtime-sites", "d1", "app", "bin", "server")
+	if err := os.MkdirAll(filepath.Dir(script), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(script, []byte("#!/bin/sh\nexec sleep 30\n"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	daemonVhosts := `{"vhosts":[{"name":"d1","mode":"daemon","enabled":true,"app_root":"data/runtime-sites/d1/app","command":"bin/server"}]}`
+	brokenVhosts := `{"vhosts":[{"name":"d1","mode":"daemon","enabled":true,"app_root":"data/runtime-sites/d1/app","command":"bin/missing"}]}`
+	within := func(what string, fn func() error) error {
+		t.Helper()
+		done := make(chan error, 1)
+		go func() { done <- fn() }()
+		select {
+		case err := <-done:
+			return err
+		case <-time.After(10 * time.Second):
+			t.Fatalf("%s did not return within 10s: it waits for the lock it holds", what)
+			return nil
+		}
+	}
+	applyRaw := func(what string, raw string) error {
+		t.Helper()
+		_, etag, _, _ := VhostConfigSnapshot()
+		return within(what, func() error {
+			_, _, err := ApplyVhostConfigRaw(etag, raw)
+			return err
+		})
+	}
+	daemonRunning := func() bool {
+		for _, status := range DaemonRuntimeProcessSnapshot() {
+			if status.AppID == "d1" && status.Running {
+				return true
+			}
+		}
+		return false
+	}
+
+	if err := applyRaw("apply", daemonVhosts); err != nil {
+		t.Fatalf("apply: %v", err)
+	}
+	if !daemonRunning() {
+		t.Fatalf("the daemon app should run after apply: %+v", DaemonRuntimeProcessSnapshot())
+	}
+
+	// A configuration whose daemon cannot start is refused, and the previous one is restored and reconciled.
+	if err := applyRaw("failed apply", brokenVhosts); err == nil {
+		t.Fatal("an apply whose daemon app cannot start should fail")
+	}
+	if raw, _, _, _ := VhostConfigSnapshot(); !strings.Contains(raw, "bin/server") {
+		t.Fatalf("the previous configuration was not restored: %s", raw)
+	}
+	if !daemonRunning() {
+		t.Fatalf("the daemon app of the restored configuration should run: %+v", DaemonRuntimeProcessSnapshot())
+	}
+
+	// Rollback to an empty configuration, then to one whose command no longer exists.
+	if err := applyRaw("apply of an empty configuration", defaultVhostConfigRaw); err != nil {
+		t.Fatalf("apply of an empty configuration: %v", err)
+	}
+	if daemonRunning() {
+		t.Fatal("the daemon app should stop when it is removed")
+	}
+	if err := within("rollback", func() error {
+		_, _, _, err := RollbackVhostConfig()
+		return err
+	}); err != nil {
+		t.Fatalf("rollback: %v", err)
+	}
+	if !daemonRunning() {
+		t.Fatalf("the daemon app should run again after rollback: %+v", DaemonRuntimeProcessSnapshot())
+	}
+	if err := applyRaw("apply of an empty configuration", defaultVhostConfigRaw); err != nil {
+		t.Fatalf("apply of an empty configuration: %v", err)
+	}
+	if err := os.Remove(script); err != nil {
+		t.Fatal(err)
+	}
+	if err := within("failed rollback", func() error {
+		_, _, _, err := RollbackVhostConfig()
+		return err
+	}); err == nil {
+		t.Fatal("a rollback to a configuration whose daemon app cannot start should fail")
+	}
+	if raw, _, _, _ := VhostConfigSnapshot(); strings.Contains(raw, "d1") {
+		t.Fatalf("the configuration before the rollback was not restored: %s", raw)
+	}
+	if specs := daemonRuntimeAppSpecsSnapshot(); len(specs) != 0 {
+		t.Fatalf("the restored configuration has no daemon app, but %+v were reconciled last", specs)
 	}
 }
 

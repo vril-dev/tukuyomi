@@ -23,6 +23,7 @@ import (
 const (
 	defaultSupervisorReadyTimeout = 30 * time.Second
 	defaultSupervisorStopTimeout  = 10 * time.Second
+	workerExitMargin              = 5 * time.Second
 	workerActivateFD              = 4
 	workerDrainFD                 = 5
 	workerListenFDStart           = 6
@@ -196,6 +197,18 @@ func newSupervisorRuntime(executable string, listeners *supervisorListenerSet) *
 	}
 }
 
+// drainGrace is how long to wait for a worker to drain: the graceful shutdown
+// time it reported plus a margin to exit, and never less than the default.
+func (r *supervisorRuntime) drainGrace(gen *supervisorWorkerGeneration) time.Duration {
+	grace := r.stopTimeout
+	if gen != nil && gen.ready.GracefulShutdownSec > 0 {
+		// Clamp in seconds first, so that the multiplication cannot overflow.
+		sec := min(gen.ready.GracefulShutdownSec, config.MaxServerTimeoutSec)
+		grace = max(grace, time.Duration(sec)*time.Second+workerExitMargin)
+	}
+	return grace
+}
+
 func (r *supervisorRuntime) Run(active *supervisorWorkerGeneration, sigCh <-chan os.Signal) error {
 	if r == nil || active == nil || active.worker == nil {
 		return fmt.Errorf("active worker is required")
@@ -215,7 +228,7 @@ func (r *supervisorRuntime) Run(active *supervisorWorkerGeneration, sigCh <-chan
 				return fmt.Errorf("active worker is required")
 			}
 			log.Printf("[SUPERVISOR] received %s; draining active worker", sig)
-			return active.worker.Drain(r.stopTimeout)
+			return active.worker.Drain(r.drainGrace(active))
 		case err := <-waitCh:
 			if r.activeGeneration() != active {
 				continue
@@ -310,7 +323,12 @@ func (r *supervisorRuntime) ReplaceWithExecutable(ctx context.Context, active *s
 		active.worker.ProcessID(),
 	)
 	r.setActive(candidate)
-	if err := active.worker.Drain(r.stopTimeout); err != nil {
+	grace := r.drainGrace(active)
+	if deadline, ok := ctx.Deadline(); ok {
+		// Stay inside the request that asked for the replacement.
+		grace = min(grace, max(time.Until(deadline)-workerExitMargin, r.stopTimeout))
+	}
+	if err := active.worker.Drain(grace); err != nil {
 		if stateErr := r.recordWorkerActivationFailure("replace_drain_previous", candidate, active, err, started); stateErr != nil {
 			return candidate, fmt.Errorf("drain previous worker: %w; record activation failure: %v", err, stateErr)
 		}
@@ -1057,13 +1075,27 @@ func (w *managedWorkerProcess) Drain(grace time.Duration) error {
 	}
 	select {
 	case err := <-w.waitCh:
-		return normalizeWorkerStopError(err)
+		return w.drainExitError(err)
 	case <-time.After(grace):
+		log.Printf("[SUPERVISOR][WARN] worker pid=%d did not exit within %s; killing it", w.cmd.Process.Pid, grace)
 		if err := w.cmd.Process.Kill(); err != nil {
 			return err
 		}
 		return normalizeWorkerStopError(<-w.waitCh)
 	}
+}
+
+// drainExitError is the result of a drain that ended with the worker exiting.
+// A worker that force closes connections that outlived its graceful shutdown
+// time exits with status 1. It has stopped, which is all a drain asks for;
+// reporting that as a failed drain would fail a release activation whose new
+// worker is serving. Any other status, such as 2 of a panic, stays a failure.
+func (w *managedWorkerProcess) drainExitError(err error) error {
+	if exitErr, ok := err.(*exec.ExitError); ok && exitErr.ExitCode() == 1 {
+		log.Printf("[SUPERVISOR][WARN] worker pid=%d exited with status 1 after it was told to drain", w.cmd.Process.Pid)
+		return nil
+	}
+	return normalizeWorkerStopError(err)
 }
 
 func (w *managedWorkerProcess) Stop(grace time.Duration) error {
@@ -1093,6 +1125,7 @@ func (w *managedWorkerProcess) Stop(grace time.Duration) error {
 	case err := <-w.waitCh:
 		return normalizeWorkerStopError(err)
 	case <-time.After(grace):
+		log.Printf("[SUPERVISOR][WARN] worker pid=%d did not exit within %s; killing it", w.cmd.Process.Pid, grace)
 		if err := w.cmd.Process.Kill(); err != nil {
 			return err
 		}

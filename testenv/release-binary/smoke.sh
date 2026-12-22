@@ -10,9 +10,10 @@ COOKIE_JAR="$(mktemp)"
 tmp_body="$(mktemp)"
 tmp_headers="$(mktemp)"
 tmp_gzip_body="$(mktemp)"
+tmp_put_body="$(mktemp)"
 
 cleanup() {
-  rm -f "${tmp_body}" "${tmp_headers}" "${tmp_gzip_body}" "${COOKIE_JAR}"
+  rm -f "${tmp_body}" "${tmp_headers}" "${tmp_gzip_body}" "${tmp_put_body}" "${COOKIE_JAR}"
 }
 trap cleanup EXIT
 
@@ -123,6 +124,42 @@ if payload.get("host") != expected_host:
 if payload.get("x_protected_host") != "matched":
     raise SystemExit(f"expected x_protected_host='matched', got {payload.get('x_protected_host')!r}")
 PY
+
+# The initial settings leave response compression off. Turn it on through the
+# admin API, with the response buffer that it needs.
+status="$(curl -sS -o "${tmp_body}" -w "%{http_code}" \
+  -c "${COOKIE_JAR}" -b "${COOKIE_JAR}" \
+  "${BASE_URL}/tukuyomi-api/proxy-rules")"
+if [[ "${status}" != "200" ]]; then
+  echo "[release-binary-smoke][ERROR] reading proxy rules failed: ${status}" >&2
+  cat "${tmp_body}" >&2 || true
+  exit 1
+fi
+etag="$(python3 - "${tmp_body}" "${tmp_put_body}" <<'PY'
+import json
+import pathlib
+import sys
+
+snapshot = json.loads(pathlib.Path(sys.argv[1]).read_text())
+rules = json.loads(snapshot["raw"])
+rules.setdefault("response_compression", {})["enabled"] = True
+rules["max_response_buffer_bytes"] = 1048576
+pathlib.Path(sys.argv[2]).write_text(json.dumps({"raw": json.dumps(rules)}))
+print(snapshot["etag"])
+PY
+)"
+status="$(curl -sS -o "${tmp_body}" -w "%{http_code}" \
+  -c "${COOKIE_JAR}" -b "${COOKIE_JAR}" \
+  -H "X-CSRF-Token: ${csrf_token}" \
+  -H "If-Match: ${etag}" \
+  -H "Content-Type: application/json" \
+  -X PUT --data-binary "@${tmp_put_body}" \
+  "${BASE_URL}/tukuyomi-api/proxy-rules")"
+if [[ "${status}" != "200" ]]; then
+  echo "[release-binary-smoke][ERROR] enabling response compression failed: ${status}" >&2
+  cat "${tmp_body}" >&2 || true
+  exit 1
+fi
 
 status="$(curl -sS -D "${tmp_headers}" -o "${tmp_gzip_body}" -w "%{http_code}" \
   -H "Host: ${PROTECTED_HOST}" -H "Accept-Encoding: gzip" \

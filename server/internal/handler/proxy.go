@@ -251,6 +251,16 @@ func proxyRequestContextStateFromContext(ctx context.Context) (*proxyRequestCont
 	return state, ok && state != nil
 }
 
+// proxyRequestTrailer returns the trailer fields of the client request. A
+// transport asks for them after it has read the body: the server fills them in
+// then, and a copy of the map made before shows none.
+func proxyRequestTrailer(req *http.Request) http.Header {
+	if state, ok := proxyRequestContextStateFromContext(req.Context()); ok && state.RequestTrailer != nil {
+		return *state.RequestTrailer
+	}
+	return req.Trailer
+}
+
 func proxyContextRequestID(ctx context.Context) string {
 	if state, ok := proxyRequestContextStateFromContext(ctx); ok {
 		if state.RequestID != "" {
@@ -356,7 +366,9 @@ func proxyContextResponseAborted(ctx context.Context) bool {
 // panics with http.ErrAbortHandler after next returns when the proxy could
 // not complete the response body, so that an HTTP/2 or HTTP/3 server resets
 // the stream instead of ending it as a complete response. The panic is
-// raised outside the handlers, which recover their own panics.
+// raised outside the handlers, which recover their own panics. The status and
+// the size of the response are kept for the access log, as the HTTP/2 server
+// does: quic-go's writer does not report them.
 func WithProxyResponseAbort(next http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		ctx, state := withNewProxyRequestContextState(r.Context())
@@ -364,7 +376,7 @@ func WithProxyResponseAbort(next http.Handler) http.Handler {
 		if r.ProtoMajor == 3 {
 			state.RequestTrailer = &r.Trailer
 		}
-		next.ServeHTTP(w, r.WithContext(ctx))
+		next.ServeHTTP(newProxyObservedResponseWriter(w, ctx, r.Method), r.WithContext(ctx))
 		if state.ResponseAborted {
 			panic(http.ErrAbortHandler)
 		}
@@ -378,13 +390,25 @@ const proxyStatusClientClosedRequest = 499
 type proxyObservedResponseWriter struct {
 	http.ResponseWriter
 	ctx         context.Context
+	method      string
 	status      int
 	size        int64
 	wroteHeader bool
 }
 
-func newProxyObservedResponseWriter(w http.ResponseWriter, ctx context.Context) *proxyObservedResponseWriter {
-	return &proxyObservedResponseWriter{ResponseWriter: w, ctx: ctx}
+func newProxyObservedResponseWriter(w http.ResponseWriter, ctx context.Context, method string) *proxyObservedResponseWriter {
+	return &proxyObservedResponseWriter{ResponseWriter: w, ctx: ctx, method: method}
+}
+
+// recordBody counts n bytes of the response body. A response to HEAD, and a
+// status without a body, send nothing of what is written: HTTP/1 does not count
+// it, and HTTP/2 and HTTP/3 drop it, so it is not counted here either.
+func (w *proxyObservedResponseWriter) recordBody(n int64) {
+	if !proxycompression.HasEntityBody(w.method, w.status) {
+		return
+	}
+	w.size += n
+	recordProxyResponseBytes(w.ctx, n)
 }
 
 func (w *proxyObservedResponseWriter) Unwrap() http.ResponseWriter {
@@ -434,8 +458,7 @@ func (w *proxyObservedResponseWriter) Write(p []byte) (int, error) {
 		recordProxyResponseStatus(w.ctx, http.StatusOK)
 	}
 	n, err := w.ResponseWriter.Write(p)
-	w.size += int64(n)
-	recordProxyResponseBytes(w.ctx, int64(n))
+	w.recordBody(int64(n))
 	return n, err
 }
 
@@ -447,13 +470,11 @@ func (w *proxyObservedResponseWriter) ReadFrom(r io.Reader) (int64, error) {
 	}
 	if rf, ok := w.ResponseWriter.(io.ReaderFrom); ok {
 		n, err := rf.ReadFrom(r)
-		w.size += n
-		recordProxyResponseBytes(w.ctx, n)
+		w.recordBody(n)
 		return n, err
 	}
 	n, err := io.Copy(w.ResponseWriter, r)
-	w.size += n
-	recordProxyResponseBytes(w.ctx, n)
+	w.recordBody(n)
 	return n, err
 }
 
@@ -702,6 +723,10 @@ func maybeInjectBotDefenseTelemetry(res *http.Response) error {
 	if res.Header != nil {
 		res.Header.Set("Content-Length", strconv.FormatInt(res.ContentLength, 10))
 		res.Header.Del("ETag")
+		// Ranges of the file would not match the changed body, and an If-Range
+		// with the date of the file would ask for one.
+		res.Header.Del("Last-Modified")
+		res.Header.Del("Accept-Ranges")
 		res.Header.Set("X-Tukuyomi-Bot-Telemetry", "injected")
 	}
 	return nil
@@ -836,6 +861,12 @@ func maybeCompressProxyResponse(res *http.Response) error {
 	proxycompression.AppendVaryHeader(res.Header, "Accept-Encoding")
 	if !proxycompression.HasEntityBody(res.Request.Method, res.StatusCode) {
 		proxyResponseCompressionRuntimeMetrics.RecordSkipped(proxycompression.SkipBodyless)
+		return nil
+	}
+	// Content-Range counts the bytes of the form that was selected, which a
+	// compressed part would no longer be.
+	if res.StatusCode == http.StatusPartialContent {
+		proxyResponseCompressionRuntimeMetrics.RecordSkipped(proxycompression.SkipTransform)
 		return nil
 	}
 	if proxycompression.IsUpgrade(res) {
@@ -1233,7 +1264,9 @@ func serveProxyRequest(c *proxyServeContext) {
 		auditTrail.CountrySource = countrySource
 	}
 	if auditTrail != nil {
-		defer auditTrail.FinalizeHTTP(c.Writer)
+		defer func() {
+			auditTrail.FinalizeHTTP(c.Request, c.Writer)
+		}()
 	}
 	proxyServed := false
 	defer func() {

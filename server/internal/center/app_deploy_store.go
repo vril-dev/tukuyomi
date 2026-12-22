@@ -701,7 +701,7 @@ func AppDeployPackageDownloadForDevice(ctx context.Context, deviceID, appID, rev
 	if err != nil {
 		return AppDeployPackageRecord{}, nil, err
 	}
-	return out, append([]byte(nil), blob...), nil
+	return out, blob, nil
 }
 
 func readAppDeployPackageBody(ctx context.Context, pkg AppDeployPackageRecord) ([]byte, error) {

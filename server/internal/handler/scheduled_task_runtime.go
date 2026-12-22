@@ -81,7 +81,7 @@ func PutScheduledTasks(c *gin.Context) {
 		c.JSON(http.StatusPreconditionRequired, gin.H{"error": "If-Match header is required"})
 		return
 	}
-	etag, cfg, err := ApplyScheduledTaskConfigRaw(ifMatch, in.Raw)
+	etag, cfg, err := applyScheduledTaskConfigRaw(ifMatch, in.Raw, adminAuditActor(c))
 	if err != nil {
 		var conflict proxyRulesConflictError
 		if asProxyRulesConflict(err, &conflict) {
@@ -112,7 +112,7 @@ func PutScheduledTasks(c *gin.Context) {
 }
 
 func RollbackScheduledTasks(c *gin.Context) {
-	etag, cfg, restored, err := RollbackScheduledTaskConfig()
+	etag, cfg, restored, err := rollbackScheduledTaskConfig(adminAuditActor(c))
 	if err != nil {
 		if strings.Contains(err.Error(), "no rollback snapshot") {
 			c.JSON(http.StatusConflict, gin.H{"error": "no rollback snapshot available"})
@@ -428,7 +428,7 @@ func ValidateScheduledTaskConfigRaw(raw string) (ScheduledTaskConfigFile, error)
 	return cloneScheduledTaskConfigFile(prepared.cfg), nil
 }
 
-func ApplyScheduledTaskConfigRaw(ifMatch string, raw string) (string, ScheduledTaskConfigFile, error) {
+func applyScheduledTaskConfigRaw(ifMatch string, raw string, actor string) (string, ScheduledTaskConfigFile, error) {
 	rt := scheduledTaskRuntimeInstance()
 	if rt == nil {
 		return "", ScheduledTaskConfigFile{}, fmt.Errorf("scheduled task runtime is not initialized")
@@ -449,7 +449,7 @@ func ApplyScheduledTaskConfigRaw(ifMatch string, raw string) (string, ScheduledT
 	prevETag := rt.etag
 	prevVersionID := rt.versionID
 	prevCfg := cloneScheduledTaskConfigFile(rt.cfg)
-	nextETag, nextVersionID, err := persistScheduledTaskConfigAuthoritative(rt.configPath, rt.etag, prepared, configVersionSourceApply, 0)
+	nextETag, nextVersionID, err := persistScheduledTaskConfigAuthoritative(rt.configPath, rt.etag, prepared, configVersionSourceApply, actor, 0)
 	if err != nil {
 		if errors.Is(err, errConfigVersionConflict) {
 			return "", ScheduledTaskConfigFile{}, proxyRulesConflictError{CurrentETag: rt.etag}
@@ -472,7 +472,7 @@ func ApplyScheduledTaskConfigRaw(ifMatch string, raw string) (string, ScheduledT
 		rt.etag = prevETag
 		rt.versionID = prevVersionID
 		rt.cfg = prevCfg
-		if restoredETag, restoredVersionID, restoreErr := persistScheduledTaskConfigAuthoritative(rt.configPath, prepared.etag, scheduledTaskPreparedConfig{raw: prevRaw, etag: prevETag, cfg: prevCfg}, configVersionSourceRollback, prevVersionID); restoreErr == nil {
+		if restoredETag, restoredVersionID, restoreErr := persistScheduledTaskConfigAuthoritative(rt.configPath, prepared.etag, scheduledTaskPreparedConfig{raw: prevRaw, etag: prevETag, cfg: prevCfg}, configVersionSourceRollback, actor, prevVersionID); restoreErr == nil {
 			rt.etag = restoredETag
 			rt.versionID = restoredVersionID
 		}
@@ -481,7 +481,7 @@ func ApplyScheduledTaskConfigRaw(ifMatch string, raw string) (string, ScheduledT
 	return rt.etag, cloneScheduledTaskConfigFile(rt.cfg), nil
 }
 
-func RollbackScheduledTaskConfig() (string, ScheduledTaskConfigFile, proxyRollbackEntry, error) {
+func rollbackScheduledTaskConfig(actor string) (string, ScheduledTaskConfigFile, proxyRollbackEntry, error) {
 	rt := scheduledTaskRuntimeInstance()
 	if rt == nil {
 		return "", ScheduledTaskConfigFile{}, proxyRollbackEntry{}, fmt.Errorf("scheduled task runtime is not initialized")
@@ -512,7 +512,7 @@ func RollbackScheduledTaskConfig() (string, ScheduledTaskConfigFile, proxyRollba
 			restoredVersionID = foundID
 		}
 	}
-	nextETag, nextVersionID, err := persistScheduledTaskConfigAuthoritative(rt.configPath, rt.etag, prepared, configVersionSourceRollback, restoredVersionID)
+	nextETag, nextVersionID, err := persistScheduledTaskConfigAuthoritative(rt.configPath, rt.etag, prepared, configVersionSourceRollback, actor, restoredVersionID)
 	if err != nil {
 		if errors.Is(err, errConfigVersionConflict) {
 			return "", ScheduledTaskConfigFile{}, proxyRollbackEntry{}, proxyRulesConflictError{CurrentETag: rt.etag}
@@ -531,7 +531,7 @@ func RollbackScheduledTaskConfig() (string, ScheduledTaskConfigFile, proxyRollba
 		rt.etag = prevETag
 		rt.versionID = prevVersionID
 		rt.cfg = prevCfg
-		if restoredETag, restoredVersionID, restoreErr := persistScheduledTaskConfigAuthoritative(rt.configPath, prepared.etag, scheduledTaskPreparedConfig{raw: prevRaw, etag: prevETag, cfg: prevCfg}, configVersionSourceApply, prevVersionID); restoreErr == nil {
+		if restoredETag, restoredVersionID, restoreErr := persistScheduledTaskConfigAuthoritative(rt.configPath, prepared.etag, scheduledTaskPreparedConfig{raw: prevRaw, etag: prevETag, cfg: prevCfg}, configVersionSourceApply, actor, prevVersionID); restoreErr == nil {
 			rt.etag = restoredETag
 			rt.versionID = restoredVersionID
 		}
@@ -954,12 +954,12 @@ func cloneScheduledTaskConfigFile(in ScheduledTaskConfigFile) ScheduledTaskConfi
 	return out
 }
 
-func persistScheduledTaskConfigAuthoritative(path string, expectedETag string, prepared scheduledTaskPreparedConfig, source string, restoredFromVersionID int64) (string, int64, error) {
+func persistScheduledTaskConfigAuthoritative(path string, expectedETag string, prepared scheduledTaskPreparedConfig, source string, actor string, restoredFromVersionID int64) (string, int64, error) {
 	store, err := requireConfigDBStore()
 	if err != nil {
 		return "", 0, err
 	}
-	rec, err := store.writeScheduledTaskConfigVersion(expectedETag, prepared.cfg, source, "", "scheduled tasks config update", restoredFromVersionID)
+	rec, err := store.writeScheduledTaskConfigVersion(expectedETag, prepared.cfg, source, actor, "scheduled tasks config update", restoredFromVersionID)
 	if err != nil {
 		return "", 0, err
 	}

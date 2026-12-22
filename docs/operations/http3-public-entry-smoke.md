@@ -41,6 +41,7 @@ That makes it useful for release readiness and operator validation, but too envi
 
 - Go toolchain
 - Docker is not required for this smoke
+- `make`, and Node.js with npm (used to build the UIs; the npm registry must be reachable; `HTTP3_SMOKE_SKIP_BUILD=1` skips the build)
 - `curl`, `jq`, `python3`, `rsync`, and `install`
 - local UDP loopback is available
 

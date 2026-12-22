@@ -876,10 +876,12 @@ func (m *upstreamHealthMonitor) BackendStatusByKey(key string) (upstreamBackendS
 	}
 	m.mu.RLock()
 	defer m.mu.RUnlock()
-	for _, backend := range m.status.Backends {
-		if backend.Key == key {
-			return backend, true
+	now := time.Now().UTC()
+	for _, backend := range m.backends {
+		if backend == nil || backend.Key != key {
+			continue
 		}
+		return proxyBackendStatus(m.cfg, backend, now), true
 	}
 	return upstreamBackendStatus{}, false
 }
@@ -2616,18 +2618,25 @@ func (d *dynamicProxyTransport) RoundTrip(req *http.Request) (*http.Response, er
 			lastErr = err
 			break
 		}
-		if tracker != nil && candidate.Key != "" && !tracker.AcquireTarget(candidate.Key) {
-			if cancel != nil {
-				cancel()
-			}
-			if metrics != nil {
-				metrics.RecordError(candidate.Name, candidate.Target, candidate.Managed, proxyTransportErrorKindUnavailable)
-				if attempt+1 < maxAttempts {
-					metrics.RecordRetry(candidate.Name, candidate.Target, candidate.Managed, proxyTransportRetryReasonUnavailable)
+		if tracker != nil && candidate.Key != "" {
+			passiveRetry, ok := tracker.AcquireTarget(candidate.Key)
+			if !ok {
+				if cancel != nil {
+					cancel()
 				}
+				if metrics != nil {
+					metrics.RecordError(candidate.Name, candidate.Target, candidate.Managed, proxyTransportErrorKindUnavailable)
+					if attempt+1 < maxAttempts {
+						metrics.RecordRetry(candidate.Name, candidate.Target, candidate.Managed, proxyTransportRetryReasonUnavailable)
+					}
+				}
+				lastErr = fmt.Errorf("backend unavailable for retry target %q", candidate.Name)
+				continue
 			}
-			lastErr = fmt.Errorf("backend unavailable for retry target %q", candidate.Name)
-			continue
+			if passiveRetry {
+				// The answer is recorded before RoundTrip returns.
+				defer tracker.EndPassiveRetry(candidate.Key)
+			}
 		}
 
 		otel.GetTextMapPropagator().Inject(ctx, propagation.HeaderCarrier(attemptReq.Header))
@@ -2791,11 +2800,18 @@ func roundTripSingleProxyTargetFast(req *http.Request, candidate proxyRouteTarge
 	if normalizeProxyHTTP2Mode(candidate.HTTP2Mode) == proxyHTTP2ModeDefault && selection.SelectedHTTP2Mode != "" {
 		candidate.HTTP2Mode = selection.SelectedHTTP2Mode
 	}
-	if tracker != nil && candidate.Key != "" && !tracker.AcquireTarget(candidate.Key) {
-		if metrics != nil {
-			metrics.RecordError(candidate.Name, candidate.Target, candidate.Managed, proxyTransportErrorKindUnavailable)
+	if tracker != nil && candidate.Key != "" {
+		passiveRetry, ok := tracker.AcquireTarget(candidate.Key)
+		if !ok {
+			if metrics != nil {
+				metrics.RecordError(candidate.Name, candidate.Target, candidate.Managed, proxyTransportErrorKindUnavailable)
+			}
+			return nil, fmt.Errorf("backend unavailable for retry target %q", candidate.Name)
 		}
-		return nil, fmt.Errorf("backend unavailable for retry target %q", candidate.Name)
+		if passiveRetry {
+			// The answer is recorded before this function returns.
+			defer tracker.EndPassiveRetry(candidate.Key)
+		}
 	}
 
 	attemptStarted := time.Now()
@@ -3506,11 +3522,8 @@ type proxyBackendState struct {
 	Target                 *url.URL
 	Weight                 int
 	WeightOverride         *int
-	EffectiveWeight        int
 	Enabled                bool
 	AdminState             upstreamAdminState
-	HealthState            string
-	EffectiveSelectable    bool
 	Healthy                bool
 	InFlight               int
 	PassiveFailures        int
@@ -3526,6 +3539,12 @@ type proxyBackendState struct {
 	LastError              string
 	LastStatusCode         int
 	LastLatencyMS          int64
+	// PassiveRetryAt and PassiveRetrying bring back a backend that passive
+	// health ejected when no active health check can do it: after PassiveRetryAt
+	// one request is sent to it, and PassiveRetrying holds the others until
+	// that request has its answer.
+	PassiveRetryAt  time.Time
+	PassiveRetrying bool
 }
 
 type monitorDNSLookup struct {
@@ -3633,26 +3652,13 @@ func (m *upstreamHealthMonitor) Snapshot() upstreamHealthStatus {
 	}
 	m.mu.RLock()
 	defer m.mu.RUnlock()
-	snapshot := m.status
+	snapshot := m.statusLocked(time.Now().UTC())
 	if len(snapshot.HealthCheckHeaders) > 0 {
 		headers := make(map[string]string, len(snapshot.HealthCheckHeaders))
 		for name, value := range snapshot.HealthCheckHeaders {
 			headers[name] = value
 		}
 		snapshot.HealthCheckHeaders = headers
-	}
-	if len(snapshot.Backends) > 0 {
-		cp := make([]upstreamBackendStatus, len(snapshot.Backends))
-		copy(cp, snapshot.Backends)
-		snapshot.Backends = cp
-	}
-	if len(snapshot.Discovery) > 0 {
-		cp := make([]upstreamDiscoveryStatus, len(snapshot.Discovery))
-		copy(cp, snapshot.Discovery)
-		for i := range cp {
-			cp[i].Targets = append([]string(nil), cp[i].Targets...)
-		}
-		snapshot.Discovery = cp
 	}
 	return snapshot
 }
@@ -3704,6 +3710,7 @@ func (m *upstreamHealthMonitor) Update(next ProxyRulesConfig) error {
 	}
 	m.cfg = next
 	prevLiveBackends := m.backends
+	carryProxyBackendHealth(prevLiveBackends, nextBackends)
 	m.backends = nextBackends
 	m.discovery = nextDiscovery
 	if proxyBackendSetChanged(prevLiveBackends, m.backends) {
@@ -3737,7 +3744,6 @@ func (m *upstreamHealthMonitor) SelectTarget() (proxyTargetSelection, bool) {
 	}
 	backend := m.backends[idx]
 	backend.InFlight++
-	m.refreshStatusLocked()
 	return proxyTargetSelection{
 		Key:          backend.Key,
 		Name:         backend.Name,
@@ -3765,7 +3771,6 @@ func (m *upstreamHealthMonitor) ReleaseTarget(key string) {
 		}
 		break
 	}
-	m.refreshStatusLocked()
 }
 
 func (m *upstreamHealthMonitor) RouteCandidatesForUpstream(cfg ProxyRulesConfig, upstream ProxyUpstream, weight int, explicitMode string) []proxyRouteTargetCandidate {
@@ -3803,9 +3808,12 @@ func (m *upstreamHealthMonitor) RouteCandidatesForUpstream(cfg ProxyRulesConfig,
 	return out
 }
 
-func (m *upstreamHealthMonitor) AcquireTarget(key string) bool {
+// AcquireTarget reports whether a request may be sent to the target. With
+// passiveRetry the request is the one that tries an ejected backend again, and
+// the caller calls EndPassiveRetry when it has the answer or gives up.
+func (m *upstreamHealthMonitor) AcquireTarget(key string) (passiveRetry bool, ok bool) {
 	if m == nil || strings.TrimSpace(key) == "" {
-		return true
+		return false, true
 	}
 	m.mu.Lock()
 	defer m.mu.Unlock()
@@ -3815,7 +3823,7 @@ func (m *upstreamHealthMonitor) AcquireTarget(key string) bool {
 			continue
 		}
 		if !proxyBackendSelectableLocked(m.cfg, backend, now) {
-			return false
+			return false, false
 		}
 		if m.cfg.CircuitBreakerEnabled && backend.CircuitState == "open" && !backend.CircuitReopenAt.IsZero() && !now.Before(backend.CircuitReopenAt) {
 			backend.CircuitState = "half_open"
@@ -3825,10 +3833,30 @@ func (m *upstreamHealthMonitor) AcquireTarget(key string) bool {
 		if backend.CircuitState == "half_open" {
 			backend.HalfOpenRequests++
 		}
-		m.refreshStatusLocked()
-		return true
+		if proxyBackendAwaitsPassiveRetry(m.cfg, backend) {
+			backend.PassiveRetrying = true
+			return true, true
+		}
+		return false, true
 	}
-	return true
+	return false, true
+}
+
+// EndPassiveRetry lets the backend be tried again, unless the answer to the
+// retry restored it or started the next wait.
+func (m *upstreamHealthMonitor) EndPassiveRetry(key string) {
+	if m == nil || strings.TrimSpace(key) == "" {
+		return
+	}
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	for _, backend := range m.backends {
+		if backend == nil || backend.Key != key {
+			continue
+		}
+		backend.PassiveRetrying = false
+		return
+	}
 }
 
 func (m *upstreamHealthMonitor) RecordPassiveFailure(key string, statusCode int, err error) {
@@ -3854,6 +3882,7 @@ func (m *upstreamHealthMonitor) RecordPassiveFailure(key string, statusCode int,
 		backend.PassiveFailures++
 		if m.cfg.PassiveHealthEnabled && backend.PassiveFailures >= proxyPassiveFailureThreshold(m.cfg) {
 			backend.Healthy = false
+			backend.PassiveRetryAt = now.Add(proxyCircuitOpenDuration(m.cfg))
 		}
 		if m.cfg.CircuitBreakerEnabled && backend.PassiveFailures >= proxyPassiveFailureThreshold(m.cfg) && backend.CircuitState != "open" {
 			backend.CircuitState = "open"
@@ -3861,7 +3890,6 @@ func (m *upstreamHealthMonitor) RecordPassiveFailure(key string, statusCode int,
 			backend.CircuitReopenAt = now.Add(proxyCircuitOpenDuration(m.cfg))
 			m.metrics.RecordCircuitTransition(backend.Name, backend.Target, true, proxyTransportCircuitStateOpen)
 		}
-		m.refreshStatusLocked()
 		return
 	}
 }
@@ -3882,6 +3910,7 @@ func (m *upstreamHealthMonitor) RecordPassiveSuccess(key string, statusCode int)
 		backend.LastError = ""
 		backend.PassiveFailures = 0
 		backend.Healthy = true
+		backend.PassiveRetryAt = time.Time{}
 		if backend.CircuitState != "" {
 			m.metrics.RecordCircuitTransition(backend.Name, backend.Target, true, proxyTransportCircuitStateClosed)
 		}
@@ -3889,7 +3918,6 @@ func (m *upstreamHealthMonitor) RecordPassiveSuccess(key string, statusCode int)
 		backend.CircuitOpenedAt = time.Time{}
 		backend.CircuitReopenAt = time.Time{}
 		backend.HalfOpenRequests = 0
-		m.refreshStatusLocked()
 		return
 	}
 }
@@ -3963,6 +3991,7 @@ func (m *upstreamHealthMonitor) refreshDiscoveryIfDue(force bool) time.Duration 
 	m.mu.Lock()
 	m.cfg = cfg
 	prevBackends := m.backends
+	carryProxyBackendHealth(prevBackends, nextBackends)
 	m.backends = nextBackends
 	m.discovery = next
 	if proxyBackendSetChanged(prevBackends, m.backends) {
@@ -3990,13 +4019,7 @@ func (m *upstreamHealthMonitor) currentConfig() ProxyRulesConfig {
 }
 
 func (m *upstreamHealthMonitor) applyConfigLocked(cfg ProxyRulesConfig) {
-	enabled := proxyHealthCheckEnabled(cfg)
-	endpoint := ""
-	if len(m.backends) > 0 {
-		endpoint = m.backends[0].Endpoint
-	}
-
-	m.status.Enabled = enabled
+	m.status.Enabled = proxyHealthCheckEnabled(cfg)
 	m.status.Strategy = cfg.LoadBalancingStrategy
 	m.status.HealthCheckPath = cfg.HealthCheckPath
 	m.status.HealthCheckInterval = cfg.HealthCheckInterval
@@ -4004,17 +4027,6 @@ func (m *upstreamHealthMonitor) applyConfigLocked(cfg ProxyRulesConfig) {
 	m.status.HealthCheckHeaders = normalizeProxyHealthCheckHeaders(cfg.HealthCheckHeaders)
 	m.status.HealthCheckExpectedBodyConfigured = strings.TrimSpace(cfg.HealthCheckExpectedBody) != ""
 	m.status.HealthCheckExpectedBodyRegexConfigured = strings.TrimSpace(cfg.HealthCheckExpectedBodyRegex) != ""
-	m.status.Endpoint = endpoint
-	if !enabled {
-		m.status.Status = "disabled"
-		m.status.ConsecutiveFailures = 0
-		m.status.LastError = ""
-		m.status.LastStatusCode = 0
-		m.status.LastLatencyMS = 0
-		m.refreshStatusLocked()
-		return
-	}
-	m.refreshStatusLocked()
 }
 
 func (m *upstreamHealthMonitor) recordResult(key string, checkedAt time.Time, statusCode int, latencyMS int64, err error) {
@@ -4036,6 +4048,7 @@ func (m *upstreamHealthMonitor) recordResult(key string, checkedAt time.Time, st
 			backend.ConsecutiveFailures = 0
 			backend.LastError = ""
 			backend.PassiveFailures = 0
+			backend.PassiveRetryAt = time.Time{}
 			if backend.CircuitState != "" {
 				m.metrics.RecordCircuitTransition(backend.Name, backend.Target, true, proxyTransportCircuitStateClosed)
 			}
@@ -4051,7 +4064,6 @@ func (m *upstreamHealthMonitor) recordResult(key string, checkedAt time.Time, st
 		}
 		break
 	}
-	m.refreshStatusLocked()
 }
 
 func (m *upstreamHealthMonitor) backendsSnapshot() []*proxyBackendState {
@@ -4079,7 +4091,6 @@ func (m *upstreamHealthMonitor) selectBackendIndexLocked() (int, bool) {
 		if backend == nil {
 			continue
 		}
-		refreshProxyBackendDerivedStateLocked(m.cfg, backend, now)
 		if !proxyBackendSelectableLocked(m.cfg, backend, now) {
 			continue
 		}
@@ -4118,11 +4129,14 @@ func (m *upstreamHealthMonitor) selectBackendIndexLocked() (int, bool) {
 	}
 }
 
-func (m *upstreamHealthMonitor) refreshStatusLocked() {
+// statusLocked builds the status from the backends as they are now. Requests
+// change backend state several times each, and the list costs time proportional
+// to the number of backends, so it is built when it is read, not on every change.
+func (m *upstreamHealthMonitor) statusLocked(now time.Time) upstreamHealthStatus {
+	status := m.status
 	backends := make([]upstreamBackendStatus, 0, len(m.backends))
 	activeCount := 0
 	healthyCount := 0
-	now := time.Now().UTC()
 	var aggregate upstreamBackendStatus
 	var aggregateSet bool
 
@@ -4130,52 +4144,13 @@ func (m *upstreamHealthMonitor) refreshStatusLocked() {
 		if backend == nil {
 			continue
 		}
-		refreshProxyBackendDerivedStateLocked(m.cfg, backend, now)
 		if backend.Enabled {
 			activeCount++
 		}
 		if backend.Enabled && backend.Healthy {
 			healthyCount++
 		}
-		weightOverride := 0
-		if backend.WeightOverride != nil {
-			weightOverride = *backend.WeightOverride
-		}
-		entry := upstreamBackendStatus{
-			Key:                    backend.Key,
-			Name:                   backend.Name,
-			URL:                    backend.URL,
-			ProviderClass:          backend.ProviderClass,
-			DiscoveryType:          backend.DiscoveryType,
-			DiscoverySource:        backend.DiscoverySource,
-			DiscoveryLastLookupAt:  backend.DiscoveryLastLookupAt,
-			DiscoveryLastSuccessAt: backend.DiscoveryLastSuccessAt,
-			DiscoveryLastFailureAt: backend.DiscoveryLastFailureAt,
-			DiscoveryLastError:     backend.DiscoveryLastError,
-			RuntimeOpsSupported:    true,
-			HTTP2Mode:              backend.HTTP2Mode,
-			AdminState:             string(backend.AdminState),
-			HealthState:            backend.HealthState,
-			ConfiguredWeight:       backend.Weight,
-			WeightOverride:         weightOverride,
-			EffectiveWeight:        backend.EffectiveWeight,
-			EffectiveSelectable:    backend.EffectiveSelectable,
-			Enabled:                backend.Enabled,
-			Healthy:                backend.Healthy,
-			InFlight:               backend.InFlight,
-			PassiveFailures:        backend.PassiveFailures,
-			CircuitState:           backend.CircuitState,
-			CircuitOpenedAt:        formatProxyTime(backend.CircuitOpenedAt),
-			CircuitReopenAt:        formatProxyTime(backend.CircuitReopenAt),
-			Endpoint:               backend.Endpoint,
-			CheckedAt:              backend.CheckedAt,
-			LastSuccessAt:          backend.LastSuccessAt,
-			LastFailureAt:          backend.LastFailureAt,
-			ConsecutiveFailures:    backend.ConsecutiveFailures,
-			LastError:              backend.LastError,
-			LastStatusCode:         backend.LastStatusCode,
-			LastLatencyMS:          backend.LastLatencyMS,
-		}
+		entry := proxyBackendStatus(m.cfg, backend, now)
 		backends = append(backends, entry)
 		if !aggregateSet && backend.Enabled {
 			aggregate = entry
@@ -4183,26 +4158,26 @@ func (m *upstreamHealthMonitor) refreshStatusLocked() {
 		}
 	}
 
-	m.status.Backends = backends
-	m.status.Discovery = proxyDiscoveryStatusSnapshot(m.discovery)
-	m.status.ActiveBackends = activeCount
-	m.status.HealthyBackends = healthyCount
-	m.status.Endpoint = aggregate.Endpoint
-	m.status.CheckedAt = aggregate.CheckedAt
-	m.status.LastSuccessAt = aggregate.LastSuccessAt
-	m.status.LastFailureAt = aggregate.LastFailureAt
-	m.status.ConsecutiveFailures = aggregate.ConsecutiveFailures
-	m.status.LastError = aggregate.LastError
-	m.status.LastStatusCode = aggregate.LastStatusCode
-	m.status.LastLatencyMS = aggregate.LastLatencyMS
+	status.Backends = backends
+	status.Discovery = proxyDiscoveryStatusSnapshot(m.discovery)
+	status.ActiveBackends = activeCount
+	status.HealthyBackends = healthyCount
+	status.Endpoint = aggregate.Endpoint
+	status.CheckedAt = aggregate.CheckedAt
+	status.LastSuccessAt = aggregate.LastSuccessAt
+	status.LastFailureAt = aggregate.LastFailureAt
+	status.ConsecutiveFailures = aggregate.ConsecutiveFailures
+	status.LastError = aggregate.LastError
+	status.LastStatusCode = aggregate.LastStatusCode
+	status.LastLatencyMS = aggregate.LastLatencyMS
 
 	switch {
-	case !m.status.Enabled:
-		m.status.Status = "disabled"
+	case !status.Enabled:
+		status.Status = "disabled"
 	case healthyCount > 0 && healthyCount == activeCount:
-		m.status.Status = "healthy"
+		status.Status = "healthy"
 	case healthyCount > 0:
-		m.status.Status = "degraded"
+		status.Status = "degraded"
 	case activeCount > 0:
 		checked := false
 		for _, backend := range backends {
@@ -4212,12 +4187,57 @@ func (m *upstreamHealthMonitor) refreshStatusLocked() {
 			}
 		}
 		if checked {
-			m.status.Status = "unhealthy"
+			status.Status = "unhealthy"
 		} else {
-			m.status.Status = "unknown"
+			status.Status = "unknown"
 		}
 	default:
-		m.status.Status = "unknown"
+		status.Status = "unknown"
+	}
+	return status
+}
+
+// proxyBackendStatus does not store the derived values in the backend, so it is
+// safe under the read lock.
+func proxyBackendStatus(cfg ProxyRulesConfig, backend *proxyBackendState, now time.Time) upstreamBackendStatus {
+	weightOverride := 0
+	if backend.WeightOverride != nil {
+		weightOverride = *backend.WeightOverride
+	}
+	return upstreamBackendStatus{
+		Key:                    backend.Key,
+		Name:                   backend.Name,
+		URL:                    backend.URL,
+		ProviderClass:          backend.ProviderClass,
+		DiscoveryType:          backend.DiscoveryType,
+		DiscoverySource:        backend.DiscoverySource,
+		DiscoveryLastLookupAt:  backend.DiscoveryLastLookupAt,
+		DiscoveryLastSuccessAt: backend.DiscoveryLastSuccessAt,
+		DiscoveryLastFailureAt: backend.DiscoveryLastFailureAt,
+		DiscoveryLastError:     backend.DiscoveryLastError,
+		RuntimeOpsSupported:    true,
+		HTTP2Mode:              backend.HTTP2Mode,
+		AdminState:             string(backend.AdminState),
+		HealthState:            proxyBackendHealthState(cfg, backend),
+		ConfiguredWeight:       backend.Weight,
+		WeightOverride:         weightOverride,
+		EffectiveWeight:        proxyBackendEffectiveWeight(backend),
+		EffectiveSelectable:    proxyBackendSelectableLocked(cfg, backend, now),
+		Enabled:                backend.Enabled,
+		Healthy:                backend.Healthy,
+		InFlight:               backend.InFlight,
+		PassiveFailures:        backend.PassiveFailures,
+		CircuitState:           backend.CircuitState,
+		CircuitOpenedAt:        formatProxyTime(backend.CircuitOpenedAt),
+		CircuitReopenAt:        formatProxyTime(backend.CircuitReopenAt),
+		Endpoint:               backend.Endpoint,
+		CheckedAt:              backend.CheckedAt,
+		LastSuccessAt:          backend.LastSuccessAt,
+		LastFailureAt:          backend.LastFailureAt,
+		ConsecutiveFailures:    backend.ConsecutiveFailures,
+		LastError:              backend.LastError,
+		LastStatusCode:         backend.LastStatusCode,
+		LastLatencyMS:          backend.LastLatencyMS,
 	}
 }
 
@@ -4293,9 +4313,12 @@ func proxyPassiveFailureThreshold(cfg ProxyRulesConfig) int {
 	return 3
 }
 
+// proxyCircuitOpenDuration is also the wait before a passive health retry. The
+// limit of 3600 is validated only with the circuit breaker enabled, so it is
+// applied here too.
 func proxyCircuitOpenDuration(cfg ProxyRulesConfig) time.Duration {
 	if cfg.CircuitBreakerOpenSec > 0 {
-		return time.Duration(cfg.CircuitBreakerOpenSec) * time.Second
+		return time.Duration(min(cfg.CircuitBreakerOpenSec, 3600)) * time.Second
 	}
 	return 30 * time.Second
 }
@@ -4326,10 +4349,64 @@ func proxyBackendSelectableLocked(cfg ProxyRulesConfig, backend *proxyBackendSta
 			}
 		}
 	}
+	if proxyBackendAwaitsPassiveRetry(cfg, backend) {
+		return !backend.PassiveRetrying && !now.Before(backend.PassiveRetryAt)
+	}
 	if proxyHealthCheckEnabled(cfg) || cfg.PassiveHealthEnabled {
 		return backend.Healthy
 	}
 	return true
+}
+
+// proxyBackendAwaitsPassiveRetry reports whether only a request can bring the
+// backend back: passive health ejected it and there is no active health check.
+func proxyBackendAwaitsPassiveRetry(cfg ProxyRulesConfig, backend *proxyBackendState) bool {
+	return cfg.PassiveHealthEnabled && !proxyHealthCheckEnabled(cfg) && !backend.Healthy
+}
+
+// carryProxyBackendHealth copies the health of the live backend states onto
+// the new ones, with the retries in flight. It runs under the write lock: the
+// new states were built from a copy taken before the lookups, and a request or
+// a retry that ended in between would otherwise be undone. A retry that
+// succeeded would leave the backend out, and one that ended would stay in
+// flight and block every later one.
+func carryProxyBackendHealth(prev []*proxyBackendState, next []*proxyBackendState) {
+	live := make(map[string]*proxyBackendState, len(prev))
+	for _, backend := range prev {
+		if backend != nil {
+			live[backend.Key] = backend
+		}
+	}
+	for _, backend := range next {
+		if backend == nil {
+			continue
+		}
+		backend.PassiveRetrying = false
+		if prevState, ok := live[backend.Key]; ok {
+			copyProxyBackendHealth(backend, prevState)
+			backend.PassiveRetrying = prevState.PassiveRetrying
+		}
+	}
+}
+
+// copyProxyBackendHealth copies what health checks and requests have recorded
+// about a backend.
+func copyProxyBackendHealth(dst *proxyBackendState, src *proxyBackendState) {
+	dst.Healthy = src.Healthy
+	dst.InFlight = src.InFlight
+	dst.CheckedAt = src.CheckedAt
+	dst.LastSuccessAt = src.LastSuccessAt
+	dst.LastFailureAt = src.LastFailureAt
+	dst.ConsecutiveFailures = src.ConsecutiveFailures
+	dst.LastError = src.LastError
+	dst.LastStatusCode = src.LastStatusCode
+	dst.LastLatencyMS = src.LastLatencyMS
+	dst.PassiveFailures = src.PassiveFailures
+	dst.CircuitState = src.CircuitState
+	dst.CircuitOpenedAt = src.CircuitOpenedAt
+	dst.CircuitReopenAt = src.CircuitReopenAt
+	dst.HalfOpenRequests = src.HalfOpenRequests
+	dst.PassiveRetryAt = src.PassiveRetryAt
 }
 
 func proxyBackendEffectiveWeight(backend *proxyBackendState) int {
@@ -4340,15 +4417,6 @@ func proxyBackendEffectiveWeight(backend *proxyBackendState) int {
 		return proxyPositiveWeight(*backend.WeightOverride)
 	}
 	return proxyPositiveWeight(backend.Weight)
-}
-
-func refreshProxyBackendDerivedStateLocked(cfg ProxyRulesConfig, backend *proxyBackendState, now time.Time) {
-	if backend == nil {
-		return
-	}
-	backend.EffectiveWeight = proxyBackendEffectiveWeight(backend)
-	backend.HealthState = proxyBackendHealthState(cfg, backend)
-	backend.EffectiveSelectable = proxyBackendSelectableLocked(cfg, backend, now)
 }
 
 func formatProxyTime(ts time.Time) string {
@@ -4472,7 +4540,6 @@ func buildProxyBackendStatesWithDiscovery(cfg ProxyRulesConfig, prev []*proxyBac
 	}
 	defs := proxyMaterializedBackendUpstreams(cfg, discovery)
 	out := make([]*proxyBackendState, 0, len(defs))
-	now := time.Now().UTC()
 	for i, upstream := range defs {
 		target, err := parseProxyUpstreamURL(fmt.Sprintf("upstreams[%d].url", i), upstream.URL)
 		if err != nil {
@@ -4488,7 +4555,6 @@ func buildProxyBackendStatesWithDiscovery(cfg ProxyRulesConfig, prev []*proxyBac
 			TransportProfile: proxyConfiguredUpstreamTransportProfile(cfg, &upstream, upstream.HTTP2Mode),
 			Target:           target,
 			Weight:           upstream.Weight,
-			EffectiveWeight:  upstream.Weight,
 			Enabled:          upstream.Enabled,
 			AdminState:       upstreamAdminStateEnabled,
 			Healthy:          true,
@@ -4506,7 +4572,6 @@ func buildProxyBackendStatesWithDiscovery(cfg ProxyRulesConfig, prev []*proxyBac
 		state.TransportKey = proxyTransportKey(state.TransportProfile)
 		if state.Weight <= 0 {
 			state.Weight = 1
-			state.EffectiveWeight = 1
 		}
 		if override, ok := runtimeOverrides.Backends[key]; ok {
 			if override.AdminState != nil {
@@ -4515,30 +4580,14 @@ func buildProxyBackendStatesWithDiscovery(cfg ProxyRulesConfig, prev []*proxyBac
 			if override.WeightOverride != nil {
 				weight := *override.WeightOverride
 				state.WeightOverride = &weight
-				state.EffectiveWeight = weight
 			}
 		}
 		if prevState, ok := prevMap[key]; ok {
-			state.Healthy = prevState.Healthy
-			state.InFlight = prevState.InFlight
-			state.CheckedAt = prevState.CheckedAt
-			state.LastSuccessAt = prevState.LastSuccessAt
-			state.LastFailureAt = prevState.LastFailureAt
-			state.ConsecutiveFailures = prevState.ConsecutiveFailures
-			state.LastError = prevState.LastError
-			state.LastStatusCode = prevState.LastStatusCode
-			state.LastLatencyMS = prevState.LastLatencyMS
-			state.PassiveFailures = prevState.PassiveFailures
-			state.CircuitState = prevState.CircuitState
-			state.CircuitOpenedAt = prevState.CircuitOpenedAt
-			state.CircuitReopenAt = prevState.CircuitReopenAt
-			state.HalfOpenRequests = prevState.HalfOpenRequests
+			copyProxyBackendHealth(state, prevState)
 		}
 		if endpoint, err := proxyHealthEndpoint(cfg, target); err == nil {
 			state.Endpoint = endpoint
 		}
-		state.HealthState = proxyBackendHealthState(cfg, state)
-		state.EffectiveSelectable = proxyBackendSelectableLocked(cfg, state, now)
 		out = append(out, state)
 	}
 	return out, nil

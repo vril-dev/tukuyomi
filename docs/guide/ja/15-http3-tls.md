@@ -81,8 +81,8 @@ TLS とは直接の関係は薄いですが、HTTPS / HTTP/3 を direct entrypoi
 - `server.read_timeout_sec` は **request line + header + body 全体** の
   inbound read budget。1.7.3 から、HTTP/3 では header を受け取った後、
   request ごとに body の読み取りにこの上限を適用する。
-- `server.write_timeout_sec` は **response write の上限**。slow client は
-  data-plane goroutine を保持し続けず close する。
+- `server.write_timeout_sec` は **response write の上限**。既定は 0（上限
+  なし）で、設定したときだけ、slow client の接続を close する。
 - `server.idle_timeout_sec` は keep-alive の **request 間 idle 時間** の
   上限。
 - `server.graceful_shutdown_timeout_sec` は deploy / reload 時に live
@@ -90,8 +90,9 @@ TLS とは直接の関係は薄いですが、HTTPS / HTTP/3 を direct entrypoi
 - TLS public listener は既定で **HTTP/1.1 を advertise** する。
   `server.http2.enabled=true` の場合は `h2` と `http/1.1` を advertise する。
   HTTP/3 は有効時も **専用の HTTP/3 listener** で処理される。
-- 明示的な `server.public_listeners` は、現時点では HTTP/1.1 / HTTPS の
-  段階移行向けです。`server.http3.enabled` と同時には有効化しません。
+- `server.public_listeners` を使うときも `server.http3.enabled=true` に
+  できます。有効な https の行が 1 つ以上必要です。HTTP/3 は https の行ごとに、
+  その行と同じ番号の UDP ポートで待ち受けます。
 
 ## 15.3　TLS Binding ACME
 
@@ -152,7 +153,6 @@ ACME を使う場合の前提:
 
 - `server.http2.enabled`: client -> Gateway の HTTPS listener
 - `upstreams[].http2_mode`: Gateway -> 名前付き upstream
-- `action.upstream_http2_mode`: Gateway -> route に直接指定した upstream URL
 
 PHP-FPM と PSGI は HTTP upstream transport ではないため、upstream HTTP/2 mode
 の対象外です。
@@ -243,6 +243,8 @@ release readiness や operator validation には有用ですが、通常の高�
 
 - Go toolchain
 - Docker は **不要**
+- `make`、Node.js と npm（UI の build に使う。npm registry に接続できること。
+  `HTTP3_SMOKE_SKIP_BUILD=1` で build を省略できる）
 - `curl`, `jq`, `python3`, `rsync`, `install`
 - ローカル UDP loopback が使えること
 
@@ -273,7 +275,7 @@ release readiness や operator validation には有用ですが、通常の高�
 - HTTP/3 の確認は **`make http3-public-entry-smoke`** を別に回す。
   通常 smoke には混ぜない。
 
-## 15.7　次章への橋渡し
+## 15.8　次章への橋渡し
 
 第VI部はあと 2 章です。次の第16章では、Web / VPS の通常配備では OFF にして
 おく optional 機能、**IoT / Edge デバイス登録（device-auth-enrollment）** を

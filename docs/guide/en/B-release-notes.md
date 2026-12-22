@@ -121,7 +121,7 @@ ship in this release.
   enrollment requests** to avoid accidentally consuming a replacement
   token.
 - A Gateway can resubmit only in **replacement states**: `revoked`,
-  `archived`, `failed`, `product_changed`.
+  `archived`, `failed`, `product_changed` and similar states.
 - Revoking an enrollment token also revokes devices registered with
   it — except that **archived devices are not restored** for audit
   retention.
@@ -171,10 +171,11 @@ ship in this release.
 ## B2.5 Build / development
 
 - Gateway / Center UI build requires **Node.js 24 LTS** and
-  **`npm >=11`**.
-- **`.nvmrc` now points at Node 24.**
-- CI already uses Node 24. The sample deployment Dockerfile builds the
-  UI with Node 24 too.
+  **`npm >=11`** (v1.2.0 itself used Node 22 and `npm >=10`; Node 24 and
+  `npm >=11` apply from v1.2.2).
+- **`.nvmrc` points at Node 24** (from v1.2.2; v1.2.0 pointed at Node 22).
+- From v1.2.2, CI uses Node 24, and the sample deployment Dockerfile builds
+  the UI with Node 24 too.
 - Gateway UI routes are **lazy-loaded** so large admin pages do not
   bloat the initial JavaScript bundle.
 - After the dependency lock update,
@@ -207,11 +208,14 @@ ship in this release.
 - The bundled config example explicitly states `edge.enabled` and
   defaults to **false**.
 - **UI builds on Node 18 are not supported.** Follow `.nvmrc` and the
-  package `engines` and use Node 24 LTS.
+  package `engines` and use Node 24 LTS (Node 24 applies from v1.2.2).
 
-## B2.8 Known limitations
+## B2.8 Known limitations (as of v1.2.0)
 
-- The current Center scope is **device enrollment and approval**.
+These limitations describe v1.2.0. Later releases added rule and runtime
+distribution and log collection through Center (Chapter 16).
+
+- The v1.2.0 Center scope is **device enrollment and approval**.
   Gateway config push, log collection, and Gateway binary upgrade
   management are **not yet implemented**.
 - Center state refresh is **polling-based**. Immediate push from the
@@ -249,8 +253,9 @@ is established firmly in this release.
   GCS exist as configuration values, but the adapters are not
   implemented in this build, so selecting them produces a validation
   error.
-- Production seed data lives in **`seeds/conf/config-bundle.json`**. Edit the
-  bundle domains when adjusting initial-import data, not Go code.
+- Production seed data lives under **`seeds/conf`** (from v1.2.3 it is
+  collected in `seeds/conf/config-bundle.json`). Edit this seed data when
+  adjusting initial-import data, not Go code.
 - **`make install TARGET=linux-systemd`** is added for Linux host
   install. **`make deploy-render`** generates deployment artifacts
   for container platforms.
@@ -271,7 +276,8 @@ is established firmly in this release.
   `TUKUYOMI_ADMIN_BOOTSTRAP_PASSWORD` create the **initial
   administrator account**. The step is skipped when an admin user
   already exists.
-- Adjust initial import data by editing `seeds/conf/config-bundle.json`. After import,
+- Adjust initial import data by editing the files under `seeds/conf` (from
+  v1.2.3, `seeds/conf/config-bundle.json`). After import,
   the data normalized in the DB is the runtime authority.
 - `make ui-preview-up` generates a Git-untracked preview-only
   configuration `conf/config.ui-preview.json` and sets a random

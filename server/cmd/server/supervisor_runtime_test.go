@@ -5,6 +5,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"math"
 	"net"
 	"os"
 	"os/exec"
@@ -428,6 +429,113 @@ func TestSupervisorRuntimeReplaceActivatesCandidateThenDrainsPrevious(t *testing
 	}
 }
 
+func TestSupervisorRuntimeSignalDrainsWorkerForItsOwnGracefulShutdownTime(t *testing.T) {
+	for _, tc := range []struct {
+		name     string
+		reported int
+		want     time.Duration
+	}{
+		{"nothing reported keeps the default", 0, time.Second},
+		{"reported time plus the margin to exit", 45, 45*time.Second + workerExitMargin},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			worker := newFakeSupervisorWorker(101)
+			runtime := &supervisorRuntime{executable: "/tmp/tukuyomi-test", stopTimeout: time.Second}
+			active := &supervisorWorkerGeneration{id: 1, executable: "/tmp/tukuyomi-test", worker: worker, ready: workerReadyMessage{GracefulShutdownSec: tc.reported}}
+			sigCh := make(chan os.Signal, 1)
+			sigCh <- syscall.SIGTERM
+			if err := runtime.Run(active, sigCh); err != nil {
+				t.Fatalf("Run: %v", err)
+			}
+			if worker.drainGrace != tc.want {
+				t.Fatalf("drain grace=%s want %s", worker.drainGrace, tc.want)
+			}
+		})
+	}
+}
+
+func TestSupervisorRuntimeDrainGraceBounds(t *testing.T) {
+	const stop = 10 * time.Second
+	ceiling := time.Duration(config.MaxServerTimeoutSec)*time.Second + workerExitMargin
+	runtime := &supervisorRuntime{stopTimeout: stop}
+	for _, tc := range []struct {
+		name     string
+		reported int
+		want     time.Duration
+	}{
+		{"missing", 0, stop},
+		{"negative", -30, stop},
+		{"smallest negative", math.MinInt, stop},
+		{"one second never goes below the default", 1, stop},
+		{"just below the default", 4, stop},
+		{"exactly the default", 5, stop},
+		{"just above the default", 6, 6*time.Second + workerExitMargin},
+		{"configuration default", 30, 30*time.Second + workerExitMargin},
+		{"configuration ceiling", config.MaxServerTimeoutSec, ceiling},
+		{"above the configuration ceiling", config.MaxServerTimeoutSec + 1, ceiling},
+		{"too large to multiply into a duration", math.MaxInt, ceiling},
+		{"one past the largest whole seconds a duration holds", int(math.MaxInt64/int64(time.Second)) + 1, ceiling},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			gen := &supervisorWorkerGeneration{ready: workerReadyMessage{GracefulShutdownSec: tc.reported}}
+			if got := runtime.drainGrace(gen); got != tc.want {
+				t.Fatalf("drainGrace(%d)=%s want %s", tc.reported, got, tc.want)
+			}
+		})
+	}
+	if got := runtime.drainGrace(nil); got != stop {
+		t.Fatalf("drainGrace(nil)=%s want %s", got, stop)
+	}
+}
+
+func TestSupervisorRuntimeReplaceDrainsPreviousWorkerWithinTheRequest(t *testing.T) {
+	for _, tc := range []struct {
+		name     string
+		deadline time.Duration // 0: the request has no deadline
+		want     time.Duration
+	}{
+		{"no deadline", 0, 45*time.Second + workerExitMargin},
+		{"deadline shorter than the graceful time", 20 * time.Second, 20*time.Second - workerExitMargin},
+		{"deadline about to expire", 2 * time.Second, time.Second},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			previous, candidate := newFakeSupervisorWorker(101), newFakeSupervisorWorker(202)
+			runtime := &supervisorRuntime{
+				executable:    "/tmp/tukuyomi-test",
+				readyTimeout:  time.Second,
+				stopTimeout:   time.Second,
+				enableReplace: true,
+				startWorker: func(context.Context, string, *supervisorListenerSet, time.Duration) (supervisorWorker, workerReadyMessage, error) {
+					return candidate, workerReadyMessage{Protocol: workerReadinessProtocol, PID: 202, ListenAddr: "127.0.0.1:9090"}, nil
+				},
+			}
+			active := &supervisorWorkerGeneration{id: 1, executable: "/tmp/tukuyomi-test", worker: previous, ready: workerReadyMessage{GracefulShutdownSec: 45}}
+			ctx := context.Background()
+			if tc.deadline > 0 {
+				var cancel context.CancelFunc
+				ctx, cancel = context.WithTimeout(ctx, tc.deadline)
+				defer cancel()
+			}
+			if _, err := runtime.Replace(ctx, active); err != nil {
+				t.Fatalf("Replace: %v", err)
+			}
+			// The deadline keeps running while Replace executes, so allow a little slack below it.
+			if got := previous.drainGrace; got > tc.want || got < tc.want-time.Second {
+				t.Fatalf("drain grace=%s want about %s", got, tc.want)
+			}
+		})
+	}
+}
+
+func TestCurrentWorkerReadyMessageReportsGracefulShutdownTime(t *testing.T) {
+	previous := config.ServerGracefulShutdownTimeout
+	config.ServerGracefulShutdownTimeout = 45 * time.Second
+	defer func() { config.ServerGracefulShutdownTimeout = previous }()
+	if got := currentWorkerReadyMessage().GracefulShutdownSec; got != 45 {
+		t.Fatalf("graceful_shutdown_timeout_sec=%d want 45", got)
+	}
+}
+
 func TestSupervisorRuntimeReplaceActiveWhileRunningKeepsSupervisor(t *testing.T) {
 	previousWorker := startDrainableWorkerProcessForTest(t)
 	candidateWorker := newFakeSupervisorWorker(202)
@@ -571,11 +679,18 @@ func TestManagedWorkerProcessDrainAndStopWaitForExitCloseAfterSignalFails(t *tes
 
 func startDrainableWorkerProcessForTest(t *testing.T) *managedWorkerProcess {
 	t.Helper()
+	return startDrainableWorkerProcessWithScriptForTest(t, "read x <&3; exit 0")
+}
+
+// startDrainableWorkerProcessWithScriptForTest starts a shell as the worker;
+// file descriptor 3 is its drain pipe.
+func startDrainableWorkerProcessWithScriptForTest(t *testing.T, script string) *managedWorkerProcess {
+	t.Helper()
 	drainReader, drainWriter, err := os.Pipe()
 	if err != nil {
 		t.Fatalf("drain pipe: %v", err)
 	}
-	cmd := exec.Command("sh", "-c", "read x <&3; exit 0")
+	cmd := exec.Command("sh", "-c", script)
 	cmd.ExtraFiles = []*os.File{drainReader}
 	if err := cmd.Start(); err != nil {
 		_ = drainReader.Close()
@@ -587,6 +702,59 @@ func startDrainableWorkerProcessForTest(t *testing.T) *managedWorkerProcess {
 	worker.watchExit()
 	t.Cleanup(func() { _ = worker.Stop(time.Second) })
 	return worker
+}
+
+// A worker that force closes connections that outlived its graceful shutdown
+// time exits with status 1. That must not turn a replacement whose new worker
+// is serving into a failed release activation, nor a stop into a failure. A
+// worker that crashes while it drains, with status 2 of a panic, is reported.
+func TestManagedWorkerDrainReportsOnlyACrashOfTheDrainedWorker(t *testing.T) {
+	for _, tc := range []struct {
+		name    string
+		script  string
+		wantErr bool
+	}{
+		{"exit 0", "read x <&3; exit 0", false},
+		{"exit 1 after the drain request", "read x <&3; exit 1", false},
+		{"exit 2 after the drain request", "read x <&3; exit 2", true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			worker := startDrainableWorkerProcessWithScriptForTest(t, tc.script)
+			if err := worker.Drain(10 * time.Second); (err != nil) != tc.wantErr {
+				t.Fatalf("Drain: %v, want an error: %v", err, tc.wantErr)
+			}
+		})
+	}
+}
+
+func TestSupervisorRuntimeReplaceSucceedsWhenThePreviousWorkerExitsWithAStatus(t *testing.T) {
+	previous := startDrainableWorkerProcessWithScriptForTest(t, "read x <&3; exit 1")
+	candidate := newFakeSupervisorWorker(202)
+	runtime := &supervisorRuntime{
+		executable:    "/tmp/tukuyomi-test",
+		readyTimeout:  time.Second,
+		stopTimeout:   10 * time.Second,
+		enableReplace: true,
+		stateStore:    newSupervisorWorkerStateStore(filepath.Join(t.TempDir(), "worker_runtime_state.json")),
+		startWorker: func(context.Context, string, *supervisorListenerSet, time.Duration) (supervisorWorker, workerReadyMessage, error) {
+			return candidate, workerReadyMessage{Protocol: workerReadinessProtocol, PID: 202, ListenAddr: "127.0.0.1:9090"}, nil
+		},
+	}
+	active := &supervisorWorkerGeneration{id: 1, executable: "/tmp/tukuyomi-test", worker: previous}
+	next, err := runtime.Replace(context.Background(), active)
+	if err != nil {
+		t.Fatalf("Replace: %v", err)
+	}
+	if next == nil || next.worker != candidate {
+		t.Fatalf("next=%#v want the candidate", next)
+	}
+	state, found, err := runtime.stateStore.Load()
+	if err != nil || !found {
+		t.Fatalf("load state: found=%v err=%v", found, err)
+	}
+	if state.LastActivation == nil || !state.LastActivation.Success {
+		t.Fatalf("last activation=%#v want a success", state.LastActivation)
+	}
 }
 
 func TestSupervisorRuntimeReplaceKeepsActiveWhenCandidateFails(t *testing.T) {
@@ -1167,6 +1335,7 @@ type fakeSupervisorWorker struct {
 	activateCh  chan struct{}
 	activated   bool
 	drained     bool
+	drainGrace  time.Duration
 	stopped     bool
 	activateErr error
 	drainErr    error
@@ -1186,8 +1355,9 @@ func (w *fakeSupervisorWorker) Activate() error {
 	return w.activateErr
 }
 
-func (w *fakeSupervisorWorker) Drain(time.Duration) error {
+func (w *fakeSupervisorWorker) Drain(grace time.Duration) error {
 	w.drained = true
+	w.drainGrace = grace
 	if w.drainErr != nil {
 		return w.drainErr
 	}

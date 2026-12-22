@@ -212,9 +212,9 @@ HTTP/1 の client は、Gateway が request の body を読み終えた後なら
 
 `max_response_buffer_bytes` が `0` より大きいと、Gateway は upstream の
 response をこの大きさまで buffer してから返します。超える response（`HEAD` を
-除く）は upstream の failure として扱い、上のとおりに応答します。seed の既定は 1 MiB（1048576）です。大きな
-response（download など）を通すときは `0` にします。これは proxy 全体の
-設定です。`0` にすると buffer せずに流し、途中で切れた response は次の段落の
+除く）は upstream の failure として扱い、上のとおりに応答します。seed の既定は `0` で、大きな
+response（download など）も通ります。response compression を使うには `0` より
+大きい値が必要です。これは proxy 全体の設定です。`0` にすると buffer せずに流し、途中で切れた response は次の段落の
 とおりに扱います。
 
 宣言した `Content-Length` より body が短い、または chunked body が終わり

@@ -426,8 +426,9 @@ upstream の failure に数えない。
 
 `max_response_buffer_bytes` が `0` より大きいと、Gateway は upstream の
 response をこの大きさまで buffer してから返す。超える response（`HEAD` を
-除く）は upstream の failure として扱い、上のとおりに応答する。seed の既定は 1 MiB（1048576）。大きな response
-（download など）を通すときは `0` にする（proxy 全体の設定）。`0` にすると
+除く）は upstream の failure として扱い、上のとおりに応答する。seed の既定は `0` で、大きな response
+（download など）も通る。response compression を使うには `0` より大きい値が必要
+（proxy 全体の設定）。`0` にすると
 buffer せずに流し、途中で切れた response の扱いは次の段落のとおりになる。
 
 buffer する upstream の response（`max_response_buffer_bytes` が `0` より

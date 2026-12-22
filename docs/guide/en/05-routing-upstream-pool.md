@@ -215,8 +215,8 @@ a disconnect.
 With `max_response_buffer_bytes` above `0`, the Gateway buffers an upstream
 response up to that size before sending it. A larger response (not for
 `HEAD`) is an upstream failure and is answered as described above. The
-seeded default is 1 MiB (1048576). To pass large responses such as
-downloads, set `0`; this is a proxy-wide setting.
+seeded default is `0`, so that large responses such as downloads pass.
+Response compression needs a value above `0`; this is a proxy-wide setting.
 With `0`, responses are streamed, and a response that ends early is handled
 as described in the next paragraph.
 

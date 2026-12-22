@@ -407,7 +407,7 @@ Once tukuyomi has read the request body, or immediately for a request without on
 
 From 1.7.3, a `HEAD` response sent to an HTTP/1 client keeps the upstream's `Content-Length`. With response buffering enabled, this also holds when the reported size exceeds `max_response_buffer_bytes`.
 
-With `max_response_buffer_bytes` above `0`, tukuyomi buffers an upstream response up to that size before sending it. A larger response (not for `HEAD`) is an upstream failure and is answered as above. The seeded default is 1 MiB (1048576). To pass large responses such as downloads, set `0`; this is a proxy-wide setting. With `0`, responses are streamed, and a response that ends early is handled as described in the next paragraph.
+With `max_response_buffer_bytes` above `0`, tukuyomi buffers an upstream response up to that size before sending it. A larger response (not for `HEAD`) is an upstream failure and is answered as above. The seeded default is `0`, so that large responses such as downloads pass. Response compression needs a value above `0`; this is a proxy-wide setting. With `0`, responses are streamed, and a response that ends early is handled as described in the next paragraph.
 
 An upstream response whose body ends before its declared `Content-Length`, or before the end of a chunked body, is an upstream failure when the response is buffered (`max_response_buffer_bytes` above `0`), and is answered as above. When the response is streamed, the client already has the status, so tukuyomi aborts the response instead: HTTP/1 closes the connection before the end of the body, and HTTP/2 and HTTP/3 reset the stream. A response aborted this way, or one the client disconnects from, is not stored in the response cache.
 

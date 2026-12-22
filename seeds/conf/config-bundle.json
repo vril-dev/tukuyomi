@@ -110,7 +110,7 @@
       "max_conns_per_host": 200,
       "max_idle_conns": 100,
       "max_idle_conns_per_host": 100,
-      "max_response_buffer_bytes": 1048576,
+      "max_response_buffer_bytes": 0,
       "response_header_timeout": 10,
       "routes": [],
       "tls_ca_bundle": "",

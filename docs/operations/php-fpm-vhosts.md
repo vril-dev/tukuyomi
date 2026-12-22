@@ -169,16 +169,16 @@ the files that PHP-FPM and PSGI apps serve from their document root through
 
 - `If-None-Match` and `If-Modified-Since` are answered with 304.
 - An `If-Match`, or without it an `If-Unmodified-Since`, that no longer
-  describes the file is answered with 412, also for a range request. The tag of
-  a static file is weak, so `If-Match` matches it only with `*`.
+  describes the file is answered with 412, also for a range request. The `ETag`
+  of a static file is a strong tag of its size and modification time, so
+  `If-Match` matches it as sent; a tag made weak (`W/"..."`) never matches.
 - A request for one byte range (`Range: bytes=0-1023`, `bytes=1024-` or
   `bytes=-500`) is answered with 206 and a `Content-Range` header. A range
   that starts beyond the end of the file is answered with 416 and
   `Content-Range: bytes */<size>`. A last position beyond the end is cut to
   the end of the file.
-- `If-Range` is honoured with the modification time, in the form of
-  `Last-Modified`. The tag of a static file is weak, so an `If-Range` that
-  holds the `ETag` never matches, and the whole file is sent.
+- `If-Range` is honoured with the `ETag` as sent or with the modification
+  time, in the form of `Last-Modified`.
 - The whole file is sent, with 200, when the request has several ranges, a
   unit other than `bytes`, an `If-Range` that no longer matches, or when the
   file is empty. HEAD gets the headers of the file itself, also for a page

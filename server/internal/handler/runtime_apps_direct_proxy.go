@@ -651,14 +651,19 @@ func detectStaticVhostContentType(file *os.File, filePath string) (string, error
 	return http.DetectContentType(sniff[:n]), nil
 }
 
+// buildStaticVhostETag returns a strong entity tag of the size and the
+// modification time in nanoseconds, as nginx and Apache tag static files. The
+// Gateway sends a static file as it is, never compressed, so the tag describes
+// its bytes, and If-Match and If-Range, which compare tags strongly, can use it
+// to resume a download.
 func buildStaticVhostETag(info os.FileInfo) string {
-	return fmt.Sprintf(`W/"%x-%x"`, info.Size(), info.ModTime().UTC().UnixNano())
+	return fmt.Sprintf(`"%x-%x"`, info.Size(), info.ModTime().UTC().UnixNano())
 }
 
 // staticPreconditionFailed reports whether If-Match, or without it
 // If-Unmodified-Since, no longer describes the file (RFC 9110 section 13.2.2),
 // as net/http.ServeContent decides it: If-Match compares entity tags strongly,
-// so that the weak tag of a static file matches only "*".
+// so that a weak tag in it never matches.
 func staticPreconditionFailed(r *http.Request, etag string, modTime time.Time) bool {
 	if r == nil || (r.Method != http.MethodGet && r.Method != http.MethodHead) {
 		return false
@@ -772,8 +777,8 @@ func parseStaticRangeNumber(in string) (int64, bool) {
 
 // staticIfRangeAllows reports whether the validator in If-Range, if there is
 // one, still describes the file (RFC 9110 section 13.1.5): an entity tag by
-// strong comparison, so that the weak tag of a static file never matches, or
-// the modification time to the second.
+// strong comparison, so that a weak tag never matches, or the modification
+// time to the second.
 func staticIfRangeAllows(r *http.Request, etag string, modTime time.Time) bool {
 	raw := textproto.TrimString(r.Header.Get("If-Range"))
 	if raw == "" {

@@ -2158,9 +2158,15 @@ func TestServeProxyStaticVhostRange(t *testing.T) {
 		{"matching If-Range date", "GET", "/digits.txt", http.Header{"Range": {"bytes=2-4"}, "If-Range": {modified}}, 206, "234", "bytes 2-4/10"},
 		{"other If-Range date", "GET", "/digits.txt", http.Header{"Range": {"bytes=2-4"}, "If-Range": {staticRangeModTime.Add(-time.Hour).Format(http.TimeFormat)}}, 200, digits, ""},
 		{"If-Range that is no date", "GET", "/digits.txt", http.Header{"Range": {"bytes=2-4"}, "If-Range": {"yesterday"}}, 200, digits, ""},
-		{"If-Range with the weak tag", "GET", "/digits.txt", http.Header{"Range": {"bytes=2-4"}, "If-Range": {`W/"a-18a6d673d35e6000"`}}, 200, digits, ""},
+		{"If-Range with the tag", "GET", "/digits.txt", http.Header{"Range": {"bytes=2-4"}, "If-Range": {`"a-18a6d673d35e6000"`}}, 206, "234", "bytes 2-4/10"},
+		{"If-Range with the tag made weak", "GET", "/digits.txt", http.Header{"Range": {"bytes=2-4"}, "If-Range": {`W/"a-18a6d673d35e6000"`}}, 200, digits, ""},
+		{"If-Range with another tag", "GET", "/digits.txt", http.Header{"Range": {"bytes=2-4"}, "If-Range": {`"a-18a6d673d35e6001"`}}, 200, digits, ""},
+		{"If-Match with the tag", "GET", "/digits.txt", http.Header{"Range": {"bytes=2-4"}, "If-Match": {`"a-18a6d673d35e6000"`}}, 206, "234", "bytes 2-4/10"},
+		{"If-Match with the tag made weak", "GET", "/digits.txt", http.Header{"Range": {"bytes=2-4"}, "If-Match": {`W/"a-18a6d673d35e6000"`}}, 412, "Precondition Failed\n", ""},
 		{"If-Range does not rescue a bad range", "GET", "/digits.txt", http.Header{"Range": {"bytes=5-3"}, "If-Range": {"yesterday"}}, 200, digits, ""},
 		{"If-None-Match first", "GET", "/digits.txt", http.Header{"Range": {"bytes=2-4"}, "If-None-Match": {"*"}}, 304, "", ""},
+		{"If-None-Match with the tag", "GET", "/digits.txt", http.Header{"If-None-Match": {`"a-18a6d673d35e6000"`}}, 304, "", ""},
+		{"If-None-Match with the weak tag of earlier versions", "GET", "/digits.txt", http.Header{"If-None-Match": {`W/"a-18a6d673d35e6000"`}}, 304, "", ""},
 		{"If-Modified-Since first", "GET", "/digits.txt", http.Header{"Range": {"bytes=2-4"}, "If-Modified-Since": {modified}}, 304, "", ""},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
@@ -2222,10 +2228,10 @@ func TestServeProxyStaticVhostRangeOfTryFilesFallback(t *testing.T) {
 // sign, or beyond the int64 range, as an error, or serves several ranges.
 // TestServeProxyStaticVhostRange covers them.
 func TestStaticRequestedRangeMatchesServeContent(t *testing.T) {
-	const etag = `W/"a-18a6d673d35e6000"`
+	const etag = `"a-18a6d673d35e6000"`
 	modTime := staticRangeModTime
 	numbers := []string{"", "0", "1", "2", "4", "9", "10", "11", "254", "299", "300", "301", " 3", "x", "-1", "00", "09", "99999999999999999999x"}
-	ifRanges := []string{"", staticRangeModTime.Format(http.TimeFormat), staticRangeModTime.Add(time.Second).Format(http.TimeFormat), etag, `"a-18a6d673d35e6000"`, "x"}
+	ifRanges := []string{"", staticRangeModTime.Format(http.TimeFormat), staticRangeModTime.Add(time.Second).Format(http.TimeFormat), etag, `W/"a-18a6d673d35e6000"`, `"a-18a6d673d35e6001"`, "x"}
 	headers := []string{"bytes=", "bytes= ", "bytes=,"}
 	for _, first := range numbers {
 		for _, last := range numbers {

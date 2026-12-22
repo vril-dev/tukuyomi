@@ -59,7 +59,8 @@ container 起動で通常必要になる env:
 - `server.read_timeout_sec`: request line + header + body 全体の inbound
   read budget。1.7.3 から、HTTP/3 では header を受け取った後、request
   ごとに body の読み取りにこの上限を適用する
-- `server.write_timeout_sec`: response write の上限
+- `server.write_timeout_sec`: response write の上限。既定は 0（上限なし）で、
+  設定したときだけ、slow client の接続を close する
 - `server.idle_timeout_sec`: keep-alive の request 間 idle 時間の上限
 - `server.graceful_shutdown_timeout_sec`: deploy / reload 時に live
   connection を drain する上限。**超過後は force close**
@@ -222,11 +223,11 @@ container 起動で通常必要になる env:
   `force_path_style=true`
 - API key / secret key / client secret / token / connection string は
   JSON / DB に保存しない
-- AWS / Azure / GCP の認証は env / managed identity / Workload Identity /
-  ADC など platform 側で供給
-- S3 backend は `AWS_ACCESS_KEY_ID` / `AWS_SECRET_ACCESS_KEY` / 任意の
-  `AWS_SESSION_TOKEN` / `AWS_REGION` / `AWS_DEFAULT_REGION` を runtime env
-  から読む
+- S3 の認証情報は環境変数で渡す。インスタンスプロファイルやタスクロール、
+  managed identity、Workload Identity、ADC からの取得には対応していない
+- S3 backend は `AWS_ACCESS_KEY_ID` と `AWS_SECRET_ACCESS_KEY`（どちらも
+  必須）、任意の `AWS_SESSION_TOKEN` / `AWS_REGION` / `AWS_DEFAULT_REGION` を
+  runtime env から読む。必須の 2 つが無いと起動時に失敗する
 - Azure Blob / GCS は provider adapter が入るまで fail-closed。local への
   暗黙 fallback はしない
 
@@ -360,6 +361,10 @@ sudo sysctl --system
 
 ### A.2.1　起動
 
+先に `data/conf/config.json` の `admin.session_secret` に 16 文字以上の乱数を
+設定する。リポジトリにはこの値が無く、無いままだと `make db-migrate` などの
+コマンドは止まる（`make install` はこの値を自動で生成する）。
+
 ```bash
 make env-init
 make db-migrate
@@ -396,8 +401,9 @@ upstream failure 時の応答は次の 3 通りです。
   `502 Bad Gateway`
 - `error_html_file` 設定時: HTML client にメンテナンスページ、その他は
   plain text `503`
-- `error_redirect_url` 設定時: `GET` / `HEAD` を redirect、その他は
-  plain text `503`
+- `error_redirect_url` 設定時: `GET` / `HEAD` を redirect、その他は、HTML を
+  受け付ける client には組み込みの HTML の `503`、それ以外には plain text の
+  `503`
 
 `error_html_file` には、名前が `.html` または `.htm` で終わり（大文字小文字は
 問わない）、1 MiB 以下の通常のファイルを指定する。symbolic link の場合は、
@@ -417,6 +423,12 @@ upstream の failure に数えない。
 1.7.3 から、HTTP/1 の client に返す `HEAD` の response には、upstream が返した
 `Content-Length` が付く。response を buffer する場合も同じで、値が
 `max_response_buffer_bytes` を超えていても付く。
+
+`max_response_buffer_bytes` が `0` より大きいと、Gateway は upstream の
+response をこの大きさまで buffer してから返す。超える response（`HEAD` を
+除く）は upstream の failure として扱い、上のとおりに応答する。seed の既定は 1 MiB（1048576）。大きな response
+（download など）を通すときは `0` にする（proxy 全体の設定）。`0` にすると
+buffer せずに流し、途中で切れた response の扱いは次の段落のとおりになる。
 
 buffer する upstream の response（`max_response_buffer_bytes` が `0` より
 大きい）で、宣言した `Content-Length` より body が短い、または chunked body
@@ -561,7 +573,8 @@ request body の検査（1.6.0 から。再起動後に反映）:
 
 これは internal observability 用 header。proxy は inbound の同名 header
 を一度除去し、最終 target が `Proxy Rules > Upstreams` の configured named
-upstream のときだけ付け直す。これらの runtime 管理 header は route-level
+upstream、または Sites の `default_upstream` から生成された target（名前は
+`site:<site 名>`）のときだけ付け直す。これらの runtime 管理 header は route-level
 `request_headers` から override 不可。
 
 ### A.3.4　最小 upstream / backend pool 例
@@ -614,13 +627,18 @@ draining / unhealthy な sticky target は無視。`same_site=none` には
 
 ### A.3.7　Dry-run
 
+管理 UI の `User` 画面で、権限を `Read and write` にした personal access token
+を作り、環境変数 `WAF_ADMIN_TOKEN` に入れておく（`POST` を送るため、既定の
+`Read only` では 403 になる）。次の例は、既定の `:9090` で待ち受けている
+Gateway に送る。
+
 ```bash
 curl -sS \
   -H "Authorization: Bearer ${WAF_ADMIN_TOKEN}" \
   -H "Content-Type: application/json" \
   -X POST \
   --data '{"host":"api.example.com","path":"/servicea/users"}' \
-  http://127.0.0.1:8080/tukuyomi-api/proxy-rules/dry-run
+  http://127.0.0.1:9090/tukuyomi-api/proxy-rules/dry-run
 ```
 
 route 関連 log:
@@ -859,8 +877,9 @@ semantic、`client_ip` hash policy、ログ、country 解決が使う client の
 
 - **既定は無効**。client のアドレスは接続元、`server.proxy_protocol` を
   有効にした場合は PROXY protocol の送信元。client が送った
-  `X-Forwarded-For`、`X-Real-IP`、`X-Country-Code` は使わず、届いたときは
-  1 分に 1 回まで警告をログに出す
+  `X-Forwarded-For`、`X-Real-IP`、`X-Country-Code` は使わない。
+  `X-Forwarded-For` と `X-Real-IP` が届いたときは、1 分に 1 回まで警告を
+  ログに出す（`X-Country-Code` では出ない）
 - PROXY protocol を送らない **HTTP の load balancer の後ろ**では、
   `enabled: true` にして proxy のアドレスを `trusted_cidrs` に並べる。
   設定しないと全 client が proxy のアドレスになり、rate limit を全員で
@@ -868,8 +887,10 @@ semantic、`client_ip` hash policy、ログ、country 解決が使う client の
 - 読むのは接続元が `trusted_cidrs` に入るものだけで、読むヘッダーは
   `header` で選んだ 1 つ（既定 `X-Forwarded-For`、または `X-Real-IP`）。
   `X-Forwarded-For` は右から読み、信頼するアドレスを飛ばして最初に現れた
-  それ以外のアドレスを client とする。ヘッダーが無い場合や IP でない値が
-  ある場合は proxy のアドレス
+  それ以外のアドレスを client とする。ヘッダーが無いとき、または右から読んで
+  client が見つかる前に IP でない値に当たったときは proxy のアドレス。すべて信頼する
+  アドレスなら一番左の値。右の 32 個までを読む。`X-Real-IP` は 1 行の
+  ときだけ読む
 - 信頼する proxy は、`X-Forwarded-For` に client のアドレスを書き足すか
   上書きする（`X-Real-IP` を選んだ場合は上書きする）。client が送った
   ヘッダーをそのまま通す proxy では、client が自分のアドレスを選べる

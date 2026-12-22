@@ -33,8 +33,9 @@ plane**. The phrase is a little long, so it is worth breaking down.
 
 tukuyomi is distributed as a single Go binary. Both the Gateway role and the
 Center role (the central management side) are compiled into the same binary.
-Which role a given process runs is decided by `INSTALL_ROLE` at install time
-or by configuration at startup.
+Which role a given process runs is decided by the command that starts it:
+`tukuyomi` for the Gateway, `tukuyomi center` for the Center. `INSTALL_ROLE`
+selects which of the two the installed systemd unit starts.
 
 That means:
 

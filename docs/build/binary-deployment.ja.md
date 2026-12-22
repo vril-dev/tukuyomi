@@ -36,6 +36,11 @@ sudo usermod -aG docker "$USER"
 Go はディストリビューションのパッケージが古い場合があるため、Go 公式 tarball から
 1.26.12 以上を入れてください。
 
+`make setup` を実行する前に、`data/conf/config.json` の `admin.session_secret` に
+16 文字以上の乱数を設定してください。リポジトリにはこの値が無く、無いままだと
+`make setup` は DB の作成で止まります。バイナリを作るだけなら `make build` で
+足ります。`make install` は、この値を自動で作ります。
+
 ```bash
 make setup
 make build
@@ -106,7 +111,7 @@ make install TARGET=linux-systemd INSTALL_ROLE=center-protected
 - `INSTALL_ROLE=gateway` は `tukuyomi.service`、`tukuyomi.env`、`conf/config.json`、WAF／CRS アセットのインポート、Gateway 用初回 DB シード、スケジュールタスク用タイマーを対象にします
 - Gateway インストールは `runtime.process_model=supervised` を書き込みます。スーパーバイザーが TCP リスナーを所有し、レディネス確認後に初期ワーカーをアクティブ化します。既存 Gateway 設定に対しては、インストール時に `runtime.process_model` のみをピンポイントで更新します。レガシーなシングルプロセス Gateway からの初回移行は、リスナーの所有者が変わるため通常のサービス再起動が必要です。HTTP/3 は UDP ハンドオフ実装が完了するまで拒否されます
 - `INSTALL_ROLE=center` は `tukuyomi-center.service`、`tukuyomi-center.env`、`conf/config.center.json` を対象とし、DB マイグレーションのみを実行します。WAF／CRS インポート、Gateway シード、スケジュールタスクは実行しません
-- `INSTALL_ROLE=center-protected` は `tukuyomi.service` と `tukuyomi-center.service` の両方を導入します。Center は loopback で待ち受け、Gateway seed は `/center-ui`、operator 向けの `/center-manage-api`、Gateway/device 向けの `/center-api` path を `http://127.0.0.1:9092` へ転送します。remote Gateway は `/center-api/v1` 配下をポーリングします。Gateway の IoT / Edge device authentication を有効化し、対応する Center 承認もローカルで bootstrap します。初回ホスト設定で TLS / Let's Encrypt、リスナーポート、Gateway front 設定を終えられるよう、この role だけは Gateway 管理 UI を `admin.external_mode=full_external` で外部から到達可能にします。初期設定後は Gateway Settings で `admin.external_mode` を `api_only_external` または `deny_external` に戻してください。初回から厳しく閉じたい場合は `INSTALL_CENTER_PROTECTED_GATEWAY_ADMIN_EXTERNAL_MODE=api_only_external` を指定します。この role は同一ホスト上の Gateway も含むため、スケジュールタスク用タイマーも既定で導入します
+- `INSTALL_ROLE=center-protected` は `tukuyomi.service` と `tukuyomi-center.service` の両方を導入します。Center は loopback で待ち受け、Gateway seed は `/center-ui`、operator 向けの `/center-manage-api`、Gateway/device 向けの `/center-api` path を `http://127.0.0.1:9092` へ転送します。remote Gateway は `/center-api/v1` 配下をポーリングします。Gateway の IoT / Edge device authentication を有効化し、対応する Center 承認もローカルで bootstrap します。Gateway 管理 UI は既定の `admin.external_mode=api_only_external` のままで、開けるのは `admin.trusted_cidrs`（既定はループバックとプライベートアドレス）からだけです。それ以外の場所のブラウザーで TLS / Let's Encrypt、リスナーポート、Gateway front の初回設定をする場合は、`INSTALL_CENTER_PROTECTED_GATEWAY_ADMIN_EXTERNAL_MODE=full_external` を付けてインストールします。設定後は Gateway Settings で `admin.external_mode` を `api_only_external` または `deny_external` に戻してください。この role は同一ホスト上の Gateway も含むため、スケジュールタスク用タイマーも既定で導入します
 - `INSTALL_CENTER_API_BASE_PATH` は Center UI が使う管理 API path です。既定値は `/center-manage-api` です。`INSTALL_CENTER_GATEWAY_API_BASE_PATH` は Gateway/device 向けに公開する API path で、既定値は `/center-api` です
 - `center-protected` では、`/center-ui` と `/center-manage-api` の管理用 route を Proxy Rules の `access.allow_cidrs` で制限します。remote Gateway がポーリングする `/center-api/v1` の Gateway/device API route は開けたままにします
 - Center を直接公開する場合の送信元 IP allowlist は 3 種類あります。`TUKUYOMI_CENTER_CLIENT_ALLOW_CIDRS` は Center UI client、`TUKUYOMI_CENTER_MANAGE_API_ALLOW_CIDRS` は管理 API、`TUKUYOMI_CENTER_API_ALLOW_CIDRS` は Gateway/device API に適用します。client と Gateway/device は空欄なら任意の送信元を許可し、管理 API は既定で loopback と private/local CIDR を許可します
@@ -194,9 +199,12 @@ ECS ／ Kubernetes ／ Azure Container Apps 向けは、ホストインストー
 
 - `scripts/update_country_db.sh`
 
-配置例:
+通常は `make install` を使ってください。手で配置する場合の例:
 
 ```bash
+sudo groupadd --system tukuyomi
+sudo useradd --system --home /opt/tukuyomi --shell /usr/sbin/nologin --gid tukuyomi tukuyomi
+
 sudo install -d -m 755 \
   /opt/tukuyomi/bin \
   /opt/tukuyomi/conf \
@@ -216,6 +224,12 @@ sudo install -o root -g tukuyomi -m 640 data/conf/config.json /opt/tukuyomi/conf
 
 sudo install -o root -g tukuyomi -m 640 /dev/null /opt/tukuyomi/conf/crs-disabled.conf
 ```
+
+この後、`make install` なら自動で済む次の 3 つを、自分で行います。
+
+1. 配置した `/opt/tukuyomi/conf/config.json` の `admin.session_secret` に、16 文字以上の乱数を設定します。
+2. DB を配置先に作ります。`make db-migrate`、`make crs-install`、`make db-import` を、この順に、root で `DB_MIGRATE_WORKDIR=/opt/tukuyomi` を付けて実行します（例: `sudo env "PATH=$PATH" make db-migrate DB_MIGRATE_WORKDIR=/opt/tukuyomi`）。付けないと、DB は作業中のリポジトリの `data/db/` に作られます。
+3. 最後に、`/opt/tukuyomi` の `db/`、`audit/`、`cache/`、`data/` の所有者を `tukuyomi:tukuyomi` にします。
 
 注意:
 
@@ -341,7 +355,10 @@ VPS や bare metal で初期設定ポートから `:80` / `:443` へ移行する
 ```bash
 make php-fpm-build RUNTIME=php85
 sudo make php-fpm-copy RUNTIME=php85
+sudo chown -R tukuyomi:tukuyomi /opt/tukuyomi/data/php-fpm/runtime
 ```
+
+`sudo make php-fpm-copy` が作る `data/php-fpm/runtime/` は root の所有になります。サービスはこのディレクトリに書き込むので、所有者を実行ユーザーに変えます（`INSTALL_USER` を変えた場合はその名前）。`php-fpm-copy` には `rsync` が必要です。
 
 別の配備先にステージングする場合:
 
@@ -359,9 +376,10 @@ make php-fpm-copy RUNTIME=php85 DEST="$HOME/tukuyomi"
 
 補足:
 
-- `php-fpm-copy` は `data/php-fpm/binaries/<runtime_id>/` をバイナリ配備ツリーへ同期します。PHP-FPM JSON マニフェストを削除する前に、`make db-import` でインベントリ／モジュールメタデータをインポートしてください
+- `php-fpm-copy` は `data/php-fpm/binaries/<runtime_id>/` をバイナリ配備ツリーへ同期します
+- `make db-import` は、実行するたびに proxy、`sites`、各ポリシーなど DB の設定をシードの内容で置き換えます。空の DB への初回のインポートにだけ使い、稼働中の DB には実行しないでください
 - 配置後は、Options の Runtime Inventory で Refresh するか、必要に応じて `tukuyomi` を再起動してください
-- 不要になったステージング済みランタイムバンドルは、`sudo make php-fpm-prune RUNTIME=php85` で削除できます。DB の Runtime App 参照と実行中の pid を確認してから、`binaries/<runtime_id>` と `runtime/<runtime_id>` を削除します
+- 不要になったステージング済みランタイムバンドルは、`sudo make php-fpm-prune RUNTIME=php85` で削除できます。`binaries/<runtime_id>` と `runtime/<runtime_id>` を削除します。確認するのは配備先の `vhosts.json` と実行中の pid だけなので、そのランタイムを使う Runtime App が DB に無いことを、先に `/runtime-apps` で確かめてください
 - `data/php-fpm/runtime/` はコピー対象ではなく、`tukuyomi` 起動後に Runtime App 定義から生成されます
 - Docker が必要なのは `php-fpm-build` のビルド時のみです。バンドル配置後の `tukuyomi` 実行時には Docker は不要です。ビルドのたびに公式 PHP ベースイメージの最新版を取得する（`docker build --pull`）ため、ビルドするホストからコンテナーレジストリ（既定では Docker Hub）へ接続できる必要があります
 - PHP ／ベースイメージライブラリ ／ PECL 拡張のセキュリティ更新は、バンドルを再ビルドしたうえで再配置する必要があります。再ビルド後は `data/php-fpm/binaries/<runtime_id>/runtime.json` の `detected_version` で PHP のバージョンを確認してください
@@ -414,7 +432,7 @@ make php-fpm-copy RUNTIME=php85 DEST="$HOME/tukuyomi"
 - `/auth/login` の POST が HTTP 401 を返す場合は、入力した認証情報が既存の管理ユーザーと一致していません。HTTP でアクセスしていること自体が 401 の原因ではありません。ただし本番公開前には HTTPS、または前段の TLS 終端を必ず用意してください
 - ブラウザー操作するオペレーターはユーザー名／パスワードでサインインし、同一オリジンの DB ベースセッションクッキーを受け取ります
 - CLI ／自動化処理では、共有の管理 API キーではなくユーザー単位の個人アクセストークンを使用してください
-- `tukuyomi` の既定方針は `admin.external_mode=api_only_external` です。リモート管理 API が不要であれば `deny_external` にしてください。例外として `INSTALL_ROLE=center-protected` は、初回ホスト設定で TLS とリスナー設定を終えられるよう `full_external` で開始します。設定後は Gateway Settings で再度絞ってください
+- `tukuyomi` の既定方針は `admin.external_mode=api_only_external` です。リモート管理 API が不要であれば `deny_external` にしてください。`INSTALL_ROLE=center-protected` で、ブラウザーから初回の TLS とリスナーの設定をするために `full_external` を指定した場合は、設定後に Gateway Settings で再度絞ってください
 - 非ループバックリスナー上で `admin.external_mode=full_external` を使う場合は、起動時の警告だけに頼らず、フロント側で許可リスト／認証を追加してください
 - `admin.trusted_cidrs` を公開／包括的なネットワークまで広げた場合、埋め込みの管理 UI／API はその信頼ソースに対しても再公開され、起動時には警告が出るのみです
 - `security_audit.key_source=env` を使用する場合に限り、暗号鍵と HMAC 鍵を env ファイル側に置いてください
@@ -496,7 +514,7 @@ sudo install -m 755 bin/tukuyomi /opt/tukuyomi/bin/tukuyomi
 sudo systemctl restart tukuyomi.service
 ```
 
-ソケットアクティベーションが有効な場合、systemd が待ち受けソケットを保持し、旧プロセスは受け付け済みの HTTP リクエストをドレインしながら、新プロセスが同じディスクリプタで起動します。
+ソケットアクティベーションが有効な場合、systemd が待ち受けソケットを保持するため、再起動の間に届いた接続は拒否されず、新プロセスが起動するまで待たされます。旧プロセスは受け付け済みの HTTP リクエストをドレインして終了し、その後に新プロセスが同じディスクリプタで起動します。
 `SIGTERM`、`SIGINT`、`SIGHUP` のいずれもグレースフルシャットダウンを開始します。
 Upgrade ／ WebSocket のような長期接続もトラッキングし、`server.graceful_shutdown_timeout_sec` まで待機したうえで、タイムアウト後に強制クローズします。
 HTTP/3 UDP ソケットのハンドオフには対応しますが、既存の QUIC 接続はプロセス入れ替えをまたいで維持されません。

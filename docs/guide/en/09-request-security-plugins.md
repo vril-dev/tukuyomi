@@ -57,9 +57,10 @@ type requestSecurityPlugin interface {
 }
 ```
 
-- `Phase()` returns one of:
-  - `requestSecurityPluginPhasePreWAF`
-  - `requestSecurityPluginPhasePostWAF`
+- `Phase()` returns `requestSecurityPluginPhasePreWAF`. A constant
+  `requestSecurityPluginPhasePostWAF` also exists, but the proxy does not run
+  plugins of that phase today, so a plugin that returns `PostWAF` is never
+  called.
 - The return of `Handle(...)`:
   - `true`: continue to the next plugin.
   - `false`: the request is considered handled or blocked; stop the
@@ -281,7 +282,7 @@ To close, the rules to keep in mind when writing a plugin:
 - `request_security_plugins` is the decision layer. Enrichment is the
   metadata resolver's responsibility.
 - The plugin interface has four methods — `Name / Phase / Enabled /
-  Handle`. `Phase` is preWAF or postWAF.
+  Handle`. `Phase` is preWAF (postWAF is defined but unused).
 - Plugins cooperate within a single request by publishing
   `SecurityEvent` on the bus.
 - Distinguish dry_run from enforced; keep feedback bounded.

@@ -80,7 +80,7 @@ Operational conditions:
 
 Just as with systemd, you can place the public proxy listener on `:80` /
 `:443` and split the admin UI / API onto a separate high port via
-`admin.listen_addr`. Reference the sample at
+`admin.listen_addr` in DB `app_config`. Reference the sample at
 `docs/build/config.split-listener.example.json`.
 
 Operator contract:
@@ -167,6 +167,12 @@ This uses the repository Dockerfile together with the up-to-date
 `docs/build/Dockerfile.example` does the UI build, the Go build, runtime
 config copy, and CRS install (the default version) all inside the image build.
 
+The build creates the DB, so first set `admin.session_secret` in
+`data/conf/config.json` to a random string of 16 or more characters. The
+repository does not ship one, and the build stops without it. The value ends up
+in the image; in production, replace it with a `config.json` rendered at deploy
+time (§4.9).
+
 ```bash
 docker build -f docs/build/Dockerfile.example -t tukuyomi:deploy .
 ```
@@ -209,6 +215,12 @@ writable paths are:
 - `/app/data/scheduled-tasks`
 - `/app/audit`
 - `/app/data/persistent` (when `persistent_storage.backend=local`)
+- `/app/db` (when `storage.db_driver=sqlite`, the default)
+
+`/app/db/tukuyomi.db` is created inside the image. Unless you mount `/app/db` or
+use MySQL / PostgreSQL, every replacement of the task or Pod returns the admin
+users, the proxy settings, and your WAF rule changes to the state of the image
+build. The sample artifacts do not mount `/app/db`.
 
 If your operations cannot tolerate ephemeral local state, mount these from
 the platform side.
@@ -431,7 +443,8 @@ Dedicated scheduler artifact:
 ### 4.10.4 Local validation / operator reference
 
 The Docker Compose flow shipped in the repository is kept as a reference
-for validating the same topology locally:
+for validating the same topology locally. As in §4.6.2, set
+`admin.session_secret` in `data/conf/config.json` first:
 
 ```bash
 make compose-up
@@ -462,7 +475,10 @@ enable built-in HTTP/3, **open both TCP and UDP** on the listener port.
   installs the default CRS version unless you pass another tag as its first
   argument.
   Chapter 13 §13.8 covers updating the CRS of a running deployment.
-- To change policy files at runtime, mount `/app/conf`. WAF / CRS assets
+- To supply initial policy files without putting them in the image, mount
+  `/app/conf`. They are read only when `db-import` runs, which replaces the DB
+  contents with the values in the JSON. Change a running deployment through
+  the admin UI or the API. WAF / CRS assets
   are imported into the DB from the staging area under `/app/data/tmp`.
 - The repository `docker-compose.yml` includes a
   `scheduled-task-runner` sidecar under the `scheduled-tasks` profile.
@@ -481,7 +497,7 @@ enable built-in HTTP/3, **open both TCP and UDP** on the listener port.
   make compose-up
   ```
 
-- `make compose-up` starts `scheduled-task-runner` together with `coraza`. Before it starts them, it registers the built-in archive task once (`bootstrap-scheduled-task-defaults`), so run `make db-import` first. The raw commands keep that order: `coraza` reads the scheduled tasks when it starts, so register the task before the services start, not while they run.
+- `make compose-up` starts `scheduled-task-runner` together with `coraza`. Before it starts them, it registers the built-in archive task once (`bootstrap-scheduled-task-defaults`), so run `make db-import` first, the first time only (every run replaces the DB settings with the seed contents). The raw commands keep that order: `coraza` reads the scheduled tasks when it starts, so register the task before the services start, not while they run.
 - The raw compose commands:
 
   ```bash

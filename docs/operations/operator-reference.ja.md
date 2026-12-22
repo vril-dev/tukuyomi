@@ -48,7 +48,7 @@
 - 公開 HTTP/1.1 のデータプレーンリスナーは、Tukuyomi ネイティブの HTTP/1.1 サーバーが処理します。管理リスナー、HTTP リダイレクトリスナー、HTTP/3 ヘルパーは、引き続き分離したコントロール／エッジヘルパーです
 - `server.read_header_timeout_sec` はリクエストラインとヘッダーのみを対象とします
 - `server.read_timeout_sec` で、リクエストライン、ヘッダー、ボディを読み取る時間の上限を指定できます。1.7.3 から、HTTP/3 ではヘッダーを受け取った後、リクエストごとにボディの読み取りにこの上限を適用します
-- `server.write_timeout_sec` はレスポンス書き込みの上限です。slow client がデータプレーンの goroutine を保持し続けることなくクローズします
+- `server.write_timeout_sec` はレスポンス書き込みの上限です。既定は 0（上限なし）で、設定したときだけ、slow client がデータプレーンの goroutine を保持し続けることなくクローズされます
 - `server.idle_timeout_sec` は keep-alive のリクエスト間アイドル時間の上限です
 - `server.graceful_shutdown_timeout_sec` は、デプロイ／リロード時に稼働中のコネクションをドレインする上限時間です。超過後は強制クローズします
 - `server.max_header_bytes` は、リクエストラインとヘッダーを合わせた大きさの上限です（既定 1 MiB、1 KiB〜16 MiB の範囲に収めます）。HTTP/1 では、リクエストラインだけで上限を超えると `414 URI Too Long`、ヘッダーまで含めて超えると `431 Request Header Fields Too Large` を返し、接続を閉じます。HTTP/2 と HTTP/3 では、ヘッダーリストの上限として使います
@@ -150,7 +150,7 @@
 
 - `local` は単一ノード、またはオペレーターが用意した共有マウント向けです
 - S3 の設定対象は、プロバイダー名、バケット、リージョン、エンドポイント、プレフィックスなどの非機密情報のみです。MinIO 等の S3 互換エンドポイントでは `force_path_style=true` を使用します
-- API キー、シークレットキー、クライアントシークレット、トークン、接続文字列は JSON ／ DB に保存しません。AWS ／ Azure ／ GCP の認証は、env、マネージド ID、Workload Identity、ADC など、プラットフォーム側で供給します
+- API キー、シークレットキー、クライアントシークレット、トークン、接続文字列は JSON ／ DB に保存しません。S3 の認証情報は環境変数で渡します。インスタンスプロファイルやタスクロール、マネージド ID、Workload Identity、ADC からの取得には対応していません
 - S3 バックエンドは、`AWS_ACCESS_KEY_ID`、`AWS_SECRET_ACCESS_KEY`、任意の `AWS_SESSION_TOKEN`、`AWS_REGION` ／ `AWS_DEFAULT_REGION` をランタイムの env から読み込みます
 - Azure Blob Storage ／ Google Cloud Storage は、プロバイダーアダプタが導入されるまでフェイルクローズします。ローカルへ暗黙にフォールバックすることはありません
 
@@ -255,6 +255,8 @@ UI のサンプルは `docs/images/ui-samples/` にあります。
 
 ### 起動
 
+先に `data/conf/config.json` の `admin.session_secret` に 16 文字以上のランダムな文字列を設定してください。リポジトリにはこの値が含まれておらず、設定しないと `make db-migrate` などのコマンドは停止します（`make install` はこの値を自動で生成します）。
+
 ```bash
 make env-init
 make db-migrate
@@ -303,7 +305,7 @@ make compose-down
 
 - `error_html_file` と `error_redirect_url` の両方が未設定の場合は、既定の `502 Bad Gateway`
 - `error_html_file` 設定時は、HTML を受け付けるクライアントへメンテナンスページを返し、それ以外には平文の `503` を返します
-- `error_redirect_url` 設定時は、`GET` ／ `HEAD` をリダイレクトし、それ以外には平文の `503` を返します
+- `error_redirect_url` 設定時は、`GET` ／ `HEAD` をリダイレクトします。それ以外は、HTML を受け付けるクライアントには組み込みの HTML の `503`、それ以外には平文の `503` を返します
 - `error_html_file` には、名前が `.html` または `.htm` で終わり（大文字小文字は問いません）、1 MiB 以下の通常のファイルを指定します。シンボリックリンクの場合は、リンク先のファイルも同じ条件を満たす必要があります。tukuyomi はファイルを設定の適用時に読み込みます。条件に合わない設定は、検証・保存・ロールバック・起動時の読み込みで拒否されます。保存済みの設定が条件に合わない場合は、修正するまで tukuyomi は起動しません
 
 HTTP/1・HTTP/2・HTTP/3 のクライアントは、HTTP/1 のアップストリームがボディをすべて読む前にアップロードを拒否した場合も、`413` などの応答をそのまま受け取れます。`response_header_timeout` は、tukuyomi がリクエストを本文まで送り終えてからの待ち時間です。
@@ -311,6 +313,8 @@ HTTP/1・HTTP/2・HTTP/3 のクライアントは、HTTP/1 のアップストリ
 HTTP/1 のクライアントは、tukuyomi がリクエストの本文を読み終えた後なら、接続を切ってアップストリームへのリクエストや接続待ちを取り消せます。本文がなければ、ヘッダーを読み終えた時点から取り消せます。送信側だけを閉じた場合も同じです。tukuyomi は取り消したリクエストを再試行せず、パッシブヘルスチェックとサーキットブレーカーでアップストリームの障害に数えません。
 
 1.7.3 から、HTTP/1 のクライアントに返す `HEAD` の応答には、アップストリームが返した `Content-Length` が付きます。応答をバッファーする場合も同じで、値が `max_response_buffer_bytes` を超えていても付きます。
+
+`max_response_buffer_bytes` が `0` より大きいと、tukuyomi はアップストリームの応答をこの大きさまでバッファーしてから返します。超える応答（`HEAD` を除く）はアップストリームの障害として扱い、上のとおりに応答します。シードの既定は 1 MiB（1048576）です。大きな応答（ダウンロードなど）を通すときは `0` にします。これはプロキシ全体の設定です。`0` にするとバッファーせずに流し、途中で切れた応答は次の段落のとおりに扱います。
 
 宣言した `Content-Length` より本文が短い、またはチャンク形式の本文が終わりまで届かないアップストリームの応答も、応答をバッファーする構成（`max_response_buffer_bytes` が `0` より大きい）では障害として扱い、上のとおりに応答します。バッファーしない構成では、クライアントへステータスを送った後なので、応答を途中で打ち切ります。HTTP/1 では本文の終わりを送らずに接続を閉じ、HTTP/2 と HTTP/3 ではストリームをリセットします。こうして打ち切った応答と、クライアントが途中で切断した応答は、応答キャッシュに保存しません。
 
@@ -454,7 +458,7 @@ DB `app_config` の `waf.request_body` で、リクエストボディを WAF に
 
 - `X-Tukuyomi-Upstream-Name`
 
-これは内部のオブザーバビリティ用ヘッダーです。プロキシは受信側に存在する同名ヘッダーを一度除去し、最終ターゲットが `Proxy Rules > Upstreams` の設定済みの名前付きアップストリームであった場合にのみ付け直します。
+これは内部のオブザーバビリティ用ヘッダーです。プロキシは受信側に存在する同名ヘッダーを一度除去し、最終ターゲットが `Proxy Rules > Upstreams` の設定済みの名前付きアップストリーム、またはサイトの `default_upstream` から生成されたターゲット（名前は `site:<サイト名>`）であった場合にのみ付け直します。
 
 これらのランタイム管理ヘッダーは、ルートレベルの `request_headers` から上書きできません。
 
@@ -596,13 +600,15 @@ DB `app_config` の `waf.request_body` で、リクエストボディを WAF に
 
 ### dry-run の例
 
+管理 UI の `User` 画面で、権限を `Read and write` にした個人アクセストークンを作り、環境変数 `WAF_ADMIN_TOKEN` に入れておきます（`POST` を送るため、既定の `Read only` では 403 になります）。次の例は、既定の `:9090` で待ち受けている tukuyomi に送ります。
+
 ```bash
 curl -sS \
   -H "Authorization: Bearer ${WAF_ADMIN_TOKEN}" \
   -H "Content-Type: application/json" \
   -X POST \
   --data '{"host":"api.example.com","path":"/servicea/users"}' \
-  http://127.0.0.1:8080/tukuyomi-api/proxy-rules/dry-run
+  http://127.0.0.1:9090/tukuyomi-api/proxy-rules/dry-run
 ```
 
 ルート関連ログ:
@@ -717,9 +723,9 @@ curl -sS \
 
 `server.forwarded_client_ip` は、公開側のリクエストでレート制限、IP レピュテーション、ボット防御、セマンティック検査、`client_ip` のハッシュポリシー、ログ、国の解決が使うアドレスを決めます。
 
-- 既定は無効です。クライアントのアドレスは接続元、`server.proxy_protocol` を有効にした場合は PROXY protocol の送信元です。クライアントが送った `X-Forwarded-For`、`X-Real-IP`、`X-Country-Code` は使わず、届いたときは 1 分に 1 回まで警告をログに出します。
+- 既定は無効です。クライアントのアドレスは接続元、`server.proxy_protocol` を有効にした場合は PROXY protocol の送信元です。クライアントが送った `X-Forwarded-For`、`X-Real-IP`、`X-Country-Code` は使いません。`X-Forwarded-For` と `X-Real-IP` が届いたときは、1 分に 1 回まで警告をログに出します（`X-Country-Code` では出ません）。
 - PROXY protocol を送らない HTTP のロードバランサやリバースプロキシの後ろに置く場合は、`enabled: true` にし、プロキシのアドレスを `trusted_cidrs` に並べてください。設定しないと、すべてのクライアントがプロキシのアドレスになります。レート制限を全員で共有し、プロキシがプライベートアドレスの場合は ボット防御の対象からも外れます。
-- ヘッダーを読むのは、接続元が `trusted_cidrs` に入るリクエストだけです。`header` で読むヘッダーを 1 つ選びます（`X-Forwarded-For`（既定）か `X-Real-IP`）。もう一方のヘッダーは使いません。`X-Forwarded-For` は右から読み、信頼するアドレスは飛ばして、最初にそれ以外のアドレスが現れたところをクライアントとします。ヘッダーが無い場合や IP アドレスでない値がある場合は、プロキシのアドレスになります。
+- ヘッダーを読むのは、接続元が `trusted_cidrs` に入るリクエストだけです。`header` で読むヘッダーを 1 つ選びます（`X-Forwarded-For`（既定）か `X-Real-IP`）。もう一方のヘッダーは使いません。`X-Forwarded-For` は右から読み、信頼するアドレスは飛ばして、最初にそれ以外のアドレスが現れたところをクライアントとします。ヘッダーが無いとき、または右から読んでクライアントが見つかる前に IP アドレスでない値に当たったときは、プロキシのアドレスになります。すべて信頼するアドレスなら一番左の値を使います。右の 32 個までを読みます。`X-Real-IP` は 1 行のときだけ読みます。
 - 信頼するプロキシは、`X-Forwarded-For` にクライアントのアドレスを書き足すか上書きしてください。`X-Real-IP` を選んだ場合は上書きしてください。クライアントが送ったヘッダーをそのまま通すプロキシでは、クライアントが自分のアドレスを選べてしまいます。
 - 国の `header` モードの `X-Country-Code` も、信頼するプロキシからのものだけを使います。プロキシ側でこのヘッダーを設定または上書きしてください。それ以外のリクエストは `UNKNOWN` になります。
 - ルートの `access.allow_cidrs` / `access.deny_cidrs` は、引き続き接続元を使います。

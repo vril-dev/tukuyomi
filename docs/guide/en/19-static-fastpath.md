@@ -19,7 +19,7 @@ the current runtime responsibilities, the conclusion is:
 **naturally handled in user space**:
 
 - **WAF inspection** on the request side always runs before going
-  upstream.
+  upstream, unless a bypass entry applies.
 - **Route selection / retry / health / circuit** decisions go into
   upstream selection.
 - **Response-header sanitization** applies to both live responses and

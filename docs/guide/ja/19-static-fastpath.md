@@ -18,7 +18,8 @@
 `tukuyomi` のレスポンス処理は、今も **user space で扱うのが自然な layer**
 を複数持っています。
 
-- request 側の **WAF inspection** は upstream へ流す前に必ず走る
+- request 側の **WAF inspection** は、bypass entry に当たらない限り、upstream へ
+  流す前に必ず走る
 - **route selection / retry / health / circuit** の判断が upstream 選択に
   入る
 - **response header sanitation** は live response と cached replay の両方

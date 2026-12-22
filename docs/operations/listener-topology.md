@@ -12,7 +12,7 @@ This document records the current listener-topology decision for `tukuyomi`.
   HTTP/1.1 server; keep the admin listener on the separate control-plane
   server path
 
-The current answer is no: `tukuyomi` does not expose a lower-level listener fan-out knob.
+The current answer is no: `tukuyomi` does not expose a lower-level listener fan-out knob. What is not adopted is receiving on one address through several sockets (fan-out). Having several listeners on different addresses, as with `server.public_listeners`, is outside this decision.
 
 ## Why this stays evaluation-only
 

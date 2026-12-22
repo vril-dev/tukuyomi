@@ -350,7 +350,10 @@ The Center URL accepted by the Gateway has constraints:
 
 - **HTTP or HTTPS** only.
 - **No userinfo credentials.**
-- The path must be empty, `/`, or `/v1/enroll`.
+- The path can be empty, `/`, or `/v1/enroll`, or it can be the base path of
+  the Center's Gateway API (`/center-api` by default) or of a reverse proxy
+  in front of the Center. A trailing `/v1/enroll` is removed. A query or a
+  fragment is not accepted.
 - The Gateway **normalizes the enrollment-request destination to
   `/v1/enroll`** on the Center.
 - The Gateway follows a redirect only to the **same scheme, host and
@@ -401,9 +404,19 @@ key**. This is by design — to prevent an unnoticed key rotation.
 Operating policy for enrollment tokens:
 
 - **Treat enrollment tokens as secrets.**
-- For factory or rollout batches, prefer **short-lived or low-use-count**
-  tokens.
-- **Revoke tokens** once the rollout window is over.
+- For factory or rollout batches, **always set `Expires at`** and limit the
+  use count to the number of devices. Without `Expires at`, Center gives a
+  token no expiry, unless `Default token TTL days` under `Enrollment token
+  defaults` in Center `Settings` is set (`0` by default).
+- **Leave tokens that have expired or used up their count as they are.** They
+  can no longer enroll a device, and the screen shows `Cannot enroll`.
+  **Revoking a token also revokes every device approved with it: those
+  devices change to `revoked`, each Gateway locks its public proxy (`503`) at
+  the next status check, and their Remote SSH sessions end.** Revoke a token
+  only when you must stop enrollment, for example when it has leaked. A
+  revoked device does not come back until you create a new token, request
+  approval again under `Center Enrollment` on that Gateway, and approve it in
+  Center.
 - **The Gateway stores Center URL and local identity state, but does
   not store the enrollment token.**
 - An enrollment token is **proof at registration time** only;
@@ -411,7 +424,9 @@ Operating policy for enrollment tokens:
   Gateway caches**.
 
 In other words, the enrollment token is **a one-shot key for initial
-registration**, and it is not used in ongoing authorization decisions.
+registration**, and it is not used in authorization decisions after
+approval. Note that revoking the token changes the status of every device
+approved with it to `revoked`.
 
 ## 16.9 Troubleshooting
 
@@ -423,7 +438,7 @@ Common errors and fixes seen in real deployments:
 | `edge device authentication is not enabled in the running process` | After saving `IoT / Edge Mode`, you have not **restarted the Gateway**. |
 | `enrollment token is required` | The token created on the Center has not been pasted into **`Center Enrollment`** on the Gateway. |
 | `invalid enrollment token` | The token is wrong, revoked, expired, has hit its use-count limit, or is for a different Center DB. |
-| `local device identity already exists with a different device_id/key_id` | Use the existing local identity values, or **explicitly reset the local Gateway identity state**. |
+| `local device identity already exists with a different device_id` (with a different `key_id`, the message ends in `different key_id`) | Use the existing local identity values, or **explicitly reset the local Gateway identity state**. |
 
 For normal external Center enrollment, the supported operator entrypoint is
 **`Options > Center Enrollment`** on the Gateway, or the admin API behind that

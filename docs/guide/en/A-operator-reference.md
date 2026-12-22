@@ -63,7 +63,9 @@ Env typically required for container startup:
 - `server.read_timeout_sec`: inbound read budget for request line +
   headers + body in total. On HTTP/3, from 1.7.3, the limit applies
   to each request body separately and starts after the headers arrive.
-- `server.write_timeout_sec`: upper bound for response write.
+- `server.write_timeout_sec`: upper bound for response write. The default is
+  0 (no limit); only when you set it does tukuyomi close the connection of a
+  slow client.
 - `server.idle_timeout_sec`: upper bound for keep-alive idle between
   requests.
 - `server.graceful_shutdown_timeout_sec`: upper bound for draining
@@ -239,11 +241,13 @@ not in the DB**, such as the ACME cache.
   endpoints.
 - API keys / secret keys / client secrets / tokens / connection
   strings are **not** stored in JSON or DB.
-- AWS / Azure / GCP authentication is delivered via env, managed
-  identity, Workload Identity, ADC, and similar platform mechanisms.
+- Pass S3 credentials as environment variables. Credentials from an
+  instance profile, a task role, managed identity, Workload Identity or ADC
+  are not supported.
 - The S3 backend reads `AWS_ACCESS_KEY_ID` /
-  `AWS_SECRET_ACCESS_KEY` / optional `AWS_SESSION_TOKEN` /
-  `AWS_REGION` / `AWS_DEFAULT_REGION` from the runtime env.
+  `AWS_SECRET_ACCESS_KEY` (both required) / optional `AWS_SESSION_TOKEN` /
+  `AWS_REGION` / `AWS_DEFAULT_REGION` from the runtime env. Startup fails
+  without the two required ones.
 - Azure Blob / GCS are fail-closed until provider adapters ship; no
   implicit fallback to local.
 
@@ -384,6 +388,11 @@ main screens:
 
 ### A.2.1 Bringing it up
 
+First set `admin.session_secret` in `data/conf/config.json` to a random string
+of 16 characters or more. The repository does not ship this value, and
+without it `make db-migrate` and the other commands stop (`make install`
+generates it for you).
+
 ```bash
 make env-init
 make db-migrate
@@ -424,8 +433,9 @@ Three patterns for the response on upstream failure:
   `502 Bad Gateway`.
 - `error_html_file` set: a maintenance page for HTML clients,
   plain-text `503` for everything else.
-- `error_redirect_url` set: redirect `GET` / `HEAD`, plain-text `503`
-  for everything else.
+- `error_redirect_url` set: redirect `GET` / `HEAD`; other methods get the
+  built-in HTML `503` page if the client accepts HTML, and a plain-text
+  `503` otherwise.
 
 `error_html_file` must name a regular file of at most 1 MiB whose name
 ends in `.html` or `.htm` (any letter case); a symbolic link must point to
@@ -446,6 +456,14 @@ for passive health or the circuit breaker.
 From 1.7.3, a `HEAD` response sent to an HTTP/1 client keeps the
 upstream's `Content-Length`. With buffering enabled this also holds
 when the value exceeds `max_response_buffer_bytes`.
+
+With `max_response_buffer_bytes` above `0`, the Gateway buffers an upstream
+response up to that size before sending it. A larger response (not for
+`HEAD`) is an upstream failure and is answered as described above. The
+seeded default is 1 MiB (1048576). To pass large responses such as
+downloads, set `0`; this is a proxy-wide setting.
+With `0`, responses are streamed, and a response that ends early is handled
+as described in the next paragraph.
 
 A buffered upstream response (`max_response_buffer_bytes` above `0`)
 whose body ends before its declared `Content-Length`, or before the end
@@ -588,8 +606,7 @@ Request body inspection (since 1.6.0, applied after a restart):
   discovery materialized targets.
 - Runtime App generated targets are handled in `Runtime Apps`, not
   in `Backends`.
-- URLs written directly into routes and Runtime App generated
-  targets are **not operable** at runtime.
+- Runtime App generated targets are **not operable** at runtime.
 - Backends in `draining` / `disabled` / `unhealthy` are excluded
   from new target selection.
 - The `proxy_access` log records the selected backend (see Chapter
@@ -608,7 +625,8 @@ With `emit_upstream_name_request_header=true`:
 
 This is an internal observability header. The proxy strips any inbound
 header of the same name first and re-emits only when the final target
-is a configured named upstream from `Proxy Rules > Upstreams`. These
+is a configured named upstream from `Proxy Rules > Upstreams`, or a target
+generated from a site's `default_upstream` (named `site:<site name>`). These
 runtime-managed headers cannot be overridden from a route-level
 `request_headers`.
 
@@ -665,13 +683,19 @@ requires `secure=true`.
 
 ### A.3.7 Dry-run
 
+In the admin UI, open the `User` screen and create a personal access token
+with the `Read and write` scope. Keep it in the environment variable
+`WAF_ADMIN_TOKEN`. The default `Read only` scope is rejected with `403`
+because this request is a `POST`. The example sends the request to a Gateway
+that listens on the default `:9090`.
+
 ```bash
 curl -sS \
   -H "Authorization: Bearer ${WAF_ADMIN_TOKEN}" \
   -H "Content-Type: application/json" \
   -X POST \
   --data '{"host":"api.example.com","path":"/servicea/users"}' \
-  http://127.0.0.1:8080/tukuyomi-api/proxy-rules/dry-run
+  http://127.0.0.1:9090/tukuyomi-api/proxy-rules/dry-run
 ```
 
 Route-related logs:
@@ -929,8 +953,9 @@ hash policy, logs and country lookup see.
 
 - **Off by default.** The client address is the connection source, or
   the PROXY protocol source with `server.proxy_protocol`. Client-sent
-  `X-Forwarded-For`, `X-Real-IP` and `X-Country-Code` are ignored, and
-  a warning is logged at most once a minute.
+  `X-Forwarded-For`, `X-Real-IP` and `X-Country-Code` are ignored. When
+  `X-Forwarded-For` or `X-Real-IP` arrives, a warning is logged at most once
+  a minute (not for `X-Country-Code`).
 - **Behind an HTTP load balancer** that does not send PROXY protocol,
   set `enabled: true` and list the proxy addresses in `trusted_cidrs`.
   Otherwise every client has the proxy's address: rate limits are
@@ -938,8 +963,11 @@ hash policy, logs and country lookup see.
 - Only connections from `trusted_cidrs` are read, and only the one
   `header` chosen (`X-Forwarded-For` by default, or `X-Real-IP`).
   `X-Forwarded-For` is read from the right: trusted entries are
-  skipped and the first other entry is the client. A missing header or
-  a non-IP entry gives the proxy's address.
+  skipped and the first other entry is the client. A missing header, or a
+  non-IP entry reached before the client is found when reading from the
+  right, gives the proxy's address. If every entry is a trusted address, the leftmost one is used. At
+  most the 32 rightmost entries are read. `X-Real-IP` is read only when it
+  is a single line.
 - The trusted proxy must append the client to `X-Forwarded-For` or
   overwrite it (overwrite `X-Real-IP` when that is selected). A proxy
   that passes the client's header through lets clients choose their

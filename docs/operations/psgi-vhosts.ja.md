@@ -24,7 +24,7 @@ Movable Type では次の設定を使います。
 静的ファイルは `document_root` から直接返し、動的リクエストは `@psgi` を目印に Starman へ流します。
 `mt-config.cgi`、`CGIPath`、database DSN、plugin 設定などの Movable Type アプリケーション設定は、`tukuyomi` では生成しません。`tukuyomi` は PSGI Runtime App の保存前にランタイムファイルとパスを検査しますが、アプリケーション固有の設定エラーは PSGI プロセスの起動時エラーとして表示します。
 
-公開トラフィックは、`Proxy Rules` から生成された PSGI upstream ターゲットへルーティングします。
+公開するには、`Proxy Rules > Upstreams` に `psgi://<hostname>:<listen_port>` の upstream を追加し、route から選びます（[Runtime App の公開](php-fpm-vhosts.ja.md#runtime-app-の公開)を参照）。
 Runtime App の `hostname` は Starman の待ち受けホスト / アドレスであり、公開サイトのホスト名ではありません。
 
 ## プロセス制御
@@ -41,7 +41,7 @@ make psgi-down RUNTIME_APP=mt-site
 
 Starman プロセスは、それぞれ独立したプロセスグループで起動します。Starman master が終了した後にまだ動いている worker は、tukuyomi が `SIGKILL` で終了させます。worker だけが残ると、worker が待ち受けポートを持ったままになり、プロセスを起動し直せなくなるためです。ターミナルで Gateway をフォアグラウンドで動かしているときの Ctrl-C は Gateway にだけ届き、Gateway が終了処理の中で Starman を止めます。Gateway がコンテナーの PID 1 の場合、終了させた worker は、コンテナーが止まるまで defunct（ゾンビ）としてプロセステーブルに残ります。init プロセスを付けてコンテナーを起動してください（`docker run --init`、Compose では `init: true`）。
 
-これらの `make` ターゲットは、`WAF_ADMIN_USERNAME` と `WAF_ADMIN_PASSWORD` で管理 API にサインインします。その管理者がまだ初期パスワードのときは、そこで停止し、先に管理画面でパスワードを変更するよう表示します。変更後は `WAF_ADMIN_PASSWORD` を新しいパスワードに設定してください。
+これらの `make` ターゲットは、`WAF_ADMIN_USERNAME` と `WAF_ADMIN_PASSWORD` で管理 API にサインインします。その管理者がまだ初期パスワードのときは、そこで停止し、先に管理画面でパスワードを変更するよう表示します。変更後は `WAF_ADMIN_PASSWORD` を新しいパスワードに設定してください。接続先は `http://127.0.0.1:9090/tukuyomi-api` で、ポートは `CORAZA_PORT` で変えられます。管理リスナーが TLS のとき、または API の base path を変えているときは、この `make` ターゲットでは接続できません。
 
 ## ビルド
 

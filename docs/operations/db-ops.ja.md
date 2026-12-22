@@ -6,6 +6,7 @@
 ファイルストレージへのランタイムでのフォールバックはありません。
 
 配備済みのランタイムを起動する前に、スキーママイグレーションを明示的に実行します。
+リポジトリの `data/conf/config.json` には `admin.session_secret` が含まれていないため、先に 16 文字以上のランダムな文字列を設定してください。設定しないと、`make db-migrate` などのコマンドは停止します（`make install` はこの値を自動で生成します）。
 
 ```bash
 make db-migrate
@@ -121,14 +122,15 @@ DSN の要件:
 - `crs_disabled_rules`
 - `override_rules`、`override_rule_versions`（v1.0.x の DB のレガシーテーブルです。中のルールは一度だけ `waf_rule_assets` へ移し、すでにある snippet は上書きせず、その後は空の世代で閉じます。マネージドなバイパスの `extra_rule` の本体は、`waf_rule_assets` に種別 `bypass_extra_rule` として保存されます）
 - `php_runtime_inventory`、`php_runtime_modules`、`php_runtime_default_disabled_modules`
+- `psgi_runtime_inventory`、`psgi_runtime_modules`
+
+このほかに、管理ユーザーとセッション（`admin_*`）、GeoIP のアセット、`log_archives` などのテーブルがあります。
 
 ### 3. `config_blobs`
 
 `config_blobs` は、正規化済みのランタイム／ポリシー設定ドメインの正となる保存先ではありません。レガシーインポートとの互換、および設定として正にしないコンテンツアーティファクトのためにのみ残しています。
 
-残っている blob の例:
-
-- `waf_rule_assets`、`waf_rule_asset_contents`（ベース WAF と CRS のルール／データアセット、およびマネージドなバイパスの `extra_rule` の本体）
+現在 `config_blobs` に入るのは、スケジュールタスクの初期登録を済ませた目印と、Center の設定・署名鍵だけです。WAF ルールアセット（ベース WAF と CRS のルール／データアセット、およびマネージドなバイパスの `extra_rule` の本体）は、`config_blobs` ではなく `waf_rule_assets` と `waf_rule_asset_contents` に保存されます。
 
 インポート後の本番起動で必要なファイルは次のみです。
 
@@ -140,7 +142,7 @@ DSN の要件:
 `persistent_storage` 配下に保存されます。
 
 その他のシード／エクスポートファイルはオペレーターのワークフロー用に残しても構いませんが、対応する正規化済みの DB レコードが存在するようになった後は、ランタイムの参照元ではありません。
-`make db-migrate`、`make crs-install`、`make db-import` 後の本番ランタイムでは、`data/conf/config.json` 以外の `data/conf/*.json`、および `inventory.json`、`vhosts.json`、`runtime.json`、`modules.json` などの PHP-FPM JSON マニフェストは削除できます。GeoIP のマネージドアセットも、インポート後は DB を正として保持します。
+`make db-migrate`、`make crs-install`、`make db-import` 後の本番ランタイムでは、`data/conf/config.json` 以外の `data/conf/*.json`、および `data/php-fpm/inventory.json` と `data/php-fpm/vhosts.json` は削除できます。`data/php-fpm/binaries/<runtime_id>/` の `runtime.json` と `modules.json`（PSGI は `data/psgi/binaries/<runtime_id>/`）は、削除しないでください。`modules.json` が無いとランタイムは使えなくなり、`runtime.json` が無いとバージョンが表示されなくなります。GeoIP のマネージドアセットも、インポート後は DB を正として保持します。
 
 ### 4. `schema_migrations`
 
@@ -150,7 +152,7 @@ golang-migrate のスキーマバージョン管理テーブルです。`make db
 
 その他の設定済み JSON ／テキストファイルは、ランタイムストレージのバックエンドではありません。あくまで初期シード／インポート／エクスポート用のアーティファクトです。
 
-- 正規化済みドメインが存在しない場合は、現在のシード／エクスポートファイルから DB レコードをインポートします。設定済みファイルが存在しない場合は `seeds/conf/config-bundle.json` を使用します
+- `make db-import` が現在のシード／エクスポートファイルから DB レコードをインポートします（起動時にはインポートしません）。実行のたびに各ドメインの新しいバージョンを書き込み、既存の設定を置き換えます。設定済みファイルが存在しない場合は `seeds/conf/config-bundle.json` を使用します
 - `app_config` が存在する場合は、初回 DB オープン後にそれを適用します。ただし DB 接続関連の項目は、ブートストラップ `config.json` の値を保持します
 - プロキシ、サイト、vhosts、スケジュールタスク、アップストリームランタイム、ポリシードメイン、WAF アセット、レスポンスキャッシュ、PHP-FPM インベントリは、JSON ファイルへ書き戻さず、DB のコンテンツを直接ランタイム状態へ読み込みます
 - 同期、パース、リロードに失敗した場合は、フォールバックせず起動を失敗させます
@@ -179,6 +181,10 @@ data/persistent/log-archives/waf/yyyy=<YYYY>/mm=<MM>/dd=<DD>/part-000001.ndjson.
 `tukuyomi-waf-log-archive` という Scheduled Task を一度だけ bootstrap し、
 既定では `03:17 UTC` に実行します。オペレーターが後でこの task を無効化、
 変更、または削除した場合、以後の install では再作成しません。
+
+アーカイブが有効なとき、期限を過ぎた row を DB から削除するのは
+`tukuyomi-waf-log-archive` タスクだけです。Scheduled Tasks を動かしていない
+環境では、期限を過ぎた row は削除されません。
 
 `storage.log_archive.enabled=false` の場合は、従来どおり DB row を直接削除
 します。
@@ -229,7 +235,7 @@ DB が紛失または破損した場合:
 
 1. スタックを停止します（`docker compose down`）
 2. DB バックアップから復元します。壊れた DB ファイルを退避し再シードする方法は、設定ファイルが既知の正常なシード／エクスポートである場合に限ります。復元したファイルの所有者はランタイムユーザーのままにします（次の起動で `0600` にするため、他のユーザーの所有だと起動に失敗します）
-3. スタックを起動します（`docker compose up -d coraza`）。スキーマブートストラップと初期シードが実行されます
+3. バックアップから復元せずに DB を作り直した場合は、起動の前に `make db-migrate`、`make crs-install`、`make db-import` の順に実行します。起動するだけでは、設定の取り込みも WAF ルールアセットの取り込みも行われず、起動に失敗します。UI で編集したルールはバックアップから戻してください。そのあとでスタックを起動します（`docker compose up -d coraza`）
 4. サービスを起動します。新しい WAF ／アクセスイベントは `waf_events` へ直接書き込まれます。古い `waf-events.ndjson` を明示的に取り込む場合のみ、レガシーログファイルを設定したうえで `/tukuyomi-api/logs/stats` を呼び出します
 
 ### MySQL / PostgreSQL
@@ -238,5 +244,5 @@ DB がリセットされた場合:
 
 1. 設定した DSN で DB へ接続できることを確認します
 2. DB バックアップから復元するか、初期シード用の既知の正常な設定ファイルを用意します
-3. スキーマブートストラップと同期が実行されるよう、coraza を起動または再起動します
+3. バックアップから復元せずに DB を作り直した場合は、起動の前に `make db-migrate`、`make crs-install`、`make db-import` の順に実行します。起動するだけでは、設定の取り込みも WAF ルールアセットの取り込みも行われず、起動に失敗します。UI で編集したルールはバックアップから戻してください。そのあとで coraza を起動または再起動します
 4. 新しい WAF ／アクセスイベントは `waf_events` へ直接書き込まれます。レガシーログファイルを明示的に取り込む場合のみ、logs エンドポイントを呼び出します

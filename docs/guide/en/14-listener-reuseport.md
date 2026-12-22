@@ -23,7 +23,9 @@ State the conclusions up front:
   control-plane server path.
 
 In short, **lower-level listener fan-out knobs are not added** to
-`tukuyomi`.
+`tukuyomi`. What is not adopted is receiving on one address through
+several sockets (fan-out). Having several listeners on different
+addresses, as with `server.public_listeners`, is outside this decision.
 
 ## 14.2 Why we parked it at evaluation
 

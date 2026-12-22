@@ -78,7 +78,9 @@ date
 ```
 
 stdout / stderr は **自動的に `data/scheduled-tasks/logs/` へ保存** されます。
-ファイル名や rotate を operator が指定する必要はありません。
+ファイル名は task 名から決まり（`<task 名>.log`）、出力は追記され続けます。
+tukuyomi は rotate も削除もしないので、容量は logrotate などで管理して
+ください。
 
 この形に絞ったことで、scheduled task のモデルは意図的に単純になっています。
 
@@ -202,7 +204,9 @@ sleep します。
 
 failure policy も **明示的** です。`run-scheduled-tasks` が non-zero を
 返したら、**sidecar も non-zero で終了** し、fault を握り潰さずに container
-restart policy に渡します。
+restart policy に渡します。task の command が 0 以外で終了したときも、
+`run-scheduled-tasks` は終了コード 1 で終わります。その場合も sidecar は
+再起動し、systemd の service は failed になります。
 
 request を捌く main proxy container に `crond` を同居させるより、
 **scheduler を分離するほうを推奨** します。`make gateway-preview-up` でも

@@ -24,7 +24,7 @@ For Movable Type, use:
 Static files are served directly from `document_root`; dynamic requests fall through to Starman through the `@psgi` sentinel.
 Movable Type application config such as `mt-config.cgi`, `CGIPath`, database DSN, and plugin settings remains application-owned. tukuyomi validates runtime files and paths before saving a PSGI Runtime App, but application-specific config errors are reported by the PSGI process at start time.
 
-Route public traffic from `Proxy Rules` to the generated PSGI upstream target.
+To publish the app, add an upstream `psgi://<hostname>:<listen_port>` in `Proxy Rules > Upstreams` and select it from a route (see [Publishing a Runtime App](php-fpm-vhosts.md#publishing-a-runtime-app)).
 The Runtime App `hostname` field is the Starman listen host/address, not a public
 VirtualHost name.
 
@@ -42,7 +42,7 @@ The same controls are available from `/options` under PSGI Processes.
 
 Each Starman process runs in its own process group. When the Starman master has exited, tukuyomi kills (`SIGKILL`) the workers that are still running, because a worker that outlives its master keeps the listen port and the process could not start again. Pressing Ctrl-C in a terminal that runs the Gateway in the foreground reaches the Gateway only; the Gateway then stops Starman while it shuts down. If the Gateway is process 1 of a container, the killed workers stay in the process table as defunct entries until the container stops; start the container with an init process (`docker run --init`, or `init: true` in Compose).
 
-These `make` targets sign in to the admin API as `WAF_ADMIN_USERNAME` with `WAF_ADMIN_PASSWORD`. While that administrator still has the initial password they stop and tell you to change it in the admin UI first, then set `WAF_ADMIN_PASSWORD` to the new password.
+These `make` targets sign in to the admin API as `WAF_ADMIN_USERNAME` with `WAF_ADMIN_PASSWORD`. While that administrator still has the initial password they stop and tell you to change it in the admin UI first, then set `WAF_ADMIN_PASSWORD` to the new password. The targets connect to `http://127.0.0.1:9090/tukuyomi-api`; change the port with `CORAZA_PORT`. They cannot connect if the admin listener uses TLS or the API base path was changed.
 
 ## Build
 

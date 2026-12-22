@@ -55,8 +55,9 @@ Container startup usually needs only:
   helper remain separate control/edge helpers.
 - `server.read_header_timeout_sec` applies only to the request line and headers.
 - `server.read_timeout_sec` limits the time to read the request line, headers and body. On HTTP/3, from 1.7.3, the limit applies to each request body separately and starts after the headers arrive.
-- `server.write_timeout_sec` bounds response writes. A slow client is closed
-  rather than allowed to hold a data-plane goroutine indefinitely.
+- `server.write_timeout_sec` bounds response writes. The default is 0 (no
+  limit); only when you set it is a slow client closed rather than allowed to
+  hold a data-plane goroutine indefinitely.
 - `server.idle_timeout_sec` bounds keep-alive idle time between requests.
 - `server.graceful_shutdown_timeout_sec` bounds deploy/reload drain time before force-closing live connections.
 - `server.max_header_bytes` bounds the request line and headers together
@@ -228,7 +229,7 @@ instead of DB rows, starting with the ACME cache.
 
 - `local` is for single-node installs or an operator-provided shared mount.
 - S3 config contains only non-secret placement fields such as bucket, region, endpoint, and prefix. Use `force_path_style=true` for S3-compatible endpoints such as MinIO.
-- API keys, secret keys, client secrets, tokens, and connection strings are not stored in JSON or DB app config. AWS/Azure/GCP credentials must come from env, managed identity, Workload Identity, ADC, or equivalent platform mechanisms.
+- API keys, secret keys, client secrets, tokens, and connection strings are not stored in JSON or DB app config. Pass S3 credentials as environment variables. Credentials from an instance profile, a task role, managed identity, Workload Identity or ADC are not supported.
 - The S3 backend reads `AWS_ACCESS_KEY_ID`, `AWS_SECRET_ACCESS_KEY`, optional `AWS_SESSION_TOKEN`, and `AWS_REGION` / `AWS_DEFAULT_REGION` from runtime env.
 - Azure Blob Storage and Google Cloud Storage still fail closed until provider adapters are implemented. They do not silently fall back to local disk.
 
@@ -347,6 +348,8 @@ UI samples live under `docs/images/ui-samples/`.
 
 ### Startup
 
+First set `admin.session_secret` in `data/conf/config.json` to a random string of 16 characters or more. The repository does not ship this value, and without it `make db-migrate` and the other commands stop (`make install` generates it for you).
+
 ```bash
 make env-init
 make db-migrate
@@ -395,7 +398,7 @@ Upstream failure response behavior:
 
 - If `error_html_file` and `error_redirect_url` are both unset, the proxy returns the default `502 Bad Gateway`.
 - If `error_html_file` is set, HTML-capable clients receive that page and other clients receive plain text `503`.
-- If `error_redirect_url` is set, `GET` / `HEAD` requests are redirected there and other methods receive plain text `503`.
+- If `error_redirect_url` is set, `GET` / `HEAD` requests are redirected there. Other methods receive the built-in HTML `503` page if the client accepts HTML, and a plain-text `503` otherwise.
 - `error_html_file` must name a regular file of at most 1 MiB whose name ends in `.html` or `.htm` (any letter case). If it is a symbolic link, the file it points to must meet the same rules. tukuyomi reads the file when it applies the configuration. Validation, saving, rollback and startup reject a setting that breaks the rules, and a stored configuration that breaks them keeps tukuyomi from starting until you correct it.
 
 Clients using HTTP/1, HTTP/2 or HTTP/3 receive the HTTP/1 upstream's response, such as `413`, even when it rejects an upload before reading the whole body. `response_header_timeout` starts when tukuyomi finishes sending the request.
@@ -403,6 +406,8 @@ Clients using HTTP/1, HTTP/2 or HTTP/3 receive the HTTP/1 upstream's response, s
 Once tukuyomi has read the request body, or immediately for a request without one, an HTTP/1 client can cancel the upstream request or leave the connection queue by disconnecting. Closing just the sending side also cancels the request. tukuyomi does not retry a cancelled request or count the cancellation against the upstream for passive health or the circuit breaker.
 
 From 1.7.3, a `HEAD` response sent to an HTTP/1 client keeps the upstream's `Content-Length`. With response buffering enabled, this also holds when the reported size exceeds `max_response_buffer_bytes`.
+
+With `max_response_buffer_bytes` above `0`, tukuyomi buffers an upstream response up to that size before sending it. A larger response (not for `HEAD`) is an upstream failure and is answered as above. The seeded default is 1 MiB (1048576). To pass large responses such as downloads, set `0`; this is a proxy-wide setting. With `0`, responses are streamed, and a response that ends early is handled as described in the next paragraph.
 
 An upstream response whose body ends before its declared `Content-Length`, or before the end of a chunked body, is an upstream failure when the response is buffered (`max_response_buffer_bytes` above `0`), and is answered as above. When the response is streamed, the client already has the status, so tukuyomi aborts the response instead: HTTP/1 closes the connection before the end of the body, and HTTP/2 and HTTP/3 reset the stream. A response aborted this way, or one the client disconnects from, is not stored in the response cache.
 
@@ -559,7 +564,7 @@ Optional `emit_upstream_name_request_header=true` also adds:
 
 This is an internal observability header. The proxy strips any inbound value and
 re-emits it only when the final selected target is a configured named upstream
-from `Proxy Rules > Upstreams`.
+from `Proxy Rules > Upstreams`, or a target generated from a site's `default_upstream` (named `site:<site name>`).
 
 Those runtime-managed headers cannot be overridden by route-level
 `request_headers`.
@@ -710,13 +715,15 @@ refreshes the load-balancer cookie itself.
 
 ### Dry-Run Example
 
+In the admin UI, open the `User` screen and create a personal access token with the `Read and write` scope. Keep it in the environment variable `WAF_ADMIN_TOKEN`. The default `Read only` scope is rejected with `403` because this request is a `POST`. The example sends the request to tukuyomi listening on the default `:9090`.
+
 ```bash
 curl -sS \
   -H "Authorization: Bearer ${WAF_ADMIN_TOKEN}" \
   -H "Content-Type: application/json" \
   -X POST \
   --data '{"host":"api.example.com","path":"/servicea/users"}' \
-  http://127.0.0.1:8080/tukuyomi-api/proxy-rules/dry-run
+  http://127.0.0.1:9090/tukuyomi-api/proxy-rules/dry-run
 ```
 
 Route-related logs include:
@@ -831,9 +838,9 @@ The match types keep their meaning: an entry that ends in `/` is a prefix, other
 
 `server.forwarded_client_ip` decides which address rate limits, IP reputation, bot defense, semantic checks, the `client_ip` hash policy, logs and country lookup use for a public request.
 
-- Off by default: the client address is the connection source, or the PROXY protocol source when `server.proxy_protocol` is enabled. `X-Forwarded-For`, `X-Real-IP` and `X-Country-Code` from clients are ignored, and a warning is logged at most once a minute when they arrive.
+- Off by default: the client address is the connection source, or the PROXY protocol source when `server.proxy_protocol` is enabled. `X-Forwarded-For`, `X-Real-IP` and `X-Country-Code` from clients are ignored. When `X-Forwarded-For` or `X-Real-IP` arrives, a warning is logged at most once a minute (not for `X-Country-Code`).
 - Behind an HTTP load balancer or reverse proxy that does not send PROXY protocol, set `enabled: true` and list the proxy addresses in `trusted_cidrs`. Without this, every client has the proxy's address: rate limits are shared by all clients, and bot defense exempts them when the proxy has a private address.
-- Only requests whose connection comes from `trusted_cidrs` are read. `header` selects the one header to read, `X-Forwarded-For` (default) or `X-Real-IP`; the other header is ignored. `X-Forwarded-For` is read from the right: trusted entries are skipped, and the first other entry is the client. A missing header or an entry that is not an IP address gives the proxy's address.
+- Only requests whose connection comes from `trusted_cidrs` are read. `header` selects the one header to read, `X-Forwarded-For` (default) or `X-Real-IP`; the other header is ignored. `X-Forwarded-For` is read from the right: trusted entries are skipped, and the first other entry is the client. A missing header, or an entry that is not an IP address reached before the client is found when reading from the right, gives the proxy's address. If every entry is a trusted address, the leftmost one is used. At most the 32 rightmost entries are read. `X-Real-IP` is read only when it is a single line.
 - The trusted proxy must append the client address to `X-Forwarded-For` or overwrite it, or overwrite `X-Real-IP` when that header is selected. A proxy that passes the client's header through unchanged lets clients choose their address.
 - `X-Country-Code` in `header` country mode is used only from trusted proxies, so the proxy must set or overwrite it. Other requests resolve to `UNKNOWN`.
 - Route `access.allow_cidrs` / `access.deny_cidrs` keep using the connection source.

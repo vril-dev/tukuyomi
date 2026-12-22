@@ -166,9 +166,10 @@ workflow** を追加しました。あわせて install role と frontend build 
 ### B.2.5　Build / Development
 
 - Gateway / Center UI build は **Node.js 24 LTS** と **`npm >=11`** を要求
-  します。
-- **`.nvmrc` は Node 24** を指すようにしました。
-- CI はすでに Node 24 を使用しており、sample deployment Dockerfile も
+  します（v1.2.0 では Node 22 と `npm >=10`。Node 24 と `npm >=11` は v1.2.2
+  から）。
+- **`.nvmrc` は Node 24** を指します（v1.2.2 から。v1.2.0 では Node 22）。
+- v1.2.2 から、CI は Node 24 を使用し、sample deployment Dockerfile も
   Node 24 で UI を build します。
 - Gateway UI routes を **lazy load** し、大きな admin page が初期 JavaScript
   bundle を膨らませないようにしました。
@@ -202,11 +203,14 @@ workflow** を追加しました。あわせて install role と frontend build 
 - bundled config example には `edge.enabled` を明示し、default は **false**
   です。
 - **Node 18 での UI build はサポート外** です。`.nvmrc` と package
-  `engines` に従い Node 24 LTS を使ってください。
+  `engines` に従い Node 24 LTS を使ってください（Node 24 は v1.2.2 から）。
 
-### B.2.8　既知の制限
+### B.2.8　既知の制限（v1.2.0 の時点）
 
-- Center の現時点の範囲は **device enrollment と approval** です。Gateway
+この節の制限は v1.2.0 の時点のものです。Center による rule やランタイムの
+配布、ログの収集は、その後のリリースで追加されました（第16章）。
+
+- v1.2.0 の Center の範囲は **device enrollment と approval** です。Gateway
   config push、log collection、Gateway binary upgrade management は **まだ
   実装していません**。
 - Center state refresh は **polling base** です。Center から Gateway への
@@ -240,8 +244,10 @@ export」というルールが、このリリースで明確に確立してい�
 - **ACME cache material の永続化先として、local と S3 を利用** できます。
   Azure Blob / GCS は設定項目としては存在しますが、この build では adapter
   が未実装のため、選択すると validation error になります。
-- 本番用シードデータは **`seeds/conf/config-bundle.json`** に配置しました。初回取り込み
-  データを調整する場合は、Go コードではなく bundle domain を編集してください。
+- 本番用シードデータは **`seeds/conf`** 配下に配置しました（v1.2.3 以降は
+  `seeds/conf/config-bundle.json` にまとまっています）。初回取り込み
+  データを調整する場合は、Go コードではなく、このシードデータを編集して
+  ください。
 - Linux host install 用に **`make install TARGET=linux-systemd`** を追加
   しました。container platform 向けには **`make deploy-render`** で
   deployment artifact を生成できます。
@@ -260,7 +266,8 @@ export」というルールが、このリリースで明確に確立してい�
 - `TUKUYOMI_ADMIN_BOOTSTRAP_USERNAME` と
   `TUKUYOMI_ADMIN_BOOTSTRAP_PASSWORD` から **初期管理者アカウント** を
   作成します。管理者ユーザーがすでに存在する場合はスキップします。
-- 初期 DB 取り込みデータを調整する場合は `seeds/conf/config-bundle.json` を編集してください。
+- 初期 DB 取り込みデータを調整する場合は `seeds/conf` 配下のファイルを編集して
+  ください（v1.2.3 以降は `seeds/conf/config-bundle.json`）。
   取り込み後は、正規化された DB 上のデータが実行時設定の正となります。
 - `make ui-preview-up` は、Git 管理外のプレビュー専用設定
   `conf/config.ui-preview.json` を生成し、ランダムなセッションシークレット

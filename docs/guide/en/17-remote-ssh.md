@@ -46,7 +46,17 @@ the embedded server refuses to start a shell unless `run_as_user` is set.
 
 Remote SSH is disabled by default. On both sides it requires
 `edge.enabled=true`; without it, the configuration is rejected. Enable the
-Center service first:
+Center service first.
+
+The `remote_ssh.*` values in the config file are only initial values. A
+Center uses the values in its database once its settings have been saved. On
+the Center, turn the service on with `Remote SSH service` (`Enable Remote SSH
+on this Center`) under `Settings`, or with `Enable Center service` on the
+`Remote SSH` page. On a Gateway, save the settings under `Options > Remote
+SSH Gateway` and restart. If the signing public key field on that screen is
+empty when you enable Remote SSH, the Gateway fetches the key from the
+approved Center and pins it. The JSON below shows the values to put in the
+config file for the initial import.
 
 ```json
 {
@@ -162,7 +172,8 @@ automation, and environments where browser terminals are not appropriate.
 The Sessions table shows recent Remote SSH sessions for the selected Gateway.
 For pending or active sessions, the status cell includes a termination control.
 Terminating a session closes any paired Web Terminal or CLI relay and releases
-the device session limit.
+the device session limit. Revoking a device (including revoking its enrollment
+token) also ends all pending and active sessions of that device.
 
 The Web Terminal `Scrollback rows` value is only browser display history. It is
 not a server-side recording. If a deployment requires command recording or
@@ -175,7 +186,7 @@ assuming scrollback is evidence.
 |---|---|
 | `Open terminal` waits for a while before connecting | Normal until the Gateway's next Center status poll. Confirm the polling interval and `Last seen` time. |
 | Terminal never connects | Check Center service, device approval, device policy, Gateway Remote SSH local config, and Center signing key trust. |
-| Session closes unexpectedly | Check TTL, idle timeout, explicit termination, and Gateway logs. |
+| Session closes unexpectedly | Check TTL, idle timeout, explicit termination, revocation of the device (including revoking its enrollment token), and Gateway logs. A session closed by revocation shows the reason `device revoked`. |
 | CLI refuses HTTP Center URL | HTTPS is required by default. Use HTTP only for local tests with the explicit insecure flag. |
 | Gateway refuses to start shell as root | Set `remote_ssh.gateway.embedded_server.run_as_user`. |
 

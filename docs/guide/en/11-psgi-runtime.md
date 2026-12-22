@@ -70,8 +70,10 @@ generate them. tukuyomi only:
 A Movable Type misconfiguration in `mt-config.cgi` shows up in the
 Starman startup log.
 
-The public traffic flow is the same as for PHP-FPM. **Public traffic
-is routed from `Proxy Rules` to the generated PSGI upstream target**.
+The public traffic flow is the same as for PHP-FPM. **To publish the
+app, add an upstream `psgi://<hostname>:<listen_port>` in
+`Proxy Rules > Upstreams` and select it from a route** (Chapter 10
+§10.5.1).
 The Runtime App's `hostname` is **Starman's listen host / address**,
 not a public VirtualHost name.
 
@@ -89,7 +91,7 @@ make psgi-down   RUNTIME_APP=mt-site
 The same operations are available from **PSGI Processes** in
 `/options`.
 
-These `make` targets sign in to the admin API as `WAF_ADMIN_USERNAME` with `WAF_ADMIN_PASSWORD`. If that administrator still has the initial password, the targets stop and tell you to change it in the admin UI first. Then set `WAF_ADMIN_PASSWORD` to the new password.
+These `make` targets sign in to the admin API as `WAF_ADMIN_USERNAME` with `WAF_ADMIN_PASSWORD`. If that administrator still has the initial password, the targets stop and tell you to change it in the admin UI first. Then set `WAF_ADMIN_PASSWORD` to the new password. The targets connect to `http://127.0.0.1:9090/tukuyomi-api`; change the port with `CORAZA_PORT`. They cannot connect if the admin listener uses TLS or the API base path was changed.
 
 PHP-FPM controls are at the **runtime (language version) level** with
 `make php-fpm-up RUNTIME=php83`, while PSGI controls are at the

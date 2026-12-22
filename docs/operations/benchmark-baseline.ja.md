@@ -20,6 +20,7 @@
 - 既定では、ベンチマーク専用の一時設定 ／ SQLite DB を準備
 - ローカルの `tukuyomi` compose スタックを起動
 - `scripts/benchmark_upstream.go` の並行処理対応 Go アップストリームモックを一時起動
+- 終了時に `docker compose down` で compose スタックを削除（同じチェックアウトで動いているスタックも、作り直して削除します）。`BENCH_RUNNER=local` では Docker を使わず、ビルドした `tukuyomi` を直接起動
 - `/tukuyomi-api/proxy-rules` 経由でプロキシプリセットを適用
 - `BENCH_PROXY_MODE=proxy-only` を明示しない限り、WAF 検査を含む通常のプロキシリスナー経路を計測
 - ウォームアップ実行
@@ -37,6 +38,7 @@
 - 既定では、ベンチマーク専用の一時設定 ／ SQLite DB を準備
 - ローカルの `tukuyomi` compose スタックを起動
 - `scripts/benchmark_upstream.go` の並行処理対応 Go アップストリームモックを一時起動
+- 終了時に `docker compose down` で compose スタックを削除（同じチェックアウトで動いているスタックも、作り直して削除します）
 - `/tukuyomi-api/proxy-rules` 経由で、ベンチマーク用の安定したプロキシルートを適用
 - 必要に応じて、計測中だけレート制限ルールを一時的に無効化
 - WAF ／プロキシの計測にチャレンジ／ブロックの副作用が混じらないよう、必要に応じて bot-defense、semantic、IP レピュテーションのガード設定を一時的に無効化
@@ -58,11 +60,9 @@
 
 推奨タイミング:
 
-- プロキシトランスポート周りを変更した後
-  - `force_http2`
+- プロキシトランスポート周りを変更した後（アップストリームへの HTTP/2 は計測の対象外）
   - バッファリング
   - タイムアウト
-  - レスポンス圧縮
 - ランタイム経路の変更により、スループット ／レイテンシへの影響が想定されるリリース前
 - 同一マシン上でプリセット同士を比較したい時
 
@@ -106,6 +106,8 @@ make bench
 - Docker と Docker Compose が利用可能
 - ローカルに `ab` がインストール済み
 - `curl`、`jq`、Go が利用可能
+- CRS の取得のために GitHub へ接続できる
+- 設定の `storage.db_driver` が `sqlite` である。`mysql` ／ `pgsql` のときはその DB に接続して設定を書き換えるので、`WAF_STORAGE_DB_DRIVER=sqlite` を付けて実行する
 - 比較が成立する程度に、マシン側の負荷が落ち着いている
 
 ブランチ間で比較する場合は、同じホスト、同じ並行度、同じリクエスト数で実行してください。
@@ -114,8 +116,8 @@ make bench
 
 | 変数 | 既定値 | 意味 |
 | --- | --- | --- |
-| `BENCH_REQUESTS` | Makefile 経由は `120`、スクリプト直接実行は `600` | プリセット／並行度ごとの計測リクエスト数。判断に使う実行は `>=600` |
-| `WARMUP_REQUESTS` | Makefile 経由は `20`、スクリプト直接実行は `100` | 計測前のウォームアップリクエスト数 |
+| `BENCH_REQUESTS` | Makefile 経由は `120`。直接実行は `benchmark_proxy_tuning.sh` が `600`、`benchmark_waf.sh` が `300` | プリセット／並行度ごとの計測リクエスト数。判断に使う実行は `>=600` |
+| `WARMUP_REQUESTS` | Makefile 経由は `20`。直接実行は `benchmark_proxy_tuning.sh` が `100`、`benchmark_waf.sh` が `50` | 計測前のウォームアップリクエスト数 |
 | `BENCH_CONCURRENCY` | `1,10,50` | カンマ区切りの並行度一覧 |
 | `BENCH_PATH` | `/bench` | `tukuyomi` 越しに叩くパス |
 | `BENCH_TIMEOUT_SEC` | `30` | ApacheBench のタイムアウト |
@@ -125,6 +127,7 @@ make bench
 | `BENCH_CLIENT_KEEPALIVE` | `1` | `1` の場合、ApacheBench に `-k` を渡す。旧来のコネクションチャーンベースラインは `0` |
 | `BENCH_PROXY_MODE` | `current` | `current` は WAF 検査を含む。`proxy-only` は `BENCH_PATH` のみ一時的に WAF 検査をバイパス |
 | `BENCH_PROXY_ENGINE` | `tukuyomi_proxy` | ベンチマーク設定の `proxy.engine.mode` を一時的に書き換える。対応値は `tukuyomi_proxy` のみ |
+| `BENCH_RUNNER` | `docker` | `local` なら Docker を使わず、ビルドした `tukuyomi` を直接起動する（`make bench-proxy` のみ） |
 | `BENCH_ISOLATED_RUNTIME` | `1` | `data/tmp/bench` 配下の一時設定／DB を使用する。現状のローカルランタイム状態を意図的に計測する場合のみ `0` |
 | `BENCH_PROFILE` | `0` | `1` の場合、pprof の CPU ／ヒープ ／アロケーションのアーティファクトを取得 |
 | `BENCH_PROFILE_ADDR` | `127.0.0.1:6060` | コンテナ内のループバック専用 pprof リスナーアドレス |
@@ -231,8 +234,8 @@ make bench
 - `make bench-waf` では、計測前のステータス完全一致プローブに加えて、期待外のレスポンスファミリーの発生率を `BENCH_MAX_FAIL_RATE_PCT` でゲートする
 - 既知のローカル基準を担保したい場合のみ `BENCH_MIN_RPS` を使う
 - 別マシンへ同じ `BENCH_MIN_RPS` をそのまま流用しない
-- レート制限を含めて計測したい場合は `BENCH_DISABLE_RATE_LIMIT=0` とし、その条件をレビューに明記する
-- bot-defense、semantic、IP レピュテーションを含めて計測したい場合は `BENCH_DISABLE_REQUEST_GUARDS=0` とし、その条件をレビューに明記する
+- レート制限を含めて計測したい場合は `BENCH_DISABLE_RATE_LIMIT=0` とし、ルールを `data/conf/rate-limit.json` に置く（管理画面で保存した設定は使われない）。その条件をレビューに明記する
+- bot-defense、semantic、IP レピュテーションを含めて計測したい場合は `BENCH_DISABLE_REQUEST_GUARDS=0` とし、設定を `data/conf/` の `bot-defense.json`、`semantic.json`、`ip-reputation.json` に置く。その条件をレビューに明記する
 - `BENCH_REQUESTS<600` の単発結果はスモークデータとして扱う。採用判断には `BENCH_REQUESTS>=600`、または同条件で 3 回以上実行した中央値が必要
 
 ## 通常 CI に組み込まない理由

@@ -59,6 +59,11 @@ preview URL caveats, and public key fingerprint format, see
 This repository intentionally does **not** bundle the full OWASP CRS files.
 It ships a minimal bootstrappable base rule seed under `seeds/waf/rules/`.
 
+Set `admin.session_secret` in `data/conf/config.json` to a random string of 16
+or more characters; the repository does not ship one, and the commands below
+stop without it. `make install` and `make gateway-preview-up` generate it for
+you.
+
 Prepare the DB first, then install CRS seed files and import WAF rule assets:
 
 ```bash
@@ -260,8 +265,9 @@ with `action.backend_pool`.
 
 For Runtime Apps-owned applications, define the runtime listener in `Runtime Apps`.
 The runtime creates a generated backend from the configured listen host and
-port. `Proxy Rules` remains responsible for routing traffic to that generated
-upstream target. Configured upstream URLs in `Proxy Rules > Upstreams` are never
+port. To publish the app, add an upstream that points at that listen target
+(`fcgi://` or `psgi://`) and a route that selects it in `Proxy Rules`; the
+generated target itself cannot be selected from a route. Configured upstream URLs in `Proxy Rules > Upstreams` are never
 rebound or rewritten by Runtime Apps. Runtime enable/drain/disable and runtime weight
 override remain limited to direct named upstreams shown in `Backends`.
 
@@ -276,7 +282,8 @@ Optional `emit_upstream_name_request_header=true` also adds:
 - `X-Tukuyomi-Upstream-Name`
 
 This internal observability header is emitted only when the final target is a
-configured named upstream from `Proxy Rules > Upstreams`. Generated
+configured named upstream from `Proxy Rules > Upstreams`, or a target generated
+from a site's `default_upstream` (named `site:<site name>`). Generated
 Runtime Apps targets do not receive it, and route-level `request_headers`
 cannot override it.
 

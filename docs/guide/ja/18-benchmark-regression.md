@@ -40,7 +40,8 @@ tukuyomi のベンチマークは、**ローカル環境で proxy / WAF の挙�
 の wrapper で、次を自動実行します。
 
 - 既定では benchmark 専用の **一時 config / SQLite DB** を準備する
-- ローカルの `tukuyomi` compose stack を起動する
+- benchmark 用の設定で `tukuyomi` の compose stack を起動し、終わると
+  `docker compose down` で消す
 - `scripts/benchmark_upstream.go` の **並行処理対応 Go upstream mock** を
   一時起動する
 - `/tukuyomi-api/proxy-rules` 経由で proxy preset を適用する
@@ -74,12 +75,21 @@ ApacheBench で負荷をかけます。
 含めた path で throughput / latency が劣化していないか」を見るためのもの
 です。
 
+実行の前に、次の 2 点を確認してください。
+
+- 同じ checkout で compose stack が動いていると、作り直され、終了時に消えます。
+  `make smoke` も、終了時に stack を消します。`make bench-proxy` は、`BENCH_RUNNER=local` を付けると
+  Docker を使わず、build した `tukuyomi` を直接起動します。
+- config の `storage.db_driver` が `mysql` / `pgsql` のときは、一時の SQLite ではなく、
+  その DB に接続して設定を書き換えます。`WAF_STORAGE_DB_DRIVER=sqlite` を付けて実行
+  してください。
+
 ### 18.1.3　いつ回すか
 
 推奨タイミング:
 
-- proxy transport 周りを変更した後（`force_http2` / buffering / timeout /
-  response compression）
+- proxy transport 周りを変更した後（buffering / timeout など。upstream への HTTP/2 は
+  計測の対象外）
 - runtime path の変更で throughput / latency に影響がありそうな release 前
 - 同一マシン上で preset 同士を比較したい時
 
@@ -110,6 +120,7 @@ inspection path** です。proxy hot path 単独の profile を見たい時だ�
 - Docker と Docker Compose が利用可能
 - ローカルに `ab` が入っている
 - `curl`、`jq`、Go が使える
+- CRS の取得のために GitHub へ接続できる
 - 比較可能な程度に **マシン負荷が落ち着いている**
 
 branch 間比較をする場合は、**同じホスト・同じ concurrency・同じ request 数**
@@ -134,7 +145,13 @@ branch 間比較をする場合は、**同じホスト・同じ concurrency・�
 | `BENCH_PROFILE` | `0` | `1` で pprof CPU / heap / allocation artifact を取得 |
 | `BENCH_MAX_FAIL_RATE_PCT` | 未設定 | 行単位 fail gate |
 | `BENCH_MIN_RPS` | 未設定 | 行単位の最低 RPS gate |
+| `BENCH_RUNNER` | `docker` | `local` なら Docker を使わず、build した `tukuyomi` を直接起動する |
 | `WAF_BENCH_SCENARIOS` | `allow,block-xss` | `make bench-waf` で実行する WAF scenario |
+
+`BENCH_ACCESS_LOG_MODE`、`BENCH_CLIENT_KEEPALIVE`、`BENCH_PROXY_MODE`、
+`BENCH_PROXY_ENGINE`、`BENCH_PROFILE`、`BENCH_RUNNER` は `make bench-proxy` だけに
+効きます。`make bench-waf` の ApacheBench は keep-alive を使わないので、2 つの RPS は
+そのまま比べられません。
 
 ### 18.1.7　参照元となる出力ファイル
 
@@ -184,7 +201,10 @@ make bench
 - 既知のローカル基準を守りたいときだけ `BENCH_MIN_RPS` を使う
 - **別マシンへ同じ `BENCH_MIN_RPS` をそのまま流用しない**
 - rate limit / request guard を含めたい場合は、`BENCH_DISABLE_RATE_LIMIT=0`
-  / `BENCH_DISABLE_REQUEST_GUARDS=0` を明示し、その条件を review に明記する
+  / `BENCH_DISABLE_REQUEST_GUARDS=0` を明示し、計測したい設定を `data/conf/` の
+  `rate-limit.json`、`bot-defense.json`、`semantic.json`、`ip-reputation.json` に置く。
+  benchmark は一時の DB を使うので、管理 UI で保存した設定は使われない。その条件を
+  review に明記する
 - `BENCH_REQUESTS<600` の単発結果は **smoke data** として扱う。採用判断には
   `BENCH_REQUESTS>=600` または **同条件 3 回以上の median** が必要
 
@@ -220,10 +240,15 @@ make bench
 ベンチマークが性能の話であるのに対し、`make smoke` 系は **挙動の妥当性**
 を確認するための回帰検証です。次のようなコマンドが揃っています。
 
+`make smoke` と `make ci-local` は、管理者として管理 UI の API に sign in します。初期の
+管理者は password の変更が必要なので、初めて実行する前に `make compose-up` で起動し、
+管理 UI で password を変更して、環境変数 `WAF_ADMIN_PASSWORD` に新しい password を設定
+してください。
+
 | コマンド | 主目的 | 使いどころ |
 |---|---|---|
 | `make smoke` | 通常 compose stack に対する高速な admin / routed-proxy 回帰 | 日常的な commit や config 変更前 |
-| `make deployment-smoke` | `docs/build` に書いた binary / systemd と sample container 導線の再現 | `docs/build`、packaging、runtime layout を触った後 |
+| `make deployment-smoke` | `docs/build` に書いた binary 配置と sample container 導線の再現（systemd の unit は起動しない） | `docs/build`、packaging、runtime layout を触った後 |
 | `make release-binary-smoke` | 公開 tarball を build / extract し、bundle local の Docker smoke を実行 | binary artifact を公開する前 |
 | `make http3-public-entry-smoke` | built-in HTTPS + HTTP/3 listener を live runtime で確認 | TLS / HTTP/3 listener を変えた後、または direct H3 ingress 案内前 |
 | `make smoke-extended` | `smoke` + `deployment-smoke` | runtime と deployment docs の両方を触ったとき / release 前 |
@@ -246,14 +271,14 @@ make bench
 | login 後の session status 取得 | yes | yes | yes | no | yes | yes | yes | no |
 | logout で browser auth 無効化 | yes | yes | yes | no | yes | yes | yes | no |
 | session ベース admin API に CSRF token | yes | yes | yes | no | yes | yes | yes | no |
-| 埋め込み Admin UI への到達 | yes | yes | no | no | yes | yes | yes | no |
+| 埋め込み Admin UI への到達 | yes | yes | yes | no | yes | yes | yes | no |
 | routed proxy の host/path/query/header rewrite | yes | yes | yes | yes | yes | yes | yes | no |
 | client-facing gzip response compression | yes | yes | yes | no | yes | yes | yes | no |
 | built-in HTTPS listener が manual cert で起動 | no | no | no | yes | no | no | no | no |
 | HTTPS 応答に `Alt-Svc` 付与 | no | no | no | yes | no | no | no | no |
 | 実 HTTP/3 over UDP request 成功 | no | no | no | yes | no | no | no | no |
 | release fixture に対する deterministic な WAF block | no | no | yes | no | no | no | no | yes |
-| binary / systemd deployment guide の妥当性 | no | yes | no | no | yes | no | yes | no |
+| binary deployment guide の妥当性（systemd の unit を除く） | no | yes | no | no | yes | no | yes | no |
 | container deployment guide の妥当性 | no | yes | no | no | yes | no | yes | no |
 | release-binary runtime layout / writable path | no | no | yes | no | no | no | no | no |
 | 広い attack suite に対する WAF 効き具合 | no | no | no | no | no | no | no | yes |
@@ -334,13 +359,12 @@ make release-binary-smoke
 
 ### 18.3.3　Multi-arch policy
 
-ローカルの release-binary smoke は、既定で **host-native artifact** を
-対象にします。
+release-binary smoke の既定の対象は **`amd64` の artifact** です。host の CPU に
+合わせて選ぶことはしません。
 
-- `amd64` host では通常 `RELEASE_BINARY_SMOKE_ARCH=amd64`
-- `arm64` host では通常 `RELEASE_BINARY_SMOKE_ARCH=arm64`
-- 非 native artifact の検証は、対応 hardware / release host / 専用 CI で
-  行う前提
+- `amd64` host では、そのまま実行する
+- `arm64` host では `RELEASE_BINARY_SMOKE_ARCH=arm64` を付ける
+- host と違う CPU の artifact を指定すると、実行の前に error で止まる
 
 cross-arch のローカル実行をあえて試したい場合は次を付けます。
 
@@ -375,12 +399,11 @@ RELEASE_BINARY_SMOKE_ALLOW_CROSS_ARCH=1
 現時点で routine validation から漏れているのは次です。
 
 - 任意の workstation 1 台からの **完全な multi-arch public tarball smoke**
-  - `release-binary-smoke` は host-native を既定にしたが、非 native artifact
-    は **対応 hardware / release host / その arch を担当する専用 CI** が
-    別途必要
+  - host と違う CPU の artifact は、その CPU の host で確認する必要がある
 
-これは将来の improvement target で、現状は割り切り（本番 release は対応
-hardware で確認する）として明文化しておく、という整理になっています。
+公開する tarball は、release の tag を push したときに GitHub Actions の release
+workflow が、`amd64` と `arm64` それぞれの runner で `make release-binary-smoke` を
+実行して確認します。
 
 ## 18.6　ここまでの整理
 

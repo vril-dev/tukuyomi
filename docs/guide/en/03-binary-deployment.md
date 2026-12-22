@@ -49,6 +49,12 @@ The `docker` group change requires a new login session. After logging in again,
 confirm that `docker ps` works. If the distribution Go package is too old,
 install Go 1.26.12 or newer from the official Go tarball.
 
+Before `make setup`, set `admin.session_secret` in `data/conf/config.json` to a
+random string of 16 or more characters. The repository does not ship one, and
+without it `make setup` stops when it creates the DB. To only build the binary,
+`make build` is enough and you can skip `make setup`. `make install` generates
+the value for you.
+
 ```bash
 make setup
 make build
@@ -166,14 +172,14 @@ locally. The Gateway private key stays in the Gateway DB; Center receives only
 the public key identity. If an existing DB contains conflicting device trust,
 the bootstrap fails instead of replacing it silently.
 
-For first-host setup, `center-protected` opens the embedded Gateway admin UI
-with `admin.external_mode=full_external`. This lets the operator finish TLS /
-Let's Encrypt, listener port, and Gateway front settings before the host is put
-behind stricter network controls. After those settings are complete, close
-Gateway UI exposure from Gateway Settings by changing `admin.external_mode`
-back to `api_only_external` or `deny_external`. If the first boot must stay
-closed, install with
-`INSTALL_CENTER_PROTECTED_GATEWAY_ADMIN_EXTERNAL_MODE=api_only_external`.
+`center-protected` keeps the Gateway default of
+`admin.external_mode=api_only_external`: the admin UI opens only from
+`admin.trusted_cidrs` (loopback and private addresses by default). To finish
+TLS / Let's Encrypt, listener port, and Gateway front settings in a browser
+from anywhere else, install with
+`INSTALL_CENTER_PROTECTED_GATEWAY_ADMIN_EXTERNAL_MODE=full_external`. After those
+settings are complete, close Gateway UI exposure from Gateway Settings by
+changing `admin.external_mode` back to `api_only_external` or `deny_external`.
 
 `INSTALL_CENTER_API_BASE_PATH` controls the Center UI management API path and
 defaults to `/center-manage-api`. `INSTALL_CENTER_GATEWAY_API_BASE_PATH`
@@ -234,7 +240,9 @@ Chapter 12 covers scheduled-task deployment patterns.
   runtime sets this mode on every start and refuses to start when it
   cannot. Run backups and other DB reads as the runtime user.
 - When an env or config file already exists, `make install` **does not
-  overwrite it by default**.
+  overwrite it by default**. In the config file it only sets
+  `runtime.process_model` to the value for the role and renames the old key
+  `storage.db_retention_days` to `storage.hot_log_retention_days`, when needed.
 
 ### 3.3.6 Package staging / smoke
 
@@ -315,9 +323,11 @@ import:
 - `data/php-fpm/inventory.json`
 - `data/php-fpm/vhosts.json`
 
-After import, when bundled PHP-FPM is in use the executable bundle is
-still required, but `inventory.json` / `vhosts.json` / `runtime.json`
-/ `modules.json` are no longer the runtime authority (the DB is).
+After import, `inventory.json` and `vhosts.json` are no longer the runtime
+authority (the DB is). When bundled PHP-FPM is in use,
+`data/php-fpm/binaries/<runtime_id>/` is still required. Do not delete
+`runtime.json` and `modules.json` in it: without `modules.json` the runtime
+cannot be used, and without `runtime.json` its version is not shown.
 
 ### 3.4.2 Scheduled-task directory
 
@@ -331,10 +341,14 @@ If you also use the managed GeoIP country-DB refresh, add:
 
 ### 3.4.3 A worked manual-install example
 
-If you want to lay the tree down by hand instead of `make install`, it
-looks like this:
+Use `make install` unless you have a reason not to. If you lay the tree down
+by hand, placing the files looks like this. The commands use `-g tukuyomi`, so
+the group and the user come first:
 
 ```bash
+sudo groupadd --system tukuyomi
+sudo useradd --system --home /opt/tukuyomi --shell /usr/sbin/nologin --gid tukuyomi tukuyomi
+
 sudo install -d -m 755 \
   /opt/tukuyomi/bin \
   /opt/tukuyomi/conf \
@@ -353,6 +367,19 @@ sudo cp -R seeds/conf/. /opt/tukuyomi/seeds/conf/
 sudo install -o root -g tukuyomi -m 640 data/conf/config.json /opt/tukuyomi/conf/config.json
 sudo install -o root -g tukuyomi -m 640 /dev/null /opt/tukuyomi/conf/crs-disabled.conf
 ```
+
+Then do the three things that `make install` would do for you:
+
+1. Set `admin.session_secret` in `/opt/tukuyomi/conf/config.json` to a random
+   string of 16 or more characters.
+2. Create the DB in the deployment tree: run `make db-migrate`,
+   `make crs-install`, and `make db-import`, in this order, as root with
+   `DB_MIGRATE_WORKDIR=/opt/tukuyomi` (for example,
+   `sudo env "PATH=$PATH" make db-migrate DB_MIGRATE_WORKDIR=/opt/tukuyomi`).
+   Without `DB_MIGRATE_WORKDIR`, the DB is created under `data/db/` of the
+   repository you are working in.
+3. Last, change the owner of `db/`, `audit/`, `cache/`, and `data/` under
+   `/opt/tukuyomi` to `tukuyomi:tukuyomi`.
 
 ### 3.4.4 Things to watch for when laying the tree
 
@@ -525,6 +552,11 @@ the embedded admin UI / API on a separate high port, set
 
 A full sample lives at `docs/build/config.split-listener.example.json`.
 
+This JSON shows values that live in DB `app_config`. Before the first
+`make db-import` you can put them in `conf/config.json`, and the import takes
+them into the DB. Once the DB exists, changes to `conf/config.json` have no
+effect: save the values in `Settings` and restart the service.
+
 Operator contract:
 
 - `server.listen_addr` stays the public listener.
@@ -554,7 +586,12 @@ For the default layout under `/opt/tukuyomi`:
 ```bash
 make php-fpm-build RUNTIME=php85
 sudo make php-fpm-copy RUNTIME=php85
+sudo chown -R tukuyomi:tukuyomi /opt/tukuyomi/data/php-fpm/runtime
 ```
+
+`sudo make php-fpm-copy` creates `data/php-fpm/runtime/` owned by root. The
+service writes there, so hand it to the runtime user (your `INSTALL_USER` if
+you changed it). `php-fpm-copy` needs `rsync`.
 
 To stage somewhere else:
 
@@ -575,13 +612,16 @@ make php-fpm-copy RUNTIME=php85 DEST="$HOME/tukuyomi"
 PHP-FPM bundle notes:
 
 - `php-fpm-copy` syncs `data/php-fpm/binaries/<runtime_id>/` into the
-  binary deployment tree. Run `make db-import` to import inventory and
-  module metadata before deleting the PHP-FPM JSON manifests.
+  binary deployment tree.
+- `make db-import` replaces the DB settings (proxy, `sites`, the policies, and
+  so on) with the seed contents every time it runs. Use it only for the first
+  import into an empty DB, never against a DB in use.
 - After placement, refresh the runtime inventory under Options or
   restart `tukuyomi` if needed.
-- `sudo make php-fpm-prune RUNTIME=php85` removes unused staged
-  bundles. Confirm DB Runtime App references and live PIDs first; only
-  then `binaries/<runtime_id>` and `runtime/<runtime_id>` are removed.
+- `sudo make php-fpm-prune RUNTIME=php85` removes an unused staged
+  bundle: `binaries/<runtime_id>` and `runtime/<runtime_id>`. It checks only
+  the `vhosts.json` at the destination and running PIDs, so first confirm
+  under `/runtime-apps` that no Runtime App in the DB uses the runtime.
 - `data/php-fpm/runtime/` is not copy material. It is generated from
   Runtime App definitions after `tukuyomi` starts.
 - Docker is required only at `php-fpm-build` time. Once the bundle is
@@ -659,9 +699,9 @@ Principles for secret handling:
   shared admin API key.
 - The default posture is `admin.external_mode=api_only_external`.
   Tighten to `deny_external` if remote admin API is not needed.
-  `INSTALL_ROLE=center-protected` intentionally starts with
-  `full_external` for first-host setup; tighten it again from Gateway
-  Settings after TLS and listener setup are complete.
+  If you installed `INSTALL_ROLE=center-protected` with `full_external`
+  for first-host setup (§3.3.2), tighten it again from Gateway Settings
+  after TLS and listener setup are complete.
 - When you must use `admin.external_mode=full_external` on a
   non-loopback listener, do not rely solely on the startup warning —
   add front-side allowlisting / authentication.
@@ -763,8 +803,10 @@ sudo systemctl restart tukuyomi.service
 ```
 
 When socket activation is enabled, systemd holds the listening
-sockets, the old process drains accepted HTTP requests, and the new
-process starts on the same descriptors. `SIGTERM` / `SIGINT` /
+sockets, so connections that arrive during the restart are not refused;
+they wait until the new process starts. The old process drains accepted
+HTTP requests and exits first, and then the new process starts on the
+same descriptors. `SIGTERM` / `SIGINT` /
 `SIGHUP` all initiate a graceful shutdown. Long-lived connections
 (Upgrade / WebSocket) are tracked and waited on up to
 `server.graceful_shutdown_timeout_sec`, after which they are force

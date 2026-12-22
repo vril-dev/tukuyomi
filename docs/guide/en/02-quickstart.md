@@ -39,7 +39,10 @@ The standard runtime sequence is:
 
 A shortcut exists that performs steps 1 through 3 as a unit, and the preview
 command we use in this chapter calls that shortcut internally. You do not
-need to run the three steps yourself.
+need to run the three steps yourself. If you do run them by hand, first set
+`admin.session_secret` in `data/conf/config.json` to a random string of 16 or
+more characters. The repository does not ship one, and both commands stop
+without it.
 
 ```bash
 make db-migrate
@@ -65,6 +68,10 @@ The `minimal` preset places only two files:
 
 - `.env`
 - `data/conf/config.json`
+
+It does not replace a file that already exists unless you pass
+`PRESET_OVERWRITE=1`. The repository ships `data/conf/config.json`, so the first
+run places only `.env`.
 
 In other words, **the preset only lays down the bare-bones bootstrap
 configuration**. Proxy routes and site configuration are not yet in the DB
@@ -131,8 +138,9 @@ first preview session, opening them in this order makes the rest of the book
 easier to follow.
 
 1. **Status** (the first screen)
-   - Current health of WAF / proxy / runtime, recent request trends, and
-     overload backpressure state at a glance.
+   - Current health of WAF / proxy / runtime, recent request trends,
+     block counts, and the most blocked paths, countries, and rule IDs at a
+     glance.
 2. **Logs**
    - WAF events (DB `waf_events`) and a request timeline. The first screen
      to open when you tune false positives (Chapter 7).
@@ -156,7 +164,7 @@ easier to follow.
      A.5, and the cache rules in A.6.
 9. **Runtime Apps**
    - Editor for PHP-FPM / PSGI Runtime Apps (Chapters 10–11). The menu shows
-     it once a runtime has been built.
+     it once a PHP-FPM runtime has been built.
 10. **Scheduled Tasks**
     - Editor and runner for scheduled jobs (Chapter 12).
 11. **Options / Settings**

@@ -12,10 +12,13 @@ run `make compose-up`, change the password in the admin UI, and set
 such as the FP tuner tests and the PHP-FPM and PSGI runtime controls, need the
 same variable.
 
+`make smoke` runs on the compose stack of the checkout, also when it is already
+running, and removes it with `docker compose down` at the end.
+
 | Command | Primary purpose | When to run it |
 | --- | --- | --- |
 | `make smoke` | Fast admin and routed-proxy regression against the normal compose stack | Before everyday commits and config changes |
-| `make deployment-smoke` | Replay the documented binary/systemd and sample-container guides | Before changing `docs/build`, packaging, or runtime layout |
+| `make deployment-smoke` | Replay the documented binary-placement and sample-container guides (does not start systemd units) | Before changing `docs/build`, packaging, or runtime layout |
 | `make release-binary-smoke` | Build/extract the public tarball and validate the bundle-local Docker smoke | Before publishing binary artifacts |
 | `make http3-public-entry-smoke` | Validate the built-in HTTPS + HTTP/3 listener with a live runtime | After changing TLS/HTTP/3 listener behavior or before recommending direct H3 ingress |
 | `make smoke-extended` | `smoke` + `deployment-smoke` | Before releases or when you changed both runtime and deployment docs |
@@ -43,14 +46,14 @@ Legend:
 | Admin session status endpoint works after login | yes | yes | yes | no | yes | yes | yes | no |
 | Session logout invalidates browser auth | yes | yes | yes | no | yes | yes | yes | no |
 | Session-backed mutating admin calls include CSRF token | yes | yes | yes | no | yes | yes | yes | no |
-| Embedded admin UI is reachable | yes | yes | no | no | yes | yes | yes | no |
+| Embedded admin UI is reachable | yes | yes | yes | no | yes | yes | yes | no |
 | Routed proxy behavior (host/path/query/header rewrite) | yes | yes | yes | yes | yes | yes | yes | no |
 | Client-facing gzip response compression | yes | yes | yes | no | yes | yes | yes | no |
 | Built-in HTTPS listener boot with manual certificate | no | no | no | yes | no | no | no | no |
 | HTTPS response advertises `Alt-Svc` | no | no | no | yes | no | no | no | no |
 | Actual HTTP/3 request over UDP succeeds | no | no | no | yes | no | no | no | no |
 | Deterministic WAF block on the release fixture | no | no | yes | no | no | no | no | yes |
-| Binary / systemd deployment guide validity | no | yes | no | no | yes | no | yes | no |
+| Binary deployment guide validity (except systemd units) | no | yes | no | no | yes | no | yes | no |
 | Container deployment guide validity | no | yes | no | no | yes | no | yes | no |
 | Release-binary runtime layout and staged writable paths | no | no | yes | no | no | no | no | no |
 | WAF effectiveness against larger attack suites | no | no | no | no | no | no | no | yes |
@@ -63,7 +66,7 @@ This is the fastest operator-facing regression for the normal compose stack.
 It proves:
 
 - the embedded admin UI is served
-- login transitions the browser from API key bootstrap to signed session cookie
+- login issues a signed session cookie
 - `/auth/session` and `/auth/logout` behave correctly
 - session-backed admin mutations send `X-CSRF-Token`
 - routed proxy rules validate, dry-run, apply, and affect live traffic
@@ -102,7 +105,7 @@ It proves:
 - the release tarball can be built and extracted locally
 - the extracted bundle contains a runnable `testenv/release-binary/`
 - the bundle-local setup and smoke scripts still work
-- admin session flow, routed proxy behavior, gzip, and deterministic WAF blocking still work from the public artifact
+- the embedded admin UI, admin session flow, routed proxy behavior, gzip, and deterministic WAF blocking still work from the public artifact
 
 Use it before uploading release assets or publishing a version in `[release]`.
 
@@ -192,7 +195,7 @@ Use it before performance-sensitive release work or when a change crosses both p
 These areas are still outside the normal command set:
 
 - full multi-arch public tarball smoke from one arbitrary workstation
-  - `release-binary-smoke` now documents host-native default behavior, but non-native artifacts still need matching hardware, a release host, or explicit emulation policy
+  - `release-binary-smoke` targets `amd64` by default; an artifact for another CPU needs a host with that CPU or an explicit emulation policy
   - the release workflow (`.github/workflows/release.yml`) runs it on both architectures for each release tag
 
 ## Related docs

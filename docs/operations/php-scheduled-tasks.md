@@ -164,7 +164,7 @@ Application jobs such as `artisan schedule:run` still need an application tree m
 
 The current sidecar execution model is explicit: a shell loop invokes the image's proxy binary with `run-scheduled-tasks` and then sleeps until the next minute boundary.
 
-Failure policy is explicit too: if `run-scheduled-tasks` returns non-zero, the sidecar exits non-zero and relies on container restart policy instead of hiding the fault.
+Failure policy is explicit too: if `run-scheduled-tasks` returns non-zero, the sidecar exits non-zero and relies on container restart policy instead of hiding the fault. A task whose command exits with a non-zero status also makes `run-scheduled-tasks` exit with status 1: the sidecar restarts and the systemd service is marked failed.
 
 Keep the scheduler separate from the main proxy container instead of embedding `crond` into the request-serving process. `make gateway-preview-up` now starts a preview-scoped scheduler sidecar as well. Watch sidecar logs and restart count when debugging persistent scheduler faults.
 

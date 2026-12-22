@@ -82,8 +82,10 @@ date
 ```
 
 stdout / stderr are **automatically saved under
-`data/scheduled-tasks/logs/`**. You do not have to specify a file
-name or a rotation policy.
+`data/scheduled-tasks/logs/`**. The file is named after the task
+(`<task name>.log`) and output is appended to it. tukuyomi neither
+rotates nor deletes it, so manage its size yourself, for example with
+logrotate.
 
 Restricting the task to this shape keeps the model small on purpose:
 
@@ -210,7 +212,9 @@ sleeps until the next minute boundary.
 The failure policy is also **explicit**: when
 `run-scheduled-tasks` returns non-zero, the sidecar exits non-zero,
 and the fault is handed to the container restart policy instead of
-swallowed.
+swallowed. A task whose command exits with a non-zero status also makes
+`run-scheduled-tasks` exit with status 1: the sidecar restarts and the
+systemd service is marked failed.
 
 We **prefer separating the scheduler over running `crond`** alongside
 the main proxy container. `make gateway-preview-up` also brings up a

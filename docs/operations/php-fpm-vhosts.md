@@ -16,9 +16,9 @@ This document covers the optional PHP-FPM workflow exposed through `/options`, `
   - generated backend ownership for web runtime apps
 - `/proxy-rules`
   - direct backends, backend pools, and explicit routes for traffic not owned by Runtime Apps
-  - PHP-FPM application backend settings move to `/runtime-apps`
+  - PHP-FPM process and pool settings move to `/runtime-apps`
   - configured upstream URLs are never rewritten by `/runtime-apps`
-  - do not treat raw `fcgi://` transport details as the normal operator entrypoint
+  - add an upstream that points at a Runtime App's listen target (`fcgi://` or `psgi://`) only to publish that app (see [Publishing a Runtime App](#publishing-a-runtime-app))
 
 ## Data Layout
 
@@ -80,14 +80,14 @@ After a successful build:
    - configured run user/group
    - materialized target usage count
    - runtime process state
-4. Run `Load` to refresh the runtime list.
 
-If a runtime bundle is removed from `data/php-fpm/binaries/<runtime_id>/`, it disappears from `/options` on the next load.
+The runtime list refreshes by itself every few seconds while `/options` is open.
+If a runtime bundle is removed from `data/php-fpm/binaries/<runtime_id>/`, it disappears from `/options` within a few seconds.
 
 Notes:
 
 - `php-fpm-copy` defaults to `/opt/tukuyomi`; override with `DEST=/srv/tukuyomi` when needed
-- `php-fpm-prune` uses the same default destination and checks staged Runtime App references in `vhosts.json` plus the runtime pid before deleting the staged bundle
+- `php-fpm-prune` uses the same default destination and checks only the Runtime App references in the `vhosts.json` at the destination plus the runtime pid before deleting the staged bundle; it does not check the DB, so open `/runtime-apps` first and confirm that no Runtime App uses that runtime
 - Docker is required only while building the runtime bundle; runtime execution does not depend on Docker once the bundle is staged. Each build pulls the current official PHP base image (`docker build --pull`), so the build host needs access to the container registry (Docker Hub by default)
 - PHP, base image library, and PECL extension security updates are operator-managed, so rebuild and restage the bundle when those updates are needed, then confirm the PHP version in `detected_version` of `data/php-fpm/binaries/<runtime_id>/runtime.json`
 - the bundled runtime includes the major DB extensions needed for SQLite, MySQL/MariaDB, and PostgreSQL
@@ -100,8 +100,9 @@ Notes:
 
 Use `/runtime-apps` when you need to define managed application ownership.
 
-`/runtime-apps` is visible after at least one PHP-FPM or PSGI runtime bundle is
-built and detected, or when daemon Runtime Apps are configured.
+The `/runtime-apps` entry in the sidebar appears only when at least one built
+PHP-FPM runtime exists. If you use only PSGI or daemon apps, open
+`/runtime-apps` directly by its URL.
 
 Each PHP-FPM runtime app requires:
 
@@ -110,6 +111,7 @@ Each PHP-FPM runtime app requires:
 - `listen_port`
 - `document_root`
 - `runtime_id`
+- `mode` (`php-fpm` for PHP-FPM; if omitted it is `static`, PHP files are not executed and `runtime_id` is ignored)
 
 Optional controls:
 
@@ -278,7 +280,7 @@ written.
 
 ## Upstreams to Runtime Apps Boundary
 
-Do not model Tukuyomi-owned PHP-FPM applications as direct backends in `Proxy Rules > Upstreams`; move those connection settings to `/runtime-apps`.
+Do not write PHP-FPM process or pool settings in `Proxy Rules > Upstreams`; they belong to `/runtime-apps`. To publish a Runtime App, add an upstream that points at its listen target (see [Publishing a Runtime App](#publishing-a-runtime-app)).
 
 - `Proxy Rules > Upstreams`
   - direct backends such as external HTTP/HTTPS services
@@ -295,7 +297,7 @@ name or Host-header match.
 
 After a runtime app is saved:
 
-- `/runtime-apps` persists the definition into `data/php-fpm/vhosts.json`
+- `/runtime-apps` persists the definition in the DB (`data/php-fpm/vhosts.json` is only the seed that is imported into an empty DB; it is not updated on every save)
 - the runtime layer materializes pool/config data under `data/php-fpm/runtime/<runtime_id>/`
 - the effective proxy runtime gets an internal generated target named by `generated_target`
 - configured upstream URLs in `Proxy Rules > Upstreams` are left unchanged
@@ -321,6 +323,17 @@ Keep PHP runtime details in `/runtime-apps`. Keep public traffic selection in
 `Proxy Rules`; generated Runtime App targets are not selected directly from
 routes.
 
+## Publishing a Runtime App
+
+Saving a Runtime App does not make it reachable. Add an upstream that points at the app's listen target in `Proxy Rules`, and a route that selects that upstream. The generated target name cannot be selected from a route.
+
+1. Save the Runtime App in `/runtime-apps` (`Validate`, then `Apply`) and note its `Listen Host` and `Listen Port`.
+2. In `/proxy-rules` > `Upstreams`, press `Add upstream` and set `URL` to `fcgi://<hostname>:<listen_port>` (PHP-FPM, for example `fcgi://127.0.0.1:9400`) or `psgi://<hostname>:<listen_port>` (PSGI). The host and port must match the `hostname` and `listen_port` of the Runtime App. If they do not, requests fail (with `502` by default) and the log shows `no Runtime App metadata found for selected upstream`.
+3. Press `Add route` (or `Add default route`), set the conditions such as Host, select that upstream, then `Save`.
+4. You can also write the same URL in the `default_upstream` of a Site. Requests that no explicit route matches, and whose host matches the Site's hosts, reach the Runtime App.
+
+Through the API, send `{"raw": "<the JSON as a string>"}` with `PUT /tukuyomi-api/runtime-apps` and `PUT /tukuyomi-api/proxy-rules`, with the etag from the preceding GET in `If-Match`.
+
 ## Process Lifecycle
 
 For active `php-fpm` Runtime Apps, tukuyomi supervises one `php-fpm` master per active `runtime_id`.
@@ -340,7 +353,7 @@ make php-fpm-reload RUNTIME=php83
 make php-fpm-down RUNTIME=php83
 ```
 
-These `make` targets sign in to the admin API as `WAF_ADMIN_USERNAME` with `WAF_ADMIN_PASSWORD`. While that administrator still has the initial password they stop and tell you to change it in the admin UI first, then set `WAF_ADMIN_PASSWORD` to the new password.
+These `make` targets sign in to the admin API as `WAF_ADMIN_USERNAME` with `WAF_ADMIN_PASSWORD`. While that administrator still has the initial password they stop and tell you to change it in the admin UI first, then set `WAF_ADMIN_PASSWORD` to the new password. The targets connect to `http://127.0.0.1:9090/tukuyomi-api`; change the port with `CORAZA_PORT`. If the admin listener uses TLS or the API base path was changed, set `PHP_FPM_API_BASE` to the URL to connect to.
 
 To remove a built runtime bundle when it is no longer referenced:
 

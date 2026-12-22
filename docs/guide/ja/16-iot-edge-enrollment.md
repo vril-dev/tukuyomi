@@ -234,7 +234,10 @@ Gateway が受け付ける Center URL には、いくつかの制約がありま
 
 - **HTTP または HTTPS** のみ
 - **userinfo credential は指定不可**
-- path は **空 / `/` / `/v1/enroll` のみ** 受け付ける
+- path は **空 / `/` / `/v1/enroll`** のほか、Center の Gateway 向け API の
+  基底 path（既定は `/center-api`）や、手前のリバースプロキシで付けた基底
+  path も指定できる。末尾が `/v1/enroll` なら取り除いて扱う。query と
+  fragment は指定できない
 - Gateway は enrollment request の送信先を Center の **`/v1/enroll`** へ
   正規化する
 - Gateway は、Center URL と **scheme、host、port が同じ** redirect だけを
@@ -285,16 +288,26 @@ identity がすでにある場合、後続の enrollment request は **同じ `D
 enrollment token を扱うときの方針は次のとおりです。
 
 - enrollment token は **secret として扱う**
-- factory batch や rollout batch では、**短期限または低 use count** の token
-  を推奨
-- rollout window が終わった token は **revoke する**
+- factory batch や rollout batch では、**`Expires at` を必ず入れ、use count も
+  台数に合わせて絞った** token を使う。Center の既定では、`Expires at` を
+  入れない token に期限はない（Center の `Settings` の `Enrollment token
+  defaults` にある `Default token TTL days` を設定すると、期限が付く）
+- **期限が切れた token や、use count を使い切った token は、revoke せずに
+  そのまま置く**。新しい登録には使えず、画面には `Cannot enroll` と表示
+  される。**token を revoke すると、その token で承認したすべての device も
+  `revoked` になり、Gateway は次の status 確認で public proxy を `503` に
+  し、Remote SSH の session も終了する**。revoke するのは、token が漏れた
+  など、登録を止める必要があるときだけにする。`revoked` になった device は、
+  新しい token を作り、各 Gateway の `Center Enrollment` で承認を申請し
+  直し、Center で承認するまで戻らない
 - **Gateway は Center URL と local identity state を保存するが、enrollment
   token は保存しない**
 - enrollment token は **登録時の proof** であり、**runtime authorization
   は Gateway が cache する Center device status で判断する**
 
-つまり、enrollment token は「**最初の登録 1 回限りの鍵**」であり、その後の
-authorization 判定には使われない、という分離です。
+つまり、enrollment token は「**最初の登録 1 回限りの鍵**」であり、承認後の
+authorization 判定には使われません。ただし、token を revoke すると、その token
+で承認した device の status が `revoked` に変わります。
 
 ## 16.9　Troubleshooting
 
@@ -306,7 +319,7 @@ authorization 判定には使われない、という分離です。
 | `edge device authentication is not enabled in the running process` | `IoT / Edge Mode` を保存後、**Gateway を再起動** していない |
 | `enrollment token is required` | Center で作成した token を Gateway の **`Center Enrollment`** に貼り付けていない |
 | `invalid enrollment token` | token が誤り / revoke 済み / 期限切れ / use count 上限到達 / 別 Center DB の token のいずれか |
-| `local device identity already exists with a different device_id/key_id` | 既存 local identity の値を使うか、意図的に **local Gateway identity state を reset** する |
+| `local device identity already exists with a different device_id`（`key_id` が違う場合は末尾が `different key_id`） | 既存 local identity の値を使うか、意図的に **local Gateway identity state を reset** する |
 
 通常の外部 Center 登録では、supported operator entrypoint は Gateway の
 **`Options > Center Enrollment`** 画面、または同画面が使う admin API です。

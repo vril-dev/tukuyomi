@@ -43,6 +43,15 @@ Gateway の組み込み SSH サーバーは、ポート転送、SFTP、SCP、SSH
 Remote SSH は既定では無効です。Center と Gateway のどちらも `edge.enabled=true` が必要で、
 指定がない設定は検証で拒否されます。まず Center 側の Remote SSH サービスを有効化します。
 
+設定ファイルの `remote_ssh.*` は、DB を作る前の初期値としてだけ使われます。
+Center は、設定を一度でも保存すると DB の値が優先されます。Center 側は、
+Center UI の `Settings` にある `Remote SSH service`（`Enable Remote SSH on
+this Center`）か、Remote SSH 画面の `Enable Center service` で有効にします。
+Gateway 側は、`Options` の `Remote SSH Gateway` で保存して再起動します。この
+画面で署名公開鍵の欄が空のまま有効にすると、Gateway が承認済みの Center から
+鍵を取得して固定します。以下の JSON は、設定ファイルから初期値を入れる場合の
+例です。
+
 ```json
 {
   "edge": {
@@ -151,7 +160,9 @@ SSH セッションが有効な間は中継経路を開いたままにします�
 Sessions の表には、選択中 Gateway の最近の Remote SSH セッションが表示されます。
 待機中または接続中のセッションでは、ステータス欄から強制終了できます。
 セッションを強制終了すると、対応する Web Terminal または CLI の中継接続が閉じられ、
-デバイスごとのセッション上限も解放されます。
+デバイスごとのセッション上限も解放されます。デバイスの承認解除（enrollment
+token の失効を含む）でも、そのデバイスの待機中と接続中のセッションはすべて
+終了します。
 
 Web Terminal の `Scrollback rows` は、ブラウザー側のスクロールバック行数です。
 サーバー側の操作記録ではありません。コマンド記録やターミナル全体の記録が必要な環境では、
@@ -163,7 +174,7 @@ Web Terminal の `Scrollback rows` は、ブラウザー側のスクロールバ
 |---|---|
 | `Open terminal` 後、接続まで少し待つ | Gateway の次回 Center ステータスのポーリングまでは正常に待つ。ポーリング間隔と `Last seen` を確認する |
 | ターミナルが接続されない | Center 側の Remote SSH サービス、デバイス承認、デバイスポリシー、Gateway の Remote SSH ローカル設定、Center 署名鍵の信頼設定を確認する |
-| セッションが突然閉じる | TTL、アイドルタイムアウト、明示的な強制終了、Gateway ログを確認する |
+| セッションが突然閉じる | TTL、アイドルタイムアウト、明示的な強制終了、デバイスの承認解除（enrollment token の失効を含む）、Gateway ログを確認する。承認解除で閉じたセッションの理由は `device revoked` |
 | CLI が HTTP の Center URL を拒否する | HTTPS が既定。HTTP はローカル検証で、安全でない HTTP を許可するフラグを明示した場合だけ使う |
 | Gateway が root でのシェル起動を拒否する | `remote_ssh.gateway.embedded_server.run_as_user` を設定する |
 

@@ -40,7 +40,8 @@ a **controlled local baseline**. Even so, it is enough for:
 `./scripts/benchmark_proxy_tuning.sh`, which does the following:
 
 - Prepares **a temporary benchmark-only config / SQLite DB** (default).
-- Starts the local `tukuyomi` compose stack.
+- Starts the `tukuyomi` compose stack with benchmark settings, and removes
+  it with `docker compose down` at the end.
 - Temporarily launches **a concurrency-capable Go upstream mock**
   (`scripts/benchmark_upstream.go`).
 - Applies the proxy preset via `/tukuyomi-api/proxy-rules`.
@@ -75,12 +76,22 @@ corpora and false-positive regressions remain the responsibility of
 GoTestWAF.** This command is for **"throughput / latency on a path
 that includes WAF inspection has not regressed"**.
 
+Check two things before you run it:
+
+- A compose stack already running from the same checkout is recreated, and
+  removed at the end. `make smoke` also removes the stack at the end. With `BENCH_RUNNER=local`,
+  `make bench-proxy` starts the built `tukuyomi` directly and does not use
+  Docker.
+- When `storage.db_driver` in the config is `mysql` or `pgsql`, the run connects
+  to that DB, not to a temporary SQLite DB, and changes its settings. Run it
+  with `WAF_STORAGE_DB_DRIVER=sqlite`.
+
 ### 18.1.3 When to run
 
 Recommended timing:
 
-- After changes to proxy transport (`force_http2`, buffering,
-  timeouts, response compression).
+- After changes to proxy transport (buffering, timeouts, and so on;
+  HTTP/2 to the upstream is not measured).
 - Before a release where runtime path changes might affect throughput
   or latency.
 - When comparing presets on the same machine.
@@ -114,6 +125,7 @@ hot path on its own.
 - Docker and Docker Compose are available.
 - `ab` is installed locally.
 - `curl`, `jq`, Go are available.
+- GitHub is reachable, to download the CRS.
 - The host load is **stable enough for comparison**.
 
 For branch comparison, run on **the same host, the same concurrency,
@@ -138,7 +150,13 @@ and the same request count**.
 | `BENCH_PROFILE` | `0` | When `1`, capture pprof CPU / heap / allocation artifacts. |
 | `BENCH_MAX_FAIL_RATE_PCT` | unset | Per-row fail gate. |
 | `BENCH_MIN_RPS` | unset | Per-row minimum-RPS gate. |
+| `BENCH_RUNNER` | `docker` | `local` starts the built `tukuyomi` directly, without Docker. |
 | `WAF_BENCH_SCENARIOS` | `allow,block-xss` | Scenarios `make bench-waf` runs. |
+
+`BENCH_ACCESS_LOG_MODE`, `BENCH_CLIENT_KEEPALIVE`, `BENCH_PROXY_MODE`,
+`BENCH_PROXY_ENGINE`, `BENCH_PROFILE`, and `BENCH_RUNNER` apply only to
+`make bench-proxy`. ApacheBench in `make bench-waf` does not use keep-alive, so
+the RPS of the two cannot be compared directly.
 
 ### 18.1.7 Canonical output
 
@@ -199,8 +217,11 @@ Rules:
   machine.**
 - To include rate limit / request guards, set
   `BENCH_DISABLE_RATE_LIMIT=0` /
-  `BENCH_DISABLE_REQUEST_GUARDS=0` and **note that condition in the
-  review**.
+  `BENCH_DISABLE_REQUEST_GUARDS=0`, put the settings to measure in
+  `rate-limit.json`, `bot-defense.json`, `semantic.json`, and
+  `ip-reputation.json` under `data/conf/`, and **note that condition in
+  the review**. The benchmark uses a temporary DB, so settings saved in the
+  admin UI are not used.
 - Treat single runs at `BENCH_REQUESTS<600` as **smoke data**.
   Decisions need either `BENCH_REQUESTS>=600` or **the median of three
   or more runs at identical settings**.
@@ -237,12 +258,17 @@ The key stays in the configuration so that existing files still load.
 ## 18.2 The regression matrix — what each command guarantees
 
 Where benchmarks are about performance, the `make smoke` family is
-about **behavioral correctness**:
+about **behavioral correctness**.
+
+`make smoke` and `make ci-local` sign in to the admin API as the administrator.
+The initial administrator must change the password first. Before the first run,
+start the stack with `make compose-up`, change the password in the admin UI, and
+set `WAF_ADMIN_PASSWORD` to the new password.
 
 | Command | Purpose | When to use |
 |---|---|---|
 | `make smoke` | Fast admin / routed-proxy regression against the standard compose stack | Daily commits, before config changes |
-| `make deployment-smoke` | Reproduces the binary / systemd and sample-container flows from `docs/build` | After touching `docs/build`, packaging, or runtime layout |
+| `make deployment-smoke` | Reproduces the binary-placement and sample-container flows from `docs/build` (does not start systemd units) | After touching `docs/build`, packaging, or runtime layout |
 | `make release-binary-smoke` | Builds / extracts the public tarball and runs bundle-local Docker smoke | Before publishing binary artifacts |
 | `make http3-public-entry-smoke` | Verifies the built-in HTTPS + HTTP/3 listener on a live runtime | After TLS / HTTP/3 listener changes, or before announcing direct H3 ingress |
 | `make smoke-extended` | `smoke` + `deployment-smoke` | When both runtime and deployment docs are touched, or before a release |
@@ -265,14 +291,14 @@ A single table summarizes "what each command directly guarantees".
 | Logged-in session status retrievable | yes | yes | yes | no | yes | yes | yes | no |
 | Logout invalidates browser auth | yes | yes | yes | no | yes | yes | yes | no |
 | CSRF token attached to session-mutating admin API | yes | yes | yes | no | yes | yes | yes | no |
-| Reach the embedded admin UI | yes | yes | no | no | yes | yes | yes | no |
+| Reach the embedded admin UI | yes | yes | yes | no | yes | yes | yes | no |
 | Routed proxy host / path / query / header rewrite | yes | yes | yes | yes | yes | yes | yes | no |
 | Client-facing gzip response compression | yes | yes | yes | no | yes | yes | yes | no |
 | Built-in HTTPS listener starts with manual cert | no | no | no | yes | no | no | no | no |
 | HTTPS response carries `Alt-Svc` | no | no | no | yes | no | no | no | no |
 | Actual HTTP/3 over UDP request succeeds | no | no | no | yes | no | no | no | no |
 | Deterministic WAF block against release fixture | no | no | yes | no | no | no | no | yes |
-| Validity of the binary / systemd deployment guide | no | yes | no | no | yes | no | yes | no |
+| Validity of the binary deployment guide (except systemd units) | no | yes | no | no | yes | no | yes | no |
 | Validity of the container deployment guide | no | yes | no | no | yes | no | yes | no |
 | release-binary runtime layout / writable paths | no | no | yes | no | no | no | no | no |
 | WAF effectiveness against a broader attack suite | no | no | no | no | no | no | no | yes |
@@ -359,13 +385,13 @@ From the unpacked public bundle:
 
 ### 18.3.3 Multi-arch policy
 
-The local release-binary smoke targets **host-native artifacts** by
-default:
+The release-binary smoke targets **the `amd64` artifact** by default. It
+does not choose by the host CPU:
 
-- `amd64` host: typically `RELEASE_BINARY_SMOKE_ARCH=amd64`.
-- `arm64` host: typically `RELEASE_BINARY_SMOKE_ARCH=arm64`.
-- Non-native artifacts are validated on suitable hardware / release
-  hosts / dedicated CI for that arch.
+- `amd64` host: run it as it is.
+- `arm64` host: set `RELEASE_BINARY_SMOKE_ARCH=arm64`.
+- When the artifact does not match the host CPU, the run stops with an
+  error before it starts.
 
 To deliberately try cross-arch locally, pass:
 
@@ -401,13 +427,11 @@ What is currently outside routine validation:
 
 - **A complete multi-arch public-tarball smoke from a single
   workstation.**
-  - `release-binary-smoke` is host-native by default. Non-native
-    artifacts need **suitable hardware / release hosts / dedicated CI
-    per arch** instead.
+  - An artifact for another CPU has to be checked on a host with that CPU.
 
-This is a future improvement. Today the practical decision is to
-**verify production releases on appropriate hardware**, which we
-state explicitly here.
+The tarballs we publish are checked by the release workflow on GitHub
+Actions: when a release tag is pushed, it runs `make release-binary-smoke`
+on an `amd64` runner and on an `arm64` runner.
 
 ## 18.6 Recap
 

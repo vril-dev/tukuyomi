@@ -49,9 +49,7 @@ type requestSecurityPlugin interface {
 }
 ```
 
-- `Phase()`:
-  - `requestSecurityPluginPhasePreWAF`
-  - `requestSecurityPluginPhasePostWAF`
+- `Phase()`: `requestSecurityPluginPhasePreWAF` を返します。`requestSecurityPluginPhasePostWAF` という定数もありますが、現在のプロキシはこのフェーズのプラグインを呼び出さないため、`PostWAF` を返すプラグインは実行されません。
 - `Handle(...)` の戻り値:
   - `true`: 次のプラグインへ処理を進める
   - `false`: リクエストは処理済みまたはブロック済みとみなし、チェーンを停止する

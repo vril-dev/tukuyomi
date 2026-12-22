@@ -12,6 +12,10 @@ store を開き、schema bootstrap を実行し、**DB が利用不能または�
 ## 13.1　起動前の手順
 
 配備済み runtime を起動する前に、schema migration を **明示的に実行** します。
+リポジトリの `data/conf/config.json` には `admin.session_secret` が入って
+いないため、先に 16 文字以上のランダムな文字列を設定してください。設定し
+ないと、`make db-migrate` などのコマンドは止まります（`make install` は、
+この値を自動で生成します）。
 
 ```bash
 make db-migrate
@@ -195,10 +199,14 @@ domain は次のとおりです。
   `waf_rule_assets` に種別 `bypass_extra_rule` として保存されます）
 - `php_runtime_inventory` / `php_runtime_modules` /
   `php_runtime_default_disabled_modules`
+- `psgi_runtime_inventory` / `psgi_runtime_modules`
 
 normalized されている、ということは **行単位で diff が取れ、versioned で
 rollback できる** ということです。`Settings` 画面や各種 policy 画面の保存
 操作は、これらのテーブルに対する row 操作として記録されます。
+
+このほかに、管理ユーザーとセッション（`admin_*`）、GeoIP の asset、
+`log_archives` などのテーブルがあります。
 
 ### 13.3.3　`config_blobs`
 
@@ -206,10 +214,10 @@ rollback できる** ということです。`Settings` 画面や各種 policy �
 authority ではありません**。legacy import 互換と、config authority では
 ない content artifact のためだけに残っています。
 
-残っている代表的な blob は次のとおりです。
-
-- `waf_rule_assets` / `waf_rule_asset_contents`（base WAF と CRS の rule /
-  data asset、および managed bypass の `extra_rule` body）
+現在 `config_blobs` に入るのは、scheduled task の初期登録を済ませた目印と、
+Center の設定・署名鍵だけです。WAF の rule asset（base WAF と CRS の rule /
+data asset、および managed bypass の `extra_rule` body）は、`config_blobs` では
+なく `waf_rule_assets` と `waf_rule_asset_contents` に保存されます。
 
 import 後の本番起動で **必要な file** は、
 
@@ -238,11 +246,13 @@ import 後の本番起動で **必要な file** は、
 では、
 
 - `data/conf/config.json` **以外** の `data/conf/*.json`
-- `inventory.json` / `vhosts.json` / `runtime.json` / `modules.json` などの
-  PHP-FPM JSON manifest
+- `data/php-fpm/inventory.json` と `data/php-fpm/vhosts.json`
 
-は **削除しても構いません**。GeoIP managed asset も import 後は DB-backed
-です。
+は **削除しても構いません**。ただし、`data/php-fpm/binaries/<runtime_id>/` の
+`runtime.json` と `modules.json`（PSGI は `data/psgi/binaries/<runtime_id>/`）は
+削除しないでください。`modules.json` が無いと runtime は使えなくなり、
+`runtime.json` が無いと version が表示されなくなります。
+GeoIP managed asset も import 後は DB-backed です。
 
 ### 13.3.4　`schema_migrations`
 
@@ -258,8 +268,10 @@ schema を変更するリリースは `version` を上げます。古いリリ�
 その他の設定済み JSON / text file は、runtime storage backend ではなく、
 **initial seed / import / export artifact** です。
 
-- normalized domain が存在しない場合、現在の seed / export file から DB
-  row を import する。configured file が無い場合は `seeds/conf/config-bundle.json` を使う
+- `make db-import` は、現在の seed / export file から DB row を import する
+  （起動時には import しない）。実行のたびに各 domain の新しい version を書き、
+  既存の設定を置き換える。configured file が無い場合は
+  `seeds/conf/config-bundle.json` を使う
 - `app_config` が存在する場合、初期 DB open 後に適用する。ただし **DB
   接続項目は bootstrap `config.json` の値を保持** する
 - proxy / sites / vhosts / scheduled tasks / upstream runtime / policy
@@ -292,6 +304,10 @@ S3 では、同じ key layout を `persistent_storage.s3.prefix` 配下に置き
 archive job は `tukuyomi-waf-log-archive` という Scheduled Task です。
 `make install` はこの task を `03:17 UTC` で一度だけ追加します。operator が
 後で変更、無効化、削除した場合、以後の install はその判断を維持します。
+
+archive が有効なとき、期限を過ぎた row を DB から消すのは
+`tukuyomi-waf-log-archive` という Scheduled Task だけです。Scheduled Tasks を
+動かしていない環境では、期限を過ぎた row は削除されません。
 
 `storage.log_archive.enabled=false` の場合は、従来どおり DB row を直接 prune
 します。
@@ -356,8 +372,11 @@ DB が missing / corrupted の場合:
    設定 file が **known-good な seed / export** の場合だけに限ること。
    復元した file の所有者は runtime user のままにすること（次の起動で
    `0600` にするため、他の user の所有だと起動に失敗する）。
-3. **stack を起動** する（`docker compose up -d coraza`）。schema bootstrap
-   と initial seed が走る。
+3. backup から復元せずに DB を作り直したときは、起動の前に `make db-migrate`、
+   `make crs-install`、`make db-import` の順に実行する。起動するだけでは、
+   設定の取り込みも WAF の rule asset の取り込みも行われず、起動に失敗する。
+   UI で編集した rule は backup から戻すこと。そのあとで **stack を起動**
+   する（`docker compose up -d coraza`）。
 4. 新しい WAF / access event は `waf_events` に直接書き込まれる。古い `waf-events.ndjson` を明示的に取り込む場合だけ、
    legacy log file を設定して `/tukuyomi-api/logs/stats` を呼ぶ。
 
@@ -368,7 +387,11 @@ DB が reset された場合:
 1. 設定した DSN で DB に **接続できることを確認** する。
 2. **DB backup から復元** するか、initial seed 用の **known-good config
    file を用意** する。
-3. schema bootstrap と sync が走るように、`coraza` を起動または再起動する。
+3. backup から復元せずに DB を作り直したときは、起動の前に `make db-migrate`、
+   `make crs-install`、`make db-import` の順に実行する。起動するだけでは、
+   設定の取り込みも WAF の rule asset の取り込みも行われず、起動に失敗する。
+   UI で編集した rule は backup から戻すこと。そのあとで、`coraza` を起動
+   または再起動する。
 4. 新しい WAF / access event は `waf_events` に直接書き込まれる。legacy
    log file を明示的に取り込む場合だけ、logs endpoint を呼ぶ。
 
@@ -450,10 +473,11 @@ stage、runtime user としての import、container、開発環境のコマン�
 - 起動前に **`make db-migrate` → `make crs-install` → `make db-import`** の
   順で打つ。
 - 保存対象は **WAF events**、**versioned normalized config tables**、
-  **legacy `config_blobs`（WAF rule asset 用に残存）**、**`schema_migrations`**
-  の 4 系統。
-- import 後の runtime に必要な file は **`data/conf/config.json` だけ**。
-  ほかの seed JSON は削除可。
+  **`config_blobs`（scheduled task の登録の目印と Center の設定・署名鍵
+  だけが残る）**、**`schema_migrations`** の 4 系統。
+- import 後の runtime に必要な設定 file は **`data/conf/config.json` だけ**。
+  ほかの seed JSON は削除可。ただし build 済み runtime の `runtime.json` と
+  `modules.json` は削除しない。
 - retention が効くのは **`waf_events` のみ**（既定 30 日）。
 - WAF rule asset の import（`make crs-install`、`make install`）は、**DB 上の
   すべての rule asset を置き換えます**。UI で編集した rule も含まれます。先に

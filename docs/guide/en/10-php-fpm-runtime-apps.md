@@ -11,8 +11,9 @@ Tukuyomi's Runtime Apps live across three screens:
 - **`/runtime-apps`**: a screen for managing **listen / docroot /
   rewrite / access** for web runtimes, and supervised daemon process
   definitions for non-web runtime apps.
-- **`/proxy-rules`**: the screen that decides **how routing reaches
-  the generated backends published by Runtime Apps** from the edge.
+- **`/proxy-rules`**: the screen that decides **how routing from the
+  edge reaches Runtime Apps**, through the upstreams and routes you add
+  (§10.5.1).
 
 This chapter uses PHP-FPM as the worked example to lay out the
 relationship between these three screens, where data lives, the
@@ -39,10 +40,11 @@ The three screens, in one line each:
 - **`/proxy-rules`**
   - Manages **direct backends / backend pools / explicit routes** that
     Runtime Apps do not own.
-  - Connection settings for PHP-FPM apps move out of `/proxy-rules` and
+  - PHP-FPM process and pool settings move out of `/proxy-rules` and
     into `/runtime-apps`.
   - The configured upstream URL is **not rewritten** by `/runtime-apps`.
-  - **Do not use raw `fcgi://` as a routine entry point.**
+  - Add an upstream that points at a Runtime App's listen target
+    (`fcgi://` or `psgi://`) only to publish that app (§10.5.1).
 
 In other words, the listener and vhost configuration for PHP-FPM lives
 in **Runtime Apps only**, and Proxy Rules only handles how that surface
@@ -113,18 +115,20 @@ Supported versions:
    - Run user / group
    - Number of references from materialized targets
    - Runtime process state
-4. Run `Load` to refresh the listing.
 
+The list refreshes by itself every few seconds while `/options` is open.
 If you delete `data/php-fpm/binaries/<runtime_id>/`, the runtime
-**disappears from `/options` on the next `Load`**.
+**disappears from `/options` within a few seconds**.
 
 ### 10.3.2 Notes
 
 - The default destination for `php-fpm-copy` is `/opt/tukuyomi`.
   Override with `DEST=/srv/tukuyomi` and the like.
 - The default destination for `php-fpm-prune` is also
-  `/opt/tukuyomi`. Confirm the Runtime App references in the staged
-  `vhosts.json` and the running PIDs before deleting.
+  `/opt/tukuyomi`. It checks only the Runtime App references in the
+  `vhosts.json` at the destination and the running PIDs. It does not
+  check the DB, so before deleting, open `/runtime-apps` and confirm
+  that no Runtime App uses that runtime.
 - **Docker is required only at runtime-bundle build time.** Once the
   bundle is in place, the runtime does not need Docker. Each build
   pulls the current official PHP base image (`docker build --pull`), so
@@ -144,8 +148,9 @@ If you delete `data/php-fpm/binaries/<runtime_id>/`, the runtime
 ## 10.4 Runtime App flow
 
 Managed PHP-FPM application definitions are managed at
-`/runtime-apps`. **`/runtime-apps` is shown only when at least one
-built runtime exists.**
+`/runtime-apps`. **The `/runtime-apps` entry in the sidebar appears only
+when at least one built PHP-FPM runtime exists.** If you use only PSGI
+or daemon apps, open `/runtime-apps` directly by its URL.
 
 ### 10.4.1 Runtime App fields
 
@@ -156,6 +161,8 @@ Required:
 - `listen_port`
 - `document_root`
 - `runtime_id`
+- `mode` (`php-fpm` for PHP-FPM; if omitted it is `static`, PHP files are
+  not executed and `runtime_id` is ignored)
 
 Optional:
 
@@ -269,8 +276,8 @@ operators review changes through the UI and trace who changed what.
 
 ## 10.5 The boundary between Upstreams and Runtime Apps
 
-**Stop placing PHP-FPM applications as direct backends in
-`Proxy Rules > Upstreams`**. Connection settings move into `/runtime-apps`.
+**Stop writing PHP-FPM process or pool settings in
+`Proxy Rules > Upstreams`**. They move into `/runtime-apps`.
 This is the most important takeaway in Part V.
 
 | Screen | What it owns |
@@ -280,9 +287,39 @@ This is the most important takeaway in Part V.
 
 So:
 
-- **Hand-writing PHP-FPM vhost in Upstreams** → stop.
-- **Define them in Runtime Apps and wait for the generated backend to
-  appear at the edge** → this is the path forward.
+- **Writing PHP-FPM process or pool settings in Upstreams** → stop
+  (`/runtime-apps` owns them).
+- **Define the app in Runtime Apps, then publish it by adding an upstream
+  that points at its listen target and a route in `Proxy Rules`** → this
+  is the path forward.
+
+### 10.5.1 Publishing a Runtime App
+
+Saving a Runtime App does not make it reachable. To publish it, add an
+upstream that points at the app's listen target in `Proxy Rules`, and a
+route that selects that upstream. The generated target name cannot be
+selected from a route.
+
+1. Save the Runtime App in `/runtime-apps` (`Validate`, then `Apply`).
+   Note its `Listen Host` and `Listen Port`.
+2. In `/proxy-rules` > `Upstreams`, press `Add upstream`, give it any
+   `Name`, and set `URL` to:
+   - PHP-FPM: `fcgi://<hostname>:<listen_port>` (for example
+     `fcgi://127.0.0.1:9400`)
+   - PSGI: `psgi://<hostname>:<listen_port>`
+
+   The host and port in the `URL` must match the `hostname` and
+   `listen_port` of the Runtime App. If they do not, requests fail (with `502`
+   by default) and the log shows `no Runtime App metadata found for selected upstream`.
+3. Press `Add route` (or `Add default route`), set the conditions such as
+   Host and select the upstream from step 2, then `Save`.
+4. You can also write the URL from step 2 in the `default_upstream` of a
+   Site. Requests that no explicit route matches, and whose host matches
+   the Site's hosts, reach the Runtime App.
+
+Through the API, send `{"raw": "<the JSON as a string>"}` with
+`PUT /tukuyomi-api/runtime-apps` and `PUT /tukuyomi-api/proxy-rules`, with
+the etag from the preceding GET in `If-Match`.
 
 ## 10.6 The generated Runtime App backend
 
@@ -293,8 +330,9 @@ Host header match.**
 
 What happens after a Runtime App is saved:
 
-1. `/runtime-apps` writes the definition to
-   `data/php-fpm/vhosts.json`.
+1. `/runtime-apps` stores the definition in the DB
+   (`data/php-fpm/vhosts.json` is only the seed that is imported into an
+   empty DB; it is not updated on every save).
 2. The runtime layer generates pool / config under
    `data/php-fpm/runtime/<runtime_id>/`.
 3. An internal **generated target named `generated_target`** is added to the
@@ -368,7 +406,7 @@ make php-fpm-reload RUNTIME=php83
 make php-fpm-down   RUNTIME=php83
 ```
 
-These `make` targets sign in to the admin API as `WAF_ADMIN_USERNAME` with `WAF_ADMIN_PASSWORD`. If that administrator still has the initial password, the targets stop and tell you to change it in the admin UI first. Then set `WAF_ADMIN_PASSWORD` to the new password.
+These `make` targets sign in to the admin API as `WAF_ADMIN_USERNAME` with `WAF_ADMIN_PASSWORD`. If that administrator still has the initial password, the targets stop and tell you to change it in the admin UI first. Then set `WAF_ADMIN_PASSWORD` to the new password. The targets connect to `http://127.0.0.1:9090/tukuyomi-api`; change the port with `CORAZA_PORT`. If the admin listener uses TLS or the API base path was changed, set `PHP_FPM_API_BASE` to the URL to connect to.
 
 Remove an unreferenced runtime bundle with:
 
@@ -486,8 +524,9 @@ locally before pushing to production.
 
 - Keep the responsibilities of `/options` / `/runtime-apps` /
   `/proxy-rules` distinct.
-- Do not hand-write PHP-FPM vhosts in Upstreams. **Runtime Apps
-  publishes the generated backend.**
+- Do not write PHP-FPM process or pool settings in Upstreams. To publish a
+  Runtime App, **add an upstream that points at its listen target and a
+  route in `Proxy Rules`** (§10.5.1).
 - Build runtime bundles with `make php-fpm-build VER=...`, stage them
   with `make php-fpm-copy`.
 - The `php-fpm` master process is **supervised per `runtime_id`**.

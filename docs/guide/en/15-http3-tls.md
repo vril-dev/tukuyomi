@@ -86,8 +86,8 @@ boundary**:
   the limit applies to each request body separately and starts after
   the headers arrive.
 - `server.write_timeout_sec` is the **upper bound on response
-  write**. A slow client does not hold a data-plane goroutine open
-  forever; the connection is closed.
+  write**. The default is 0 (no limit); only when you set it does
+  tukuyomi close the connection of a slow client.
 - `server.idle_timeout_sec` is the **upper bound on keep-alive idle
   between requests**.
 - `server.graceful_shutdown_timeout_sec` is the upper bound on
@@ -96,9 +96,9 @@ boundary**:
 - The TLS public listener **advertises HTTP/1.1 by default**. With
   `server.http2.enabled=true`, it advertises `h2` and `http/1.1`. HTTP/3 is
   handled on a **dedicated HTTP/3 listener** even when enabled.
-- Explicit `server.public_listeners` currently focuses on HTTP/1.1 /
-  HTTPS rollout. Do not enable `server.http3.enabled` together with
-  `server.public_listeners`.
+- You can combine `server.public_listeners` with
+  `server.http3.enabled=true`. At least one https row must be enabled.
+  HTTP/3 listens on the UDP port with the same number as each https row.
 
 ## 15.3 TLS Binding ACME
 
@@ -254,6 +254,8 @@ suite.
 
 - Go toolchain
 - Docker is **not** required.
+- `make`, and Node.js with npm (used to build the UIs; the npm registry
+  must be reachable; `HTTP3_SMOKE_SKIP_BUILD=1` skips the build)
 - `curl`, `jq`, `python3`, `rsync`, `install`
 - Local UDP loopback is available.
 

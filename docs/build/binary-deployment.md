@@ -36,6 +36,11 @@ sudo usermod -aG docker "$USER"
 After logging in again, confirm that `docker ps` works. If the distribution Go
 package is too old, install Go 1.26.12 or newer from the official Go tarball.
 
+Before `make setup`, set `admin.session_secret` in `data/conf/config.json` to a
+random string of 16 or more characters. The repository does not ship one, and
+without it `make setup` stops when it creates the DB. To only build the binary,
+`make build` is enough. `make install` generates the value for you.
+
 ```bash
 make setup
 make build
@@ -126,13 +131,14 @@ Behavior:
   Gateway/device-facing `/center-api` path to `http://127.0.0.1:9092`. Remote
   Gateways poll below `/center-api/v1`. It also
   enables Gateway IoT / Edge device authentication and locally bootstraps the
-  matching Center approval. For first-host setup, this role also opens the
-  embedded Gateway admin UI with `admin.external_mode=full_external` so the
-  operator can finish TLS / Let's Encrypt, listener port, and Gateway front
-  settings. After setup, close it from Gateway Settings by changing
-  `admin.external_mode` back to `api_only_external` or `deny_external`. To keep
-  the stricter first-boot posture, install with
-  `INSTALL_CENTER_PROTECTED_GATEWAY_ADMIN_EXTERNAL_MODE=api_only_external`.
+  matching Center approval. The embedded Gateway admin UI keeps the default
+  `admin.external_mode=api_only_external` and opens only from
+  `admin.trusted_cidrs` (loopback and private addresses by default). To finish
+  TLS / Let's Encrypt, listener port, and Gateway front settings in a browser
+  from anywhere else, install with
+  `INSTALL_CENTER_PROTECTED_GATEWAY_ADMIN_EXTERNAL_MODE=full_external`. After
+  setup, close it from Gateway Settings by changing `admin.external_mode` back
+  to `api_only_external` or `deny_external`.
   Because this role includes a local Gateway, it also installs the Gateway
   scheduled-task timer by default.
 - `INSTALL_CENTER_API_BASE_PATH` controls the Center UI management API path.
@@ -264,9 +270,13 @@ Additional files when you want managed GeoIP country updates:
 
 - `scripts/update_country_db.sh`
 
-Install example:
+Use `make install` unless you have a reason not to. Install example for placing
+the files by hand:
 
 ```bash
+sudo groupadd --system tukuyomi
+sudo useradd --system --home /opt/tukuyomi --shell /usr/sbin/nologin --gid tukuyomi tukuyomi
+
 sudo install -d -m 755 \
   /opt/tukuyomi/bin \
   /opt/tukuyomi/conf \
@@ -286,6 +296,19 @@ sudo install -o root -g tukuyomi -m 640 data/conf/config.json /opt/tukuyomi/conf
 
 sudo install -o root -g tukuyomi -m 640 /dev/null /opt/tukuyomi/conf/crs-disabled.conf
 ```
+
+Then do the three things that `make install` would do for you:
+
+1. Set `admin.session_secret` in `/opt/tukuyomi/conf/config.json` to a random
+   string of 16 or more characters.
+2. Create the DB in the deployment tree: run `make db-migrate`,
+   `make crs-install`, and `make db-import`, in this order, as root with
+   `DB_MIGRATE_WORKDIR=/opt/tukuyomi` (for example,
+   `sudo env "PATH=$PATH" make db-migrate DB_MIGRATE_WORKDIR=/opt/tukuyomi`).
+   Without `DB_MIGRATE_WORKDIR`, the DB is created under `data/db/` of the
+   repository you are working in.
+3. Last, change the owner of `db/`, `audit/`, `cache/`, and `data/` under
+   `/opt/tukuyomi` to `tukuyomi:tukuyomi`.
 
 Notes:
 
@@ -431,7 +454,12 @@ For the standard `/opt/tukuyomi` layout:
 ```bash
 make php-fpm-build RUNTIME=php85
 sudo make php-fpm-copy RUNTIME=php85
+sudo chown -R tukuyomi:tukuyomi /opt/tukuyomi/data/php-fpm/runtime
 ```
+
+`sudo make php-fpm-copy` creates `data/php-fpm/runtime/` owned by root. The
+service writes there, so hand it to the runtime user (your `INSTALL_USER` if you
+changed it). `php-fpm-copy` needs `rsync`.
 
 To stage into a different deployment root:
 
@@ -451,9 +479,10 @@ make php-fpm-copy RUNTIME=php85 DEST="$HOME/tukuyomi"
 
 Notes:
 
-- `php-fpm-copy` syncs `data/php-fpm/binaries/<runtime_id>/` into the binary deployment tree; import inventory/module metadata with `make db-import` before removing PHP-FPM JSON manifests
+- `php-fpm-copy` syncs `data/php-fpm/binaries/<runtime_id>/` into the binary deployment tree
+- `make db-import` replaces the DB settings (proxy, `sites`, the policies, and so on) with the seed contents every time it runs; use it only for the first import into an empty DB, never against a DB in use
 - after staging, refresh Options Runtime Inventory or restart `tukuyomi` when needed
-- remove an unneeded staged runtime bundle with `sudo make php-fpm-prune RUNTIME=php85`; it checks DB Runtime App references and the runtime pid before deleting `binaries/<runtime_id>` and `runtime/<runtime_id>`
+- remove an unneeded staged runtime bundle with `sudo make php-fpm-prune RUNTIME=php85`, which deletes `binaries/<runtime_id>` and `runtime/<runtime_id>`; it checks only the `vhosts.json` at the destination and the runtime pid, so first confirm under `/runtime-apps` that no Runtime App in the DB uses the runtime
 - `data/php-fpm/runtime/` is not copied; `tukuyomi` generates it later from Runtime App definitions
 - Docker is needed only for `php-fpm-build`; runtime execution does not depend on Docker after the bundle is staged. Each build pulls the current official PHP base image (`docker build --pull`), so the build host needs access to the container registry (Docker Hub by default)
 - PHP, base image libraries, and PECL extension security updates remain operator-managed: rebuild and restage the bundle when you need those updates, then confirm the PHP version in `detected_version` of `data/php-fpm/binaries/<runtime_id>/runtime.json`
@@ -508,7 +537,7 @@ Keep overload controls in DB `app_config` under `server`:
   HTTPS or a TLS-terminating front proxy before real production exposure.
 - browser operators sign in with username/password and receive same-origin DB-backed session cookies
 - CLI / automation should use per-user personal access tokens, not shared admin API keys
-- default `tukuyomi` posture is `admin.external_mode=api_only_external`; move to `deny_external` if remote admin API access is unnecessary. `INSTALL_ROLE=center-protected` is the exception: it starts with `full_external` so operators can complete first-host TLS and listener setup, then should be tightened again from Gateway Settings.
+- default `tukuyomi` posture is `admin.external_mode=api_only_external`; move to `deny_external` if remote admin API access is unnecessary. If you installed `INSTALL_ROLE=center-protected` with `full_external` to complete first-host TLS and listener setup in a browser, tighten it again from Gateway Settings.
 - if you intentionally set `admin.external_mode=full_external` on a non-loopback listener, add front-side allowlists/auth because startup will only warn, not block
 - widening `admin.trusted_cidrs` to public or catch-all networks also re-exposes the embedded admin UI/API to those sources and only triggers a warning
 - if `security_audit.key_source=env`, keep the encryption and HMAC keys in the env file instead of `config.json`
@@ -598,9 +627,10 @@ sudo install -m 755 bin/tukuyomi /opt/tukuyomi/bin/tukuyomi
 sudo systemctl restart tukuyomi.service
 ```
 
-With socket activation enabled, systemd keeps the listening sockets open while
-the old process drains accepted HTTP requests and the new process starts on the
-same descriptors. `SIGTERM`, `SIGINT`, and `SIGHUP` all trigger graceful
+With socket activation enabled, systemd keeps the listening sockets open, so
+connections that arrive during the restart are not refused; they wait until the
+new process starts. The old process drains accepted HTTP requests and exits
+first, and then the new process starts on the same descriptors. `SIGTERM`, `SIGINT`, and `SIGHUP` all trigger graceful
 shutdown. Long-lived Upgrade/WebSocket connections are tracked and waited on up
 to `server.graceful_shutdown_timeout_sec` before force close. HTTP/3 UDP socket
 handoff is supported, but existing QUIC connections do not survive process

@@ -67,7 +67,8 @@ tukuyomi の役割は、
 までです。`mt-config.cgi` のミスは Starman の起動時に出るログで追います。
 
 公開 traffic の routing は、PHP-FPM と同じ形になります。すなわち、
-**`Proxy Rules` から generated PSGI upstream target へ routing** します。
+**`Proxy Rules > Upstreams` に `psgi://<hostname>:<listen_port>` の upstream
+を置き、route から選びます**（第10章 10.5.1 節）。
 Runtime App の `hostname` は **Starman の待ち受け host / address** であり、
 公開 VirtualHost 名ではない、という点も PHP-FPM 章と共通です。
 
@@ -87,7 +88,9 @@ make psgi-down   RUNTIME_APP=mt-site
 これらの `make` target は、`WAF_ADMIN_USERNAME` と `WAF_ADMIN_PASSWORD` で admin API に
 sign in します。その管理者がまだ初期パスワードのときは、そこで止まり、先に管理画面で
 パスワードを変更するよう表示します。変更後は `WAF_ADMIN_PASSWORD` を新しいパスワードに
-設定してください。
+設定してください。接続先は `http://127.0.0.1:9090/tukuyomi-api` で、port は
+`CORAZA_PORT` で変えられます。管理 listener が TLS のとき、または API の
+base path を変えているときは、この target では接続できません。
 
 PHP-FPM では `make php-fpm-up RUNTIME=php83` のように **runtime（言語版）
 単位** で制御するのに対し、PSGI では **Runtime App 単位** で制御するのが

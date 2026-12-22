@@ -34,7 +34,9 @@ control plane** と表現しています。この言い回しは少し長いの�
 
 tukuyomi は Go で書かれた単一バイナリとして配布します。Gateway 機能と、Center
 機能（中央管理側）の双方を、同じバイナリに含めています。どちらの役割で動くかは、
-インストール時の `INSTALL_ROLE` や、起動時の設定で決まります。
+起動するコマンド（`tukuyomi` なら Gateway、`tukuyomi center` なら Center）で決まり
+ます。インストール時の `INSTALL_ROLE` は、どちらを起動する systemd ユニットを
+入れるかを選びます。
 
 その結果、
 

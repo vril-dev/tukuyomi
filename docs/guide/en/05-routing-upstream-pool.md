@@ -72,8 +72,11 @@ upstream names; URLs and discovery settings are not redeclared.
 }
 ```
 
-`strategy` can be `round_robin`, `least_conn`, `hash`, etc. Hash
-strategies combine `hash_policy` and `hash_key`.
+`strategy` is `round_robin` or `least_conn`. To send requests with the same
+key to the same backend, set `hash_policy` (`client_ip`, `header`, `cookie`
+or `jwt_sub`) on the pool. For `header` and `cookie`, put the name to read in
+`hash_key`. A `hash_policy` replaces round robin. Together with `least_conn`,
+`least_conn` is applied first and `hash_policy` is not used.
 
 ### 5.1.3 Routes and the default route
 
@@ -148,8 +151,11 @@ To understand how route match and binding compose, it helps to know the
 order tukuyomi follows for a single request:
 
 1. **Request metadata resolution**
-   - Compute resolved metadata from country / IP reputation / various
-     headers.
+   - Resolve request metadata such as the country: the `X-Country-Code`
+     header, accepted only from a trusted proxy, in `header` mode, or the
+     MMDB in `mmdb` mode (Appendix A.5.2).
+   - IP reputation is not decided here. It is one of the request-security
+     plugins in step 4.
 2. **Route classification and rewrite planning**
    - Decide the first-match route and plan host / path / query
      rewriting.
@@ -176,14 +182,16 @@ them.
 
 ### 5.2.1 Behavior on upstream failure
 
-What is returned on upstream failure depends on the route's
-`error_html_file` and `error_redirect_url`:
+What is returned on upstream failure depends on the proxy-wide
+`error_html_file` and `error_redirect_url` settings. They cannot be set per
+route:
 
 - Both unset: the default `502 Bad Gateway`.
 - `error_html_file` set: a maintenance page for HTML clients, plain-text
   `503` for everything else.
-- `error_redirect_url` set: `GET` / `HEAD` are redirected; everything
-  else gets plain-text `503`.
+- `error_redirect_url` set: `GET` / `HEAD` are redirected; other methods get
+  the built-in HTML `503` page if the client accepts HTML, and a plain-text
+  `503` otherwise.
 
 `error_html_file` must name a regular file whose name ends in `.html` or
 `.htm` (any letter case) and that is at most 1 MiB. If it is a symbolic
@@ -203,6 +211,14 @@ upstream connection by disconnecting once the Gateway has read the
 request body. For a request without a body this applies as soon as the
 Gateway has read the headers. Closing just the sending side counts as
 a disconnect.
+
+With `max_response_buffer_bytes` above `0`, the Gateway buffers an upstream
+response up to that size before sending it. A larger response (not for
+`HEAD`) is an upstream failure and is answered as described above. The
+seeded default is 1 MiB (1048576). To pass large responses such as
+downloads, set `0`; this is a proxy-wide setting.
+With `0`, responses are streamed, and a response that ends early is handled
+as described in the next paragraph.
 
 An upstream response whose body ends before its declared
 `Content-Length`, or before the end of a chunked body, is an upstream
@@ -284,7 +300,8 @@ characteristics:
 - The proxy **strips** any inbound header of the same name first, then
   re-emits.
 - It is added **only when the final target is a configured named
-  upstream from `Proxy Rules > Upstreams`**.
+  upstream from `Proxy Rules > Upstreams`, or a target generated from a
+  site's `default_upstream` (named `site:<site name>`)**.
 - It is **not** added for Runtime App generated targets.
 - It **cannot** be overridden from a route-level `request_headers`.
 
@@ -433,18 +450,25 @@ Before and after editing proxy rules, you can ask "**which route would
 this host / path classify into?**" via
 `/tukuyomi-api/proxy-rules/dry-run`.
 
+In the admin UI, open the `User` screen and create a personal access token
+with the `Read and write` scope. Keep it in the environment variable
+`WAF_ADMIN_TOKEN`. The default `Read only` scope is rejected with `403`
+because this request is a `POST`. The example sends the request to a Gateway
+that listens on the default `:9090`.
+
 ```bash
 curl -sS \
   -H "Authorization: Bearer ${WAF_ADMIN_TOKEN}" \
   -H "Content-Type: application/json" \
   -X POST \
   --data '{"host":"api.example.com","path":"/servicea/users"}' \
-  http://127.0.0.1:8080/tukuyomi-api/proxy-rules/dry-run
+  http://127.0.0.1:9090/tukuyomi-api/proxy-rules/dry-run
 ```
 
-`dry-run` does not actually pass traffic; it only returns the route
-classification result. It is useful for confirming that a new route or
-rewrite hits as intended before sending live traffic.
+`dry-run` does not pass traffic. It returns the route that matches, the
+rewritten host, path and query, the upstream that would be selected, and the
+final URL. It is useful for confirming that a new route or rewrite hits as
+intended before sending live traffic.
 
 Related route logs:
 

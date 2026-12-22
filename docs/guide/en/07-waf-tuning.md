@@ -22,7 +22,8 @@ Before commands, here is the stance to keep:
 - **Scope the impact.** Articulate whether the block is limited to a
   single endpoint, a single parameter, or a single method.
 - **Mitigate at the smallest possible unit.** Do not start with a wide
-  bypass. A per-path `extra_rule` snippet is the first option.
+  bypass. Removing a single rule id with `ctl:ruleRemoveById` is the first
+  option.
 - **Validate and record.** Add a regression-style request to CI and
   confirm that attack payloads are still blocked.
 - **Time-bound any temporary workaround.** Always apply with an expiry,
@@ -68,14 +69,14 @@ else can read it later and agree.
 Three mitigation options exist, **listed from narrowest to widest**.
 **Pick from the top whenever possible.**
 
-1. **Set a per-path `extra_rule` in `Bypass Rules`.**
-2. **Author a dedicated `*.conf` asset under `Rules > Advanced > Bypass
-   snippets` and use `ctl:ruleRemoveById` for narrow-scoped rule
-   removal.**
+1. **Write a rule with `ctl:ruleRemoveById` in a base rule file on the
+   `Rules` screen to remove a single rule id.** (§7.4.2)
+2. **Set a per-path `extra_rule` in `Bypass Rules`, so that the path is
+   inspected only by the rules of a dedicated `*.conf` asset.** (§7.4.1)
 3. **As a last resort, use a wider bypass on a path.** Always with an
    expiry, and remove it later.
 
-We look at each in turn.
+We look at each of them below.
 
 ![Bypass Rules](../../images/ui-samples/05-bypass-rules.png)
 
@@ -127,9 +128,10 @@ SecRule ARGS:q "@rx (?i)(<script|union([[:space:]]+all)?[[:space:]]+select|bench
   "id:100001,phase:2,deny,status:403,log,msg:'suspicious search query'"
 ```
 
-This adds a more narrowly tuned deny rule against `ARGS:q` for that
-path. Conceptually it lets you **layer your own deny rule on top of
-the broad CRS rule set, only on that path**.
+This is a deny rule against `ARGS:q`. On a path that has an `extra_rule`,
+the WAF uses only the rules in that snippet instead of the base rule set
+(CRS and `tukuyomi.conf`). The CRS does not inspect that path, so write
+every rule the path needs in the snippet.
 
 If the active WAF engine is not Coraza (for instance, if a future
 ModSecurity adapter ships), `extra_rule`'s Coraza snippet is not
@@ -139,9 +141,10 @@ engine-native tuning.
 ### 7.4.2 Narrow disable with `ctl:ruleRemoveById`
 
 Sometimes the right move is to **disable a specific CRS rule id in a
-narrow scope**, rather than wiring up your own `extra_rule` snippet.
-Add a `*.conf` under `Rules > Advanced > Bypass snippets` that uses
-`ctl:ruleRemoveById`:
+narrow scope**, rather than wiring up your own `extra_rule` snippet. To keep
+the base rules and remove a single rule id, put a rule with
+`ctl:ruleRemoveById` in a base rule file on the `Rules` screen (under `Base
+WAF rules`, for example `tukuyomi.conf`):
 
 ```conf
 SecRule REQUEST_URI "@beginsWith /api/legacy/" \
@@ -151,6 +154,10 @@ SecRule REQUEST_URI "@beginsWith /api/legacy/" \
 `ctl:ruleRemoveById` removes the named rule **only for that request**.
 With `@beginsWith` narrowing the path and a single rule id removed,
 the overall sensitivity does not change — only that path passes.
+
+A snippet under `Bypass snippets` cannot be used for this purpose: it is
+loaded only for the paths that name it as an `extra_rule`, and no base rule
+runs on those paths.
 
 `REQUEST_URI` holds only the path and query string, such as
 `/api/legacy/run?x=1`. Since 1.6.2 this also holds for HTTP/1.1 requests
@@ -190,9 +197,11 @@ after the upgrade.
   event points at body arguments (for example `ARGS_POST:comment` or a
   `json.` key), and events decided by the body policy carry
   `request_body_reason`.
-- **Tune narrowly first.** The same `extra_rule` and
-  `ctl:ruleRemoveById` techniques apply; target the body argument
-  rather than the whole rule.
+- **Tune narrowly first.** The same `ctl:ruleRemoveById` technique in a base
+  rule file applies (so does `ctl:ruleRemoveTargetById`, which removes a
+  single argument); target the body argument rather than the whole rule.
+  `extra_rule` is not suited to this, because it replaces the base rules on
+  that path.
 - **Narrow by path.** A bypass entry with `"request_body": "skip"`
   stops body inspection for one path (for example a large upload
   endpoint) while the WAF keeps checking its URL, headers and
@@ -276,8 +285,8 @@ history and the issue tracker.
 
 - Approach false positives through six steps: **evidence → scope →
   narrow mitigation → CRS review → validation → change management**.
-- The mitigation hierarchy goes from narrow to wide: **per-path
-  `extra_rule` snippet → `ctl:ruleRemoveById` rule removal → wide
+- The mitigation hierarchy goes from narrow to wide: **`ctl:ruleRemoveById`
+  rule removal in a base rule file → per-path `extra_rule` snippet → wide
   bypass with an expiry**.
 - A host scope in `Bypass Rules` **does not merge** with `default`.
 - Verifying that attack payloads still get blocked is part of the

@@ -223,7 +223,20 @@ FP Tuner の安全側の挙動は次のとおりです。
 
 ## 8.6　Related Settings
 
-FP Tuner の主な設定は次の 3 つです。DB `app_config` の `fp_tuner` block に
+propose を使うには、provider の URL を `Settings` 画面の `FP Tuner Endpoint`
+（`fp_tuner.endpoint`）に設定し、保存してから Gateway を再起動します。既定は
+空で、空のままだと propose は `502` を返します。provider が認証を求めるときは、
+同じ画面の `FP Tuner API Key`（`fp_tuner.api_key`。Bearer として送ります）を
+設定します。モデル名は `fp_tuner.model`、provider への timeout は
+`fp_tuner.timeout_sec`（既定 15 秒、1〜300）です。8.8 節の OpenAI / Claude 用の
+script を使うときは、`FP_TUNER_BRIDGE_MODE=command` と、その script を指す
+`FP_TUNER_BRIDGE_COMMAND` を付けて `scripts/fp_tuner_provider_bridge.py` を起動し、
+同じ環境に 8.8.1 節または 8.8.2 節の環境変数を設定します。bridge の URL（既定は
+`http://127.0.0.1:18091/propose`）を endpoint に設定してください。
+`FP_TUNER_BRIDGE_MODE=command` を付けないと、bridge は fixture mode で動き、
+script を呼びません。
+
+承認と audit の設定は次の 3 つです。DB `app_config` の `fp_tuner` block に
 あります。
 
 | 設定 | default | 用途 |

@@ -160,6 +160,12 @@ Sample:
 
 - [Dockerfile.example](Dockerfile.example)
 
+The build creates the DB, so first set `admin.session_secret` in
+`data/conf/config.json` to a random string of 16 or more characters. The
+repository does not ship one, and the build stops without it. The value ends up
+in the image; in production, replace it with a `config.json` rendered at deploy
+time.
+
 Build:
 
 ```bash
@@ -196,6 +202,12 @@ Minimum writable paths for the official mutable single-instance path:
 - `/app/data/scheduled-tasks`
 - `/app/audit`
 - `/app/data/persistent` when `persistent_storage.backend=local`
+- `/app/db` when `storage.db_driver=sqlite` (the default)
+
+`/app/db/tukuyomi.db` is created inside the image. Unless you mount `/app/db` or
+use MySQL / PostgreSQL, every replacement of the task or Pod returns the admin
+users, the proxy settings, and your WAF rule changes to the state of the image
+build. The sample artifacts do not mount `/app/db`.
 
 Mount those from your platform unless you intentionally accept ephemeral local
 state.
@@ -416,7 +428,8 @@ Dedicated scheduler artifact:
 ### Generic local or operator validation path
 
 The repository compose path remains the local runnable reference for the same
-topology:
+topology. Set `admin.session_secret` in `data/conf/config.json` first, as for the
+image build:
 
 ```bash
 make compose-up
@@ -439,7 +452,7 @@ If `tukuyomi` itself is the direct public entrypoint and built-in HTTP/3 is enab
 
 - the embedded Gateway and Center UI are produced during image build, not at runtime
 - `scripts/install_crs.sh` can be run at image build time or startup time depending on your policy; it installs the default CRS version unless you pass another tag as its first argument
-- for mutable runtime policy files, mount `/app/conf`; WAF/CRS assets are imported from `/app/data/tmp` staging into DB
+- to supply initial policy files without putting them in the image, mount `/app/conf`; they are read only when `db-import` runs, which replaces the DB contents with the values in the JSON. Change a running deployment through the admin UI or the API. WAF/CRS assets are imported from `/app/data/tmp` staging into DB
 - the repository `docker-compose.yml` now provides a real scheduler sidecar service named `scheduled-task-runner` behind the `scheduled-tasks` profile
 - the current sidecar model is explicit: a shell loop runs the image's proxy binary with `run-scheduled-tasks`, then sleeps until the next minute boundary
 - failure policy is explicit too: if `run-scheduled-tasks` returns non-zero, the sidecar exits non-zero and relies on container restart policy instead of hiding the fault
@@ -451,7 +464,7 @@ If `tukuyomi` itself is the direct public entrypoint and built-in HTTP/3 is enab
 make compose-up
 ```
 
-- `make compose-up` starts `scheduled-task-runner` together with `coraza`. Before it starts them, it registers the built-in archive task once (`bootstrap-scheduled-task-defaults`), so run `make db-import` first. The raw commands keep that order: `coraza` reads the scheduled tasks when it starts, so register the task before the services start, not while they run.
+- `make compose-up` starts `scheduled-task-runner` together with `coraza`. Before it starts them, it registers the built-in archive task once (`bootstrap-scheduled-task-defaults`), so run `make db-import` first, the first time only (every run replaces the DB settings with the seed contents). The raw commands keep that order: `coraza` reads the scheduled tasks when it starts, so register the task before the services start, not while they run.
 - equivalent raw compose commands:
 
 ```bash

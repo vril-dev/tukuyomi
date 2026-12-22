@@ -193,9 +193,11 @@ defaults:
   firewall drops silently, can still fail: keep `idle_conn_timeout`
   (default 90 seconds) shorter than the upstream's keep-alive timeout,
   and keep TCP keepalive on.
-- Retries (`retry_attempts`, `retry_methods`) send a request again
-  only when its body can be read again: on routes with
-  `buffer_request_body`, or when the request has no body. Otherwise
+- Retries (`retry_attempts`, `retry_methods`) send the request again to
+  another target of the pool, each target at most once; a route with a
+  single upstream is never retried. A request is sent again only when its
+  body can be read again: when `buffer_request_body` (a proxy-wide
+  setting) is enabled, or when the request has no body. Otherwise
   the request is sent once and the first answer is returned. From 1.7.3,
   an HTTP/3 request with neither `Content-Length` nor `Content-Type` and
   no body (such as a browser `GET`) counts as a request without a body,

@@ -54,9 +54,10 @@ type requestSecurityPlugin interface {
 }
 ```
 
-- `Phase()` の戻り値は次のいずれか:
-  - `requestSecurityPluginPhasePreWAF`
-  - `requestSecurityPluginPhasePostWAF`
+- `Phase()` が返す値は `requestSecurityPluginPhasePreWAF` です。
+  `requestSecurityPluginPhasePostWAF` という定数もありますが、現在の proxy は
+  この phase の plugin を呼び出さないため、`PostWAF` を返す plugin は実行
+  されません
 - `Handle(...)` の戻り値:
   - `true`: 次の plugin へ進む
   - `false`: request は処理済みまたは blocked とみなし、chain を止める
@@ -270,7 +271,7 @@ PR にします。
 - `request_security_plugins` は decision layer。enrichment は metadata
   resolver の責務。
 - plugin interface は `Name / Phase / Enabled / Handle` の 4 メソッド。
-  `Phase` は preWAF / postWAF。
+  `Phase` は preWAF（postWAF は定義だけで未使用）。
 - 同一 request 内で `SecurityEvent` を bus に流して plugin 同士が協調できる。
 - dry_run / enforced を区別し、feedback は bounded に。
 - 登録は `init()` で `registerRequestSecurityPlugin(...)`、配置は

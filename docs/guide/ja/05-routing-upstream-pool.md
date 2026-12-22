@@ -72,8 +72,12 @@ Apps` 側が server-owned で生成する **generated backend** として登場�
 }
 ```
 
-`strategy` には `round_robin` / `least_conn` / `hash` などが用意されます。
-hash strategy では `hash_policy` と `hash_key` を組み合わせて使います。
+`strategy` は `round_robin` か `least_conn` です。同じ key の request を同じ
+backend に振り分けたいときは、pool に `hash_policy`（`client_ip` / `header` /
+`cookie` / `jwt_sub`）を書きます。`header` と `cookie` では、読む名前を
+`hash_key` に書きます。`hash_policy` を書くと、`round_robin` の代わりに hash
+で選びます。`least_conn` と併用した場合は `least_conn` が先に働き、
+`hash_policy` は使われません。
 
 ### 5.1.3　Routes と Default route
 
@@ -148,7 +152,11 @@ route の match と binding をどう書くかを理解するうえで、request
 tukuyomi 内部で辿る順序を押さえておきます。
 
 1. **request metadata resolution**
-   - country / IP reputation / 各種 header から resolved metadata を作る
+   - country など、request の付帯情報（resolved metadata）を決める。
+     country は、`header` mode では信頼する proxy から届いた
+     `X-Country-Code`、`mmdb` mode では MMDB の結果を使う（付録 A.5.2）
+   - IP reputation はここでは決めず、手順 4 の request-security plugin の
+     1 つが評価する
 2. **route classification と rewrite planning**
    - `routes[]` の first-match を決定し、host / path / query rewrite を
      計画する
@@ -174,14 +182,16 @@ tukuyomi 内部で辿る順序を押さえておきます。
 
 ### 5.2.1　Upstream failure 時の応答
 
-upstream の failure 時に何を返すかは、route の `error_html_file` と
-`error_redirect_url` の有無で変わります。
+upstream の failure 時に何を返すかは、proxy 全体の設定である
+`error_html_file` と `error_redirect_url` の有無で変わります。route ごとには
+指定できません。
 
 - 両方未設定: 既定の `502 Bad Gateway`
 - `error_html_file` 設定時: HTML client にはメンテナンスページ、その他は
   plain text の `503`
-- `error_redirect_url` 設定時: `GET` / `HEAD` を redirect、その他は
-  plain text の `503`
+- `error_redirect_url` 設定時: `GET` / `HEAD` を redirect、その他は、HTML を
+  受け付ける client には組み込みの HTML の `503`、それ以外には plain text の
+  `503`
 
 `error_html_file` には、名前が `.html` または `.htm` で終わり（大文字小文字は
 問いません）、大きさが 1 MiB 以下の通常のファイルを指定します。シンボリック
@@ -199,6 +209,13 @@ HTTP/1 の client は、Gateway が request の body を読み終えた後なら
 接続を切って upstream への request や接続待ちを取り消せます。body が
 なければ、header を読み終えた時点から取り消せます。送信側だけを
 閉じた場合も同じです。
+
+`max_response_buffer_bytes` が `0` より大きいと、Gateway は upstream の
+response をこの大きさまで buffer してから返します。超える response（`HEAD` を
+除く）は upstream の failure として扱い、上のとおりに応答します。seed の既定は 1 MiB（1048576）です。大きな
+response（download など）を通すときは `0` にします。これは proxy 全体の
+設定です。`0` にすると buffer せずに流し、途中で切れた response は次の段落の
+とおりに扱います。
 
 宣言した `Content-Length` より body が短い、または chunked body が終わり
 まで届かない upstream の response も、response を buffer する構成
@@ -278,8 +295,9 @@ block された request には、これらの selected-backend 系 field は **�
 います。
 
 - proxy は inbound 側の同名 header を **一度除去** してから付け直す
-- 最終 target が **`Proxy Rules > Upstreams` の configured named upstream で
-  あったとき** だけ付与される
+- 最終 target が **`Proxy Rules > Upstreams` の configured named upstream、
+  または Sites の `default_upstream` から生成された target（名前は
+  `site:<site 名>`）であったとき** だけ付与される
 - Runtime App generated target には **付与しない**
 - route-level の `request_headers` から **上書きできない**
 
@@ -423,18 +441,24 @@ rewrite と header 制御を組み合わせると、たとえば次のような 
 proxy rule に手を入れる前後で、**特定の host / path がどの route に
 classify されるか** を試すには、`/tukuyomi-api/proxy-rules/dry-run` を使います。
 
+管理 UI の `User` 画面で、権限を `Read and write` にした personal access token
+を作り、環境変数 `WAF_ADMIN_TOKEN` に入れておきます（`POST` を送るため、既定の
+`Read only` では 403 になります）。次の例は、既定の `:9090` で待ち受けている
+Gateway に送ります。
+
 ```bash
 curl -sS \
   -H "Authorization: Bearer ${WAF_ADMIN_TOKEN}" \
   -H "Content-Type: application/json" \
   -X POST \
   --data '{"host":"api.example.com","path":"/servicea/users"}' \
-  http://127.0.0.1:8080/tukuyomi-api/proxy-rules/dry-run
+  http://127.0.0.1:9090/tukuyomi-api/proxy-rules/dry-run
 ```
 
-`dry-run` は実際には request を流さず、route classification のみを試した
-結果を返します。本番 traffic を流す前に、新しい route や rewrite が
-意図どおりに当たるかを確認するのに有効です。
+`dry-run` は実際には request を流さず、どの route に当たるか、rewrite 後の
+host / path / query、選ばれる upstream、最終的な URL を返します。本番
+traffic を流す前に、新しい route や rewrite が意図どおりに当たるかを確認する
+のに有効です。
 
 `dry-run` に関連して、route 周りの主な log field は次のとおりです。
 

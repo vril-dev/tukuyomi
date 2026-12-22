@@ -189,9 +189,11 @@ Status API では、現在の HTTP/2 / h2c 関連設定を次の field で確認
   が閉じた connection や、NAT や firewall が黙って切った connection は、なお
   失敗しうる。`idle_conn_timeout`（既定 90 秒）は upstream の keep-alive の
   timeout より短くし、TCP keepalive は有効のままにすること
-- retry（`retry_attempts`、`retry_methods`）で request を送り直すのは、body
-  をもう一度読める場合だけ。`buffer_request_body` を有効にした route か、body
-  の無い request が当たる。それ以外は 1 回だけ送り、最初の response を返す。
+- retry（`retry_attempts`、`retry_methods`）は、pool の中の別の target に
+  1 回ずつ送り直す。upstream が 1 つの route では再送しない。また、送り直す
+  のは body をもう一度読める場合だけ。`buffer_request_body`（proxy 全体の
+  設定）を有効にしているときか、body の無い request が当たる。それ以外は
+  1 回だけ送り、最初の response を返す。
   1.7.3 からは、`Content-Length` も `Content-Type` も付けない HTTP/3 の
   request（browser の `GET` など）に body が無ければ、その path を WAF が
   検査するかどうかにかかわらず、body の無い request として扱う。送り直す

@@ -38,7 +38,9 @@ tukuyomi は、ライセンスの都合上、リポジトリに OWASP CRS 本体
 
 この 1〜3 をひとまとめにして実行する shortcut も用意されており、preview 起動コ
 マンドはその shortcut を内部で呼んでいます。読者が手で 1〜3 を順番に叩く必要は
-ありません。
+ありません。手で実行する場合は、先に `data/conf/config.json` の
+`admin.session_secret` に 16 文字以上の乱数を設定してください。リポジトリには
+この値が無く、無いままだとどちらのコマンドも止まります。
 
 ```bash
 make db-migrate
@@ -63,6 +65,10 @@ make preset-check PRESET=minimal
 
 - `.env`
 - `data/conf/config.json`
+
+どちらも、すでにある場合は置き換えません。置き換えるには `PRESET_OVERWRITE=1` を
+付けます。リポジトリには `data/conf/config.json` が入っているので、最初の実行で
+配置されるのは `.env` だけです。
 
 つまり、**preset がやっているのは「最小限の bootstrap 設定の配置」だけ** です。
 proxy ルートや site の設定は、preset 適用時点では DB にも JSON にも入っていません。
@@ -127,7 +133,7 @@ Gateway UI には、運用上よく使う画面がひととおり揃っていま
 
 1. **Status**（最初に開かれる画面）
    - WAF / proxy / runtime の現在の健全性、最近のリクエストの傾向、
-     overload backpressure の状態などをひとめで確認できます。
+     block の件数と、block の多い path・国・rule ID をひとめで確認できます。
 2. **Logs**
    - WAF event ログ（DB `waf_events`）と、リクエストのタイムラインが見える画面です。
      誤検知チューニングのときに最初に開く画面でもあります（第7章）。
@@ -149,8 +155,8 @@ Gateway UI には、運用上よく使う画面がひととおり揃っていま
    - 各種リクエスト境界の制御を扱う画面です。設定項目は付録A の A.5、
      cache rule は A.6 にまとめています。
 9. **Runtime Apps**
-   - PHP-FPM / PSGI の Runtime Apps を編集する画面です（第10〜11章）。runtime を
-     build するとメニューに表示されます。
+   - PHP-FPM / PSGI の Runtime Apps を編集する画面です（第10〜11章）。PHP-FPM の
+     runtime を build するとメニューに表示されます。
 10. **Scheduled Tasks**
     - scheduled jobs を編集・実行する画面です（第12章）。
 11. **Options / Settings**

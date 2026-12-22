@@ -6,7 +6,11 @@ Runtime storage is DB-only. tukuyomi starts a database store on boot, bootstraps
 the schema, and fails startup if the configured database is unavailable or
 invalid. There is no file-storage runtime fallback.
 
-Run schema migrations explicitly before starting a deployed runtime:
+Run schema migrations explicitly before starting a deployed runtime.
+The repository does not ship `admin.session_secret` in `data/conf/config.json`.
+Set it first to a random string of 16 characters or more, otherwise
+`make db-migrate` and the other commands stop (`make install` generates the
+value for you).
 
 ```bash
 make db-migrate
@@ -174,6 +178,10 @@ Feature-owned rows carry `version_id`. Current normalized domains include:
   `waf_rule_assets` as kind `bypass_extra_rule`)
 - `php_runtime_inventory`, `php_runtime_modules`,
   `php_runtime_default_disabled_modules`
+- `psgi_runtime_inventory`, `psgi_runtime_modules`
+
+The DB also has tables for administrator accounts and sessions (`admin_*`),
+GeoIP assets, `log_archives` and more.
 
 ### 3. `config_blobs`
 
@@ -181,10 +189,11 @@ Feature-owned rows carry `version_id`. Current normalized domains include:
 config domains. It remains only for legacy import compatibility and for content
 artifacts that are not configuration authority.
 
-Remaining blob examples:
-
-- `waf_rule_assets`, `waf_rule_asset_contents` (base WAF and CRS rule/data
-  assets, and managed bypass `extra_rule` bodies)
+`config_blobs` now holds only the marker that the default scheduled task was
+registered, and Center's settings and signing key. WAF rule assets (base WAF
+and CRS rule/data assets, and managed bypass `extra_rule` bodies) are not in
+`config_blobs`; they are stored in `waf_rule_assets` and
+`waf_rule_asset_contents`.
 
 The only file required by production startup after import is:
 
@@ -204,10 +213,12 @@ WAF log archives also live under `persistent_storage` when
 Other seed/export files may be kept for operator workflows but are not runtime
 authority after their normalized DB rows exist. After `make db-migrate`,
 `make crs-install`, and `make db-import`, production runtime can remove
-`data/conf/*.json` except `data/conf/config.json` and
-PHP-FPM JSON manifests such as `inventory.json`,
-`vhosts.json`, `runtime.json`, and `modules.json`. GeoIP managed assets are
-also DB-backed after import.
+`data/conf/*.json` except `data/conf/config.json`, and
+`data/php-fpm/inventory.json` and `data/php-fpm/vhosts.json`. Do not remove
+`runtime.json` and `modules.json` under `data/php-fpm/binaries/<runtime_id>/`
+(or `data/psgi/binaries/<runtime_id>/` for PSGI): without `modules.json` the
+runtime cannot be used, and without `runtime.json` its version is not shown.
+GeoIP managed assets are also DB-backed after import.
 
 ### 4. `schema_migrations`
 
@@ -223,9 +234,10 @@ restore the backup to go back.
 Other configured JSON/text files are not a runtime storage backend. They are
 initial seed/import/export artifacts:
 
-- if the normalized domain is missing, startup imports DB rows from the current
-  configured seed/export file, or from `seeds/conf/config-bundle.json` when that
-  file is absent
+- `make db-import` (not startup) imports DB rows from the current configured
+  seed/export file, or from `seeds/conf/config-bundle.json` when that file is
+  absent; every run writes a new version of each domain and replaces the
+  existing settings
 - if `app_config` exists, startup applies it after the initial DB open while
   preserving DB connection fields from bootstrap `config.json`
 - proxy, sites, vhosts, scheduled tasks, upstream runtime, policy domains, WAF
@@ -257,6 +269,9 @@ The same key layout is used below `persistent_storage.s3.prefix` when
 Task named `tukuyomi-waf-log-archive` once, scheduled at `03:17 UTC`. If an
 operator later disables, changes, or deletes that task, later installs do not
 recreate it.
+
+While the archive is enabled, only the `tukuyomi-waf-log-archive` task deletes
+expired rows. If you do not run Scheduled Tasks, expired rows are not deleted.
 
 If `storage.log_archive.enabled=false`, tukuyomi keeps the direct DB pruning
 behavior.
@@ -317,8 +332,11 @@ If DB is missing or corrupted:
    configured files are a known-good seed/export. Keep a restored file owned by
    the runtime user: the next start sets it to `0600` and fails if another user
    owns it.
-3. Start stack (`docker compose up -d coraza`) so schema bootstrap and initial
-   seeding run.
+3. If you rebuild the DB instead of restoring a backup, run `make db-migrate`,
+   `make crs-install`, and `make db-import` before you start the stack. Starting
+   alone imports neither the configuration nor the WAF rule assets, and the
+   start fails. Restore rules you edited in the UI from your backup. Then start
+   the stack (`docker compose up -d coraza`).
 4. Start the service; new WAF/access events are written directly to
    `waf_events`. Only call `/tukuyomi-api/logs/stats` with a configured legacy
    log file if you intentionally need to ingest old `waf-events.ndjson` data.
@@ -329,6 +347,10 @@ If DB is reset:
 
 1. Ensure the database is reachable with the configured DSN.
 2. Restore from DB backup, or prepare known-good config files for initial seed.
-3. Start/restart coraza so schema bootstrap and sync run.
+3. If you rebuild the DB instead of restoring a backup, run `make db-migrate`,
+   `make crs-install`, and `make db-import` before you start the stack. Starting
+   alone imports neither the configuration nor the WAF rule assets, and the
+   start fails. Restore rules you edited in the UI from your backup. Then
+   start/restart coraza.
 4. New WAF/access events are written directly to `waf_events`; trigger the logs
    endpoint only when intentionally ingesting a legacy log file.

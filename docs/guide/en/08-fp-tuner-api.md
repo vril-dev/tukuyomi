@@ -227,7 +227,22 @@ Safe-side behaviors of FP Tuner:
 
 ## 8.6 Related settings
 
-The three relevant settings are in the `fp_tuner` block of DB `app_config`:
+To use propose, set the provider URL in `FP Tuner Endpoint`
+(`fp_tuner.endpoint`) on the `Settings` screen, save, and restart the Gateway.
+It is empty by default, and propose returns `502` while it is empty. If the
+provider needs authentication, set `FP Tuner API Key` (`fp_tuner.api_key`) on
+the same screen; it is sent as a Bearer token. `fp_tuner.model` is the model
+name and `fp_tuner.timeout_sec` is the timeout toward the provider (default
+15 seconds, 1 to 300). To use the OpenAI or Claude scripts in §8.8, start
+`scripts/fp_tuner_provider_bridge.py` with `FP_TUNER_BRIDGE_MODE=command` and
+`FP_TUNER_BRIDGE_COMMAND` set to the script, set the environment variables of
+§8.8.1 or §8.8.2 in the same environment, and set the bridge URL (by default
+`http://127.0.0.1:18091/propose`) as the endpoint. Without
+`FP_TUNER_BRIDGE_MODE=command` the bridge runs in its fixture mode and does not
+call the script.
+
+The approval and audit settings are the following three, in the `fp_tuner`
+block of DB `app_config`:
 
 | Setting | Default | Purpose |
 |---|---|---|

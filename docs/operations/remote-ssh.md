@@ -40,6 +40,8 @@ policy, TTL, and audit trail.
 
 ## Configuration
 
+The `remote_ssh.*` values in the config file are only initial values. A Center uses the values in its database once its settings have been saved. On the Center, turn the service on with `Remote SSH service` (`Enable Remote SSH on this Center`) under `Settings`, or with `Enable Center service` on the `Remote SSH` page. On a Gateway, save the settings under `Options > Remote SSH Gateway` and restart. If the signing public key field on that screen is empty when you enable Remote SSH, the Gateway fetches the key from the approved Center and pins it. The JSON below shows the values to put in the config file for the initial import.
+
 Center side:
 
 ```json

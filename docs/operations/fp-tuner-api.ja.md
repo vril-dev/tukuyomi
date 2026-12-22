@@ -172,6 +172,10 @@ Coraza によるブロックが誤検知と見込まれるリクエストにつ�
 
 DB `app_config` の `fp_tuner` ブロックにあります。
 
+- `fp_tuner.endpoint`、プロバイダーの URL。デフォルトは空で、空のままだと propose は `502` を返します。`Settings` 画面の `FP Tuner Endpoint` に設定して保存し、Gateway を再起動します
+- `fp_tuner.api_key`、プロバイダーが認証を求めるときに Bearer トークンとして送ります
+- `fp_tuner.model`、モデル名
+- `fp_tuner.timeout_sec`、プロバイダーへのタイムアウト。デフォルトは `15`（1〜300）
 - `fp_tuner.require_approval`、デフォルトは `true`
 - `fp_tuner.approval_ttl_sec`、デフォルトは `600`（10〜86400）
 - `fp_tuner.audit_file`、デフォルトは `audit/fp-tuner-audit.ndjson`

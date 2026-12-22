@@ -46,6 +46,11 @@ sudo usermod -aG docker "$USER"
 通ることを確認してください。ディストリビューションの Go パッケージが古い場合は、
 Go 公式 tarball から 1.26.12 以上を導入します。
 
+`make setup` を実行する前に、`data/conf/config.json` の `admin.session_secret` に
+16 文字以上の乱数を設定してください。リポジトリにはこの値が無く、無いままだと
+`make setup` は DB の作成で止まります。バイナリを作るだけなら `make build` で
+足り、`make setup` は不要です。`make install` は、この値を自動で作ります。
+
 ```bash
 make setup
 make build
@@ -160,13 +165,14 @@ Gateway の IoT / Edge device authentication も有効化し、同じホスト�
 にのみ残り、Center には public key identity だけが入ります。既存 DB に異なる
 device trust がある場合は、黙って置き換えず bootstrap を失敗させます。
 
-初回ホスト設定のため、`center-protected` は Gateway 管理 UI を
-`admin.external_mode=full_external` で外部から到達可能にします。これにより、
-TLS / Let's Encrypt、リスナーポート、Gateway front 設定をブラウザーから完了
-できます。設定が終わったら、Gateway Settings で `admin.external_mode` を
+`center-protected` でも、Gateway の `admin.external_mode` の既定は
+`api_only_external` です。管理 UI を開けるのは、`admin.trusted_cidrs`（既定は
+loopback と private アドレス）からだけです。それ以外の場所のブラウザーで TLS /
+Let's Encrypt、リスナーポート、Gateway front の初回設定をする場合は、
+`INSTALL_CENTER_PROTECTED_GATEWAY_ADMIN_EXTERNAL_MODE=full_external` を付けて
+インストールします。設定が終わったら、Gateway Settings で `admin.external_mode` を
 `api_only_external` または `deny_external` に戻し、Gateway 管理 UI の露出を
-閉じてください。初回起動から閉じたい場合は
-`INSTALL_CENTER_PROTECTED_GATEWAY_ADMIN_EXTERNAL_MODE=api_only_external` を指定します。
+閉じてください。
 
 `INSTALL_CENTER_API_BASE_PATH` は Center UI が使う管理 API path で、既定値は
 `/center-manage-api` です。`INSTALL_CENTER_GATEWAY_API_BASE_PATH` は
@@ -221,7 +227,9 @@ scheduled tasks の配備 pattern については第12章で改めて扱いま�
   たびにこの mode にし、できなければ起動しません。backup などで DB を読む
   ときは runtime user として実行します。
 - 既存の env file / config file がある場合、`make install` は **既定では上書き
-  しません**。
+  しません**。ただし config file のうち、`runtime.process_model` は role に合う値へ、
+  旧名の `storage.db_retention_days` は `storage.hot_log_retention_days` へ、必要に
+  応じて書き換えます。
 
 ### 3.3.6　package staging / smoke 用途
 
@@ -299,9 +307,11 @@ PHP-FPM Runtime Apps を使う場合、初回 DB import 前に次を配置しま
 - `data/php-fpm/inventory.json`
 - `data/php-fpm/vhosts.json`
 
-import 後、bundled PHP-FPM を使う場合、executable bundle 自体は引き続き必要
-ですが、`inventory.json` / `vhosts.json` / `runtime.json` / `modules.json` は
-runtime authority ではなくなります（DB を正(SoT)として保持します）。
+import 後は、`inventory.json` と `vhosts.json` は runtime authority ではなくなります
+（DB を正(SoT)として保持します）。bundled PHP-FPM を使う場合、
+`data/php-fpm/binaries/<runtime_id>/` は引き続き必要です。中の `runtime.json` と
+`modules.json` も削除しないでください。`modules.json` が無いと runtime は使えなく
+なり、`runtime.json` が無いと version が表示されなくなります。
 
 ### 3.4.2　Scheduled tasks 用ディレクトリ
 
@@ -315,9 +325,13 @@ GeoIP country DB の managed 自動更新を使う場合は、追加で次を配
 
 ### 3.4.3　手動配置の例
 
-`make install` を使わずに手で配置する場合、たとえば次のようになります。
+通常は `make install` を使ってください。手で配置する場合、file の配置はたとえば
+次のようになります。`-g tukuyomi` を使うので、先に group と user を作ります。
 
 ```bash
+sudo groupadd --system tukuyomi
+sudo useradd --system --home /opt/tukuyomi --shell /usr/sbin/nologin --gid tukuyomi tukuyomi
+
 sudo install -d -m 755 \
   /opt/tukuyomi/bin \
   /opt/tukuyomi/conf \
@@ -336,6 +350,17 @@ sudo cp -R seeds/conf/. /opt/tukuyomi/seeds/conf/
 sudo install -o root -g tukuyomi -m 640 data/conf/config.json /opt/tukuyomi/conf/config.json
 sudo install -o root -g tukuyomi -m 640 /dev/null /opt/tukuyomi/conf/crs-disabled.conf
 ```
+
+この後、`make install` なら自動で済む次の 3 つを、自分で行います。
+
+1. 配置した `/opt/tukuyomi/conf/config.json` の `admin.session_secret` に、16 文字
+   以上の乱数を設定します。
+2. DB を配置先に作ります。`make db-migrate` / `make crs-install` / `make db-import`
+   を、この順に、root で `DB_MIGRATE_WORKDIR=/opt/tukuyomi` を付けて実行します
+   （例: `sudo env "PATH=$PATH" make db-migrate DB_MIGRATE_WORKDIR=/opt/tukuyomi`）。
+   付けないと、DB は作業中のリポジトリの `data/db/` に作られます。
+3. 最後に、`/opt/tukuyomi` の `db/` / `audit/` / `cache/` / `data/` の所有者を
+   `tukuyomi:tukuyomi` にします。
 
 ### 3.4.4　配置時の注意点
 
@@ -496,6 +521,11 @@ port に分けたい場合は、`admin.listen_addr` を設定します。typical
 
 サンプル全体は `docs/build/config.split-listener.example.json` を参照してください。
 
+この JSON は、DB `app_config` に入る値の例です。初回の `make db-import` より前なら、
+`conf/config.json` に書いておくと DB へ取り込まれます。DB を作った後は
+`conf/config.json` を書き換えても反映されないので、`Settings` 画面で保存して
+service を restart します。
+
 operator contract は次のとおりです。
 
 - `server.listen_addr` は public listener のままです。
@@ -525,7 +555,12 @@ runtime bundle を build して配置します。
 ```bash
 make php-fpm-build RUNTIME=php85
 sudo make php-fpm-copy RUNTIME=php85
+sudo chown -R tukuyomi:tukuyomi /opt/tukuyomi/data/php-fpm/runtime
 ```
+
+`sudo make php-fpm-copy` が作る `data/php-fpm/runtime/` は root の所有になります。
+service はこの directory に書き込むので、所有者を実行 user に変えます
+（`INSTALL_USER` を変えた場合はその名前）。`php-fpm-copy` には `rsync` が必要です。
 
 別の配備先に stage する場合:
 
@@ -545,13 +580,16 @@ make php-fpm-copy RUNTIME=php85 DEST="$HOME/tukuyomi"
 PHP-FPM bundle を扱うときの補足は次のとおりです。
 
 - `php-fpm-copy` は `data/php-fpm/binaries/<runtime_id>/` を、binary 配備ツリー
-  へ同期します。PHP-FPM JSON manifest を削除する前に、`make db-import` で
-  inventory / module metadata を import してください。
+  へ同期します。
+- `make db-import` は、実行するたびに proxy、`sites`、各 policy など DB の設定を seed の
+  内容で置き換えます。空の DB への初回の import にだけ使い、稼働中の DB には実行
+  しないでください。
 - 配置後は Options の Runtime Inventory で Refresh するか、必要に応じて
   `tukuyomi` を restart してください。
 - 不要になった staged runtime bundle は、`sudo make php-fpm-prune RUNTIME=php85`
-  で削除できます。DB の Runtime App 参照と実行中 pid を確認したうえで、
-  `binaries/<runtime_id>` と `runtime/<runtime_id>` を消してください。
+  で削除できます。`binaries/<runtime_id>` と `runtime/<runtime_id>` を消します。この
+  command が確認するのは配備先の `vhosts.json` と実行中の pid だけなので、その runtime
+  を使う Runtime App が DB に無いことを、先に `/runtime-apps` で確かめてください。
 - `data/php-fpm/runtime/` はコピー対象ではなく、`tukuyomi` 起動後に Runtime
   App 定義から生成されます。
 - Docker が必要なのは `php-fpm-build` の build 時だけです。bundle 配置後の
@@ -625,9 +663,9 @@ tukuyomi の secret 取り扱いに関する原則は次のとおりです。
   token** を使います。
 - `tukuyomi` の既定 posture は `admin.external_mode=api_only_external` です。
   remote admin API が不要なら `deny_external` に絞ってください。
-  例外として `INSTALL_ROLE=center-protected` は初回ホスト設定のため
-  `full_external` で開始します。TLS とリスナー設定が終わったら Gateway
-  Settings で再度絞ってください。
+  `INSTALL_ROLE=center-protected` で、初回ホスト設定のために `full_external` を指定した
+  場合（3.3.2 節）は、TLS とリスナー設定が終わったら Gateway Settings で再度絞って
+  ください。
 - non-loopback listener で `admin.external_mode=full_external` を使う場合は、
   起動時 warning だけに頼らず、front-side の allowlist / auth を必ず追加して
   ください。
@@ -726,9 +764,10 @@ sudo install -m 755 bin/tukuyomi /opt/tukuyomi/bin/tukuyomi
 sudo systemctl restart tukuyomi.service
 ```
 
-socket activation 有効時は、systemd が listening socket を保持し、旧 process は
-accepted HTTP request を drain しながら、新 process が同じ descriptor で起動
-します。`SIGTERM` / `SIGINT` / `SIGHUP` はすべて graceful shutdown を起動します。
+socket activation 有効時は、systemd が listening socket を保持するので、restart の
+間に届いた接続は拒否されず、新 process が起動するまで待たされます。旧 process は
+受け付け済みの HTTP request を drain して終了し、その後に新 process が同じ descriptor
+で起動します。`SIGTERM` / `SIGINT` / `SIGHUP` はすべて graceful shutdown を起動します。
 Upgrade / WebSocket のような long-lived connection も tracking して、
 `server.graceful_shutdown_timeout_sec` まで待ち、timeout 後に force close
 します。HTTP/3 UDP socket handoff には対応しますが、既存 QUIC connection は

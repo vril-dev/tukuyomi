@@ -168,6 +168,10 @@ Notes:
 
 These settings are in the `fp_tuner` block of DB `app_config`:
 
+- `fp_tuner.endpoint`: the provider URL. It is empty by default, and propose returns `502` while it is empty. Set it on the `Settings` screen (`FP Tuner Endpoint`), save, and restart the Gateway.
+- `fp_tuner.api_key`: sent to the provider as a Bearer token when the provider needs authentication
+- `fp_tuner.model`: the model name
+- `fp_tuner.timeout_sec`: the timeout toward the provider (default `15`, 1 to 300)
 - `fp_tuner.require_approval` (`true` by default)
 - `fp_tuner.approval_ttl_sec` (default `600`, 10 to 86400)
 - `fp_tuner.audit_file` (default `audit/fp-tuner-audit.ndjson`)

@@ -22,7 +22,9 @@ listener 関連の挙動を tune したくなったときに、最初に立ち�
   にする
 
 つまり、`tukuyomi` に **lower-level な listener fan-out knob は追加しない**
-というのが現時点の答えです。
+というのが現時点の答えです。ここで採用しないのは、同じ address を複数の
+socket で受ける構成（fan-out）です。`server.public_listeners` のように、別の
+address の待ち受けを複数持つ構成は、この判断の対象外です。
 
 ## 14.2　評価止まりにした理由
 

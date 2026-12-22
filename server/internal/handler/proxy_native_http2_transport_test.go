@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"errors"
+	"fmt"
 	"io"
 	"net"
 	"net/http"
@@ -354,6 +355,78 @@ func TestNativeHTTP2SessionCapacityZeroDrainsPool(t *testing.T) {
 	defer resp.Body.Close()
 	if got := resp.StatusCode; got != http.StatusNoContent {
 		t.Fatalf("second status=%d want 204", got)
+	}
+}
+
+// The Gateway calls CloseIdleConnections on a transport that it stops using,
+// as when the configuration is applied. A connection that has requests then
+// serves them and closes when the last one has ended.
+func TestNativeHTTP2CloseIdleConnectionsClosesBusyConnectionLater(t *testing.T) {
+	arrived := make(chan struct{}, 2)
+	release := make(chan struct{})
+	rt, rawURL, _ := nativeHTTP2SharedSessionForTest(t, ProxyRulesConfig{}, func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/held" {
+			arrived <- struct{}{}
+			<-release
+		}
+		_, _ = io.WriteString(w, "done")
+	})
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	get := func(path string) error {
+		req, err := http.NewRequestWithContext(ctx, http.MethodGet, rawURL+path, nil)
+		if err != nil {
+			return err
+		}
+		resp, err := rt.RoundTrip(req)
+		if err != nil {
+			return err
+		}
+		defer resp.Body.Close()
+		body, err := io.ReadAll(resp.Body)
+		if err == nil && string(body) != "done" {
+			err = fmt.Errorf("body = %q", body)
+		}
+		return err
+	}
+	// Open the one connection that the two held requests then share.
+	if err := get("/first"); err != nil {
+		t.Fatalf("first request: %v", err)
+	}
+	results := make(chan error, 2)
+	for range 2 {
+		go func() { results <- get("/held") }()
+	}
+	for range 2 {
+		select {
+		case <-arrived:
+		case <-ctx.Done():
+			t.Fatal("the upstream did not get the requests")
+		}
+	}
+
+	rt.CloseIdleConnections()
+	for range 2 {
+		select {
+		case release <- struct{}{}:
+		case <-ctx.Done():
+			t.Fatal("no request is waiting for its answer")
+		}
+		if err := <-results; err != nil {
+			t.Fatalf("request in progress: %v", err)
+		}
+	}
+	if !waitNativeHTTP2TransportDrained(rt, time.Second) {
+		t.Fatal("the connection stayed open after its last request")
+	}
+
+	// A request that took the transport before it was replaced may still
+	// open a connection.
+	if err := get("/late"); err != nil {
+		t.Fatalf("late request: %v", err)
+	}
+	if !waitNativeHTTP2TransportDrained(rt, time.Second) {
+		t.Fatal("the connection of the late request stayed open")
 	}
 }
 

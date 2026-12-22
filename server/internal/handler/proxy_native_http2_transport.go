@@ -16,6 +16,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"tukuyomi/internal/proxybuffer"
@@ -79,6 +80,12 @@ type nativeHTTP2Transport struct {
 	active   map[nativeHTTP2ConnKey]int
 	waiters  map[nativeHTTP2ConnKey][]chan struct{}
 	closed   bool
+
+	// closeIdle is set by CloseIdleConnections, as in net/http: a session that
+	// has requests then is closed when the last one ends. Unlike net/http, a
+	// new request does not clear it, because the Gateway calls
+	// CloseIdleConnections only on a transport that it stops using.
+	closeIdle atomic.Bool
 }
 
 type nativeHTTP2ConnKey struct {
@@ -259,6 +266,9 @@ func (t *nativeHTTP2Transport) CloseIdleConnections() {
 	if t == nil {
 		return
 	}
+	// Set before the idle sessions are collected: a session that becomes idle
+	// after that closes itself.
+	t.closeIdle.Store(true)
 	var sessions []*nativeHTTP2Session
 	t.mu.Lock()
 	for _, list := range t.sessions {
@@ -1733,7 +1743,12 @@ func (s *nativeHTTP2Session) releaseStream(st *nativeHTTP2Stream, err error) boo
 				s.activeStreams--
 			}
 		}
-		closeDrainedSession = s.registered && !s.closed && s.activeStreams == 0 && s.remoteMaxStreams == 0
+		closeDrainedSession = s.registered && !s.closed && s.activeStreams == 0 &&
+			(s.remoteMaxStreams == 0 || s.transport != nil && s.transport.closeIdle.Load())
+		if closeDrainedSession {
+			// No new stream may start before the session is closed.
+			s.reusable = false
+		}
 		s.notifyWindowLocked()
 		s.mu.Unlock()
 		if err != nil && !responseQueued {
@@ -1750,7 +1765,7 @@ func (s *nativeHTTP2Session) releaseStream(st *nativeHTTP2Stream, err error) boo
 	})
 	// Session shutdown also waits for stream cleanup through closeOnce.
 	if closeDrainedSession {
-		s.closeWithError(fmt.Errorf("native http2 upstream disabled concurrent streams"))
+		s.closeWithError(fmt.Errorf("native http2 drained session close"))
 	}
 	return released
 }

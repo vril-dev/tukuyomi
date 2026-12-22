@@ -419,7 +419,9 @@ discovery のルールは次のとおりです。
 - 有効な sticky Cookie は、**round-robin / least-conn / hash selection より
   優先**されます。
 - 次のいずれかに該当する sticky target は無視されます: invalid / expired /
-  tampered / unknown / disabled / draining / unhealthy。
+  tampered / unknown / disabled / draining / unhealthy。ただし、passive health
+  が外した backend は、待ち時間を過ぎると、その sticky Cookie を持つ request
+  が、もう一度試す 1 request になることがあります（5.3.1 節）。
 - Cookie 値は署名され、selected target identifier と expiry **だけ** を保持
   します。**backend URL は含めません**。
 - 署名 key は **process-local** で起動時に生成されます。restart 後の古い

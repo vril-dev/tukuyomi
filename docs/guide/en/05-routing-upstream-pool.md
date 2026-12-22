@@ -422,7 +422,9 @@ Important behaviors:
 - A valid sticky cookie **takes precedence** over round-robin /
   least-conn / hash selection.
 - A sticky target is ignored if it is invalid / expired / tampered /
-  unknown / disabled / draining / unhealthy.
+  unknown / disabled / draining / unhealthy. A backend that passive health
+  took out is the exception once its wait has passed: a request with its
+  sticky cookie can be the one request that tries it again (5.3.1).
 - The cookie value is signed and stores **only** the selected target
   identifier and an expiry. **The backend URL is not included.**
 - The signing key is **process-local** and generated at startup. Old

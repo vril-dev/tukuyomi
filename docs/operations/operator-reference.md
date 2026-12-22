@@ -686,7 +686,7 @@ refreshes the load-balancer cookie itself.
 ```
 
 - A valid sticky cookie is preferred before round-robin, least-conn, or hash selection.
-- Invalid, expired, tampered, unknown, disabled, draining, or unhealthy sticky targets are ignored.
+- Invalid, expired, tampered, unknown, disabled, draining, or unhealthy sticky targets are ignored. A backend that passive health checks marked `unhealthy` is the exception once its wait has passed: a request with its sticky cookie can be the one request that tries it again.
 - The cookie value is signed and stores only a selected target identifier and expiry, not the backend URL.
 - The signing key is process-local and generated on startup. After restart, old sticky cookies are safely rejected and refreshed.
 - `same_site=none` requires `secure=true`.

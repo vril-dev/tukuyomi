@@ -714,7 +714,9 @@ func maybeInjectBotDefenseTelemetry(res *http.Response) error {
 	if res.Header != nil {
 		res.Header.Set("Content-Length", strconv.FormatInt(res.ContentLength, 10))
 		res.Header.Del("ETag")
-		// Ranges of the file would not match the changed body.
+		// Ranges of the file would not match the changed body, and an If-Range
+		// with the date of the file would ask for one.
+		res.Header.Del("Last-Modified")
 		res.Header.Del("Accept-Ranges")
 		res.Header.Set("X-Tukuyomi-Bot-Telemetry", "injected")
 	}

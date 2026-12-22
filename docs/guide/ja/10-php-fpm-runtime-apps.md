@@ -229,8 +229,8 @@ PHP-FPM app / PSGI app が `try_files` で document root から返すファイ�
 - 一部だけの応答は、圧縮せず、レスポンスキャッシュにも保存しない。
   `Range` 付きのリクエストはキャッシュを通らず、ファイルから読む。
   Gateway は静的ファイルを圧縮しないため、レスポンス圧縮の対象にもならない
-- Bot Defense のデバイスシグナル用スクリプトを差し込んだページには、`ETag` も
-  `Accept-Ranges` も付けない。そのページへの範囲指定のリクエストには、
+- Bot Defense のデバイスシグナル用スクリプトを差し込んだページには、`ETag`、
+  `Last-Modified`、`Accept-Ranges` を付けない。そのページへの範囲指定のリクエストには、
   スクリプトを入れない、ファイルそのものの範囲を返す
 
 PHP-FPM app では、`php_fpm_pool_settings` に PHP-FPM pool directive を 1 行

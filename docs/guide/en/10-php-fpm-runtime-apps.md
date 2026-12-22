@@ -247,8 +247,8 @@ the files that PHP-FPM and PSGI apps serve from their document root through
   file. The Gateway does not compress static files at all: response
   compression does not apply to them.
 - A page into which the Bot Defense device-signal script is injected has no
-  `ETag` and no `Accept-Ranges`, and a request for a range of it is answered
-  with the range of the file, without the script.
+  `ETag`, no `Last-Modified` and no `Accept-Ranges`, and a request for a range
+  of it is answered with the range of the file, without the script.
 
 For PHP-FPM apps, `php_fpm_pool_settings` accepts one allowlisted PHP-FPM pool
 directive per line. It is not raw PHP-FPM passthrough: tukuyomi rejects

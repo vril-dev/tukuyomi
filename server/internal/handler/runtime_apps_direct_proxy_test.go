@@ -2429,6 +2429,11 @@ func TestServeProxyStaticVhostRangeAndBotDefenseTelemetry(t *testing.T) {
 	if got := whole.Header().Get("Accept-Ranges"); got != "" {
 		t.Fatalf("a changed page offers ranges: Accept-Ranges=%q", got)
 	}
+	// An If-Range with the date of the file would bring a part of the file,
+	// which is not a part of this page.
+	if got := whole.Header().Get("Last-Modified"); got != "" {
+		t.Fatalf("a changed page carries the date of the file: Last-Modified=%q", got)
+	}
 	header := browser()
 	header.Set("Range", "bytes=6-11")
 	part := site.request(t, "GET", "/page.html", header)

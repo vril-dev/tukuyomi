@@ -812,8 +812,7 @@ func applyCacheHeaders(res *http.Response) {
 		return
 	}
 
-	path := res.Request.URL.Path
-	if rule, allow := rs.Match(res.Request.Host, res.Request.TLS != nil, method, path); allow {
+	if rule := rs.MatchURL(res.Request.Host, res.Request.TLS != nil, method, res.Request.URL); rule != nil {
 		ttl := rule.TTL
 		if ttl <= 0 {
 			ttl = 600

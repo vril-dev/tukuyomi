@@ -1,6 +1,7 @@
 package cacheconf
 
 import (
+	"net/url"
 	"os"
 	"path/filepath"
 	"testing"
@@ -113,5 +114,54 @@ func TestLoadJSONFile(t *testing.T) {
 	}
 	if rs.Rules[0].Kind != "ALLOW" || rs.Rules[0].Prefix != "/assets/" || rs.Rules[0].TTL != 900 {
 		t.Fatalf("rule=%+v", rs.Rules[0])
+	}
+}
+
+// A response is stored only when every reading of the path selects the same
+// ALLOW rule, because a server can answer with what another reading names.
+func TestMatchURLNeedsTheSameRuleForEveryReading(t *testing.T) {
+	rs, err := LoadFromBytes([]byte(`DENY exact=/private methods=GET
+ALLOW prefix=/static/img/ methods=GET ttl=60
+ALLOW prefix=/static/ methods=GET ttl=600
+ALLOW regex=\.css$ methods=GET ttl=600
+ALLOW exact=/page methods=GET ttl=60
+ALLOW regex=^/private methods=GET ttl=60
+`))
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, tc := range []struct {
+		target string
+		ttl    int // zero when the response must not be stored
+	}{
+		{"/static/a.js", 600},
+		{"/static//a.js", 600},
+		{"/static/a%2Fb.js", 600},
+		{"/static/img/a.png", 60},
+		{"/static//img/a.png", 0},
+		{"/theme/a.css", 600},
+		{"/account;x.css", 0},
+		{"/account%3bx.css", 0},
+		{"/account%253bx.css", 0},
+		{"/private", 0},
+		{"/private/", 0},
+		{"//private", 0},
+		{"/private;x", 0},
+		{"/private/x", 60},
+		{"/page", 60},
+		{"/page/", 0},
+		{"/other", 0},
+	} {
+		u, err := url.ParseRequestURI(tc.target)
+		if err != nil {
+			t.Fatal(err)
+		}
+		ttl := 0
+		if rule := rs.MatchURL("example.com", false, "GET", u); rule != nil {
+			ttl = rule.TTL
+		}
+		if ttl != tc.ttl {
+			t.Errorf("%s: ttl=%d want %d", tc.target, ttl, tc.ttl)
+		}
 	}
 }

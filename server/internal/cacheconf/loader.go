@@ -5,12 +5,14 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"net/url"
 	"os"
 	"regexp"
 	"strconv"
 	"strings"
 
 	"tukuyomi/internal/policyhost"
+	"tukuyomi/internal/requestpath"
 )
 
 type Rule struct {
@@ -168,6 +170,9 @@ func (rs *Ruleset) Match(reqHost string, tls bool, method, path string) (*Rule, 
 		switch {
 		case r.Exact != "" && path == r.Exact:
 			return r, r.Kind == "ALLOW"
+		case r.Exact != "" && r.Kind == "DENY" && strings.TrimSuffix(path, "/") == strings.TrimSuffix(r.Exact, "/"):
+			// Most upstreams serve the same resource with a trailing slash.
+			return r, false
 		case r.Prefix != "" && strings.HasPrefix(path, r.Prefix):
 			return r, r.Kind == "ALLOW"
 		case r.Regex != nil && r.Regex.MatchString(path):
@@ -176,6 +181,21 @@ func (rs *Ruleset) Match(reqHost string, tls bool, method, path string) (*Rule, 
 	}
 
 	return nil, false
+}
+
+// MatchURL returns the ALLOW rule for the path of u, or nil. The response may be
+// stored only when every reading of the path selects that same rule: a server
+// can answer with the resource that another reading names.
+func (rs *Ruleset) MatchURL(reqHost string, tls bool, method string, u *url.URL) *Rule {
+	var selected *Rule
+	for path := range requestpath.FromURL(u).Each {
+		rule, allow := rs.Match(reqHost, tls, method, path)
+		if !allow || (selected != nil && selected != rule) {
+			return nil
+		}
+		selected = rule
+	}
+	return selected
 }
 
 func RuleCount(rs *Ruleset) int {

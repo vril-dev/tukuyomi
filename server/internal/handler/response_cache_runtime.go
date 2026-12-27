@@ -627,8 +627,8 @@ func ServeProxyWithCacheHTTP(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	rule, allow := rs.Match(r.Host, r.TLS != nil, r.Method, r.URL.Path)
-	if !allow || rule == nil {
+	rule := rs.MatchURL(r.Host, r.TLS != nil, r.Method, r.URL)
+	if rule == nil {
 		ServeProxy(w, r)
 		return
 	}

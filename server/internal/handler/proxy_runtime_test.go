@@ -1960,6 +1960,49 @@ func TestProxyPassiveHealthRetrySurvivesConcurrentUpdate(t *testing.T) {
 	}
 }
 
+// A refresh of the discovered targets ends after a new configuration was applied.
+// The new configuration stays, with its own backends.
+func TestProxyDiscoveryRefreshKeepsANewerConfiguration(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		lookup := &gatedProxyDNSLookup{entered: make(chan struct{}), release: make(chan struct{})}
+		withFakeProxyDNSLookup(t, lookup)
+		tracker := newUpstreamHealthMonitorForTest(t, mustValidateProxyRulesRaw(t, `{
+  "load_balancing_strategy": "round_robin",
+  "upstreams": [
+    { "name": "app", "enabled": true, "weight": 1,
+      "discovery": { "type": "dns", "hostname": "app.example.test", "scheme": "http", "port": 8080,
+        "record_types": ["A"], "refresh_interval_sec": 3600, "timeout_ms": 1000, "max_targets": 32 } }
+  ],
+  "default_route": { "name": "all", "action": { "upstream": "app" } }
+}`))
+
+		lookup.gated.Store(true)
+		refreshed := make(chan struct{})
+		go func() {
+			defer close(refreshed)
+			tracker.refreshDiscoveryIfDue(true)
+		}()
+		<-lookup.entered
+		if err := tracker.Update(mustValidateProxyRulesRaw(t, `{
+  "load_balancing_strategy": "least_conn",
+  "upstreams": [ { "name": "next", "url": "http://127.0.0.1:9090", "enabled": true, "weight": 1 } ],
+  "default_route": { "name": "all", "action": { "upstream": "next" } }
+}`)); err != nil {
+			t.Fatalf("Update: %v", err)
+		}
+		close(lookup.release)
+		<-refreshed
+
+		if got := tracker.currentConfig().LoadBalancingStrategy; got != "least_conn" {
+			t.Errorf("strategy=%q, want the one of the new configuration", got)
+		}
+		snapshot := tracker.Snapshot()
+		if len(snapshot.Backends) != 1 || snapshot.Backends[0].Name != "next" || snapshot.Strategy != "least_conn" {
+			t.Errorf("status=%+v, want the backend of the new configuration", snapshot)
+		}
+	})
+}
+
 // The wait is circuit_breaker_open_sec, with the circuit breaker on or off.
 func TestProxyPassiveHealthRetryWait(t *testing.T) {
 	for _, tc := range []struct {

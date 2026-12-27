@@ -3585,6 +3585,7 @@ func (l monitorDNSLookup) LookupSRV(ctx context.Context, service, proto, name st
 type upstreamHealthMonitor struct {
 	mu        sync.RWMutex
 	cfg       ProxyRulesConfig
+	updates   uint64 // counts Update, which replaces cfg
 	status    upstreamHealthStatus
 	backends  []*proxyBackendState
 	discovery map[string]proxyDiscoveryRuntimeState
@@ -3709,6 +3710,7 @@ func (m *upstreamHealthMonitor) Update(next ProxyRulesConfig) error {
 		return fmt.Errorf("upstream health monitor is closed")
 	}
 	m.cfg = next
+	m.updates++
 	prevLiveBackends := m.backends
 	carryProxyBackendHealth(prevLiveBackends, nextBackends)
 	m.backends = nextBackends
@@ -3968,14 +3970,14 @@ func (m *upstreamHealthMonitor) refreshDiscoveryIfDue(force bool) time.Duration 
 	if m == nil {
 		return 0
 	}
-	cfg := m.currentConfig()
+	m.mu.RLock()
+	cfg, updates := m.cfg, m.updates
+	prev := copyProxyDiscoveryStates(m.discovery)
+	m.mu.RUnlock()
 	if !proxyConfigHasDiscovery(cfg) {
 		return 0
 	}
 	now := time.Now().UTC()
-	m.mu.RLock()
-	prev := copyProxyDiscoveryStates(m.discovery)
-	m.mu.RUnlock()
 	next := refreshProxyDiscoveryStates(cfg, prev, now, force, m.lookup)
 	if m.ctx.Err() != nil {
 		return 0
@@ -3989,7 +3991,12 @@ func (m *upstreamHealthMonitor) refreshDiscoveryIfDue(force bool) time.Duration 
 		return wait
 	}
 	m.mu.Lock()
-	m.cfg = cfg
+	if m.updates != updates {
+		// A configuration was applied during the lookups. It looked the names up
+		// itself, and this result belongs to the configuration before it.
+		m.mu.Unlock()
+		return wait
+	}
 	prevBackends := m.backends
 	carryProxyBackendHealth(prevBackends, nextBackends)
 	m.backends = nextBackends
@@ -3999,7 +4006,6 @@ func (m *upstreamHealthMonitor) refreshDiscoveryIfDue(force bool) time.Duration 
 	} else {
 		m.metrics.SyncUpstreams(proxyActiveTransportMetricLabels(cfg, m.backends))
 	}
-	m.applyConfigLocked(cfg)
 	m.mu.Unlock()
 	return wait
 }

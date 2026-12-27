@@ -1726,7 +1726,7 @@ func normalizeVhostAccessRules(in []VhostAccessRule) []VhostAccessRule {
 	out := make([]VhostAccessRule, 0, len(in))
 	for _, rule := range in {
 		next := VhostAccessRule{
-			PathPattern: normalizeVhostRequestPath(rule.PathPattern),
+			PathPattern: normalizeVhostRequestPath(strings.TrimSpace(rule.PathPattern)),
 			Action:      normalizeVhostAccessAction(rule.Action),
 			CIDRs:       normalizeCIDRStrings(rule.CIDRs),
 			BasicAuth:   normalizeVhostBasicAuth(rule.BasicAuth),

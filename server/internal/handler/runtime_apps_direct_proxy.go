@@ -22,6 +22,8 @@ import (
 	"strings"
 	"syscall"
 	"time"
+
+	"tukuyomi/internal/requestpath"
 )
 
 type vhostResolvedRequest struct {
@@ -160,15 +162,16 @@ func proxyTargetHostMatchesRuntime(targetHost string, listenHost string) bool {
 }
 
 func buildDirectVhostResponse(r *http.Request, decision proxyRouteDecision, vhost VhostConfig) (*http.Response, error) {
-	requestPath := decision.RewrittenPath
-	if requestPath == "" {
-		requestPath = requestPathFromDecision(decision, r)
+	paths := requestpath.FromURL(&url.URL{Path: decision.RewrittenPath, RawPath: decision.RewrittenRawPath})
+	if decision.RewrittenPath == "" {
+		paths = requestpath.FromURL(&url.URL{Path: requestPathFromDecision(decision, r)})
 	}
+	requestPath := paths.Literal
 	query := decision.RewrittenQuery
 	if query == "" {
 		query = requestQueryFromDecision(decision, r)
 	}
-	control, err := applyVhostRequestControls(r, vhost, requestPath, query)
+	control, err := applyVhostRequestControls(r, vhost, paths, query)
 	if err != nil {
 		return nil, err
 	}
@@ -291,8 +294,11 @@ func expandVhostTryFilesEntry(entry string, requestPath string, rawQuery string)
 	return normalizeVhostRequestPath(pathPart), strings.TrimPrefix(strings.TrimSpace(queryPart), "?")
 }
 
+// normalizeVhostRequestPath cleans a decoded path. White space is part of a
+// name and stays: without it, "/login.php%20" would run a script that the rules
+// for "/login.php" do not see.
 func normalizeVhostRequestPath(in string) string {
-	out := strings.TrimSpace(in)
+	out := in
 	if out == "" {
 		return "/"
 	}

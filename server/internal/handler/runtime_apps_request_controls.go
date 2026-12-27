@@ -8,9 +8,12 @@ import (
 	"net/http"
 	"net/netip"
 	"regexp"
+	"slices"
 	"strings"
 
 	"golang.org/x/crypto/bcrypt"
+
+	"tukuyomi/internal/requestpath"
 )
 
 const maxVhostRewritePasses = 8
@@ -21,11 +24,11 @@ type vhostRequestControlResult struct {
 	Response    *http.Response
 }
 
-func applyVhostRequestControls(r *http.Request, vhost VhostConfig, requestPath string, rawQuery string) (vhostRequestControlResult, error) {
-	requestPath = normalizeVhostRequestPath(requestPath)
+func applyVhostRequestControls(r *http.Request, vhost VhostConfig, paths requestpath.Paths, rawQuery string) (vhostRequestControlResult, error) {
+	requestPath := normalizeVhostRequestPath(paths.Literal)
 	rawQuery = strings.TrimPrefix(strings.TrimSpace(rawQuery), "?")
 
-	if resp, handled, err := evaluateVhostAccessControl(r, vhost, requestPath); err != nil {
+	if resp, handled, err := evaluateVhostAccessControl(r, vhost, paths); err != nil {
 		return vhostRequestControlResult{}, err
 	} else if handled {
 		if resp != nil {
@@ -50,44 +53,54 @@ func applyVhostRequestControls(r *http.Request, vhost VhostConfig, requestPath s
 	}, nil
 }
 
-func evaluateVhostAccessControl(r *http.Request, vhost VhostConfig, requestPath string) (*http.Response, bool, error) {
-	requestPath = normalizeVhostRequestPath(requestPath)
+// evaluateVhostAccessControl applies the access rules to every reading of the
+// path, and one refusal refuses the request. The returned bool reports whether a
+// rule decided for the path as received.
+func evaluateVhostAccessControl(r *http.Request, vhost VhostConfig, paths requestpath.Paths) (*http.Response, bool, error) {
 	clientIP, ok := vhostRemoteAddr(r)
-	for _, rule := range vhost.AccessRules {
-		if !vhostAccessRuleMatchesPath(rule.PathPattern, requestPath) {
+	var decided []int
+	for path := range paths.Each {
+		index := vhostAccessRuleForPath(vhost.AccessRules, path, clientIP, ok)
+		if slices.Contains(decided, index) {
+			continue
+		}
+		decided = append(decided, index)
+		resp, err := enforceVhostAccessRule(r, vhost, index, clientIP, ok)
+		if resp != nil || err != nil {
+			return resp, true, err
+		}
+	}
+	return nil, decided[0] >= 0, nil
+}
+
+// vhostAccessRuleForPath returns the index of the access rule that decides for
+// path, or -1 when none does.
+func vhostAccessRuleForPath(rules []VhostAccessRule, path string, clientIP netip.Addr, ok bool) int {
+	for i, rule := range rules {
+		if !vhostAccessRuleMatchesPath(rule.PathPattern, path) {
 			continue
 		}
 		if rule.Action == "allow" {
-			if len(rule.CIDRs) > 0 && (!ok || !vhostCIDRMatch(rule.CIDRs, clientIP)) {
-				return buildDirectStatusResponse(r, http.StatusForbidden), true, nil
-			}
-			if rule.BasicAuth != nil {
-				resp, err := enforceVhostBasicAuth(r, rule.BasicAuth)
-				if err != nil {
-					return nil, true, err
-				}
-				if resp != nil {
-					return resp, true, nil
-				}
-			}
-			return nil, true, nil
+			return i
 		}
-		if rule.Action == "deny" {
-			if len(rule.CIDRs) == 0 || (ok && vhostCIDRMatch(rule.CIDRs, clientIP)) {
-				return buildDirectStatusResponse(r, http.StatusForbidden), true, nil
-			}
+		if rule.Action == "deny" && (len(rule.CIDRs) == 0 || (ok && vhostCIDRMatch(rule.CIDRs, clientIP))) {
+			return i
 		}
 	}
-	if vhost.BasicAuth != nil {
-		resp, err := enforceVhostBasicAuth(r, vhost.BasicAuth)
-		if err != nil {
-			return nil, true, err
-		}
-		if resp != nil {
-			return resp, true, nil
-		}
+	return -1
+}
+
+// enforceVhostAccessRule returns the response that refuses the request, or nil.
+// Without a rule (-1), the basic auth of the Runtime App applies.
+func enforceVhostAccessRule(r *http.Request, vhost VhostConfig, index int, clientIP netip.Addr, ok bool) (*http.Response, error) {
+	if index < 0 {
+		return enforceVhostBasicAuth(r, vhost.BasicAuth)
 	}
-	return nil, false, nil
+	rule := vhost.AccessRules[index]
+	if rule.Action == "deny" || (len(rule.CIDRs) > 0 && (!ok || !vhostCIDRMatch(rule.CIDRs, clientIP))) {
+		return buildDirectStatusResponse(r, http.StatusForbidden), nil
+	}
+	return enforceVhostBasicAuth(r, rule.BasicAuth)
 }
 
 func applyVhostRewriteRules(requestPath string, rawQuery string, rules []VhostRewriteRule) (string, string, *http.Response, error) {
@@ -147,7 +160,7 @@ func vhostRewriteCompiledRegexp(rule VhostRewriteRule) (*regexp.Regexp, error) {
 }
 
 func splitVhostRewriteResult(rewritten string, originalQuery string, preserveQuery bool) (string, string) {
-	pathPart := strings.TrimSpace(rewritten)
+	pathPart := rewritten
 	replacementQuery := ""
 	if idx := strings.Index(pathPart, "?"); idx >= 0 {
 		replacementQuery = strings.TrimSpace(pathPart[idx+1:])

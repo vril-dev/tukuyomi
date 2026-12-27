@@ -204,6 +204,36 @@ func TestServeProxyAppliesVhostRewriteAccessAndBasicAuth(t *testing.T) {
 		}
 	})
 
+	// A rule applies to every reading of the path, and one refusal is enough.
+	t.Run("rules see other spellings of the path", func(t *testing.T) {
+		for _, tc := range []struct {
+			target     string
+			remoteAddr string
+			auth       bool
+			want       int
+		}{
+			{"/private;x=1", "203.0.113.8:41234", true, http.StatusForbidden},
+			{"/%5cprivate", "203.0.113.8:41234", true, http.StatusForbidden},
+			{"/x%5c..%5cprivate", "203.0.113.8:41234", true, http.StatusForbidden},
+			{"/%2570rivate", "203.0.113.8:41234", true, http.StatusForbidden},
+			{"/public;x=1/index.html", "203.0.113.8:41234", false, http.StatusUnauthorized},
+			{"/admin;x=1/", "203.0.113.8:41234", true, http.StatusForbidden},
+			{"/admin;x=1/", "127.0.0.1:41234", false, http.StatusUnauthorized},
+			{"/admin;x=1/", "127.0.0.1:41234", true, http.StatusNotFound},
+			{"/admin%20/", "127.0.0.1:41234", true, http.StatusNotFound},
+			{"/public//index.html", "203.0.113.8:41234", false, http.StatusOK},
+		} {
+			req := httptest.NewRequest(http.MethodGet, "http://docs.example.com"+tc.target, nil)
+			req.RemoteAddr = tc.remoteAddr
+			if tc.auth {
+				req.SetBasicAuth("alice", "s3cret")
+			}
+			if rec := serveProxyTestRequest(t, req); rec.Code != tc.want {
+				t.Errorf("%s from %s (auth %v): status=%d want %d", tc.target, tc.remoteAddr, tc.auth, rec.Code, tc.want)
+			}
+		}
+	})
+
 	t.Run("vhost auth applies when no path rule matches", func(t *testing.T) {
 		req := httptest.NewRequest(http.MethodGet, "http://docs.example.com/", nil)
 		req.RemoteAddr = "203.0.113.8:41234"

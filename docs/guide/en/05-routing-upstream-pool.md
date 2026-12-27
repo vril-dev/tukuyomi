@@ -93,7 +93,8 @@ unless a route, generated site route, or `default_route` explicitly selects it.
 Route matches can be specified on host and path:
 
 - Host match: exact, or `*.example.com` suffix match
-- Path match: `exact`, `prefix`, or `regex`
+- Path match: `exact`, `prefix`, or `regex`. From 1.7.5, a route also matches
+  the other spellings of its path, such as `//api/x` for `/api` (A.5.14)
 
 Route binding is one of:
 
@@ -165,9 +166,12 @@ order tukuyomi follows for a single request:
 3. **Route source access**
    - If the selected route has `access.allow_cidrs` or
      `access.deny_cidrs`, the Gateway evaluates the listener source IP before
-     WAF or upstream traffic.
+     WAF or upstream traffic. When the path can be read in more than one way,
+     the route of each reading must allow the source.
 4. **Country block / request-security plugins / rate limit / WAF**
    - The request is inspected in this order.
+   - From 1.7.5, a path that must not be forwarded, such as one with a `..`
+     segment, is answered with `400` after the WAF (A.5.14).
 5. **Final target selection**
    - Pick exactly one target from the backend pool.
 6. **Proxy transport, or direct static / php-fpm serving**

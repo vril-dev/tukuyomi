@@ -41,7 +41,7 @@ func applyAdminCORS(r *gin.Engine) {
 	r.Use(cors.New(cors.Config{
 		AllowOrigins: config.APICORSOrigins,
 		AllowMethods: []string{"GET", "POST", "PUT", "DELETE", "OPTIONS"},
-		AllowHeaders: []string{"Origin", "Content-Type", "Accept", "Authorization", "If-Match", "X-Tukuyomi-Actor", "X-CSRF-Token"},
+		AllowHeaders: []string{"Origin", "Content-Type", "Accept", "Authorization", "If-Match", "X-CSRF-Token"},
 	}))
 }
 

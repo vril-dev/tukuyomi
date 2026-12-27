@@ -1190,6 +1190,36 @@ func TestServeProxyWithCacheChecksUpstreamRequestHeaders(t *testing.T) {
 	}
 }
 
+// An application that drops path parameters answers "/account;x.css" with the
+// page of the account. Neither this cache nor one in front may keep it.
+func TestServeProxyWithCacheDoesNotStoreAPathWithTwoMeanings(t *testing.T) {
+	initProxyResponseCacheTransportForTest(t, testRoundTripperFunc(func(r *http.Request) (*http.Response, error) {
+		return &http.Response{Request: r, StatusCode: http.StatusOK, Body: http.NoBody, Header: http.Header{}}, nil
+	}))
+	rs, err := cacheconf.LoadFromString(`ALLOW regex=\.css$ methods=GET,HEAD ttl=60`)
+	if err != nil {
+		t.Fatal(err)
+	}
+	cacheconf.Set(rs)
+	for _, tc := range []struct {
+		target string
+		cache  []string
+		accel  string
+	}{
+		{"/theme/a.css", []string{"MISS", "HIT"}, "60"},
+		{"/account;x.css", []string{"", ""}, ""},
+		{"/account%3bx.css", []string{"", ""}, ""},
+	} {
+		for _, want := range tc.cache {
+			rec := httptest.NewRecorder()
+			ServeProxyWithCacheHTTP(rec, httptest.NewRequest(http.MethodGet, tc.target, nil))
+			if got, accel := rec.Header().Get(proxyResponseCacheHeader), rec.Header().Get("X-Accel-Expires"); got != want || accel != tc.accel {
+				t.Errorf("%s: cache=%q X-Accel-Expires=%q, want %q %q", tc.target, got, accel, want, tc.accel)
+			}
+		}
+	}
+}
+
 // Compression adds Accept-Encoding to Vary after the route has rewritten the
 // path, where the cache rule no longer matches.
 func TestServeProxyWithCacheStoresCompressedRewrittenPath(t *testing.T) {
@@ -1462,7 +1492,7 @@ func TestResponseCacheDirectoryIsCreatedOnlyWhenAConfigurationIsApplied(t *testi
 	}
 
 	_, etag, _, _ := ResponseCacheSnapshot()
-	if _, _, err := ApplyResponseCacheRaw(etag, raw); err != nil {
+	if _, _, err := applyResponseCacheRaw(etag, raw, ""); err != nil {
 		t.Fatal(err)
 	}
 	if info, err := os.Stat(dir); err != nil || !info.IsDir() {
@@ -1480,7 +1510,7 @@ func TestResponseCacheDirectoryIsCreatedOnlyWhenAConfigurationIsApplied(t *testi
 		t.Fatalf("validation reports the path: %v", err)
 	}
 	_, etag, _, _ = ResponseCacheSnapshot()
-	if _, _, err := ApplyResponseCacheRaw(etag, bad); err == nil || !strings.Contains(err.Error(), "prepare cache.store_dir") {
+	if _, _, err := applyResponseCacheRaw(etag, bad, ""); err == nil || !strings.Contains(err.Error(), "prepare cache.store_dir") {
 		t.Fatalf("apply: %v", err)
 	}
 	if _, after, cfg, _ := ResponseCacheSnapshot(); after != etag || cfg.StoreDir != dir {

@@ -538,7 +538,7 @@ func writePolicyJSONConfigUpdate(c *gin.Context, store *wafEventStore, update po
 		return configVersionRecord{}, false
 	}
 	expectedETag := policyWriteExpectedETag(c.GetHeader("If-Match"), currentRaw, currentRec)
-	rec, err := store.writePolicyJSONConfigVersion(expectedETag, update.Spec, update.NormalizedRaw, configVersionSourceApply, "", update.UpdateReason, 0)
+	rec, err := store.writePolicyJSONConfigVersion(expectedETag, update.Spec, update.NormalizedRaw, configVersionSourceApply, adminAuditActor(c), update.UpdateReason, 0)
 	if err != nil {
 		if errors.Is(err, errConfigVersionConflict) {
 			c.JSON(http.StatusConflict, gin.H{"error": "conflict", "currentETag": policyConfigConflictETag(store, update.Spec.Domain)})

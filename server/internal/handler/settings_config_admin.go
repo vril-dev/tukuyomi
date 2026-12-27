@@ -506,7 +506,7 @@ func PutSettingsListenerAdmin(c *gin.Context) {
 		})
 		return
 	}
-	nextETag, err := persistSettingsAppConfig(normalized, etag)
+	nextETag, err := persistSettingsAppConfig(normalized, etag, adminAuditActor(c))
 	if err != nil {
 		if errors.Is(err, errConfigVersionConflict) {
 			c.JSON(http.StatusConflict, gin.H{"error": "conflict", "currentETag": etag})
@@ -545,7 +545,7 @@ func loadSettingsAppConfigOnly() (config.AppConfigFile, error) {
 	return cfg, err
 }
 
-func persistSettingsAppConfig(next config.AppConfigFile, expectedETag string) (string, error) {
+func persistSettingsAppConfig(next config.AppConfigFile, expectedETag string, actor string) (string, error) {
 	store, err := requireConfigDBStore()
 	if err != nil {
 		return "", err
@@ -554,7 +554,7 @@ func persistSettingsAppConfig(next config.AppConfigFile, expectedETag string) (s
 	if err != nil {
 		return "", err
 	}
-	rec, _, err := store.writeAppConfigVersion(expectedETag, next, bootstrap, configVersionSourceApply, "", "settings app config update", 0)
+	rec, _, err := store.writeAppConfigVersion(expectedETag, next, bootstrap, configVersionSourceApply, actor, "settings app config update", 0)
 	if err != nil {
 		return "", err
 	}

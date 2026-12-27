@@ -62,7 +62,7 @@ var wafEventBoundedFields = map[string]int{
 	"matched_variable": maxDBEventFieldBytes,
 }
 
-const securityBlockWhereSQL = `(event IN ('waf_block', 'rate_limited', 'country_block', 'proxy_route_access_block', 'ip_reputation', 'bot_challenge', 'bot_quarantine') OR (event = 'semantic_anomaly' AND status > 0))`
+const securityBlockWhereSQL = `(event IN ('waf_block', 'rate_limited', 'country_block', 'proxy_route_access_block', 'proxy_request_path_block', 'ip_reputation', 'bot_challenge', 'bot_quarantine') OR (event = 'semantic_anomaly' AND status > 0))`
 
 var (
 	logStatsStoreMu sync.RWMutex

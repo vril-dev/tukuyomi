@@ -476,6 +476,167 @@ SecRule REQUEST_HEADERS:Transfer-Encoding "@streq chunked"
 	})
 }
 
+// The three listeners read a request path the same way: the same route, the
+// same access decision, the same refusal and the same path at the upstream.
+func TestRequestPathsReadTheSameOverEveryProtocol(t *testing.T) {
+	restore := setServerTLSGlobalsForTest(t)
+	defer restore()
+	serverruntime.ResetHTTP3Status()
+	defer serverruntime.ResetHTTP3Status()
+	config.ServerTLSEnabled = true
+	config.ServerHTTP3Enabled = true
+
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("X-Upstream-Target", r.RequestURI)
+		w.Header().Set("X-Upstream-User", r.Header.Get("X-User"))
+	}))
+	defer upstream.Close()
+	proxyCfgPath := filepath.Join(t.TempDir(), "proxy.json")
+	if err := os.WriteFile(proxyCfgPath, []byte(`{
+  "upstreams": [{"name": "app", "url": "`+upstream.URL+`", "weight": 1, "enabled": true}],
+  "routes": [
+    {"name": "admin", "priority": 10, "match": {"path": {"type": "prefix", "value": "/admin"}},
+     "access": {"deny_cidrs": ["127.0.0.0/8"]}, "action": {"upstream": "app"}},
+    {"name": "login", "priority": 20, "match": {"path": {"type": "exact", "value": "/login"}},
+     "access": {"deny_cidrs": ["127.0.0.0/8"]}, "action": {"upstream": "app"}},
+    {"name": "api", "priority": 30, "match": {"path": {"type": "prefix", "value": "/api"}},
+     "action": {"upstream": "app", "request_headers": {"remove": ["X-User"]}}},
+    {"name": "legacy", "priority": 40, "match": {"path": {"type": "prefix", "value": "/legacy"}},
+     "action": {"upstream": "app", "path_rewrite": {"prefix": "/new"}}}
+  ],
+  "default_route": {"name": "fallback", "action": {"upstream": "app"}}
+}`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := handler.InitProxyRuntime(proxyCfgPath, 8); err != nil {
+		t.Fatalf("InitProxyRuntime: %v", err)
+	}
+	publicHandler, err := buildPublicHandler(nil, nil, true)
+	if err != nil {
+		t.Fatal(err)
+	}
+	certFile, keyFile := writeServerTLSFiles(t, []string{"127.0.0.1", "localhost"})
+	tlsConfig, err := config.BuildServerTLSConfig(certFile, keyFile, "tls1.2")
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	check := func(t *testing.T, major int, client *http.Client, base string) {
+		t.Helper()
+		client.Timeout = 10 * time.Second
+		for _, tc := range []struct {
+			target   string
+			status   int
+			upstream string // target at the upstream, for 200
+			user     string
+		}{
+			{"/admin", 403, "", ""},
+			{"//admin", 403, "", ""},
+			{"/%2fadmin", 403, "", ""},
+			{"/admin;x=1", 403, "", ""},
+			{"/admin%5Cx", 403, "", ""},
+			{"/%2561dmin", 403, "", ""},
+			{"/x/../admin", 403, "", ""},
+			{"/x/..%2fadmin", 403, "", ""},
+			{"/login", 403, "", ""},
+			{"/login/", 403, "", ""},
+			{"//login", 403, "", ""},
+			{"/x/../y", 400, "", ""},
+			{"/./y", 400, "", ""},
+			{"/x/%2e%2e/y", 400, "", ""},
+			{"/x/%252e%252e/y", 400, "", ""},
+			{"/x/..;/y", 400, "", ""},
+			{"/legacy/../../y", 400, "", ""},
+			{"/legacy%2fx", 400, "", ""},
+			{"/y%00", 400, "", ""},
+			{"/y%0A", 400, "", ""},
+			{"/api/x", 200, "/api/x", ""},
+			{"//api/x", 200, "//api/x", ""},
+			{"/y", 200, "/y", "mallory"},
+			{"//y", 200, "//y", "mallory"},
+			{"/a%2Fb", 200, "/a%2Fb", "mallory"},
+			{"/a;v=1", 200, "/a;v=1", "mallory"},
+			{"/100%2525", 200, "/100%2525", "mallory"},
+			{"/y%20", 200, "/y%20", "mallory"},
+			{"/%E3%81%82", 200, "/%E3%81%82", "mallory"},
+			{"/legacy/a%2Fb", 200, "/new/a%2Fb", "mallory"},
+			{"//legacy/x", 200, "/new/x", "mallory"},
+			// Not covered: rules are case-sensitive and a prefix is not a name.
+			{"/ADMIN", 200, "/ADMIN", "mallory"},
+			{"/adminx", 200, "/adminx", "mallory"},
+		} {
+			req, err := http.NewRequest(http.MethodGet, base+tc.target, nil)
+			if err != nil {
+				t.Fatal(err)
+			}
+			req.Header.Set("X-User", "mallory")
+			resp, err := client.Do(req)
+			if err != nil {
+				t.Fatalf("%s: %v", tc.target, err)
+			}
+			_, _ = io.Copy(io.Discard, resp.Body)
+			_ = resp.Body.Close()
+			if resp.ProtoMajor != major {
+				t.Fatalf("%s: %s, want HTTP/%d", tc.target, resp.Proto, major)
+			}
+			if target, user := resp.Header.Get("X-Upstream-Target"), resp.Header.Get("X-Upstream-User"); resp.StatusCode != tc.status || target != tc.upstream || user != tc.user {
+				t.Errorf("%s: status=%d upstream=%q user=%q, want %d %q %q", tc.target, resp.StatusCode, target, user, tc.status, tc.upstream, tc.user)
+			}
+		}
+	}
+
+	serve := func(t *testing.T, run func(*handler.NativeHTTP1Server, net.Listener) error) string {
+		t.Helper()
+		ln, err := net.Listen("tcp", "127.0.0.1:0")
+		if err != nil {
+			t.Fatal(err)
+		}
+		srv := &handler.NativeHTTP1Server{Handler: publicHandler}
+		go func() {
+			if err := run(srv, ln); err != nil && !errors.Is(err, http.ErrServerClosed) {
+				t.Errorf("Serve: %v", err)
+			}
+		}()
+		t.Cleanup(func() { _ = srv.Close() })
+		return ln.Addr().String()
+	}
+	t.Run("HTTP/1", func(t *testing.T) {
+		addr := serve(t, func(srv *handler.NativeHTTP1Server, ln net.Listener) error { return srv.Serve(ln) })
+		transport := &http.Transport{}
+		defer transport.CloseIdleConnections()
+		check(t, 1, &http.Client{Transport: transport}, "http://"+addr)
+	})
+	t.Run("HTTP/2", func(t *testing.T) {
+		addr := serve(t, func(srv *handler.NativeHTTP1Server, ln net.Listener) error {
+			return srv.ServeTLSHTTP2(ln, tlsConfig.Clone())
+		})
+		transport := &http2.Transport{TLSClientConfig: &tls.Config{InsecureSkipVerify: true}}
+		defer transport.CloseIdleConnections()
+		check(t, 2, &http.Client{Transport: transport}, "https://"+addr)
+	})
+	t.Run("HTTP/3", func(t *testing.T) {
+		pc, err := net.ListenPacket("udp", "127.0.0.1:0")
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer pc.Close()
+		addr := pc.LocalAddr().String()
+		srv, _, err := buildManagedServerHTTP3ServerForAddr(addr, tlsConfig, publicHandler)
+		if err != nil {
+			t.Fatal(err)
+		}
+		go func() {
+			if err := srv.Serve(pc); err != nil && !errors.Is(err, http.ErrServerClosed) {
+				t.Errorf("Serve: %v", err)
+			}
+		}()
+		defer srv.Close()
+		transport := &http3.Transport{TLSClientConfig: &tls.Config{InsecureSkipVerify: true}}
+		defer transport.Close()
+		check(t, 3, &http.Client{Transport: transport}, "https://"+addr)
+	})
+}
+
 func reserveLocalUDPPort(t *testing.T) string {
 	t.Helper()
 	conn, err := net.ListenPacket("udp", "127.0.0.1:0")

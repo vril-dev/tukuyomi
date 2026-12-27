@@ -183,6 +183,10 @@ PHP-FPM の `REQUEST_URI` は、受け取ったままの request target で、es
 後の request target に置き換わる。1.7.3 より前は、`REQUEST_URI` に decode した
 path が入っていた。
 
+1.7.5 から、path の末尾の空白は名前の一部として扱う。`/login.php%20` では
+`login.php` は動かない。access rule は、同じ path のどの書き方にも適用される
+（A.5.14）。
+
 ### 10.4.2　基本フロー
 
 1. `/runtime-apps` を開く
@@ -454,6 +458,17 @@ daemon の必須項目は次のとおりです。
 されます。絶対パスや `..` による脱出は拒否されます。`run_user` / `run_group`
 を指定した場合、tukuyomi がその OS user / group へ切り替えられる権限を持つ
 ときだけ起動できます。
+
+このため、Runtime Apps を保存できる権限は、Gateway の host でプログラムを
+動かせる権限と同じです。
+
+- 管理画面へのサインインと、書き込みのできる access token は、その host で
+  プログラムを動かしてよい人にだけ渡す
+- `run_user` を省くと、daemon は Gateway と同じ user で動く。Gateway が root で
+  動いていれば root になるので、専用の user を `run_user` に指定する
+- `app_root`、command のある directory、その上位の directory には、信頼度の低い
+  user が書き込めないようにする。command を差し替えられる user は、daemon の
+  user としてプログラムを動かせる
 
 process の名前には app の名前を小文字にしたものを使うため、大文字と小文字の
 違いだけの名前を持つ daemon app は 2 つ登録できません。検証と保存で拒否します。

@@ -247,6 +247,14 @@ func TestLogsStatsSecurityRangeBucketsUseSelectedRange(t *testing.T) {
 			"selected_route": "center-ui",
 			"req_id":         "req-route-access-old",
 		},
+		{
+			"ts":     now.Add(-48 * time.Hour).Format(time.RFC3339Nano),
+			"event":  "proxy_request_path_block",
+			"path":   "/x/../admin",
+			"status": 400,
+			"reason": "dot_segment",
+			"req_id": "req-request-path-old",
+		},
 	}
 
 	tmp := t.TempDir()
@@ -277,8 +285,8 @@ func TestLogsStatsSecurityRangeBucketsUseSelectedRange(t *testing.T) {
 	if got := securityFamilyCount(stats.SecurityBlocks.ByFamilyRange, "country_block"); got != 1 {
 		t.Fatalf("range country_block count=%d want=1", got)
 	}
-	if got := securityFamilyCount(stats.SecurityBlocks.ByFamilyRange, "route_access"); got != 1 {
-		t.Fatalf("range route_access count=%d want=1", got)
+	if got := securityFamilyCount(stats.SecurityBlocks.ByFamilyRange, "route_access"); got != 2 {
+		t.Fatalf("range route_access count=%d want=2", got)
 	}
 	if got := securityTopBlockCount(stats.SecurityBlocks.TopBlocks24h, "rate_limited (burst)"); got != 0 {
 		t.Fatalf("24h top rate_limited count=%d want=0", got)
@@ -291,6 +299,9 @@ func TestLogsStatsSecurityRangeBucketsUseSelectedRange(t *testing.T) {
 	}
 	if got := securityTopBlockCount(stats.SecurityBlocks.TopBlocksRange, "proxy_route_access_block (allow_miss)"); got != 1 {
 		t.Fatalf("range top route_access count=%d want=1", got)
+	}
+	if got := securityTopBlockCount(stats.SecurityBlocks.TopBlocksRange, "proxy_request_path_block (dot_segment)"); got != 1 {
+		t.Fatalf("range top request path count=%d want=1", got)
 	}
 }
 

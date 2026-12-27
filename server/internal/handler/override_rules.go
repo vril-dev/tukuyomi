@@ -90,7 +90,7 @@ func PutManagedOverrideRule(c *gin.Context) {
 		return
 	}
 
-	rec, asset, err := writeWAFRuleAssetUpdateForKind(target, wafRuleAssetKindBypassExtra, []byte(in.Raw), "", "bypass extra rule update")
+	rec, asset, err := writeWAFRuleAssetUpdateForKind(target, wafRuleAssetKindBypassExtra, []byte(in.Raw), "", adminAuditActor(c), "bypass extra rule update")
 	if err != nil {
 		if errors.Is(err, errConfigDBStoreRequired) {
 			respondConfigDBStoreRequired(c)
@@ -126,7 +126,7 @@ func DeleteManagedOverrideRule(c *gin.Context) {
 		return
 	}
 
-	if _, err := deleteWAFRuleAssetForKind(target, wafRuleAssetKindBypassExtra, "", "bypass extra rule delete"); err != nil {
+	if _, err := deleteWAFRuleAssetForKind(target, wafRuleAssetKindBypassExtra, "", adminAuditActor(c), "bypass extra rule delete"); err != nil {
 		if errors.Is(err, errConfigDBStoreRequired) {
 			respondConfigDBStoreRequired(c)
 			return

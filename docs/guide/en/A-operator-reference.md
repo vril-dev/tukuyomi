@@ -1013,6 +1013,10 @@ Which readings must match depends on what the rule does:
 | Bot defense `path_policies` | each reading selects a policy; when they differ, the stricter value of every setting applies |
 | WAF bypass entry (full bypass, `extra_rule`, `request_body`) | every reading matches |
 | Semantic `exempt_path_prefixes` | every reading is under a prefix |
+| Route (`match.path`), from 1.7.5 | any reading matches; the first such route in `priority` order is selected |
+| Route `access`, from 1.7.5 | for each reading, the route that this reading selects must allow the client |
+| Cache rule, from 1.7.5 | a response is stored when every reading selects the same `ALLOW` rule; a `DENY` rule for any reading prevents it |
+| Runtime App access rule, from 1.7.5 | each reading selects its first matching rule; one that refuses is enough |
 
 A rule that restricts a request thus also applies to the other spellings of
 its path, and an exemption holds only for a path that every reading puts
@@ -1023,8 +1027,30 @@ The match types keep their meaning: an entry that ends in `/` is a prefix,
 other entries name one path (a bypass entry also accepts repeated
 slashes and one trailing slash on the request), and paths are compared
 case-sensitively. The `%XX` escapes in a bypass entry are decoded once, when it is
-loaded, so `/a%2Fb/` and `/a/b/` are one entry. Route matching, route
-`access` and cache rules read the path as received.
+loaded, so `/a%2Fb/` and `/a/b/` are one entry. Before 1.7.5, route
+matching, route `access`, cache rules and the access rules of Runtime Apps
+read only the path as received.
+
+From 1.7.5, a trailing slash makes no difference for an `exact` rate limit
+rule, an `exact` `DENY` cache rule and the `access` of an `exact` route: a
+rule for `/login` also covers `/login/`. The route itself is still selected
+for its exact path only.
+
+From 1.7.5, the Gateway answers `400` when no reading of a path is safe to
+forward:
+
+| `reason` | Path |
+| --- | --- |
+| `dot_segment` | a `.` or `..` segment, also when it is escaped (`%2e%2e`), escaped twice (`%252e%252e`) or followed by parameters (`..;x`) |
+| `control_character` | an escaped control character, such as `%00` or `%0a` |
+| `asterisk_target` | the request target `*` with a method other than `OPTIONS` |
+| `route_prefix` | a route with `path_rewrite` whose prefix is not separated by `/` in the received path, such as `/a%2Fb` for the prefix `/a` |
+
+The WAF decides first, so an attack that its rules know keeps its status and
+its `waf_block` event. A refusal is recorded as `proxy_request_path_block`
+with the `reason`, and the Status page counts it under Route Access.
+Browsers and common HTTP libraries resolve dot segments before they send a
+request.
 
 ## A.6 Logs and cache
 

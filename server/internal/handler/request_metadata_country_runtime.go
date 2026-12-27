@@ -351,7 +351,7 @@ func PutRequestCountryMode(c *gin.Context) {
 	}
 	nextETag := etag
 	if nextRaw != raw {
-		persistedETag, err := persistSettingsAppConfig(normalized, etag)
+		persistedETag, err := persistSettingsAppConfig(normalized, etag, adminAuditActor(c))
 		if err != nil {
 			if errors.Is(err, errConfigVersionConflict) {
 				c.JSON(http.StatusConflict, gin.H{"error": "conflict", "currentETag": etag})
@@ -381,7 +381,7 @@ func UploadRequestCountryDB(c *gin.Context) {
 	}
 	defer src.Close()
 
-	if err := replaceManagedCountryMMDB(src); err != nil {
+	if err := replaceManagedCountryMMDB(src, adminAuditActor(c)); err != nil {
 		if respondIfConfigDBStoreRequired(c, err) {
 			return
 		}
@@ -398,7 +398,7 @@ func DeleteRequestCountryDB(c *gin.Context) {
 		})
 		return
 	}
-	if err := removeManagedCountryMMDB(); err != nil {
+	if err := removeManagedCountryMMDB(adminAuditActor(c)); err != nil {
 		if respondIfConfigDBStoreRequired(c, err) {
 			return
 		}
@@ -409,7 +409,7 @@ func DeleteRequestCountryDB(c *gin.Context) {
 }
 
 func RunManagedRequestCountryUpdateNow(ctx context.Context) error {
-	return requestCountryUpdateNowFunc(ctx)
+	return requestCountryUpdateNowFunc(ctx, "")
 }
 
 func GetRequestCountryUpdateStatus(c *gin.Context) {
@@ -428,7 +428,7 @@ func UploadRequestCountryUpdateConfig(c *gin.Context) {
 		return
 	}
 	defer src.Close()
-	if err := writeManagedRequestCountryGeoIPConfig(src); err != nil {
+	if err := writeManagedRequestCountryGeoIPConfig(src, adminAuditActor(c)); err != nil {
 		if respondIfConfigDBStoreRequired(c, err) {
 			return
 		}
@@ -439,7 +439,7 @@ func UploadRequestCountryUpdateConfig(c *gin.Context) {
 }
 
 func DeleteRequestCountryUpdateConfig(c *gin.Context) {
-	if err := removeManagedRequestCountryGeoIPConfig(); err != nil {
+	if err := removeManagedRequestCountryGeoIPConfig(adminAuditActor(c)); err != nil {
 		if respondIfConfigDBStoreRequired(c, err) {
 			return
 		}
@@ -450,7 +450,7 @@ func DeleteRequestCountryUpdateConfig(c *gin.Context) {
 }
 
 func RunRequestCountryUpdateNow(c *gin.Context) {
-	if err := requestCountryUpdateNowFunc(context.Background()); err != nil {
+	if err := requestCountryUpdateNowFunc(context.Background(), adminAuditActor(c)); err != nil {
 		c.JSON(http.StatusUnprocessableEntity, gin.H{
 			"error":  err.Error(),
 			"status": buildRequestCountryUpdateStatus(),
@@ -506,15 +506,15 @@ func currentConfiguredRequestCountryMode() string {
 	return mode
 }
 
-func replaceManagedCountryMMDB(src io.Reader) error {
+func replaceManagedCountryMMDB(src io.Reader, actor string) error {
 	raw, err := requestmeta.ReadMMDBUpload(src)
 	if err != nil {
 		return err
 	}
-	return replaceManagedCountryMMDBRaw(raw, configVersionSourceApply, "request country mmdb upload")
+	return replaceManagedCountryMMDBRaw(raw, configVersionSourceApply, actor, "request country mmdb upload")
 }
 
-func replaceManagedCountryMMDBRaw(raw []byte, source string, reason string) error {
+func replaceManagedCountryMMDBRaw(raw []byte, source string, actor string, reason string) error {
 	if err := requestmeta.ValidateMMDB(raw); err != nil {
 		return err
 	}
@@ -525,7 +525,7 @@ func replaceManagedCountryMMDBRaw(raw []byte, source string, reason string) erro
 	if _, _, err := store.writeRequestCountryMMDBAssetVersion("", requestCountryMMDBAssetVersion{
 		Present: true,
 		Raw:     raw,
-	}, source, "", reason, 0); err != nil {
+	}, source, actor, reason, 0); err != nil {
 		return err
 	}
 	if strings.EqualFold(RequestCountryRuntimeStatusSnapshot().EffectiveMode, "mmdb") {
@@ -536,12 +536,12 @@ func replaceManagedCountryMMDBRaw(raw []byte, source string, reason string) erro
 	return nil
 }
 
-func removeManagedCountryMMDB() error {
+func removeManagedCountryMMDB(actor string) error {
 	store, err := requireConfigDBStore()
 	if err != nil {
 		return err
 	}
-	_, _, err = store.writeRequestCountryMMDBAssetVersion("", requestCountryMMDBAssetVersion{Present: false}, configVersionSourceApply, "", "request country mmdb removal", 0)
+	_, _, err = store.writeRequestCountryMMDBAssetVersion("", requestCountryMMDBAssetVersion{Present: false}, configVersionSourceApply, actor, "request country mmdb removal", 0)
 	return err
 }
 
@@ -594,15 +594,15 @@ func readManagedRequestCountryGeoIPConfig() ([]byte, requestCountryGeoIPConfigSu
 	return append([]byte(nil), cfg.Raw...), cfg.Summary, nil
 }
 
-func writeManagedRequestCountryGeoIPConfig(src io.Reader) error {
+func writeManagedRequestCountryGeoIPConfig(src io.Reader, actor string) error {
 	raw, summary, err := requestmeta.ReadGeoIPConfigUpload(src)
 	if err != nil {
 		return err
 	}
-	return writeManagedRequestCountryGeoIPConfigRaw(raw, summary, configVersionSourceApply, "request country GeoIP config upload")
+	return writeManagedRequestCountryGeoIPConfigRaw(raw, summary, configVersionSourceApply, actor, "request country GeoIP config upload")
 }
 
-func writeManagedRequestCountryGeoIPConfigRaw(raw []byte, summary requestCountryGeoIPConfigSummary, source string, reason string) error {
+func writeManagedRequestCountryGeoIPConfigRaw(raw []byte, summary requestCountryGeoIPConfigSummary, source string, actor string, reason string) error {
 	store, err := requireConfigDBStore()
 	if err != nil {
 		return err
@@ -611,16 +611,16 @@ func writeManagedRequestCountryGeoIPConfigRaw(raw []byte, summary requestCountry
 		Present: true,
 		Raw:     raw,
 		Summary: summary,
-	}, source, "", reason, 0)
+	}, source, actor, reason, 0)
 	return err
 }
 
-func removeManagedRequestCountryGeoIPConfig() error {
+func removeManagedRequestCountryGeoIPConfig(actor string) error {
 	store, err := requireConfigDBStore()
 	if err != nil {
 		return err
 	}
-	_, _, err = store.writeRequestCountryGeoIPConfigVersion("", requestCountryGeoIPConfigVersion{Present: false}, configVersionSourceApply, "", "request country GeoIP config removal", 0)
+	_, _, err = store.writeRequestCountryGeoIPConfigVersion("", requestCountryGeoIPConfigVersion{Present: false}, configVersionSourceApply, actor, "request country GeoIP config removal", 0)
 	return err
 }
 
@@ -640,14 +640,14 @@ func persistRequestCountryUpdateState(state requestCountryUpdateState) error {
 	return store.upsertRequestCountryUpdateState(state, time.Now().UTC())
 }
 
-func defaultRunRequestCountryDBUpdateNow(ctx context.Context) error {
+func defaultRunRequestCountryDBUpdateNow(ctx context.Context, actor string) error {
 	service := requestmeta.UpdateService{
 		ResolveUpdater: requestmeta.ResolveGeoIPUpdateBinary,
 		RunUpdater:     requestCountryUpdateRun,
 		ReadConfig:     readManagedRequestCountryGeoIPConfig,
 		MakeTempDir:    runtimefiles.MakeTempDir,
 		ReplaceMMDB: func(payload []byte) error {
-			return replaceManagedCountryMMDBRaw(payload, configVersionSourceApply, "request country mmdb update")
+			return replaceManagedCountryMMDBRaw(payload, configVersionSourceApply, actor, "request country mmdb update")
 		},
 		PersistState: persistRequestCountryUpdateState,
 	}

@@ -1,16 +1,26 @@
 package handler
 
 import (
+	"bufio"
 	"fmt"
+	"io"
+	"net"
 	"net/http"
 	"net/http/httptest"
+	"net/url"
 	"os"
 	"path/filepath"
+	"slices"
+	"strconv"
 	"strings"
 	"testing"
 	"time"
 
+	"tukuyomi/internal/bypassconf"
+	"tukuyomi/internal/config"
 	"tukuyomi/internal/proxystickysession"
+	"tukuyomi/internal/requestpath"
+	"tukuyomi/internal/waf"
 )
 
 func mustValidateProxyRulesRaw(t *testing.T, raw string) ProxyRulesConfig {
@@ -769,12 +779,15 @@ func TestProxyRoutePrefixRewriteBoundaries(t *testing.T) {
 
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			got, err := rewriteProxyRoutePath(tt.originalPath, match, tt.rewritePrefix)
+			got, rawPath, err := rewriteProxyRoutePath(tt.originalPath, match, tt.rewritePrefix)
 			if err != nil {
 				t.Fatalf("rewriteProxyRoutePath: %v", err)
 			}
 			if got != tt.wantPath {
 				t.Fatalf("rewritten_path=%s want=%s", got, tt.wantPath)
+			}
+			if rawPath != "" {
+				t.Fatalf("rewritten raw path=%s for a path without escapes", rawPath)
 			}
 			if strings.Contains(got, "//") && got != "/" {
 				t.Fatalf("rewritten_path contains double slash: %s", got)
@@ -1964,5 +1977,351 @@ func TestServeProxyResponseHeaderSanitizeWinsAfterRouteHeaders(t *testing.T) {
 	}
 	if got := rec.Header().Get("X-Response-Ok"); got != "route" {
 		t.Fatalf("x-response-ok=%q", got)
+	}
+}
+
+const requestPathRoutesForTest = `{
+  "upstreams": [
+    { "name": "app", "url": "http://127.0.0.1:8081", "enabled": true },
+    { "name": "legacy", "url": "http://127.0.0.1:8083/base", "enabled": true }
+  ],
+  "routes": [
+    { "name": "off", "priority": 1, "enabled": false,
+      "match": { "path": { "type": "prefix", "value": "/" } },
+      "access": { "deny_cidrs": ["0.0.0.0/0"] },
+      "action": { "upstream": "app" } },
+    { "name": "other-host", "priority": 2,
+      "match": { "hosts": ["other.example"], "path": { "type": "prefix", "value": "/" } },
+      "access": { "deny_cidrs": ["0.0.0.0/0"] },
+      "action": { "upstream": "app" } },
+    { "name": "public", "priority": 5,
+      "match": { "path": { "type": "prefix", "value": "/public" } },
+      "action": { "upstream": "app" } },
+    { "name": "admin", "priority": 10,
+      "match": { "path": { "type": "prefix", "value": "/admin" } },
+      "access": { "allow_cidrs": ["10.0.0.0/8"] },
+      "action": { "upstream": "app" } },
+    { "name": "login", "priority": 20,
+      "match": { "path": { "type": "exact", "value": "/login" } },
+      "access": { "allow_cidrs": ["10.0.0.0/8"] },
+      "action": { "upstream": "app" } },
+    { "name": "matrix", "priority": 25,
+      "match": { "path": { "type": "regex", "value": "^/files/[^/]*;v=[0-9]+$" } },
+      "action": { "upstream": "app" } },
+    { "name": "api", "priority": 26,
+      "match": { "path": { "type": "prefix", "value": "/api" } },
+      "action": { "upstream": "app", "request_headers": { "remove": ["X-User"] } } },
+    { "name": "legacy", "priority": 30,
+      "match": { "path": { "type": "prefix", "value": "/legacy/app" } },
+      "action": { "upstream": "legacy", "path_rewrite": { "prefix": "/new" } } }
+  ],
+  "default_route": { "name": "default", "action": { "upstream": "app" } }
+}`
+
+func TestProxyRouteReadsEverySpellingOfThePath(t *testing.T) {
+	cfg := mustValidateProxyRulesRaw(t, requestPathRoutesForTest)
+	const inside, outside = "10.1.2.3", "203.0.113.9"
+	for _, tc := range []struct {
+		target    string
+		route     string
+		refusedBy string // for a client outside allow_cidrs
+		refusal   string
+	}{
+		{"/admin", "admin", "admin", ""},
+		{"/admin/", "admin", "admin", ""},
+		{"//admin", "admin", "admin", ""},
+		{"/%2fadmin", "admin", "admin", ""},
+		{"/%5cadmin", "admin", "admin", ""},
+		{"/admin%5cx", "admin", "admin", ""},
+		{"/admin;x=1", "admin", "admin", ""},
+		{"/%61dmin", "admin", "admin", ""},
+		{"/%2561dmin", "admin", "admin", ""},
+		{"/./admin", "admin", "admin", requestpath.RefusalDotSegment},
+		{"/x/../admin", "admin", "admin", requestpath.RefusalDotSegment},
+		{"/x/..;/admin", "admin", "admin", requestpath.RefusalDotSegment},
+		{"/x/..%2fadmin", "admin", "admin", requestpath.RefusalDotSegment},
+		// The route of each reading has a say, not only the selected one.
+		{"/public/../admin", "public", "admin", requestpath.RefusalDotSegment},
+		{"/public/%252e%252e/admin", "public", "admin", requestpath.RefusalDotSegment},
+
+		// An exact route is selected for its path only, but its access holds
+		// with a trailing slash too.
+		{"/login", "login", "login", ""},
+		{"//login", "login", "login", ""},
+		{"/login;x", "login", "login", ""},
+		{"/login/", "default", "login", ""},
+		{"//login/", "default", "login", ""},
+		{"/loginx", "default", "", ""},
+		{"/login/x", "default", "", ""},
+
+		{"/files/a;v=1", "matrix", "", ""},
+		{"/files/a;v=x", "default", "", ""},
+		{"/api/x", "api", "", ""},
+		{"//api/x", "api", "", ""},
+		{"/adminx", "default", "", ""},
+		{"/ADMIN", "default", "", ""},
+		{"/a..", "default", "", ""},
+		{"/a/..b", "default", "", ""},
+		{"/.well-known/x", "default", "", ""},
+		{"/admin%20", "default", "", ""},
+		{"/a%00", "default", "", requestpath.RefusalControlCharacter},
+	} {
+		req := httptest.NewRequest(http.MethodGet, "http://proxy.example"+tc.target, nil)
+		got, err := resolveProxyRouteClassification(req, cfg)
+		if err != nil {
+			t.Errorf("%s: %v", tc.target, err)
+			continue
+		}
+		if got.RouteName != tc.route || got.PathRefusal != tc.refusal {
+			t.Errorf("%s: route=%q refusal=%q, want %q %q", tc.target, got.RouteName, got.PathRefusal, tc.route, tc.refusal)
+		}
+		allowed, refusedBy, _, _ := proxyRouteAccessRulesAllowed(got.AccessRules, outside)
+		if allowed != (tc.refusedBy == "") || refusedBy != tc.refusedBy {
+			t.Errorf("%s: allowed=%v refused by %q, want refused by %q", tc.target, allowed, refusedBy, tc.refusedBy)
+		}
+		if allowed, refusedBy, _, _ := proxyRouteAccessRulesAllowed(got.AccessRules, inside); !allowed {
+			t.Errorf("%s: a client in allow_cidrs is refused by %q", tc.target, refusedBy)
+		}
+	}
+}
+
+// The route that the path as received selects keeps its say, so that no request
+// is allowed that the literal reading alone would refuse.
+func TestProxyRouteAccessIsNeverLooserThanTheReceivedPath(t *testing.T) {
+	routes := []string{
+		`{"name":"exact-slash","match":{"path":{"type":"exact","value":"/a/"}},"access":{"allow_cidrs":["10.0.0.0/8"]},"action":{"upstream":"app"}}`,
+		`{"name":"exact","match":{"path":{"type":"exact","value":"/a"}},"access":{"allow_cidrs":["10.0.0.0/8"]},"action":{"upstream":"app"}}`,
+		`{"name":"open","match":{"path":{"type":"prefix","value":"/a"}},"action":{"upstream":"app"}}`,
+		`{"name":"closed","match":{"path":{"type":"prefix","value":"/b"}},"access":{"deny_cidrs":["203.0.113.0/24"]},"action":{"upstream":"app"}}`,
+		`{"name":"regex","match":{"path":{"type":"regex","value":"^//|;|%2e"}},"access":{"allow_cidrs":["10.0.0.0/8"]},"action":{"upstream":"app"}}`,
+	}
+	parts := []string{"", "a", "b", "a;x", "..", "%2e%2e", "%252e%252e", "a%2fb", "a%5cb", "%61"}
+	var paths []string
+	for _, x := range parts {
+		for _, y := range parts {
+			for _, z := range parts {
+				paths = append(paths, "/"+x+"/"+y+"/"+z)
+			}
+		}
+		paths = append(paths, "/"+x)
+	}
+	for _, defaultAccess := range []string{"", `"access":{"allow_cidrs":["10.0.0.0/8"]},`} {
+		for shift := range routes {
+			order := slices.Concat(routes[shift:], routes[:shift])
+			for i := range order {
+				order[i] = strings.Replace(order[i], `{"name"`, `{"priority":`+strconv.Itoa(i+1)+`,"name"`, 1)
+			}
+			cfg := mustValidateProxyRulesRaw(t, `{"upstreams":[{"name":"app","url":"http://127.0.0.1:8081","enabled":true}],"routes":[`+
+				strings.Join(order, ",")+`],"default_route":{"name":"default",`+defaultAccess+`"action":{"upstream":"app"}}}`)
+			for _, path := range paths {
+				u, err := url.ParseRequestURI(path)
+				if err != nil {
+					t.Fatal(err)
+				}
+				access := cfg.DefaultRoute.Access
+				for _, i := range proxyRouteOrder(cfg) {
+					if proxyRouteMatchesRoute(&cfg.Routes[i], "proxy.example", u.Path) {
+						access = cfg.Routes[i].Access
+						break
+					}
+				}
+				before, _, _ := proxyRouteAccessAllowed(access, "203.0.113.9")
+				req := httptest.NewRequest(http.MethodGet, "http://proxy.example/", nil)
+				req.URL = u
+				got, err := resolveProxyRouteClassification(req, cfg)
+				if err != nil {
+					t.Fatal(err)
+				}
+				if after, _, _, _ := proxyRouteAccessRulesAllowed(got.AccessRules, "203.0.113.9"); after && !before {
+					t.Errorf("order %d, %s: allowed, but the received path alone is refused", shift, path)
+				}
+			}
+		}
+	}
+}
+
+func TestProxyRouteRewriteKeepsWhatFollowsThePrefix(t *testing.T) {
+	cfg := mustValidateProxyRulesRaw(t, requestPathRoutesForTest)
+	for _, tc := range []struct {
+		target  string
+		final   string
+		refusal string
+	}{
+		{"/legacy/app", "/base/new", ""},
+		{"/legacy/app/", "/base/new/", ""},
+		{"/legacy/app/x", "/base/new/x", ""},
+		{"//legacy//app/x", "/base/new/x", ""},
+		{"/legacy;p=1/app;q/x", "/base/new/x", ""},
+		{"/%6cegacy/app/x", "/base/new/x", ""},
+		{"/legacy/app/a%2Fb;c//d", "/base/new/a%2Fb;c//d", ""},
+		{"/legacy/app/%61", "/base/new/%61", ""},
+		{"/legacy/app/a%252Fb", "/base/new/a%252Fb", ""},
+		{"/legacy%2fapp/x", "", proxyRoutePathRefusalPrefix},
+		{"/legacy/app%2fx", "", proxyRoutePathRefusalPrefix},
+		{"/%256cegacy/app/x", "", proxyRoutePathRefusalPrefix},
+		// The dot segment is the reason, whatever the prefix looks like.
+		{"/legacy/app/../../x", "", requestpath.RefusalDotSegment},
+		{"/x/../legacy/app/y", "", requestpath.RefusalDotSegment},
+	} {
+		req := httptest.NewRequest(http.MethodGet, "http://proxy.example"+tc.target, nil)
+		d, err := resolveProxyRouteDecision(req, cfg, nil)
+		if err != nil {
+			t.Errorf("%s: %v", tc.target, err)
+			continue
+		}
+		if d.Classification.PathRefusal != tc.refusal {
+			t.Errorf("%s: refusal=%q want %q", tc.target, d.Classification.PathRefusal, tc.refusal)
+		}
+		if tc.refusal != "" {
+			continue
+		}
+		final := finalProxyRouteURL(d.Target, d.RewrittenPath, d.RewrittenRawPath, d.RewrittenQuery)
+		if want := "http://127.0.0.1:8083" + tc.final; d.RouteName != "legacy" || final != want {
+			t.Errorf("%s: route=%q final=%q want %q", tc.target, d.RouteName, final, want)
+		}
+	}
+}
+
+func TestRewriteProxyRoutePathForms(t *testing.T) {
+	for _, tc := range []struct {
+		path, matchType, value, prefix string
+		want, wantRaw                  string
+	}{
+		{"/login", "exact", "/login", "/new", "/new", ""},
+		{"//login", "exact", "/login", "/new", "/new", ""},
+		{"/x/y", "prefix", "/", "/new", "/new/x/y", ""},
+		{"/", "prefix", "/", "/new", "/new/", ""},
+		{"/a%2Fb", "prefix", "/", "/new", "/new/a/b", "/new/a%2Fb"},
+		{"/a/x", "prefix", "/a", "/", "/x", ""},
+		{"/a/x%2Fy", "prefix", "/a", "/new app", "/new app/x/y", "/new%20app/x%2Fy"},
+		{"/a;v/x", "prefix", "/a;v", "/new", "/new/x", ""},
+		{"/a//b/x", "prefix", "/a//b", "/new", "/new/x", ""},
+	} {
+		match := normalizeProxyRoutePathMatch(&ProxyRoutePathMatch{Type: tc.matchType, Value: tc.value})
+		got, raw, err := rewriteProxyRoutePath(tc.path, match, tc.prefix)
+		if err != nil || got != tc.want || raw != tc.wantRaw {
+			t.Errorf("%s %s=%s to %s: %q %q %v, want %q %q", tc.path, tc.matchType, tc.value, tc.prefix, got, raw, err, tc.want, tc.wantRaw)
+		}
+	}
+}
+
+func TestProxyRouteDryRunReportsARefusedPath(t *testing.T) {
+	cfg := mustValidateProxyRulesRaw(t, requestPathRoutesForTest)
+	for target, want := range map[string]string{
+		"/x/../admin":     requestpath.RefusalDotSegment,
+		"/legacy%2fapp/x": proxyRoutePathRefusalPrefix,
+	} {
+		if _, err := proxyRouteDryRun(cfg, "proxy.example", target); err == nil || !strings.Contains(err.Error(), want) {
+			t.Errorf("%s: err=%v, want the reason %s", target, err, want)
+		}
+	}
+	if got, err := proxyRouteDryRun(cfg, "proxy.example", "//admin"); err != nil || got.RouteName != "admin" {
+		t.Errorf("//admin: route=%q err=%v", got.RouteName, err)
+	}
+}
+
+// The WAF answers first, so an attack that it knows keeps its status and its
+// record. What it lets pass, or does not see at all, is refused then.
+func TestProxyRefusesAmbiguousPathsAfterTheWAF(t *testing.T) {
+	r, recorder := startBodyInspectionProxyForTest(t, 1024, config.WAFRequestBodyOversizeInspectPrefix)
+	if _, _, err := getLogsStatsStore().writeWAFRuleAssetsVersion("", []wafRuleAssetVersion{{
+		Path: config.DefaultBaseRuleAssetPath,
+		Kind: wafRuleAssetKindBase,
+		Raw:  []byte("SecRuleEngine On\nSecRule REQUEST_URI \"@contains etc/passwd\" \"id:100001,phase:1,deny,status:403,log\"\n"),
+	}}, configVersionSourceImport, "", "test waf asset import", 0); err != nil {
+		t.Fatalf("write waf rule assets: %v", err)
+	}
+	if err := waf.ReloadBaseWAF(); err != nil {
+		t.Fatalf("reload waf: %v", err)
+	}
+	prevBypass := bypassconf.GetFile()
+	t.Cleanup(func() { bypassconf.SetFile(prevBypass) })
+	file, err := bypassconf.Parse("/static/\n")
+	if err != nil {
+		t.Fatal(err)
+	}
+	bypassconf.SetFile(file)
+	srv, addr := nativeHTTP1StartTestServer(t, r)
+	defer srv.Close()
+
+	conn, err := net.Dial("tcp", addr)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer conn.Close()
+	_ = conn.SetDeadline(time.Now().Add(20 * time.Second))
+	br := bufio.NewReader(conn)
+	wantReasons := map[string]int{}
+	wantBlocks, wantForwarded := 0, 0
+	// One connection for all: a refusal leaves it usable, also when a part of
+	// the body was not read, because no WAF looked at it or because it is
+	// longer than the inspection limit.
+	long := strings.Repeat("a=1&", 1024)
+	for _, tc := range []struct {
+		line   string
+		body   string
+		status int
+		reason string
+	}{
+		{"GET /ok", "", http.StatusOK, ""},
+		{"GET //ok", "", http.StatusOK, ""},
+		{"GET http://example.com", "", http.StatusOK, ""},
+		{"OPTIONS *", "", http.StatusOK, ""},
+		{"GET *", "", http.StatusBadRequest, requestpath.RefusalAsteriskTarget},
+		{"GET /x/../admin", "", http.StatusBadRequest, requestpath.RefusalDotSegment},
+		{"GET /x/%252e%252e/admin", "", http.StatusBadRequest, requestpath.RefusalDotSegment},
+		{"GET /a%0ab", "", http.StatusBadRequest, requestpath.RefusalControlCharacter},
+		{"GET /x/../etc/passwd", "", http.StatusForbidden, ""},
+		{"POST /x/../form", long, http.StatusBadRequest, requestpath.RefusalDotSegment},
+		{"POST /static/./form", long, http.StatusBadRequest, requestpath.RefusalDotSegment},
+		{"GET /static/a.css", "", http.StatusOK, ""},
+	} {
+		request := tc.line + " HTTP/1.1\r\nHost: example.com\r\n"
+		if tc.body != "" {
+			request += "Content-Type: application/x-www-form-urlencoded\r\nContent-Length: " + strconv.Itoa(len(tc.body)) + "\r\n"
+		}
+		if _, err := io.WriteString(conn, request+"\r\n"+tc.body); err != nil {
+			t.Fatalf("write %s: %v", tc.line, err)
+		}
+		resp, err := http.ReadResponse(br, nil)
+		if err != nil {
+			t.Fatalf("read the answer to %s: %v", tc.line, err)
+		}
+		body, _ := io.ReadAll(resp.Body)
+		_ = resp.Body.Close()
+		if resp.StatusCode != tc.status {
+			t.Errorf("%s: status=%d want %d", tc.line, resp.StatusCode, tc.status)
+		}
+		switch {
+		case tc.reason != "":
+			wantReasons[tc.reason]++
+			if string(body) != `{"error":"invalid request path"}` || resp.Header.Get("Cache-Control") != "no-store" {
+				t.Errorf("%s: body=%q headers=%v", tc.line, body, resp.Header)
+			}
+		case tc.status == http.StatusForbidden:
+			wantBlocks++
+		default:
+			wantForwarded++
+		}
+	}
+
+	if got := len(recorder.snapshot()); got != wantForwarded {
+		t.Errorf("the upstream got %d requests, want %d", got, wantForwarded)
+	}
+	events := readProxyLogEvents(t)
+	reasons := map[string]int{}
+	for _, evt := range events {
+		if fmt.Sprint(evt["event"]) == "proxy_request_path_block" {
+			reasons[fmt.Sprint(evt["reason"])]++
+			if intValue(evt["status"]) != http.StatusBadRequest {
+				t.Errorf("event status=%v", evt["status"])
+			}
+		}
+	}
+	if fmt.Sprint(reasons) != fmt.Sprint(wantReasons) {
+		t.Errorf("events by reason=%v want %v", reasons, wantReasons)
+	}
+	if got := countProxyLogEvents(events, "waf_block"); got != wantBlocks {
+		t.Errorf("waf_block events=%d want %d", got, wantBlocks)
 	}
 }

@@ -600,6 +600,8 @@ func normalizeStatsRuleIDForEvent(event string, fields map[string]any) string {
 		return requestmeta.NormalizeCountryFromAny(fields["country"])
 	case "proxy_route_access_block":
 		return firstNonEmptyStatsValue(fields["reason"], fields["selected_route"])
+	case "proxy_request_path_block":
+		return firstNonEmptyStatsValue(fields["reason"])
 	case "ip_reputation":
 		return firstNonEmptyStatsValue(fields["host_scope"])
 	case "bot_challenge", "bot_quarantine":
@@ -629,7 +631,7 @@ func securityBlockFamilyForEvent(event string, status int) string {
 		return "rate_limit"
 	case "country_block":
 		return "country_block"
-	case "proxy_route_access_block":
+	case "proxy_route_access_block", "proxy_request_path_block":
 		return "route_access"
 	case "ip_reputation":
 		return "ip_reputation"

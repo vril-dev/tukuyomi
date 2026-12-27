@@ -193,6 +193,10 @@ change `REQUEST_URI`; a rewrite rule that changed the path or the query
 replaces it with the rewritten target. Before 1.7.3, `REQUEST_URI` held the
 decoded path.
 
+From 1.7.5, white space at the end of a path is a part of the name:
+`/login.php%20` does not run `login.php`. Access rules apply to every
+spelling of a path (A.5.14).
+
 ### 10.4.2 Basic flow
 
 1. Open `/runtime-apps`.
@@ -477,6 +481,17 @@ The command is resolved under `app_root` and is executed without a
 shell. Absolute commands and `..` escapes are rejected. If `run_user` or
 `run_group` is configured, tukuyomi can switch identity only when the
 process has the required OS privilege.
+
+Because of this, permission to save Runtime Apps is permission to run
+programs on the Gateway host:
+
+- Give admin sign-ins and access tokens that can write only to people who
+  may also run programs on that host.
+- Without `run_user`, a daemon runs as the user of the Gateway. When the
+  Gateway runs as root, that is root: set `run_user` to a dedicated user.
+- Do not let a less trusted user write to `app_root`, to the directory of
+  the command, or to a directory above them. Who can replace the command
+  runs a program as the user of the daemon.
 
 Two daemon apps cannot have names that differ only in case, because their
 process is named after the app in lower case. Validate and save refuse such

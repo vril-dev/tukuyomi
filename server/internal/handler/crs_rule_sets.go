@@ -190,7 +190,7 @@ func PutCRSRuleSets(c *gin.Context) {
 	}
 
 	now := time.Now().UTC()
-	rec, err = store.writeCRSDisabledConfigVersion(expectedETag, disabledNames, configVersionSourceApply, "", "crs disabled update", 0)
+	rec, err = store.writeCRSDisabledConfigVersion(expectedETag, disabledNames, configVersionSourceApply, adminAuditActor(c), "crs disabled update", 0)
 	if err != nil {
 		if errors.Is(err, errConfigVersionConflict) {
 			c.JSON(http.StatusConflict, gin.H{"error": "conflict", "currentETag": policyConfigConflictETag(store, crsDisabledConfigDomain)})

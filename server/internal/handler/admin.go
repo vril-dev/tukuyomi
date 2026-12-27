@@ -685,7 +685,7 @@ func PutRules(c *gin.Context) {
 		return
 	}
 
-	rec, asset, err := writeWAFRuleAssetUpdateForKindEnabled(target, kind, []byte(in.Raw), in.Enabled, domainETag, ruleAssetWriteReason(kind))
+	rec, asset, err := writeWAFRuleAssetUpdateForKindEnabled(target, kind, []byte(in.Raw), in.Enabled, domainETag, adminAuditActor(c), ruleAssetWriteReason(kind))
 	if err != nil {
 		c.JSON(http.StatusInternalServerError, gin.H{"error": err.Error()})
 		return
@@ -694,9 +694,9 @@ func PutRules(c *gin.Context) {
 	if kind == wafRuleAssetKindBase {
 		if err := waf.ReloadBaseWAF(); err != nil {
 			if existed {
-				_, _, _ = writeWAFRuleAssetUpdateForKindEnabled(target, kind, curRaw, &curEnabled, rec.ETag, "base rule rollback after reload failure")
+				_, _, _ = writeWAFRuleAssetUpdateForKindEnabled(target, kind, curRaw, &curEnabled, rec.ETag, adminAuditActor(c), "base rule rollback after reload failure")
 			} else {
-				_, _ = deleteWAFRuleAssetForKind(target, kind, rec.ETag, "base rule create rollback after reload failure")
+				_, _ = deleteWAFRuleAssetForKind(target, kind, rec.ETag, adminAuditActor(c), "base rule create rollback after reload failure")
 			}
 			_ = waf.ReloadBaseWAF()
 			c.JSON(http.StatusInternalServerError, gin.H{
@@ -751,14 +751,14 @@ func DeleteRuleAsset(c *gin.Context) {
 		c.JSON(http.StatusInternalServerError, gin.H{"error": err.Error()})
 		return
 	}
-	rec, err := deleteWAFRuleAssetForKind(target, kind, domainETag, ruleAssetDeleteReason(kind))
+	rec, err := deleteWAFRuleAssetForKind(target, kind, domainETag, adminAuditActor(c), ruleAssetDeleteReason(kind))
 	if err != nil {
 		c.JSON(http.StatusInternalServerError, gin.H{"error": err.Error()})
 		return
 	}
 	if kind == wafRuleAssetKindBase {
 		if err := waf.ReloadBaseWAF(); err != nil {
-			_, _, _ = writeWAFRuleAssetUpdateForKindEnabled(target, kind, curRaw, &curEnabled, rec.ETag, "base rule delete rollback after reload failure")
+			_, _, _ = writeWAFRuleAssetUpdateForKindEnabled(target, kind, curRaw, &curEnabled, rec.ETag, adminAuditActor(c), "base rule delete rollback after reload failure")
 			_ = waf.ReloadBaseWAF()
 			c.JSON(http.StatusInternalServerError, gin.H{"error": fmt.Sprintf("reload failed and rollback applied: %v", err)})
 			return
@@ -821,13 +821,13 @@ func PutRuleAssetOrder(c *gin.Context) {
 		}
 		nextOrder = append(nextOrder, wafRuleAssetVersion{Path: target, Kind: kind})
 	}
-	nextRec, nextAssets, err := reorderBaseWAFRuleAssets(nextOrder, rec.ETag, "base rule asset order update")
+	nextRec, nextAssets, err := reorderBaseWAFRuleAssets(nextOrder, rec.ETag, adminAuditActor(c), "base rule asset order update")
 	if err != nil {
 		c.JSON(http.StatusInternalServerError, gin.H{"error": err.Error()})
 		return
 	}
 	if err := waf.ReloadBaseWAF(); err != nil {
-		_, _, _ = reorderBaseWAFRuleAssets(previous, nextRec.ETag, "base rule asset order rollback after reload failure")
+		_, _, _ = reorderBaseWAFRuleAssets(previous, nextRec.ETag, adminAuditActor(c), "base rule asset order rollback after reload failure")
 		_ = waf.ReloadBaseWAF()
 		c.JSON(http.StatusInternalServerError, gin.H{"error": fmt.Sprintf("reload failed and rollback applied: %v", err)})
 		return

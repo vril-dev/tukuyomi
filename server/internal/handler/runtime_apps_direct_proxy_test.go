@@ -1203,6 +1203,12 @@ func TestServeProxyRunsFastCGITryFilesAndStaticAssets(t *testing.T) {
 		{"/users", "/users"},
 		{"/old/x?id=7", "/new/x"},
 		{"/old/a%2Fb?id=7", "/new/a/b"},
+		// White space at the end is a part of the name: the file and the script
+		// without it are not served.
+		{"/old/x%20?id=7", "/new/x%20"},
+		{"/style.css%20?id=7", "/style.css%20?id=7"},
+		{"/style.css%C2%A0?id=7", "/style.css%C2%A0?id=7"},
+		{"/style.css%E3%80%80?id=7", "/style.css%E3%80%80?id=7"},
 	} {
 		req := httptest.NewRequest(http.MethodGet, "http://app.example.com"+tc.target, nil)
 		decision, err := resolveProxyRouteDecision(req, currentProxyConfig(), proxyRuntimeHealth())

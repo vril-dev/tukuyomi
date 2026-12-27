@@ -237,6 +237,12 @@ daemon Runtime App の必須項目は次のとおりです。
 
 daemon mode では、`hostname`、`listen_port`、`document_root`、rewrite、アクセスルール、Basic 認証などの web runtime 用項目を拒否します。`runtime_id` も空のままです。Gateway は `command` を `app_root` 配下の相対パスとして解決し、シェルを介さずに実行します。絶対パスや `..` による親ディレクトリへの脱出は拒否されます。
 
+このため、Runtime Apps を保存できる権限は、Gateway のホストでプログラムを動かせる権限と同じです。
+
+- 管理画面へのサインインと、書き込みのできるアクセストークンは、そのホストでプログラムを動かしてよい人にだけ渡してください。
+- `run_user` を省くと、daemon は Gateway と同じユーザーで動きます。Gateway が root で動いていれば root になるので、専用のユーザーを `run_user` に指定してください。
+- `app_root`、コマンドのあるディレクトリ、その上位のディレクトリには、信頼度の低いユーザーが書き込めないようにしてください。コマンドを差し替えられるユーザーは、daemon のユーザーとしてプログラムを動かせます。
+
 2 つの daemon app の名前が、大文字と小文字の違いだけになることは認めません。PSGI app どうしも同じです。プロセス名には app の名前を小文字にしたものを使うためです。このような名前は、検証と保存で拒否します。保存済みの設定にすでにある場合、読み込みはできますが、どちらかの名前を変えるまで保存できません。
 
 daemon Runtime App は generated proxy target や route を作りません。HTTP の管理エンドポイントを公開する場合だけ、Proxy Rules で明示的な upstream と route を作成してください。MQTT など非 HTTP の待ち受けは、プロトコル専用の traffic control layer を設定するまでは、専用のローカルネットワークまたは VLAN に閉じます。

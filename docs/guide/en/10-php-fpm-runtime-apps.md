@@ -482,6 +482,17 @@ shell. Absolute commands and `..` escapes are rejected. If `run_user` or
 `run_group` is configured, tukuyomi can switch identity only when the
 process has the required OS privilege.
 
+Because of this, permission to save Runtime Apps is permission to run
+programs on the Gateway host:
+
+- Give admin sign-ins and access tokens that can write only to people who
+  may also run programs on that host.
+- Without `run_user`, a daemon runs as the user of the Gateway. When the
+  Gateway runs as root, that is root: set `run_user` to a dedicated user.
+- Do not let a less trusted user write to `app_root`, to the directory of
+  the command, or to a directory above them. Who can replace the command
+  runs a program as the user of the daemon.
+
 Two daemon apps cannot have names that differ only in case, because their
 process is named after the app in lower case. Validate and save refuse such
 names. A stored configuration that already has them still loads, but cannot

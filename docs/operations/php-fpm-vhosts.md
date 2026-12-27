@@ -245,6 +245,17 @@ Daemon mode rejects web runtime fields such as `hostname`, `listen_port`,
 `runtime_id` empty. Gateway resolves `command` under `app_root`, executes it
 without a shell, and rejects absolute paths or `..` escapes.
 
+Permission to save Runtime Apps is therefore permission to run programs on the
+Gateway host:
+
+- Give admin sign-ins and access tokens that can write only to people who may
+  also run programs on that host.
+- Without `run_user`, a daemon runs as the user of the Gateway. When the Gateway
+  runs as root, that is root: set `run_user` to a dedicated user.
+- Do not let a less trusted user write to `app_root`, to the directory of the
+  command, or to a directory above them. Who can replace the command runs a
+  program as the user of the daemon.
+
 Two daemon apps, and likewise two PSGI apps, cannot have names that differ only in case, because their process is named after the app in lower case. Validate and save refuse such names. A stored configuration that already has them still loads, but cannot be saved until one of them is renamed.
 
 Daemon Runtime Apps do not create generated proxy targets or routes. Publish

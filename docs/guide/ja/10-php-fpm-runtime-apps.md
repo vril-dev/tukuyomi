@@ -459,6 +459,17 @@ daemon の必須項目は次のとおりです。
 を指定した場合、tukuyomi がその OS user / group へ切り替えられる権限を持つ
 ときだけ起動できます。
 
+このため、Runtime Apps を保存できる権限は、Gateway の host でプログラムを
+動かせる権限と同じです。
+
+- 管理画面へのサインインと、書き込みのできる access token は、その host で
+  プログラムを動かしてよい人にだけ渡す
+- `run_user` を省くと、daemon は Gateway と同じ user で動く。Gateway が root で
+  動いていれば root になるので、専用の user を `run_user` に指定する
+- `app_root`、command のある directory、その上位の directory には、信頼度の低い
+  user が書き込めないようにする。command を差し替えられる user は、daemon の
+  user としてプログラムを動かせる
+
 process の名前には app の名前を小文字にしたものを使うため、大文字と小文字の
 違いだけの名前を持つ daemon app は 2 つ登録できません。検証と保存で拒否します。
 保存済みの設定にすでにある場合、読み込みはできますが、どちらかの名前を変える

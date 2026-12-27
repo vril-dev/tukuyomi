@@ -2,6 +2,7 @@ package handler
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"net"
 	"net/http"
@@ -14,6 +15,7 @@ import (
 	"time"
 
 	"tukuyomi/internal/proxystickysession"
+	"tukuyomi/internal/requestpath"
 )
 
 var proxyRouteHeaderNamePattern = regexp.MustCompile("^[!#$%&'*+\\-.^_`|~0-9A-Za-z]+$")
@@ -148,7 +150,7 @@ type proxyRouteDecision struct {
 	RewrittenPath        string
 	RewrittenRawPath     string
 	RewrittenQuery       string
-	Access               *ProxyRouteAccess
+	AccessRules          []proxyRouteAccessRule
 	SelectedUpstream     string
 	SelectedUpstreamURL  string
 	SelectedHTTP2Mode    string
@@ -175,7 +177,7 @@ type proxyRouteClassification struct {
 	RewrittenRawPath  string
 	RewrittenQuery    string
 	RewrittenHost     string
-	Access            *ProxyRouteAccess
+	AccessRules       []proxyRouteAccessRule
 	TargetCandidates  []proxyRouteTargetCandidate
 	TargetSelection   proxyRouteTargetSelectionOptions
 	RetryPolicy       proxyRetryPolicy
@@ -183,6 +185,15 @@ type proxyRouteClassification struct {
 	RequestHeaderOps  ProxyRouteHeaderOperations
 	ResponseHeaderOps ProxyRouteHeaderOperations
 	LogSelection      bool
+	// PathRefusal is the reason why the request must not be forwarded, or "".
+	PathRefusal string
+}
+
+// proxyRouteAccessRule is the access setting of a route and the name of the
+// route, for the log.
+type proxyRouteAccessRule struct {
+	RouteName string
+	Access    *ProxyRouteAccess
 }
 
 type proxyRouteTransportSelection struct {
@@ -648,6 +659,17 @@ func proxyRouteAccessAllowed(access *ProxyRouteAccess, clientIP string) (bool, s
 		}
 	}
 	return false, "allow_miss", ""
+}
+
+// proxyRouteAccessRulesAllowed reports whether every rule allows the client.
+// Otherwise it names the route that refuses and why.
+func proxyRouteAccessRulesAllowed(rules []proxyRouteAccessRule, clientIP string) (allowed bool, routeName string, reason string, matchedCIDR string) {
+	for _, rule := range rules {
+		if allowed, reason, matchedCIDR := proxyRouteAccessAllowed(rule.Access, clientIP); !allowed {
+			return false, rule.RouteName, reason, matchedCIDR
+		}
+	}
+	return true, "", "", ""
 }
 
 func proxyRouteAccessSourceIP(req *http.Request) string {
@@ -1212,7 +1234,7 @@ func combineProxyRouteDecision(classification proxyRouteClassification, selectio
 		RewrittenPath:        classification.RewrittenPath,
 		RewrittenRawPath:     classification.RewrittenRawPath,
 		RewrittenQuery:       classification.RewrittenQuery,
-		Access:               classification.Access,
+		AccessRules:          classification.AccessRules,
 		SelectedUpstream:     selection.SelectedUpstream,
 		SelectedUpstreamURL:  selection.SelectedUpstreamURL,
 		SelectedHTTP2Mode:    selection.SelectedHTTP2Mode,
@@ -1261,8 +1283,8 @@ func splitProxyRouteDecision(decision proxyRouteDecision) (proxyRouteClassificat
 	if classification.RewrittenQuery == "" {
 		classification.RewrittenQuery = decision.RewrittenQuery
 	}
-	if classification.Access == nil {
-		classification.Access = decision.Access
+	if classification.AccessRules == nil {
+		classification.AccessRules = decision.AccessRules
 	}
 	if len(classification.TargetCandidates) == 0 && len(decision.OrderedTargets) > 0 {
 		classification.TargetCandidates = append([]proxyRouteTargetCandidate(nil), decision.OrderedTargets...)
@@ -1427,30 +1449,34 @@ func resolveProxyRouteClassificationWithHealth(req *http.Request, cfg ProxyRules
 	if originalPath == "" {
 		originalPath = "/"
 	}
-	originalRawPath := proxyRouteRawPath(req)
 	originalHost := strings.TrimSpace(req.Host)
+	paths := requestpath.FromURL(req.URL)
 
+	// A route applies when any reading of the path matches it, so that another
+	// spelling of its path does not lead around its header operations.
 	for _, idx := range proxyRouteOrder(cfg) {
-		route := cfg.Routes[idx]
+		route := &cfg.Routes[idx]
 		if !proxyRouteEnabled(route.Enabled) {
 			continue
 		}
-		if !proxyRouteMatchesRoute(route, originalHost, originalPath) {
+		if !paths.Any(func(path string) bool { return proxyRouteMatchesRoute(route, originalHost, path) }) {
 			continue
 		}
-		classification, err := buildProxyRouteClassification(req, originalHost, originalPath, originalRawPath, route.Name, proxyRouteResolutionRoute, route.Match.Path, route.Access, route.Action, cfg, health)
+		classification, err := buildProxyRouteClassification(req, originalHost, originalPath, route.Name, proxyRouteResolutionRoute, route.Match.Path, route.Action, cfg, health)
 		if err != nil {
 			return proxyRouteClassification{}, err
 		}
+		classification.AccessRules = proxyRouteAccessRules(cfg, originalHost, paths)
 		classification.LogSelection = true
 		return classification, nil
 	}
 
 	if cfg.DefaultRoute != nil && proxyRouteEnabled(cfg.DefaultRoute.Enabled) {
-		classification, err := buildProxyRouteClassification(req, originalHost, originalPath, originalRawPath, cfg.DefaultRoute.Name, proxyRouteResolutionDefault, nil, cfg.DefaultRoute.Access, cfg.DefaultRoute.Action, cfg, health)
+		classification, err := buildProxyRouteClassification(req, originalHost, originalPath, cfg.DefaultRoute.Name, proxyRouteResolutionDefault, nil, cfg.DefaultRoute.Action, cfg, health)
 		if err != nil {
 			return proxyRouteClassification{}, err
 		}
+		classification.AccessRules = proxyRouteAccessRules(cfg, originalHost, paths)
 		classification.LogSelection = true
 		return classification, nil
 	}
@@ -1458,7 +1484,59 @@ func resolveProxyRouteClassificationWithHealth(req *http.Request, cfg ProxyRules
 	return proxyRouteClassification{}, fmt.Errorf("no proxy route matched; configure routes or default_route")
 }
 
-func buildProxyRouteClassification(req *http.Request, originalHost string, originalPath string, originalRawPath string, routeName string, source proxyRouteResolutionSource, match *ProxyRoutePathMatch, access *ProxyRouteAccess, action ProxyRouteAction, cfg ProxyRulesConfig, health *upstreamHealthMonitor) (proxyRouteClassification, error) {
+// proxyRouteAccessRules returns the access settings that a request has to pass:
+// for each reading of its path, the one of the route that this reading alone
+// selects. An "exact" route counts for its path with and without a trailing
+// slash here, because most upstreams serve the same resource for both; the route
+// that is selected without this tolerance counts as well.
+func proxyRouteAccessRules(cfg ProxyRulesConfig, host string, paths requestpath.Paths) []proxyRouteAccessRule {
+	var rules []proxyRouteAccessRule
+	add := func(routeName string, access *ProxyRouteAccess) {
+		if access == nil {
+			return
+		}
+		for _, rule := range rules {
+			if rule.Access == access {
+				return
+			}
+		}
+		rules = append(rules, proxyRouteAccessRule{RouteName: routeName, Access: access})
+	}
+	for path := range paths.Each {
+		tolerated, selected := false, false
+		for _, idx := range proxyRouteOrder(cfg) {
+			route := &cfg.Routes[idx]
+			if !proxyRouteEnabled(route.Enabled) {
+				continue
+			}
+			if proxyRouteMatchesRoute(route, host, path) {
+				add(route.Name, route.Access)
+				selected = true
+				break
+			}
+			if !tolerated && proxyRouteMatchesTrailingSlash(route, host, path) {
+				add(route.Name, route.Access)
+				tolerated = true
+			}
+		}
+		if !selected && cfg.DefaultRoute != nil && proxyRouteEnabled(cfg.DefaultRoute.Enabled) {
+			add(cfg.DefaultRoute.Name, cfg.DefaultRoute.Access)
+		}
+	}
+	return rules
+}
+
+// proxyRouteMatchesTrailingSlash reports whether an "exact" route matches path
+// when one trailing slash more or less makes no difference.
+func proxyRouteMatchesTrailingSlash(route *ProxyRoute, host string, path string) bool {
+	if route.Match.Path == nil || route.Match.Path.Type != "exact" {
+		return false
+	}
+	value := route.Match.Path.Value
+	return strings.TrimSuffix(value, "/") == strings.TrimSuffix(path, "/") && proxyRouteMatchesRoute(route, host, value)
+}
+
+func buildProxyRouteClassification(req *http.Request, originalHost string, originalPath string, routeName string, source proxyRouteResolutionSource, match *ProxyRoutePathMatch, action ProxyRouteAction, cfg ProxyRulesConfig, health *upstreamHealthMonitor) (proxyRouteClassification, error) {
 	targetCandidates, targetSelection, err := buildProxyRouteTargetCandidatesWithHealth(cfg, action, health)
 	if err != nil {
 		return proxyRouteClassification{}, err
@@ -1467,18 +1545,18 @@ func buildProxyRouteClassification(req *http.Request, originalHost string, origi
 		return proxyRouteClassification{}, fmt.Errorf("no proxy targets available")
 	}
 	rewrittenPath := originalPath
-	rewrittenRawPath := originalRawPath
+	rewrittenRawPath := proxyRouteRawPath(req)
 	rewrittenQuery := proxyRouteRawQuery(req)
-	if action.PathRewrite != nil {
-		rewrittenPath, err = rewriteProxyRoutePath(originalPath, match, action.PathRewrite.Prefix)
-		if err != nil {
+	pathRefusal := requestpath.Refusal(req.Method, req.URL)
+	if action.PathRewrite != nil && pathRefusal == "" {
+		path, rawPath, err := rewriteProxyRoutePath(proxyRouteEscapedPath(req), match, action.PathRewrite.Prefix)
+		switch {
+		case errors.Is(err, errProxyRoutePathPrefix):
+			pathRefusal = proxyRoutePathRefusalPrefix
+		case err != nil:
 			return proxyRouteClassification{}, err
-		}
-		if originalRawPath != "" {
-			rewrittenRawPath, err = rewriteProxyRoutePath(originalRawPath, match, action.PathRewrite.Prefix)
-			if err != nil {
-				return proxyRouteClassification{}, err
-			}
+		default:
+			rewrittenPath, rewrittenRawPath = path, rawPath
 		}
 	}
 	if action.QueryRewrite != nil {
@@ -1497,7 +1575,7 @@ func buildProxyRouteClassification(req *http.Request, originalHost string, origi
 		RewrittenRawPath:  rewrittenRawPath,
 		RewrittenQuery:    rewrittenQuery,
 		RewrittenHost:     plannedProxyRouteForwardedHost(originalHost, action.HostRewrite, source),
-		Access:            access,
+		PathRefusal:       pathRefusal,
 		TargetCandidates:  targetCandidates,
 		TargetSelection:   targetSelection,
 		RetryPolicy:       proxyBuildRetryPolicy(cfg),
@@ -1608,7 +1686,7 @@ func sortedProxyRouteIndexes(routes []ProxyRoute) []int {
 	return idxs
 }
 
-func proxyRouteMatchesRoute(route ProxyRoute, host string, reqPath string) bool {
+func proxyRouteMatchesRoute(route *ProxyRoute, host string, reqPath string) bool {
 	if route.Generated {
 		if !siteHostsMatch(route.Match.Hosts, normalizeProxyRequestHost(host)) {
 			return false
@@ -1616,8 +1694,7 @@ func proxyRouteMatchesRoute(route ProxyRoute, host string, reqPath string) bool 
 		if route.Match.Path == nil {
 			return true
 		}
-		ok, _ := proxyRoutePathMatchDetails(route.Match.Path, reqPath)
-		return ok
+		return proxyRoutePathMatches(route.Match.Path, reqPath)
 	}
 	return proxyRouteMatches(route.Match, host, reqPath)
 }
@@ -1629,8 +1706,7 @@ func proxyRouteMatches(match ProxyRouteMatch, host string, reqPath string) bool 
 	if match.Path == nil {
 		return true
 	}
-	ok, _ := proxyRoutePathMatchDetails(match.Path, reqPath)
-	return ok
+	return proxyRoutePathMatches(match.Path, reqPath)
 }
 
 func proxyRouteHostsMatch(patterns []string, host string) bool {
@@ -1675,48 +1751,94 @@ func normalizeProxyRequestHost(host string) string {
 	return normalizeProxyHostPattern(strings.Trim(host, "[]"))
 }
 
-func proxyRoutePathMatchDetails(match *ProxyRoutePathMatch, reqPath string) (bool, string) {
+func proxyRoutePathMatches(match *ProxyRoutePathMatch, reqPath string) bool {
 	if match == nil {
-		return true, ""
+		return true
 	}
 	if reqPath == "" {
 		reqPath = "/"
 	}
 	switch match.Type {
 	case "exact":
-		return reqPath == match.Value, ""
+		return reqPath == match.Value
 	case "prefix":
-		if match.Value == "/" {
-			return true, reqPath
-		}
-		if reqPath == match.Value {
-			return true, ""
-		}
-		prefixWithSlash := match.Value + "/"
-		if strings.HasPrefix(reqPath, prefixWithSlash) {
-			return true, strings.TrimPrefix(reqPath, match.Value)
-		}
-		return false, ""
+		return match.Value == "/" || reqPath == match.Value || strings.HasPrefix(reqPath, match.Value+"/")
 	case "regex":
 		compiled, err := proxyRouteCompiledRegexp(match)
-		if err != nil {
-			return false, ""
-		}
-		return compiled.MatchString(reqPath), ""
+		return err == nil && compiled.MatchString(reqPath)
 	default:
-		return false, ""
+		return false
 	}
 }
 
-func rewriteProxyRoutePath(originalPath string, match *ProxyRoutePathMatch, rewritePrefix string) (string, error) {
-	if match != nil && match.Type == "regex" {
-		return "", fmt.Errorf("path rewrite does not support regex path matches")
+// proxyRoutePathRefusalPrefix is the reason for errProxyRoutePathPrefix. The
+// other reasons are those of requestpath.Refusal.
+const proxyRoutePathRefusalPrefix = "route_prefix"
+
+// errProxyRoutePathPrefix means that the path matches the route in one reading,
+// but its segments as received do not spell the prefix of the route, as in
+// "/a%2Fb" for "/a". No rewritten path would mean the same to every upstream.
+var errProxyRoutePathPrefix = errors.New("request path does not spell the prefix of the route")
+
+// rewriteProxyRoutePath replaces the prefix that match names in an escaped path.
+// What follows the prefix is kept as received. It returns the decoded path and,
+// when the default encoding of that path is not the received one, the escaped
+// path, as url.URL holds them.
+func rewriteProxyRoutePath(escapedPath string, match *ProxyRoutePathMatch, rewritePrefix string) (string, string, error) {
+	suffix := ""
+	if match != nil {
+		if match.Type == "regex" {
+			return "", "", fmt.Errorf("path rewrite does not support regex path matches")
+		}
+		var ok bool
+		if suffix, ok = cutProxyRoutePathPrefix(escapedPath, match.Value); !ok {
+			return "", "", errProxyRoutePathPrefix
+		}
+		if match.Type == "exact" {
+			suffix = ""
+		}
 	}
-	ok, suffix := proxyRoutePathMatchDetails(match, originalPath)
-	if !ok {
-		return "", fmt.Errorf("path %q does not match route path rule", originalPath)
+	decodedSuffix, err := url.PathUnescape(suffix)
+	if err != nil {
+		return "", "", err
 	}
-	return joinProxyRoutePath(rewritePrefix, suffix), nil
+	path := joinProxyRoutePath(rewritePrefix, decodedSuffix)
+	rawPath := joinProxyRoutePath((&url.URL{Path: rewritePrefix}).EscapedPath(), suffix)
+	if (&url.URL{Path: path}).EscapedPath() == rawPath {
+		rawPath = ""
+	}
+	return path, rawPath, nil
+}
+
+// cutProxyRoutePathPrefix removes the segments of prefix from the start of an
+// escaped path. It skips empty segments, decodes each segment once and also
+// accepts it without its parameters, as the readings of the path do.
+func cutProxyRoutePathPrefix(escapedPath string, prefix string) (string, bool) {
+	rest := escapedPath
+	for want := range strings.SplitSeq(prefix, "/") {
+		if want == "" {
+			continue
+		}
+		for strings.HasPrefix(rest, "//") {
+			rest = rest[1:]
+		}
+		if !strings.HasPrefix(rest, "/") {
+			return "", false
+		}
+		end := strings.IndexByte(rest[1:], '/') + 1
+		if end == 0 {
+			end = len(rest)
+		}
+		segment, err := url.PathUnescape(rest[1:end])
+		if err != nil {
+			return "", false
+		}
+		if name, _, _ := strings.Cut(segment, ";"); segment != want && name != want {
+			return "", false
+		}
+		rest = rest[end:]
+	}
+	return rest, true
 }
 
 func proxyRouteCompiledRegexp(match *ProxyRoutePathMatch) (*regexp.Regexp, error) {
@@ -1856,6 +1978,13 @@ func proxySingleJoiningSlash(a, b string) string {
 	}
 }
 
+func proxyRouteEscapedPath(req *http.Request) string {
+	if req == nil || req.URL == nil || req.URL.Path == "" {
+		return "/"
+	}
+	return req.URL.EscapedPath()
+}
+
 func proxyRouteRawPath(req *http.Request) string {
 	if req == nil || req.URL == nil {
 		return ""
@@ -1890,6 +2019,9 @@ func proxyRouteDryRunWithHealth(cfg ProxyRulesConfig, host string, path string, 
 	decision, err := resolveProxyRouteDecision(req, cfg, health)
 	if err != nil {
 		return proxyRouteDryRunResult{}, err
+	}
+	if reason := decision.Classification.PathRefusal; reason != "" {
+		return proxyRouteDryRunResult{}, fmt.Errorf("a request with this path is answered with 400 (%s)", reason)
 	}
 	return proxyRouteDryRunResult{
 		Source:              string(decision.Source),

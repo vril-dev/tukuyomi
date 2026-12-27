@@ -633,6 +633,17 @@ func TestProxyHandlerBypassesEdgeGateForLocalCenterProtectedRoutes(t *testing.T)
 		t.Fatal("center route did not reach upstream")
 	}
 
+	// The route opens the gate, but the path is still refused.
+	centerHit = false
+	dottedRes, err := http.Get(srv.URL + "/center-ui/../app/")
+	if err != nil {
+		t.Fatalf("dotted center-ui request: %v", err)
+	}
+	_ = dottedRes.Body.Close()
+	if dottedRes.StatusCode != http.StatusBadRequest || centerHit {
+		t.Fatalf("dotted center-ui status=%d want %d, reached upstream=%v", dottedRes.StatusCode, http.StatusBadRequest, centerHit)
+	}
+
 	appRes, err := http.Get(srv.URL + "/app/")
 	if err != nil {
 		t.Fatalf("app request: %v", err)

@@ -171,6 +171,32 @@ func TestServeProxyTukuyomiWebSocketConcurrentStress(t *testing.T) {
 	waitForWebSocketBackendInFlightZero(t, "primary", upstream.URL)
 }
 
+func TestWebSocketUpgradeWithDotSegmentIsRefused(t *testing.T) {
+	reached := false
+	upstream := httptest.NewServer(httpHandlerFunc(func(w http.ResponseWriter, r *http.Request) { reached = true }))
+	defer upstream.Close()
+	initProxyEngineCompatRuntime(t, upstream.URL, "")
+	srv := httptest.NewServer(httpHandlerFunc(ServeProxyHTTP))
+	defer srv.Close()
+
+	req, err := http.NewRequest(http.MethodGet, srv.URL+"/x/../ws", nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	req.Header.Set("Connection", "Upgrade")
+	req.Header.Set("Upgrade", "websocket")
+	req.Header.Set("Sec-WebSocket-Version", "13")
+	req.Header.Set("Sec-WebSocket-Key", "dGhlIHNhbXBsZSBub25jZQ==")
+	res, err := http.DefaultClient.Do(req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_ = res.Body.Close()
+	if res.StatusCode != http.StatusBadRequest || reached {
+		t.Fatalf("status=%d reached upstream=%v, want 400 and no upstream", res.StatusCode, reached)
+	}
+}
+
 func initWebSocketProxyRuntime(t *testing.T, upstreamURL string) {
 	t.Helper()
 

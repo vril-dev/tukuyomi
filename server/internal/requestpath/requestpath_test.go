@@ -1,6 +1,7 @@
 package requestpath
 
 import (
+	"net/http"
 	"net/url"
 	"strings"
 	"testing"
@@ -191,6 +192,114 @@ func FuzzCanonical(f *testing.F) {
 		}
 		if len(got) > len(s)+1 {
 			t.Fatalf("Canonical(%q) = %q is longer than the input", s, got)
+		}
+	})
+}
+
+func TestRefusal(t *testing.T) {
+	tests := []struct {
+		method string
+		target string
+		want   string
+	}{
+		{"GET", "/", ""},
+		{"GET", "/admin", ""},
+		{"GET", "http://example.com", ""},
+		{"GET", "http://example.com?x=1", ""},
+		{"OPTIONS", "*", ""},
+		{"GET", "*", RefusalAsteriskTarget},
+		{"POST", "*", RefusalAsteriskTarget},
+
+		{"GET", "/x/../admin", RefusalDotSegment},
+		{"OPTIONS", "/x/../admin", RefusalDotSegment},
+		{"GET", "/./admin", RefusalDotSegment},
+		{"GET", "/admin/.", RefusalDotSegment},
+		{"GET", "/admin/..", RefusalDotSegment},
+		{"GET", "/x/%2e%2e/admin", RefusalDotSegment},
+		{"GET", "/x/.%2E/admin", RefusalDotSegment},
+		{"GET", "/x/..%2fadmin", RefusalDotSegment},
+		{"GET", "/x%2F..%2Fadmin", RefusalDotSegment},
+		{"GET", "/x/..%5cadmin", RefusalDotSegment},
+		{"GET", `/x\..\admin`, RefusalDotSegment},
+		{"GET", "/x/..;/admin", RefusalDotSegment},
+		{"GET", "/x/..;a=1/admin", RefusalDotSegment},
+		{"GET", "/x/.;/admin", RefusalDotSegment},
+		{"GET", "/x/%2e%2e%3b/admin", RefusalDotSegment},
+		// The same, with the escape written twice or more.
+		{"GET", "/x/%252e%252e/admin", RefusalDotSegment},
+		{"GET", "/x/%25252e%25252e/admin", RefusalDotSegment},
+		{"GET", "/x/..%252fadmin", RefusalDotSegment},
+		{"GET", "/x%252f..%252fadmin", RefusalDotSegment},
+		{"GET", "/x/%252e%252e%253b/admin", RefusalDotSegment},
+
+		{"GET", "/a%00", RefusalControlCharacter},
+		{"GET", "/a%09b", RefusalControlCharacter},
+		{"GET", "/a%0d%0ab", RefusalControlCharacter},
+		{"GET", "/a%7f", RefusalControlCharacter},
+
+		// In use, or a name that only looks like a dot segment.
+		{"GET", "//admin", ""},
+		{"GET", "/a%2Fb", ""},
+		{"GET", "/a%5Cb", ""},
+		{"GET", "/admin;jsessionid=1", ""},
+		{"GET", "/files/a;v=1.2", ""},
+		{"GET", "/a;x=../b", ""},
+		{"GET", "/.well-known/acme-challenge/x", ""},
+		{"GET", "/a..", ""},
+		{"GET", "/a/..b", ""},
+		{"GET", "/a/...", ""},
+		{"GET", "/a%20", ""},
+		{"GET", "/a%C2%A0", ""},
+		{"GET", "/%E3%81%82", ""},
+		{"GET", "/a%ff", ""},
+		{"GET", "/f/100%25", ""},
+		{"GET", "/f/100%2525", ""},
+		{"GET", "/f/v1%252e2", ""},
+		{"GET", "/a%250ab", ""},
+		{"GET", "/fetch/https%3A%2F%2Fexample.com%2Fa..b", ""},
+		{"GET", "/fetch/https%253A%252F%252Fexample.com%252Fb.png", ""},
+	}
+	for _, tc := range tests {
+		u, err := url.ParseRequestURI(tc.target)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if got := Refusal(tc.method, u); got != tc.want {
+			t.Errorf("Refusal(%s, %q) = %q, want %q", tc.method, tc.target, got, tc.want)
+		}
+	}
+	if got := Refusal(http.MethodGet, nil); got != "" {
+		t.Errorf("Refusal(nil) = %q", got)
+	}
+}
+
+func TestRefusalNeedsNoAllocationForACanonicalPath(t *testing.T) {
+	u := &url.URL{Path: "/api/v1/users/7"}
+	if n := testing.AllocsPerRun(100, func() { _ = Refusal(http.MethodGet, u) }); n != 0 {
+		t.Errorf("Refusal allocates %v times", n)
+	}
+}
+
+// A path that is not refused holds no dot segment, however often a server up to
+// the bound of the settling decodes it.
+func FuzzRefusal(f *testing.F) {
+	for _, seed := range []string{"/", "/a/../b", "/a/%2e%2e/b", "/a/%252e./b", `/a\..`, "/..;/a", "/%25%32%65/", "/a%00", "*"} {
+		f.Add(seed)
+	}
+	f.Fuzz(func(t *testing.T, target string) {
+		u, err := url.ParseRequestURI(target)
+		if err != nil || Refusal(http.MethodGet, u) != "" {
+			return
+		}
+		read := u.EscapedPath()
+		for round := 0; round < maxSettleRounds+2; round++ {
+			read = unescape(read)
+			for _, segment := range strings.FieldsFunc(read, func(r rune) bool { return r == '/' || r == '\\' }) {
+				segment, _, _ = strings.Cut(segment, ";")
+				if segment == "." || segment == ".." {
+					t.Fatalf("Refusal(%q) lets a dot segment pass in decoding %d: %q", target, round+1, read)
+				}
+			}
 		}
 	})
 }

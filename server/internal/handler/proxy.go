@@ -1291,7 +1291,7 @@ func serveProxyRequest(c *proxyServeContext) {
 		emitJSONLogAndAppendEvent(evt)
 	}
 	routeAccessIP := proxyRouteAccessSourceIP(c.Request)
-	if allowed, reason, matchedCIDR := proxyRouteAccessAllowed(routeClassification.Access, routeAccessIP); !allowed {
+	if allowed, accessRoute, reason, matchedCIDR := proxyRouteAccessRulesAllowed(routeClassification.AccessRules, routeAccessIP); !allowed {
 		if auditTrail != nil {
 			auditTrail.setTerminal("proxy_route_access", "proxy_route_access_block", "blocked", http.StatusForbidden)
 		}
@@ -1309,6 +1309,7 @@ func serveProxyRequest(c *proxyServeContext) {
 			"status":          http.StatusForbidden,
 			"reason":          reason,
 			"route_access_ip": routeAccessIP,
+			"access_route":    accessRoute,
 		}
 		if matchedCIDR != "" {
 			evt["matched_cidr"] = matchedCIDR
@@ -1465,6 +1466,9 @@ func serveProxyRequest(c *proxyServeContext) {
 
 	wafEngine := selectWAFEngine(c.Request.Host, requestpath.FromURL(c.Request.URL), c.Request.TLS != nil)
 	if wafEngine == nil {
+		if rejectProxyRequestPath(c, routeClassification, auditTrail, reqID, clientIP, country, countrySource) {
+			return
+		}
 		if err := waf.CheckRequestBodyPresence(c.Request); err != nil {
 			writeProxyRequestBodyReadError(c.Writer, c.Request, err)
 			return
@@ -1592,6 +1596,9 @@ func serveProxyRequest(c *proxyServeContext) {
 		appendProxyRouteLogFields(evt, c.Request)
 		emitJSONLogAndAppendEvent(evt)
 	}
+	if rejectProxyRequestPath(c, routeClassification, auditTrail, reqID, clientIP, country, countrySource) {
+		return
+	}
 
 	if err := maybeBufferProxyRequestBody(c.Request); err != nil {
 		c.JSON(bufferedProxyRequestBodyErrorStatus(err), map[string]any{"error": err.Error()})
@@ -1602,6 +1609,40 @@ func serveProxyRequest(c *proxyServeContext) {
 	}
 	proxyServed = true
 	ServeProxyWithCacheHTTP(c.Writer, c.Request)
+}
+
+// rejectProxyRequestPath answers 400 when the request path must not be
+// forwarded and reports whether it did. It is called once the WAF has decided,
+// so that the WAF still answers and records the attacks that it knows.
+func rejectProxyRequestPath(c *proxyServeContext, classification proxyRouteClassification, auditTrail *securityAuditTrail, reqID, clientIP, country, countrySource string) bool {
+	if classification.PathRefusal == "" {
+		return false
+	}
+	if auditTrail != nil {
+		auditTrail.setTerminal("proxy_request_path", "proxy_request_path_block", "blocked", http.StatusBadRequest)
+	}
+	evt := map[string]any{
+		"ts":             time.Now().UTC().Format(time.RFC3339Nano),
+		"service":        "coraza",
+		"level":          "WARN",
+		"event":          "proxy_request_path_block",
+		"req_id":         reqID,
+		"trace_id":       observability.TraceIDFromContext(c.Request.Context()),
+		"ip":             clientIP,
+		"country":        country,
+		"country_source": countrySource,
+		"path":           c.Request.URL.Path,
+		"status":         http.StatusBadRequest,
+		"reason":         classification.PathRefusal,
+	}
+	appendProxyRouteLogFields(evt, c.Request)
+	emitJSONLogAndAppendEvent(evt)
+	c.Header("Cache-Control", "no-store")
+	c.Header("Pragma", "no-cache")
+	c.Header("X-Content-Type-Options", "nosniff")
+	c.JSON(http.StatusBadRequest, map[string]any{"error": "invalid request path"})
+	c.Abort()
+	return true
 }
 
 func ensureProxyRouteTransportSelection(c *proxyServeContext, classification proxyRouteClassification, reqID, clientIP, country string) bool {

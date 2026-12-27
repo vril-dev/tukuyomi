@@ -12,6 +12,8 @@
 package requestpath
 
 import (
+	"iter"
+	"net/http"
 	"net/url"
 	"strings"
 )
@@ -44,17 +46,91 @@ func FromURL(u *url.URL) Paths {
 	canonical := Canonical(escaped)
 	settled := canonical
 	if strings.Contains(canonical, "%") {
-		again := unescape(escaped)
-		for i := 0; i < maxSettleRounds; i++ {
-			next := unescape(again)
-			if next == again {
-				break
-			}
-			again = next
-		}
-		settled = Canonical(again)
+		settled = Canonical(settle(escaped))
 	}
 	return Paths{Literal: literal, Canonical: canonical, Settled: settled}
+}
+
+// settle decodes the escapes that are written more than once. Its result is
+// still an escaped path: the last decoding is left to the reading.
+func settle(escaped string) string {
+	again := unescape(escaped)
+	for i := 0; i < maxSettleRounds; i++ {
+		next := unescape(again)
+		if next == again {
+			break
+		}
+		again = next
+	}
+	return again
+}
+
+// Reasons for which Refusal turns a request down.
+const (
+	RefusalDotSegment       = "dot_segment"
+	RefusalControlCharacter = "control_character"
+	RefusalAsteriskTarget   = "asterisk_target"
+)
+
+// Refusal returns the reason why a request for u must not be forwarded, or ""
+// when nothing speaks against it. A path with a "." or ".." segment names one
+// resource for a server that resolves it (RFC 3986 section 5.2.4) and another
+// for one that does not, so no reading of it is safe; an escape written twice
+// can hide such a segment. Control characters have no use in a path. The
+// target "*" is only for OPTIONS (RFC 9110 section 9.3.7). An empty path is the
+// root path. Repeated or encoded separators, ";parameters" and other escapes
+// written twice are in use and are not refused.
+func Refusal(method string, u *url.URL) string {
+	if u == nil {
+		return ""
+	}
+	if u.Path == "*" {
+		if method == http.MethodOptions {
+			return ""
+		}
+		return RefusalAsteriskTarget
+	}
+	escaped := u.EscapedPath()
+	if escaped == "" || canonicalAsWritten(escaped) {
+		return ""
+	}
+	decoded := unescape(escaped)
+	for i := 0; i < len(decoded); i++ {
+		if decoded[i] < 0x20 || decoded[i] == 0x7f {
+			return RefusalControlCharacter
+		}
+	}
+	if hasDotSegment(decoded) {
+		return RefusalDotSegment
+	}
+	if strings.Contains(decoded, "%") && hasDotSegment(unescape(settle(escaped))) {
+		return RefusalDotSegment
+	}
+	return ""
+}
+
+func hasDotSegment(decoded string) bool {
+	for segment := range segments(decoded) {
+		if segment == "." || segment == ".." {
+			return true
+		}
+	}
+	return false
+}
+
+// segments yields the segments of a decoded path as the canonical reading takes
+// them: "\" separates like "/", and ";parameters" are dropped.
+func segments(decoded string) iter.Seq[string] {
+	return func(yield func(string) bool) {
+		for segment := range strings.SplitSeq(strings.ReplaceAll(decoded, `\`, "/"), "/") {
+			if i := strings.IndexByte(segment, ';'); i >= 0 {
+				segment = segment[:i]
+			}
+			if !yield(segment) {
+				return
+			}
+		}
+	}
 }
 
 // Each yields the readings that differ, the literal one first.
@@ -107,13 +183,9 @@ func Canonical(escaped string) string {
 		return escaped
 	}
 
-	decoded := unescape(escaped)
 	var out []string
 	dir := false
-	for segment := range strings.SplitSeq(strings.ReplaceAll(decoded, `\`, "/"), "/") {
-		if i := strings.IndexByte(segment, ';'); i >= 0 {
-			segment = segment[:i]
-		}
+	for segment := range segments(unescape(escaped)) {
 		switch segment {
 		case "":
 			dir = true

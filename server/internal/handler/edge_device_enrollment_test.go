@@ -2783,7 +2783,7 @@ func TestCenterProtectedGatewayDeviceAPIRouteRewritesToCenterDeviceAPI(t *testin
 	if len(routes) == 0 || routes[0].Name != "center-api" {
 		t.Fatalf("device api route missing: %+v", routes)
 	}
-	got, err := rewriteProxyRoutePath("/center-api/v1/device-status", routes[0].Match.Path, routes[0].Action.PathRewrite.Prefix)
+	got, _, err := rewriteProxyRoutePath("/center-api/v1/device-status", routes[0].Match.Path, routes[0].Action.PathRewrite.Prefix)
 	if err != nil {
 		t.Fatalf("rewriteProxyRoutePath: %v", err)
 	}

@@ -1492,7 +1492,7 @@ func TestResponseCacheDirectoryIsCreatedOnlyWhenAConfigurationIsApplied(t *testi
 	}
 
 	_, etag, _, _ := ResponseCacheSnapshot()
-	if _, _, err := ApplyResponseCacheRaw(etag, raw); err != nil {
+	if _, _, err := applyResponseCacheRaw(etag, raw, ""); err != nil {
 		t.Fatal(err)
 	}
 	if info, err := os.Stat(dir); err != nil || !info.IsDir() {
@@ -1510,7 +1510,7 @@ func TestResponseCacheDirectoryIsCreatedOnlyWhenAConfigurationIsApplied(t *testi
 		t.Fatalf("validation reports the path: %v", err)
 	}
 	_, etag, _, _ = ResponseCacheSnapshot()
-	if _, _, err := ApplyResponseCacheRaw(etag, bad); err == nil || !strings.Contains(err.Error(), "prepare cache.store_dir") {
+	if _, _, err := applyResponseCacheRaw(etag, bad, ""); err == nil || !strings.Contains(err.Error(), "prepare cache.store_dir") {
 		t.Fatalf("apply: %v", err)
 	}
 	if _, after, cfg, _ := ResponseCacheSnapshot(); after != etag || cfg.StoreDir != dir {

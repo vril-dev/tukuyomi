@@ -166,7 +166,7 @@ func TestReplaceManagedCountryMMDBRawRequiresDBStoreWithoutFileFallback(t *testi
 		_ = InitLogsStatsStore(false, "", 0)
 	})
 
-	err := replaceManagedCountryMMDBRaw(loadSampleCountryMMDBBytes(t), configVersionSourceApply, "test mmdb upload")
+	err := replaceManagedCountryMMDBRaw(loadSampleCountryMMDBBytes(t), configVersionSourceApply, "", "test mmdb upload")
 	if !errors.Is(err, errConfigDBStoreRequired) {
 		t.Fatalf("error=%v want %v", err, errConfigDBStoreRequired)
 	}

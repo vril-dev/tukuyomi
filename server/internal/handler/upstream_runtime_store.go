@@ -129,7 +129,7 @@ func PutProxyBackendRuntimeOverride(c *gin.Context) {
 	}
 	file.Backends[backendKey] = override
 
-	if err := persistAndRefreshUpstreamRuntimeOverrides(cfg, currentRaw, currentETag, file); err != nil {
+	if err := persistAndRefreshUpstreamRuntimeOverrides(cfg, currentRaw, currentETag, file, adminAuditActor(c)); err != nil {
 		if errors.Is(err, errConfigVersionConflict) {
 			c.JSON(http.StatusConflict, gin.H{"error": "conflict", "currentETag": currentETag})
 			return
@@ -181,7 +181,7 @@ func DeleteProxyBackendRuntimeOverride(c *gin.Context) {
 	if len(file.Backends) > 0 {
 		delete(file.Backends, backendKey)
 	}
-	if err := persistAndRefreshUpstreamRuntimeOverrides(cfg, currentRaw, currentETag, file); err != nil {
+	if err := persistAndRefreshUpstreamRuntimeOverrides(cfg, currentRaw, currentETag, file, adminAuditActor(c)); err != nil {
 		if errors.Is(err, errConfigVersionConflict) {
 			c.JSON(http.StatusConflict, gin.H{"error": "conflict", "currentETag": currentETag})
 			return
@@ -336,13 +336,13 @@ func proxyBackendRuntimeOpsSupported(cfg ProxyRulesConfig, key string) bool {
 	return ok
 }
 
-func persistAndRefreshUpstreamRuntimeOverrides(cfg ProxyRulesConfig, previousRaw string, previousETag string, file upstreamRuntimeFile) error {
-	_, _, _, err := persistUpstreamRuntimeFile(cfg, file, previousETag)
+func persistAndRefreshUpstreamRuntimeOverrides(cfg ProxyRulesConfig, previousRaw string, previousETag string, file upstreamRuntimeFile, actor string) error {
+	_, _, _, err := persistUpstreamRuntimeFile(cfg, file, previousETag, actor)
 	if err != nil {
 		return err
 	}
 	if err := refreshProxyBackendRuntimeOverrides(); err != nil {
-		_ = persistUpstreamRuntimeRaw(previousRaw)
+		_ = persistUpstreamRuntimeRaw(previousRaw, actor)
 		_ = refreshProxyBackendRuntimeOverrides()
 		return err
 	}
@@ -470,7 +470,7 @@ func snapshotUpstreamRuntimeFile(cfg ProxyRulesConfig) (string, string, upstream
 	return string(payload), bypassconf.ComputeETag(payload), file, nil
 }
 
-func persistUpstreamRuntimeFile(cfg ProxyRulesConfig, file upstreamRuntimeFile, expectedETag string) (string, string, upstreamRuntimeFile, error) {
+func persistUpstreamRuntimeFile(cfg ProxyRulesConfig, file upstreamRuntimeFile, expectedETag string, actor string) (string, string, upstreamRuntimeFile, error) {
 	normalized, err := normalizeUpstreamRuntimeFile(file, configuredManagedBackendKeys(cfg))
 	if err != nil {
 		return "", "", upstreamRuntimeFile{}, err
@@ -483,7 +483,7 @@ func persistUpstreamRuntimeFile(cfg ProxyRulesConfig, file upstreamRuntimeFile, 
 	if err != nil {
 		return "", "", upstreamRuntimeFile{}, err
 	}
-	rec, normalized, err := store.writeUpstreamRuntimeConfigVersion(expectedETag, normalized, configuredManagedBackendKeys(cfg), configVersionSourceApply, "", "upstream runtime update", 0)
+	rec, normalized, err := store.writeUpstreamRuntimeConfigVersion(expectedETag, normalized, configuredManagedBackendKeys(cfg), configVersionSourceApply, actor, "upstream runtime update", 0)
 	if err != nil {
 		return "", "", upstreamRuntimeFile{}, err
 	}
@@ -536,7 +536,7 @@ func snapshotUpstreamRuntimeDB(store *wafEventStore, seedPath string, knownKeys 
 	return "", "", upstreamRuntimeFile{}, fmt.Errorf("normalized upstream runtime config missing in db; run make db-import before removing seed files")
 }
 
-func persistUpstreamRuntimeRaw(raw string) error {
+func persistUpstreamRuntimeRaw(raw string, actor string) error {
 	store, err := requireConfigDBStore()
 	if err != nil {
 		return err
@@ -545,7 +545,7 @@ func persistUpstreamRuntimeRaw(raw string) error {
 	if err != nil {
 		return err
 	}
-	_, _, err = store.writeUpstreamRuntimeConfigVersion("", file, configuredManagedBackendKeys(currentProxyConfig()), configVersionSourceRollback, "", "upstream runtime restore", 0)
+	_, _, err = store.writeUpstreamRuntimeConfigVersion("", file, configuredManagedBackendKeys(currentProxyConfig()), configVersionSourceRollback, actor, "upstream runtime restore", 0)
 	return err
 }
 

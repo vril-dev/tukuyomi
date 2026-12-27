@@ -588,7 +588,7 @@ func PostEdgeRemoteSSHSigningKeyRefresh(c *gin.Context) {
 		c.JSON(http.StatusConflict, gin.H{"error": err.Error()})
 		return
 	}
-	key, err := persistRemoteSSHGatewayCenterSigningKeyFromApprovedCenter(c.Request.Context(), identity, true)
+	key, err := persistRemoteSSHGatewayCenterSigningKeyFromApprovedCenter(c.Request.Context(), identity, true, adminAuditActor(c))
 	if err != nil {
 		switch {
 		case errors.Is(err, errEdgeRemoteSSHCenterSigningKeyUnavailable):
@@ -1115,7 +1115,7 @@ func bootstrapCenterProtectedGatewayAppConfig(statusRefreshIntervalSec int, cent
 	if !changed {
 		return false, nil
 	}
-	if _, err := persistSettingsAppConfig(cfg, etag); err != nil {
+	if _, err := persistSettingsAppConfig(cfg, etag, centerProtectedBootstrapActor); err != nil {
 		return false, err
 	}
 	return true, nil
@@ -2933,7 +2933,7 @@ func applyEdgeWAFRuleAssignment(ctx context.Context, identity *edgeDeviceIdentit
 		setEdgeWAFRuleApplyStatus(status)
 		return
 	}
-	if err := applyEdgeWAFRuleArtifactBundle(artifact); err != nil {
+	if err := applyEdgeWAFRuleArtifactBundle(artifact, "center:"+identity.DeviceID); err != nil {
 		status.ApplyState = "failed"
 		status.ApplyError = err.Error()
 		setEdgeWAFRuleApplyStatus(status)
@@ -3012,7 +3012,7 @@ func downloadEdgeWAFRuleArtifact(ctx context.Context, identity edgeDeviceIdentit
 	return parsed, nil
 }
 
-func applyEdgeWAFRuleArtifactBundle(parsed edgeartifactbundle.Parsed) error {
+func applyEdgeWAFRuleArtifactBundle(parsed edgeartifactbundle.Parsed, actor string) error {
 	if parsed.Revision == "" || len(parsed.Files) == 0 {
 		return fmt.Errorf("WAF rule artifact is empty")
 	}
@@ -3045,7 +3045,7 @@ func applyEdgeWAFRuleArtifactBundle(parsed edgeartifactbundle.Parsed) error {
 		currentRec.ETag,
 		normalizedNext,
 		configVersionSourceApply,
-		"center",
+		actor,
 		"center WAF rule artifact assignment",
 		0,
 	)
@@ -3060,7 +3060,7 @@ func applyEdgeWAFRuleArtifactBundle(parsed edgeartifactbundle.Parsed) error {
 			nextRec.ETag,
 			currentAssets,
 			configVersionSourceRollback,
-			"center",
+			actor,
 			"rollback failed center WAF rule artifact assignment",
 			currentRec.VersionID,
 		)
@@ -5714,7 +5714,7 @@ func importRemoteSSHGatewayCenterSigningKeyFromApprovedCenter(ctx context.Contex
 	if strings.TrimSpace(config.RemoteSSHGatewayCenterSigningPublicKey) != "" {
 		return
 	}
-	if _, err := persistRemoteSSHGatewayCenterSigningKeyFromApprovedCenter(ctx, identity, false); err != nil {
+	if _, err := persistRemoteSSHGatewayCenterSigningKeyFromApprovedCenter(ctx, identity, false, "center:"+identity.DeviceID); err != nil {
 		if errors.Is(err, errEdgeRemoteSSHCenterSigningKeyUnavailable) {
 			return
 		}
@@ -5722,7 +5722,7 @@ func importRemoteSSHGatewayCenterSigningKeyFromApprovedCenter(ctx context.Contex
 	}
 }
 
-func persistRemoteSSHGatewayCenterSigningKeyFromApprovedCenter(ctx context.Context, identity edgeDeviceIdentityRecord, force bool) (string, error) {
+func persistRemoteSSHGatewayCenterSigningKeyFromApprovedCenter(ctx context.Context, identity edgeDeviceIdentityRecord, force bool, actor string) (string, error) {
 	if normalizeEdgeStatus(identity.EnrollmentStatus) != edgeEnrollmentStatusApproved {
 		return "", nil
 	}
@@ -5748,7 +5748,7 @@ func persistRemoteSSHGatewayCenterSigningKeyFromApprovedCenter(ctx context.Conte
 		return "", err
 	}
 	if nextRaw != raw {
-		if _, err := persistSettingsAppConfig(normalized, etag); err != nil {
+		if _, err := persistSettingsAppConfig(normalized, etag, actor); err != nil {
 			return "", err
 		}
 	}
@@ -7066,7 +7066,7 @@ func verifyEdgeRemoteSSHDeviceSession(ctx context.Context, identity edgeDeviceId
 	}
 	configuredCenterSigningKey := strings.TrimSpace(config.RemoteSSHGatewayCenterSigningPublicKey)
 	if session.CenterSigningPublicKey != configuredCenterSigningKey {
-		refreshed, refreshErr := persistRemoteSSHGatewayCenterSigningKeyFromApprovedCenter(ctx, identity, true)
+		refreshed, refreshErr := persistRemoteSSHGatewayCenterSigningKeyFromApprovedCenter(ctx, identity, true, "center:"+identity.DeviceID)
 		if refreshErr != nil {
 			return fmt.Errorf("remote ssh center signing key refresh failed: %w", refreshErr)
 		}

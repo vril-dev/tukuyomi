@@ -1030,7 +1030,7 @@ func TestApplyPHPRuntimeInventoryRawDoesNotDeadlockOnMaterializationRefresh(t *t
 
 	done := make(chan error, 1)
 	go func() {
-		_, _, err := ApplyPHPRuntimeInventoryRaw(etag, nextInventory)
+		_, _, err := applyPHPRuntimeInventoryRaw(etag, nextInventory, "")
 		done <- err
 	}()
 
@@ -1064,7 +1064,7 @@ func TestApplyPSGIRuntimeInventoryRawDoesNotDeadlockOnMaterializationRefresh(t *
 	_, etag, _, _ := PSGIRuntimeInventorySnapshot()
 	done := make(chan error, 1)
 	go func() {
-		_, _, err := ApplyPSGIRuntimeInventoryRaw(etag, "{}")
+		_, _, err := applyPSGIRuntimeInventoryRaw(etag, "{}", "")
 		done <- err
 	}()
 

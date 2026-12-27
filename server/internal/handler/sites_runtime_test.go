@@ -526,7 +526,7 @@ func TestApplyTLSBindingConfigRawReloadsServerTLSRuntime(t *testing.T) {
   ]
 }`
 
-	newETag, cfg, statuses, err := ApplyTLSBindingConfigRaw(etag, raw)
+	newETag, cfg, statuses, err := applyTLSBindingConfigRaw(etag, raw, "")
 	if err != nil {
 		t.Fatalf("ApplyTLSBindingConfigRaw: %v", err)
 	}
@@ -587,7 +587,7 @@ func TestApplyTLSBindingConfigRawRollsBackWhenTLSReloadFails(t *testing.T) {
   ]
 }`
 
-	if _, _, _, err := ApplyTLSBindingConfigRaw(etag, raw); err == nil {
+	if _, _, _, err := applyTLSBindingConfigRaw(etag, raw, ""); err == nil {
 		t.Fatal("expected tls reload error")
 	}
 

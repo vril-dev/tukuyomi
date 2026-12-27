@@ -604,7 +604,7 @@ func TestBootstrapCenterProtectedGatewayEnablesEdgeAndApprovesIdentity(t *testin
 	}
 	operatorCfg.Admin.ExternalMode = "deny_external"
 	operatorCfg.Admin.TrustedCIDRs = []string{"127.0.0.1/32", "::1/128", "198.51.100.10/32"}
-	if _, err := persistSettingsAppConfig(operatorCfg, appETag); err != nil {
+	if _, err := persistSettingsAppConfig(operatorCfg, appETag, ""); err != nil {
 		t.Fatalf("persist operator app config: %v", err)
 	}
 
@@ -1766,13 +1766,16 @@ func TestApplyEdgeWAFRuleArtifactBundleWritesDBAndReloads(t *testing.T) {
 	if err != nil {
 		t.Fatalf("Parse: %v", err)
 	}
-	if err := applyEdgeWAFRuleArtifactBundle(parsed); err != nil {
+	if err := applyEdgeWAFRuleArtifactBundle(parsed, "center:gateway-a"); err != nil {
 		t.Fatalf("applyEdgeWAFRuleArtifactBundle: %v", err)
 	}
 
-	assets, _, found, err := store.loadActiveWAFRuleAssets()
+	assets, version, found, err := store.loadActiveWAFRuleAssets()
 	if err != nil || !found {
 		t.Fatalf("loadActiveWAFRuleAssets found=%v err=%v", found, err)
+	}
+	if version.Actor != "center:gateway-a" {
+		t.Fatalf("actor=%q want the Center device", version.Actor)
 	}
 	got, ok := wafRuleAssetMap(assets)[config.DefaultBaseRuleAssetPath]
 	if !ok {
@@ -1857,7 +1860,7 @@ func TestApplyEdgeWAFRuleArtifactBundleWithOpenAPIRules(t *testing.T) {
 	if err != nil {
 		t.Fatalf("Parse: %v", err)
 	}
-	if err := applyEdgeWAFRuleArtifactBundle(parsed); err != nil {
+	if err := applyEdgeWAFRuleArtifactBundle(parsed, "center:gateway-a"); err != nil {
 		t.Fatalf("applyEdgeWAFRuleArtifactBundle: %v", err)
 	}
 	currentRevision, err := currentEdgeWAFRuleBundleRevision()

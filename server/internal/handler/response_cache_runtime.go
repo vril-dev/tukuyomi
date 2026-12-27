@@ -418,7 +418,7 @@ func ValidateResponseCacheRaw(raw string) (responseCacheConfig, error) {
 	return prepared.cfg, nil
 }
 
-func ApplyResponseCacheRaw(ifMatch string, raw string) (string, responseCacheConfig, error) {
+func applyResponseCacheRaw(ifMatch string, raw string, actor string) (string, responseCacheConfig, error) {
 	rt := currentResponseCacheRuntime()
 	if rt == nil {
 		return "", responseCacheConfig{}, fmt.Errorf("response cache runtime is not initialized")
@@ -450,7 +450,7 @@ func ApplyResponseCacheRaw(ifMatch string, raw string) (string, responseCacheCon
 		return "", responseCacheConfig{}, err
 	}
 	expectedETag := responseCacheExpectedETag(ifMatch, rt.raw, rt.etag)
-	rec, cfg, err := store.writeResponseCacheConfigVersion(expectedETag, prepared.cfg, configVersionSourceApply, "", "response cache config update", 0)
+	rec, cfg, err := store.writeResponseCacheConfigVersion(expectedETag, prepared.cfg, configVersionSourceApply, actor, "response cache config update", 0)
 	if err != nil {
 		if errors.Is(err, errConfigVersionConflict) {
 			return "", responseCacheConfig{}, responseCacheConfigConflictError{CurrentETag: policyConfigConflictETag(store, responseCacheConfigBlobKey)}
@@ -569,7 +569,7 @@ func PutResponseCacheStore(c *gin.Context) {
 		c.JSON(http.StatusInternalServerError, gin.H{"error": err.Error()})
 		return
 	}
-	etag, cfg, err := ApplyResponseCacheRaw(ifMatch, string(raw))
+	etag, cfg, err := applyResponseCacheRaw(ifMatch, string(raw), adminAuditActor(c))
 	if err != nil {
 		var conflictErr responseCacheConfigConflictError
 		if errors.As(err, &conflictErr) {

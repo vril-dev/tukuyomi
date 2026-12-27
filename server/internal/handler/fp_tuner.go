@@ -344,7 +344,7 @@ func ApplyFPTuning(c *gin.Context) {
 		respondConfigDBStoreRequired(c)
 		return
 	}
-	rec, asset, err := writeWAFRuleAssetUpdate(targetPath, nextRaw, domainETag, "fp tuner apply")
+	rec, asset, err := writeWAFRuleAssetUpdate(targetPath, nextRaw, domainETag, fpTunerActor(c), "fp tuner apply")
 	if err != nil {
 		appendFPTunerAudit(c, "fp_tuner_apply_error", map[string]any{
 			"proposal_id":   in.Proposal.ID,
@@ -357,7 +357,7 @@ func ApplyFPTuning(c *gin.Context) {
 		return
 	}
 	if err := waf.ReloadBaseWAF(); err != nil {
-		_, _, _ = writeWAFRuleAssetUpdate(targetPath, curRaw, rec.ETag, "fp tuner rollback after reload failure")
+		_, _, _ = writeWAFRuleAssetUpdate(targetPath, curRaw, rec.ETag, fpTunerActor(c), "fp tuner rollback after reload failure")
 		_ = waf.ReloadBaseWAF()
 		appendFPTunerAudit(c, "fp_tuner_apply_error", map[string]any{
 			"proposal_id":   in.Proposal.ID,

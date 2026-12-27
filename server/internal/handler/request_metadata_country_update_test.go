@@ -92,7 +92,7 @@ func TestWriteManagedRequestCountryGeoIPConfigRequiresDBStoreWithoutFileFallback
 	if parseErr != nil {
 		t.Fatalf("ParseGeoIPConfig: %v", parseErr)
 	}
-	err := writeManagedRequestCountryGeoIPConfigRaw(raw, summary, configVersionSourceApply, "test geoip config upload")
+	err := writeManagedRequestCountryGeoIPConfigRaw(raw, summary, configVersionSourceApply, "", "test geoip config upload")
 	if !errors.Is(err, errConfigDBStoreRequired) {
 		t.Fatalf("error=%v want %v", err, errConfigDBStoreRequired)
 	}
@@ -305,7 +305,7 @@ func TestDefaultRunRequestCountryDBUpdateNowPersistsDBAssetAndState(t *testing.T
 	}
 	defer func() { requestCountryUpdateRun = prevRun }()
 
-	if err := defaultRunRequestCountryDBUpdateNow(context.Background()); err != nil {
+	if err := defaultRunRequestCountryDBUpdateNow(context.Background(), ""); err != nil {
 		t.Fatalf("defaultRunRequestCountryDBUpdateNow: %v", err)
 	}
 

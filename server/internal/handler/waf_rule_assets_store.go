@@ -454,11 +454,11 @@ func wafRuleAssetByPath(assets []wafRuleAssetVersion, path string) (wafRuleAsset
 	return wafRuleAssetVersion{}, false
 }
 
-func writeWAFRuleAssetUpdateForKind(target string, kind string, raw []byte, expectedDomainETag string, reason string) (configVersionRecord, wafRuleAssetVersion, error) {
-	return writeWAFRuleAssetUpdateForKindEnabled(target, kind, raw, nil, expectedDomainETag, reason)
+func writeWAFRuleAssetUpdateForKind(target string, kind string, raw []byte, expectedDomainETag string, actor string, reason string) (configVersionRecord, wafRuleAssetVersion, error) {
+	return writeWAFRuleAssetUpdateForKindEnabled(target, kind, raw, nil, expectedDomainETag, actor, reason)
 }
 
-func writeWAFRuleAssetUpdateForKindEnabled(target string, kind string, raw []byte, enabled *bool, expectedDomainETag string, reason string) (configVersionRecord, wafRuleAssetVersion, error) {
+func writeWAFRuleAssetUpdateForKindEnabled(target string, kind string, raw []byte, enabled *bool, expectedDomainETag string, actor string, reason string) (configVersionRecord, wafRuleAssetVersion, error) {
 	store := getLogsStatsStore()
 	if store == nil {
 		return configVersionRecord{}, wafRuleAssetVersion{}, errConfigDBStoreRequired
@@ -509,7 +509,7 @@ func writeWAFRuleAssetUpdateForKindEnabled(target string, kind string, raw []byt
 	if !replaced {
 		next = append(next, current)
 	}
-	nextRec, nextAssets, err := store.writeWAFRuleAssetsVersion(expectedDomainETag, next, configVersionSourceApply, "", reason, 0)
+	nextRec, nextAssets, err := store.writeWAFRuleAssetsVersion(expectedDomainETag, next, configVersionSourceApply, actor, reason, 0)
 	if err != nil {
 		return configVersionRecord{}, wafRuleAssetVersion{}, err
 	}
@@ -517,11 +517,11 @@ func writeWAFRuleAssetUpdateForKindEnabled(target string, kind string, raw []byt
 	return nextRec, asset, nil
 }
 
-func writeWAFRuleAssetUpdate(target string, raw []byte, expectedDomainETag string, reason string) (configVersionRecord, wafRuleAssetVersion, error) {
-	return writeWAFRuleAssetUpdateForKind(target, wafRuleAssetKindBase, raw, expectedDomainETag, reason)
+func writeWAFRuleAssetUpdate(target string, raw []byte, expectedDomainETag string, actor string, reason string) (configVersionRecord, wafRuleAssetVersion, error) {
+	return writeWAFRuleAssetUpdateForKind(target, wafRuleAssetKindBase, raw, expectedDomainETag, actor, reason)
 }
 
-func deleteWAFRuleAssetForKind(target string, kind string, expectedDomainETag string, reason string) (configVersionRecord, error) {
+func deleteWAFRuleAssetForKind(target string, kind string, expectedDomainETag string, actor string, reason string) (configVersionRecord, error) {
 	store := getLogsStatsStore()
 	if store == nil {
 		return configVersionRecord{}, errConfigDBStoreRequired
@@ -564,14 +564,14 @@ func deleteWAFRuleAssetForKind(target string, kind string, expectedDomainETag st
 	if targetKind == wafRuleAssetKindBase && baseCount == 0 {
 		return configVersionRecord{}, fmt.Errorf("at least one base rule asset is required")
 	}
-	rec, _, err = store.writeWAFRuleAssetsVersion(expectedDomainETag, filtered, configVersionSourceApply, "", reason, 0)
+	rec, _, err = store.writeWAFRuleAssetsVersion(expectedDomainETag, filtered, configVersionSourceApply, actor, reason, 0)
 	if err != nil {
 		return configVersionRecord{}, err
 	}
 	return rec, nil
 }
 
-func reorderBaseWAFRuleAssets(order []wafRuleAssetVersion, expectedDomainETag string, reason string) (configVersionRecord, []wafRuleAssetVersion, error) {
+func reorderBaseWAFRuleAssets(order []wafRuleAssetVersion, expectedDomainETag string, actor string, reason string) (configVersionRecord, []wafRuleAssetVersion, error) {
 	store := getLogsStatsStore()
 	if store == nil {
 		return configVersionRecord{}, nil, errConfigDBStoreRequired
@@ -627,7 +627,7 @@ func reorderBaseWAFRuleAssets(order []wafRuleAssetVersion, expectedDomainETag st
 	if strings.TrimSpace(expectedDomainETag) == "" {
 		expectedDomainETag = rec.ETag
 	}
-	nextRec, nextAssets, err := store.writeWAFRuleAssetsVersion(expectedDomainETag, next, configVersionSourceApply, "", reason, 0)
+	nextRec, nextAssets, err := store.writeWAFRuleAssetsVersion(expectedDomainETag, next, configVersionSourceApply, actor, reason, 0)
 	if err != nil {
 		return configVersionRecord{}, nil, err
 	}

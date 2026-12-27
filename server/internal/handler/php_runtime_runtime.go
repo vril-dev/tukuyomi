@@ -71,7 +71,7 @@ func PutPHPRuntimes(c *gin.Context) {
 		c.JSON(http.StatusPreconditionRequired, gin.H{"error": "If-Match header is required"})
 		return
 	}
-	etag, cfg, err := ApplyPHPRuntimeInventoryRaw(ifMatch, in.Raw)
+	etag, cfg, err := applyPHPRuntimeInventoryRaw(ifMatch, in.Raw, adminAuditActor(c))
 	if err != nil {
 		var conflict proxyRulesConflictError
 		if asProxyRulesConflict(err, &conflict) {
@@ -92,7 +92,7 @@ func PutPHPRuntimes(c *gin.Context) {
 }
 
 func RollbackPHPRuntimes(c *gin.Context) {
-	etag, cfg, restored, err := RollbackPHPRuntimeInventory()
+	etag, cfg, restored, err := rollbackPHPRuntimeInventory(adminAuditActor(c))
 	if err != nil {
 		if strings.Contains(err.Error(), "no rollback snapshot") {
 			c.JSON(http.StatusConflict, gin.H{"error": "no rollback snapshot"})
@@ -306,7 +306,7 @@ func ValidatePHPRuntimeInventoryRaw(raw string) (PHPRuntimeInventoryFile, error)
 	return clonePHPRuntimeInventoryFile(prepared.cfg), nil
 }
 
-func ApplyPHPRuntimeInventoryRaw(ifMatch string, raw string) (string, PHPRuntimeInventoryFile, error) {
+func applyPHPRuntimeInventoryRaw(ifMatch string, raw string, actor string) (string, PHPRuntimeInventoryFile, error) {
 	rt := phpRuntimeInventoryInstance()
 	if rt == nil {
 		return "", PHPRuntimeInventoryFile{}, fmt.Errorf("php runtime inventory is not initialized")
@@ -334,7 +334,7 @@ func ApplyPHPRuntimeInventoryRaw(ifMatch string, raw string) (string, PHPRuntime
 	if err != nil {
 		return "", PHPRuntimeInventoryFile{}, err
 	}
-	rec, err := dbStore.writePHPRuntimeInventoryPreparedConfigVersion(ifMatch, prepared, configVersionSourceApply, "", "php runtime inventory update", 0)
+	rec, err := dbStore.writePHPRuntimeInventoryPreparedConfigVersion(ifMatch, prepared, configVersionSourceApply, actor, "php runtime inventory update", 0)
 	if err != nil {
 		return "", PHPRuntimeInventoryFile{}, err
 	}
@@ -346,14 +346,14 @@ func ApplyPHPRuntimeInventoryRaw(ifMatch string, raw string) (string, PHPRuntime
 		rt.raw = prevRaw
 		rt.etag = prevETag
 		rt.state = prevState
-		_ = rollbackPersistedPHPRuntimeInventory(rt.configPath, dbStore, nextETag, prevState, prevRaw)
+		_ = rollbackPersistedPHPRuntimeInventory(rt.configPath, dbStore, nextETag, prevState, prevRaw, actor)
 		return "", PHPRuntimeInventoryFile{}, err
 	}
 	if err := ReconcilePHPRuntimeSupervisor(); err != nil {
 		rt.raw = prevRaw
 		rt.etag = prevETag
 		rt.state = prevState
-		_ = rollbackPersistedPHPRuntimeInventory(rt.configPath, dbStore, nextETag, prevState, prevRaw)
+		_ = rollbackPersistedPHPRuntimeInventory(rt.configPath, dbStore, nextETag, prevState, prevRaw, actor)
 		prevCfg, _ := buildPHPRuntimeInventoryConfig(prevState, rt.configPath)
 		_ = refreshPHPRuntimeMaterializationWithConfig(prevCfg, currentVhostConfig())
 		_ = ReconcilePHPRuntimeSupervisor()
@@ -367,7 +367,7 @@ func ApplyPHPRuntimeInventoryRaw(ifMatch string, raw string) (string, PHPRuntime
 	return rt.etag, clonePHPRuntimeInventoryFile(prepared.cfg), nil
 }
 
-func RollbackPHPRuntimeInventory() (string, PHPRuntimeInventoryFile, proxyRollbackEntry, error) {
+func rollbackPHPRuntimeInventory(actor string) (string, PHPRuntimeInventoryFile, proxyRollbackEntry, error) {
 	rt := phpRuntimeInventoryInstance()
 	if rt == nil {
 		return "", PHPRuntimeInventoryFile{}, proxyRollbackEntry{}, fmt.Errorf("php runtime inventory is not initialized")
@@ -401,7 +401,7 @@ func RollbackPHPRuntimeInventory() (string, PHPRuntimeInventoryFile, proxyRollba
 		rt.pushRollbackLocked(entry)
 		return "", PHPRuntimeInventoryFile{}, proxyRollbackEntry{}, err
 	}
-	rec, err := dbStore.writePHPRuntimeInventoryPreparedConfigVersion(rt.etag, prepared, configVersionSourceRollback, "", "php runtime inventory rollback", 0)
+	rec, err := dbStore.writePHPRuntimeInventoryPreparedConfigVersion(rt.etag, prepared, configVersionSourceRollback, actor, "php runtime inventory rollback", 0)
 	if err != nil {
 		rt.pushRollbackLocked(entry)
 		return "", PHPRuntimeInventoryFile{}, proxyRollbackEntry{}, err
@@ -415,7 +415,7 @@ func RollbackPHPRuntimeInventory() (string, PHPRuntimeInventoryFile, proxyRollba
 		rt.raw = prevRaw
 		rt.etag = prevETag
 		rt.state = prevState
-		_ = rollbackPersistedPHPRuntimeInventory(rt.configPath, dbStore, nextETag, prevState, prevRaw)
+		_ = rollbackPersistedPHPRuntimeInventory(rt.configPath, dbStore, nextETag, prevState, prevRaw, actor)
 		rt.pushRollbackLocked(entry)
 		return "", PHPRuntimeInventoryFile{}, proxyRollbackEntry{}, err
 	}
@@ -423,7 +423,7 @@ func RollbackPHPRuntimeInventory() (string, PHPRuntimeInventoryFile, proxyRollba
 		rt.raw = prevRaw
 		rt.etag = prevETag
 		rt.state = prevState
-		_ = rollbackPersistedPHPRuntimeInventory(rt.configPath, dbStore, nextETag, prevState, prevRaw)
+		_ = rollbackPersistedPHPRuntimeInventory(rt.configPath, dbStore, nextETag, prevState, prevRaw, actor)
 		prevCfg, _ := buildPHPRuntimeInventoryConfig(prevState, rt.configPath)
 		_ = refreshPHPRuntimeMaterializationWithConfig(prevCfg, currentVhostConfig())
 		_ = ReconcilePHPRuntimeSupervisor()
@@ -973,7 +973,7 @@ func isValidRuntimePrincipalToken(value string) bool {
 	return true
 }
 
-func rollbackPersistedPHPRuntimeInventory(path string, store *wafEventStore, expectedETag string, state phpRuntimeInventoryStateFile, raw string) error {
+func rollbackPersistedPHPRuntimeInventory(path string, store *wafEventStore, expectedETag string, state phpRuntimeInventoryStateFile, raw string, actor string) error {
 	if store == nil {
 		return errConfigDBStoreRequired
 	}
@@ -984,7 +984,7 @@ func rollbackPersistedPHPRuntimeInventory(path string, store *wafEventStore, exp
 	if strings.TrimSpace(raw) != "" {
 		prepared.raw = strings.TrimSpace(raw)
 	}
-	_, err = store.writePHPRuntimeInventoryPreparedConfigVersion(expectedETag, prepared, configVersionSourceRollback, "", "php runtime inventory rollback after failed apply", 0)
+	_, err = store.writePHPRuntimeInventoryPreparedConfigVersion(expectedETag, prepared, configVersionSourceRollback, actor, "php runtime inventory rollback after failed apply", 0)
 	return err
 }
 
@@ -1048,7 +1048,7 @@ func PutPSGIRuntimes(c *gin.Context) {
 		c.JSON(http.StatusPreconditionRequired, gin.H{"error": "If-Match header is required"})
 		return
 	}
-	etag, cfg, err := ApplyPSGIRuntimeInventoryRaw(ifMatch, in.Raw)
+	etag, cfg, err := applyPSGIRuntimeInventoryRaw(ifMatch, in.Raw, adminAuditActor(c))
 	if err != nil {
 		var conflict proxyRulesConflictError
 		if asProxyRulesConflict(err, &conflict) {
@@ -1069,7 +1069,7 @@ func PutPSGIRuntimes(c *gin.Context) {
 }
 
 func RollbackPSGIRuntimes(c *gin.Context) {
-	etag, cfg, restored, err := RollbackPSGIRuntimeInventory()
+	etag, cfg, restored, err := rollbackPSGIRuntimeInventory(adminAuditActor(c))
 	if err != nil {
 		if strings.Contains(err.Error(), "no rollback snapshot") {
 			c.JSON(http.StatusConflict, gin.H{"error": "no rollback snapshot"})
@@ -1353,7 +1353,7 @@ func ValidatePSGIRuntimeInventoryRaw(raw string) (PSGIRuntimeInventoryFile, erro
 	return clonePSGIRuntimeInventoryFile(prepared.cfg), nil
 }
 
-func ApplyPSGIRuntimeInventoryRaw(ifMatch string, raw string) (string, PSGIRuntimeInventoryFile, error) {
+func applyPSGIRuntimeInventoryRaw(ifMatch string, raw string, actor string) (string, PSGIRuntimeInventoryFile, error) {
 	rt := psgiRuntimeInventoryInstance()
 	if rt == nil {
 		return "", PSGIRuntimeInventoryFile{}, fmt.Errorf("psgi runtime inventory is not initialized")
@@ -1381,7 +1381,7 @@ func ApplyPSGIRuntimeInventoryRaw(ifMatch string, raw string) (string, PSGIRunti
 	if err != nil {
 		return "", PSGIRuntimeInventoryFile{}, err
 	}
-	rec, err := dbStore.writePSGIRuntimeInventoryPreparedConfigVersion(ifMatch, prepared, configVersionSourceApply, "", "psgi runtime inventory update", 0)
+	rec, err := dbStore.writePSGIRuntimeInventoryPreparedConfigVersion(ifMatch, prepared, configVersionSourceApply, actor, "psgi runtime inventory update", 0)
 	if err != nil {
 		return "", PSGIRuntimeInventoryFile{}, err
 	}
@@ -1393,14 +1393,14 @@ func ApplyPSGIRuntimeInventoryRaw(ifMatch string, raw string) (string, PSGIRunti
 		rt.raw = prevRaw
 		rt.etag = prevETag
 		rt.state = prevState
-		_ = rollbackPersistedPSGIRuntimeInventory(rt.configPath, dbStore, nextETag, prevState, prevRaw)
+		_ = rollbackPersistedPSGIRuntimeInventory(rt.configPath, dbStore, nextETag, prevState, prevRaw, actor)
 		return "", PSGIRuntimeInventoryFile{}, err
 	}
 	if err := ReconcilePSGIRuntimeSupervisor(); err != nil {
 		rt.raw = prevRaw
 		rt.etag = prevETag
 		rt.state = prevState
-		_ = rollbackPersistedPSGIRuntimeInventory(rt.configPath, dbStore, nextETag, prevState, prevRaw)
+		_ = rollbackPersistedPSGIRuntimeInventory(rt.configPath, dbStore, nextETag, prevState, prevRaw, actor)
 		prevCfg, _ := buildPSGIRuntimeInventoryConfig(prevState, rt.configPath)
 		_ = refreshPSGIRuntimeMaterializationWithConfig(prevCfg, currentVhostConfig())
 		_ = ReconcilePSGIRuntimeSupervisor()
@@ -1414,7 +1414,7 @@ func ApplyPSGIRuntimeInventoryRaw(ifMatch string, raw string) (string, PSGIRunti
 	return rt.etag, clonePSGIRuntimeInventoryFile(prepared.cfg), nil
 }
 
-func RollbackPSGIRuntimeInventory() (string, PSGIRuntimeInventoryFile, proxyRollbackEntry, error) {
+func rollbackPSGIRuntimeInventory(actor string) (string, PSGIRuntimeInventoryFile, proxyRollbackEntry, error) {
 	rt := psgiRuntimeInventoryInstance()
 	if rt == nil {
 		return "", PSGIRuntimeInventoryFile{}, proxyRollbackEntry{}, fmt.Errorf("psgi runtime inventory is not initialized")
@@ -1448,7 +1448,7 @@ func RollbackPSGIRuntimeInventory() (string, PSGIRuntimeInventoryFile, proxyRoll
 		rt.pushRollbackLocked(entry)
 		return "", PSGIRuntimeInventoryFile{}, proxyRollbackEntry{}, err
 	}
-	rec, err := dbStore.writePSGIRuntimeInventoryPreparedConfigVersion(rt.etag, prepared, configVersionSourceRollback, "", "psgi runtime inventory rollback", 0)
+	rec, err := dbStore.writePSGIRuntimeInventoryPreparedConfigVersion(rt.etag, prepared, configVersionSourceRollback, actor, "psgi runtime inventory rollback", 0)
 	if err != nil {
 		rt.pushRollbackLocked(entry)
 		return "", PSGIRuntimeInventoryFile{}, proxyRollbackEntry{}, err
@@ -1462,7 +1462,7 @@ func RollbackPSGIRuntimeInventory() (string, PSGIRuntimeInventoryFile, proxyRoll
 		rt.raw = prevRaw
 		rt.etag = prevETag
 		rt.state = prevState
-		_ = rollbackPersistedPSGIRuntimeInventory(rt.configPath, dbStore, nextETag, prevState, prevRaw)
+		_ = rollbackPersistedPSGIRuntimeInventory(rt.configPath, dbStore, nextETag, prevState, prevRaw, actor)
 		rt.pushRollbackLocked(entry)
 		return "", PSGIRuntimeInventoryFile{}, proxyRollbackEntry{}, err
 	}
@@ -1470,7 +1470,7 @@ func RollbackPSGIRuntimeInventory() (string, PSGIRuntimeInventoryFile, proxyRoll
 		rt.raw = prevRaw
 		rt.etag = prevETag
 		rt.state = prevState
-		_ = rollbackPersistedPSGIRuntimeInventory(rt.configPath, dbStore, nextETag, prevState, prevRaw)
+		_ = rollbackPersistedPSGIRuntimeInventory(rt.configPath, dbStore, nextETag, prevState, prevRaw, actor)
 		prevCfg, _ := buildPSGIRuntimeInventoryConfig(prevState, rt.configPath)
 		_ = refreshPSGIRuntimeMaterializationWithConfig(prevCfg, currentVhostConfig())
 		_ = ReconcilePSGIRuntimeSupervisor()
@@ -1851,7 +1851,7 @@ func currentPSGIRuntimeInventoryPath() string {
 	return "data/psgi/inventory.json"
 }
 
-func rollbackPersistedPSGIRuntimeInventory(path string, store *wafEventStore, expectedETag string, state psgiRuntimeInventoryStateFile, raw string) error {
+func rollbackPersistedPSGIRuntimeInventory(path string, store *wafEventStore, expectedETag string, state psgiRuntimeInventoryStateFile, raw string, actor string) error {
 	if store == nil {
 		return errConfigDBStoreRequired
 	}
@@ -1862,7 +1862,7 @@ func rollbackPersistedPSGIRuntimeInventory(path string, store *wafEventStore, ex
 	if strings.TrimSpace(raw) != "" {
 		prepared.raw = strings.TrimSpace(raw)
 	}
-	_, err = store.writePSGIRuntimeInventoryPreparedConfigVersion(expectedETag, prepared, configVersionSourceRollback, "", "psgi runtime inventory rollback after failed apply", 0)
+	_, err = store.writePSGIRuntimeInventoryPreparedConfigVersion(expectedETag, prepared, configVersionSourceRollback, actor, "psgi runtime inventory rollback after failed apply", 0)
 	return err
 }
 

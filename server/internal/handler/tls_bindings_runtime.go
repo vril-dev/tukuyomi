@@ -73,7 +73,7 @@ func PutTLSBindings(c *gin.Context) {
 		c.JSON(http.StatusPreconditionRequired, gin.H{"error": "If-Match header is required"})
 		return
 	}
-	etag, cfg, statuses, err := ApplyTLSBindingConfigRaw(ifMatch, in.Raw)
+	etag, cfg, statuses, err := applyTLSBindingConfigRaw(ifMatch, in.Raw, adminAuditActor(c))
 	if err != nil {
 		var conflict proxyRulesConflictError
 		if asProxyRulesConflict(err, &conflict) {
@@ -95,7 +95,7 @@ func PutTLSBindings(c *gin.Context) {
 }
 
 func RollbackTLSBindings(c *gin.Context) {
-	etag, cfg, statuses, restored, err := RollbackTLSBindingConfig()
+	etag, cfg, statuses, restored, err := rollbackTLSBindingConfig(adminAuditActor(c))
 	if err != nil {
 		if strings.Contains(err.Error(), "no rollback snapshot") {
 			c.JSON(http.StatusConflict, gin.H{"error": "no rollback snapshot"})
@@ -310,7 +310,7 @@ func ValidateTLSBindingConfigRaw(raw string) (TLSBindingConfigFile, []TLSBinding
 	return prepared.cfg, cloneTLSBindingRuntimeStatuses(prepared.statuses), nil
 }
 
-func ApplyTLSBindingConfigRaw(ifMatch string, raw string) (string, TLSBindingConfigFile, []TLSBindingRuntimeStatus, error) {
+func applyTLSBindingConfigRaw(ifMatch string, raw string, actor string) (string, TLSBindingConfigFile, []TLSBindingRuntimeStatus, error) {
 	rt := tlsBindingRuntimeInstance()
 	if rt == nil {
 		return "", TLSBindingConfigFile{}, nil, fmt.Errorf("tls binding runtime is not initialized")
@@ -330,7 +330,7 @@ func ApplyTLSBindingConfigRaw(ifMatch string, raw string) (string, TLSBindingCon
 	prevRaw := rt.raw
 	prevETag := rt.etag
 	prevVersionID := rt.versionID
-	nextETag, nextVersionID, err := persistTLSBindingConfigAuthoritative(rt.configPath, rt.etag, prepared, configVersionSourceApply, 0)
+	nextETag, nextVersionID, err := persistTLSBindingConfigAuthoritative(rt.configPath, rt.etag, prepared, configVersionSourceApply, actor, 0)
 	if err != nil {
 		if errors.Is(err, errConfigVersionConflict) {
 			return "", TLSBindingConfigFile{}, nil, proxyRulesConflictError{CurrentETag: rt.etag}
@@ -343,7 +343,7 @@ func ApplyTLSBindingConfigRaw(ifMatch string, raw string) (string, TLSBindingCon
 	rt.applyPreparedLocked(prepared)
 	if err := ReloadServerTLSRuntimeForTLSBindings(prepared.cfg, prepared.statuses); err != nil {
 		rt.restoreLocked(prev)
-		if restoredETag, restoredVersionID, restoreErr := persistTLSBindingConfigAuthoritative(rt.configPath, prepared.etag, tlsBindingPreparedConfig{raw: prevRaw, etag: prevETag, cfg: prev.cfg}, configVersionSourceRollback, prevVersionID); restoreErr == nil {
+		if restoredETag, restoredVersionID, restoreErr := persistTLSBindingConfigAuthoritative(rt.configPath, prepared.etag, tlsBindingPreparedConfig{raw: prevRaw, etag: prevETag, cfg: prev.cfg}, configVersionSourceRollback, actor, prevVersionID); restoreErr == nil {
 			rt.etag = restoredETag
 			rt.versionID = restoredVersionID
 		}
@@ -361,7 +361,7 @@ func ApplyTLSBindingConfigRaw(ifMatch string, raw string) (string, TLSBindingCon
 	return rt.etag, rt.cfg, cloneTLSBindingRuntimeStatuses(rt.statuses), nil
 }
 
-func RollbackTLSBindingConfig() (string, TLSBindingConfigFile, []TLSBindingRuntimeStatus, proxyRollbackEntry, error) {
+func rollbackTLSBindingConfig(actor string) (string, TLSBindingConfigFile, []TLSBindingRuntimeStatus, proxyRollbackEntry, error) {
 	rt := tlsBindingRuntimeInstance()
 	if rt == nil {
 		return "", TLSBindingConfigFile{}, nil, proxyRollbackEntry{}, fmt.Errorf("tls binding runtime is not initialized")
@@ -391,7 +391,7 @@ func RollbackTLSBindingConfig() (string, TLSBindingConfigFile, []TLSBindingRunti
 			restoredVersionID = foundID
 		}
 	}
-	nextETag, nextVersionID, err := persistTLSBindingConfigAuthoritative(rt.configPath, rt.etag, prepared, configVersionSourceRollback, restoredVersionID)
+	nextETag, nextVersionID, err := persistTLSBindingConfigAuthoritative(rt.configPath, rt.etag, prepared, configVersionSourceRollback, actor, restoredVersionID)
 	if err != nil {
 		if errors.Is(err, errConfigVersionConflict) {
 			return "", TLSBindingConfigFile{}, nil, proxyRollbackEntry{}, proxyRulesConflictError{CurrentETag: rt.etag}
@@ -405,7 +405,7 @@ func RollbackTLSBindingConfig() (string, TLSBindingConfigFile, []TLSBindingRunti
 	rt.applyPreparedLocked(prepared)
 	if err := ReloadServerTLSRuntimeForTLSBindings(prepared.cfg, prepared.statuses); err != nil {
 		rt.restoreLocked(prev)
-		if restoredETag, restoredVersionID, restoreErr := persistTLSBindingConfigAuthoritative(rt.configPath, prepared.etag, tlsBindingPreparedConfig{raw: prevRaw, etag: prevETag, cfg: prev.cfg}, configVersionSourceApply, prevVersionID); restoreErr == nil {
+		if restoredETag, restoredVersionID, restoreErr := persistTLSBindingConfigAuthoritative(rt.configPath, prepared.etag, tlsBindingPreparedConfig{raw: prevRaw, etag: prevETag, cfg: prev.cfg}, configVersionSourceApply, actor, prevVersionID); restoreErr == nil {
 			rt.etag = restoredETag
 			rt.versionID = restoredVersionID
 		}
@@ -853,12 +853,12 @@ func (rt *tlsBindingRuntime) pushRollbackLocked(entry proxyRollbackEntry) {
 	}
 }
 
-func persistTLSBindingConfigAuthoritative(path string, expectedETag string, prepared tlsBindingPreparedConfig, source string, restoredFromVersionID int64) (string, int64, error) {
+func persistTLSBindingConfigAuthoritative(path string, expectedETag string, prepared tlsBindingPreparedConfig, source string, actor string, restoredFromVersionID int64) (string, int64, error) {
 	store, err := requireConfigDBStore()
 	if err != nil {
 		return "", 0, err
 	}
-	rec, err := store.writeTLSBindingConfigVersion(expectedETag, prepared.cfg, source, "", "tls bindings config update", restoredFromVersionID)
+	rec, err := store.writeTLSBindingConfigVersion(expectedETag, prepared.cfg, source, actor, "tls bindings config update", restoredFromVersionID)
 	if err != nil {
 		return "", 0, err
 	}

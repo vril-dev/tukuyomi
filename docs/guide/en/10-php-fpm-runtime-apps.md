@@ -193,6 +193,10 @@ change `REQUEST_URI`; a rewrite rule that changed the path or the query
 replaces it with the rewritten target. Before 1.7.3, `REQUEST_URI` held the
 decoded path.
 
+From 1.7.5, white space at the end of a path is a part of the name:
+`/login.php%20` does not run `login.php`. Access rules apply to every
+spelling of a path (A.5.14).
+
 ### 10.4.2 Basic flow
 
 1. Open `/runtime-apps`.

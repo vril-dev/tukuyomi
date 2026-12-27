@@ -183,6 +183,10 @@ PHP-FPM の `REQUEST_URI` は、受け取ったままの request target で、es
 後の request target に置き換わる。1.7.3 より前は、`REQUEST_URI` に decode した
 path が入っていた。
 
+1.7.5 から、path の末尾の空白は名前の一部として扱う。`/login.php%20` では
+`login.php` は動かない。access rule は、同じ path のどの書き方にも適用される
+（A.5.14）。
+
 ### 10.4.2　基本フロー
 
 1. `/runtime-apps` を開く

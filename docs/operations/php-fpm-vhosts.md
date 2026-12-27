@@ -137,6 +137,11 @@ from the query of the resolved request. `try_files` does not change
 `REQUEST_URI`; a rewrite rule that changed the path or the query replaces it
 with the rewritten target. Before 1.7.3, `REQUEST_URI` held the decoded path.
 
+From 1.7.5, white space at the end of a path is a part of the name:
+`/login.php%20` does not run `login.php`. Access rules apply to every spelling
+of a path (see How Request Paths Are Matched in the
+[operator reference](operator-reference.md)).
+
 Typical flow:
 
 1. Open `/runtime-apps`.

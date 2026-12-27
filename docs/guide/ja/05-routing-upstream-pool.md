@@ -95,7 +95,8 @@ backend に振り分けたいときは、pool に `hash_policy`（`client_ip` / 
 route の match は、host と path の両方で書けます。
 
 - host match: exact または `*.example.com` のサフィックス match
-- path match: `exact` / `prefix` / `regex` の 3 種類
+- path match: `exact` / `prefix` / `regex` の 3 種類。1.7.5 から、`/api` に対する
+  `//api/x` のような、同じ path の別の書き方にも一致します（A.5.14）
 
 route の binding は次のいずれかです。
 
@@ -166,9 +167,12 @@ tukuyomi 内部で辿る順序を押さえておきます。
 3. **route source access**
    - 選択された route に `access.allow_cidrs` または `access.deny_cidrs` が
      ある場合、Gateway は WAF や upstream 通信の前に、listener が見ている
-     送信元 IP を評価する
+     送信元 IP を評価する。path が 2 通り以上に読めるときは、それぞれの読み方で
+     選ばれる route のすべてが送信元を許可する必要がある
 4. **country block / request-security plugins / rate limit / WAF**
    - 順に request を検査する
+   - 1.7.5 から、`..` の segment を含むなど、転送してはいけない path には、WAF の
+     後で `400` を返す（A.5.14）
 5. **final target selection**
    - backend pool の中から 1 つの target を選ぶ
 6. **proxy transport または direct static / php-fpm serving**

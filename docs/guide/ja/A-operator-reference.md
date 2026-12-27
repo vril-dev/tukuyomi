@@ -933,6 +933,10 @@ escape が二重に書かれているときは 3 通り目でも読む。
 | bot defense の `path_policies` | 読み方ごとに policy を選ぶ。違う policy になったときは、設定ごとに厳しい方の値を使う |
 | WAF bypass entry（完全 bypass、`extra_rule`、`request_body`） | すべての読み方が合う |
 | semantic の `exempt_path_prefixes` | すべての読み方が prefix の下にある |
+| route（`match.path`）（1.7.5 から） | いずれかの読み方が合う。`priority` の順で、最初に合った route を選ぶ |
+| route の `access`（1.7.5 から） | 読み方ごとに選ばれる route のすべてが、client を許可する必要がある |
+| cache rule（1.7.5 から） | すべての読み方が同じ `ALLOW` rule を選ぶときだけ、response を保存する。いずれかの読み方が `DENY` rule に合えば保存しない |
+| Runtime App の access rule（1.7.5 から） | 読み方ごとに、最初に合った rule を使う。1 つでも拒否すれば拒否する |
 
 request を制限する rule は、同じ path の別の書き方にも適用される。除外は、
 すべての読み方で除外の範囲の中にある path にだけ効く。`/static/a%2Fb` と
@@ -943,9 +947,28 @@ request を制限する rule は、同じ path の別の書き方にも適用さ
 1 つの path を指す（bypass entry は、request 側の連続した `/` と、
 末尾の `/` 1 つも許す）。
 大文字と小文字は区別する。bypass entry は、読み込むときに 1 回だけエスケープ
-された path として読むので、`/a%2Fb/` と `/a/b/` は同じ entry になる。route の
-照合、route の `access`、cache rule は、
-受信したままの path を読む。
+された path として読むので、`/a%2Fb/` と `/a/b/` は同じ entry になる。1.7.5 より
+前は、route の照合、route の `access`、cache rule、Runtime App の access rule は、
+受信したままの path だけを読んでいた。
+
+1.7.5 から、`exact` の rate limit rule、`exact` の `DENY` の cache rule、`exact` の
+route の `access` は、末尾の `/` の有無を区別しない。`/login` の rule は `/login/`
+にも適用される。route そのものは、これまでどおり、完全に一致する path でだけ
+選ばれる。
+
+1.7.5 から、どの読み方でも安全に転送できない path には、Gateway が `400` を返す。
+
+| `reason` | path |
+| --- | --- |
+| `dot_segment` | `.` または `..` の segment を含む。escape した形（`%2e%2e`）、二重に escape した形（`%252e%252e`）、parameter が付いた形（`..;x`）も同じ |
+| `control_character` | `%00` や `%0a` など、escape した制御文字を含む |
+| `asterisk_target` | `OPTIONS` 以外の method で、request target が `*` |
+| `route_prefix` | `path_rewrite` を持つ route で、受信した path の prefix が `/` で区切られていない（prefix が `/a` のときの `/a%2Fb` など） |
+
+判定は WAF が先になる。WAF の rule が検知する攻撃は、これまでどおりの status と
+`waf_block` event になる。path を理由に拒否した request は、`reason` を付けて
+`proxy_request_path_block` として記録し、Status 画面では Route Access に数える。
+ブラウザーや一般的な HTTP library は、dot segment を解決してから request を送る。
 
 ## A.6　Logs と Cache
 

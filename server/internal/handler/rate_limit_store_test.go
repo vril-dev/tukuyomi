@@ -148,6 +148,8 @@ func TestPickRateLimitPolicies_RuleAppliesWhenAnyReadingMatches(t *testing.T) {
 		{"/x/..%2flogin", 1},
 		{"/%6cogin", 1},
 		{"/login;x=1", 1},
+		{"/login/", 1},
+		{"//login/", 1},
 		{"/x%5c..%5clogin", 1},
 		{"/files/a", 2},
 		{"/files//a", 2},
@@ -201,7 +203,7 @@ func TestEvaluateRateLimit_RuleOfTheLoginPathLimitsItsSpellings(t *testing.T) {
 	}()
 
 	now := time.Unix(1_700_000_000, 0).UTC()
-	for _, target := range []string{"/wp-login.php", "//wp-login.php", "/x/..%2fwp-login.php", "/wp-login.php;a=b"} {
+	for _, target := range []string{"/wp-login.php", "//wp-login.php", "/x/..%2fwp-login.php", "/wp-login.php;a=b", "/wp-login.php/"} {
 		resetRateCounters()
 		allowed := 0
 		for i := 0; i < 5; i++ {
@@ -212,6 +214,40 @@ func TestEvaluateRateLimit_RuleOfTheLoginPathLimitsItsSpellings(t *testing.T) {
 		}
 		if allowed != 2 {
 			t.Errorf("%q: %d of 5 requests allowed, want 2", target, allowed)
+		}
+	}
+}
+
+// The login rules that a new installation gets cover every spelling of the path
+// that the Gateway forwards. A PHP script also runs with a path behind its name.
+func TestBootstrapRateLimitRulesCoverTheSpellingsOfTheLoginPath(t *testing.T) {
+	for _, tc := range []struct {
+		name    string
+		raw     string
+		limit   int
+		targets []string
+	}{
+		{"wordpress", wordPressBootstrapRateLimitRaw, 8, []string{
+			"/wp-login.php", "//wp-login.php", "/%2fwp-login.php", "/wp-login.php;x=1", "/%77p-login.php",
+			"/wp-login.php/", "/wp-login.php/x", "/wp-login.php%20", "/wp-login.php%E3%80%80",
+		}},
+		{"api-gateway", apiGatewayBootstrapRateLimitRaw, 6, []string{
+			"/v1/auth/login", "//v1/auth/login", "/v1//auth/login", "/v1%2fauth%2flogin", "/v1/auth/login;x=1", "/v1/auth/login/",
+		}},
+	} {
+		rt, err := ValidateRateLimitRaw(tc.raw)
+		if err != nil {
+			t.Fatalf("%s: %v", tc.name, err)
+		}
+		for _, target := range tc.targets {
+			req := httptest.NewRequest("POST", target, nil)
+			limit := math.MaxInt
+			for _, picked := range pickRateLimitPolicies(selectRateLimitScope(rt, req), req.Method, requestpath.FromURL(req.URL)) {
+				limit = min(limit, picked.Policy.Limit)
+			}
+			if limit != tc.limit {
+				t.Errorf("%s: %q has the limit %d, want %d", tc.name, target, limit, tc.limit)
+			}
 		}
 	}
 }

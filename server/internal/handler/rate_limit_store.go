@@ -589,7 +589,8 @@ func pickRateLimitPolicy(scope rateLimitScopeSelection, method, path string) pic
 func matchesPathRule(rule compiledRateLimitRule, path string) bool {
 	switch rule.Raw.MatchType {
 	case "exact":
-		return path == rule.Raw.MatchValue
+		// Most upstreams serve the same resource with a trailing slash.
+		return strings.TrimSuffix(path, "/") == strings.TrimSuffix(rule.Raw.MatchValue, "/")
 	case "prefix":
 		return strings.HasPrefix(path, rule.Raw.MatchValue)
 	case "regex":

@@ -510,7 +510,7 @@ const wordPressBootstrapRateLimitRaw = `{
     "rules": [
       {
         "name": "wp-login",
-        "match_type": "exact",
+        "match_type": "prefix",
         "match_value": "/wp-login.php",
         "methods": ["POST"],
         "policy": {

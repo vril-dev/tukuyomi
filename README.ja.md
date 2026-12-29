@@ -44,7 +44,7 @@ Web／VPS 配備では IoT／Edge モードは無効のままにしてくださ�
 
 本リポジトリには、ライセンス順守の都合上、OWASP CRS 本体は同梱していません。代わりに、最小の起動用ベースルールのシードを `seeds/waf/rules/` に同梱しています。
 
-先に `data/conf/config.json` の `admin.session_secret` に 16 文字以上の乱数を設定してください。リポジトリにはこの値が無く、無いままだと次のコマンドは止まります。`make install` と `make gateway-preview-up` は、この値を自動で作ります。
+先に `data/conf/config.json` の `admin.session_secret` に 16 文字以上の乱数を設定してください。リポジトリにはこの値が無く、無いままだとサーバーは起動しません。`make install` と `make gateway-preview-up` は、この値を自動で作ります。
 
 通常のランタイム用には、まず DB スキーマを作成し、続けて CRS シードファイルを配置したうえで、WAF ルールアセットを DB へインポートしてください。
 
@@ -273,7 +273,7 @@ Runtime Apps の管理アプリケーションでは、ランタイムの待ち�
 make ci-local
 ```
 
-`make ci-local` は、ローカルの Compose 環境にサインインします。先に初期パスワードを変更してください（[回帰テストマトリクス](docs/operations/regression-matrix.ja.md#コマンドの役割)）。
+`make ci-local` は、ローカルの Compose 環境に、環境変数 `WAF_ADMIN_PASSWORD` のパスワードでサインインします。先に設定してください（[回帰テストマトリクス](docs/operations/regression-matrix.ja.md#コマンドの役割)）。
 
 配備ガイドの再生成まで含む拡張ローカル回帰テスト:
 

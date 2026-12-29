@@ -14,12 +14,19 @@ import (
 	"github.com/gin-gonic/gin"
 
 	"tukuyomi/internal/adminauth"
+	"tukuyomi/internal/adminguard"
 	"tukuyomi/internal/config"
 )
 
 const (
 	minManagedAdminPasswordBytes = 12
 	maxManagedAdminTokens        = 100
+
+	// maxActiveAdminAPITokens limits the tokens of one user that are neither
+	// revoked nor expired. Revoked and expired ones stay listed for
+	// adminAPITokenHistoryTTL.
+	maxActiveAdminAPITokens = 20
+	adminAPITokenHistoryTTL = 30 * 24 * time.Hour
 
 	adminAuthAuditEventMFASetupCreated             = "mfa_setup_created"
 	adminAuthAuditEventMFAEnabled                  = "mfa_enabled"
@@ -41,6 +48,7 @@ var (
 	errAdminAuthDuplicateEmail   = errors.New("admin email already exists")
 	errAdminAuthCurrentPassword  = errors.New("invalid current password")
 	errAdminAuthPasswordTooShort = errors.New("admin password must be at least 12 bytes")
+	errAdminAuthTokenLimit       = fmt.Errorf("a user can have at most %d active API tokens; revoke one first", maxActiveAdminAPITokens)
 
 	ErrAdminMFAEmergencySelector = errors.New("exactly one of username or email is required")
 	ErrAdminMFAEmergencyReason   = errors.New("reason is required")
@@ -145,11 +153,7 @@ func PutAdminAccount(c *gin.Context) {
 		c.JSON(http.StatusServiceUnavailable, gin.H{"error": "admin auth store is unavailable"})
 		return
 	}
-	if _, ok, err := store.verifyAdminCurrentPassword(principal.UserID, req.CurrentPassword); err != nil {
-		writeAdminCurrentPasswordCheckError(c, err)
-		return
-	} else if !ok {
-		c.JSON(http.StatusForbidden, gin.H{"error": errAdminAuthCurrentPassword.Error()})
+	if _, ok := checkAdminCurrentPassword(c, store, principal, req.CurrentPassword); !ok {
 		return
 	}
 	user, err := store.updateAdminUserIdentity(principal.UserID, req.Username, req.Email, time.Now().UTC())
@@ -179,13 +183,8 @@ func PutAdminPassword(c *gin.Context) {
 		c.JSON(http.StatusServiceUnavailable, gin.H{"error": "admin auth store is unavailable"})
 		return
 	}
-	user, ok, err := store.verifyAdminCurrentPassword(principal.UserID, req.CurrentPassword)
-	if err != nil {
-		writeAdminCurrentPasswordCheckError(c, err)
-		return
-	}
+	user, ok := checkAdminCurrentPassword(c, store, principal, req.CurrentPassword)
 	if !ok {
-		c.JSON(http.StatusForbidden, gin.H{"error": errAdminAuthCurrentPassword.Error()})
 		return
 	}
 	same, err := adminauth.VerifyPassword(user.PasswordHash, req.NewPassword)
@@ -243,11 +242,7 @@ func PostAdminAPIToken(c *gin.Context) {
 		c.JSON(http.StatusServiceUnavailable, gin.H{"error": "admin auth store is unavailable"})
 		return
 	}
-	if _, ok, err := store.verifyAdminCurrentPassword(principal.UserID, req.CurrentPassword); err != nil {
-		writeAdminCurrentPasswordCheckError(c, err)
-		return
-	} else if !ok {
-		c.JSON(http.StatusForbidden, gin.H{"error": errAdminAuthCurrentPassword.Error()})
+	if _, ok := checkAdminCurrentPassword(c, store, principal, req.CurrentPassword); !ok {
 		return
 	}
 	expiresAt, err := parseAdminAPITokenExpiresAt(req.ExpiresAt, time.Now().UTC())
@@ -261,6 +256,10 @@ func PostAdminAPIToken(c *gin.Context) {
 		return
 	}
 	pat, tokenID, err := store.createAdminPersonalAccessToken(principal.UserID, label, scopes, expiresAt, config.AdminSessionSecret, time.Now().UTC())
+	if errors.Is(err, errAdminAuthTokenLimit) {
+		c.JSON(http.StatusConflict, gin.H{"error": err.Error()})
+		return
+	}
 	if err != nil {
 		c.JSON(http.StatusInternalServerError, gin.H{"error": "failed to create admin API token"})
 		return
@@ -382,6 +381,26 @@ func parsePositiveInt64(raw string) (int64, error) {
 		return 0, fmt.Errorf("invalid positive integer")
 	}
 	return value, nil
+}
+
+// checkAdminCurrentPassword checks the password of a signed-in user with the
+// attempt limit of the sign-in, and answers the request when it fails.
+func checkAdminCurrentPassword(c *gin.Context, store *wafEventStore, principal adminauth.Principal, password string) (adminUserRecord, bool) {
+	attemptName := adminauth.NormalizeAdminIdentifier(principal.Username)
+	if strings.TrimSpace(password) != "" && !reserveAdminPasswordAttempt(c, attemptName, time.Now().UTC()) {
+		return adminUserRecord{}, false
+	}
+	user, ok, err := store.verifyAdminCurrentPassword(principal.UserID, password)
+	if err != nil {
+		writeAdminCurrentPasswordCheckError(c, err)
+		return adminUserRecord{}, false
+	}
+	if !ok {
+		c.JSON(http.StatusForbidden, gin.H{"error": errAdminAuthCurrentPassword.Error()})
+		return adminUserRecord{}, false
+	}
+	adminguard.ClearPasswordAttempts(c.Request, attemptName)
+	return user, true
 }
 
 func writeAdminCurrentPasswordCheckError(c *gin.Context, err error) {
@@ -565,7 +584,14 @@ func (s *wafEventStore) changeAdminUserPassword(userID int64, passwordHash strin
 	if now.IsZero() {
 		now = time.Now().UTC()
 	}
-	_, err := s.exec(
+	tx, err := s.db.Begin()
+	if err != nil {
+		return err
+	}
+	defer func() {
+		_ = tx.Rollback()
+	}()
+	if _, err := s.txExec(tx,
 		`UPDATE admin_users
 		    SET password_hash = ?, password_algo = 'argon2id', must_change_password = ?,
 		        session_version = session_version + 1,
@@ -576,8 +602,46 @@ func (s *wafEventStore) changeAdminUserPassword(userID int64, passwordHash strin
 		now.Unix(),
 		now.Format(time.RFC3339Nano),
 		userID,
-	)
-	return err
+	); err != nil {
+		return err
+	}
+	// session_version ends the sessions; the tokens do not depend on it.
+	if _, err := s.txExec(tx,
+		`UPDATE admin_api_tokens
+		    SET revoked_at_unix = ?, revoked_at = ?
+		  WHERE user_id = ? AND revoked_at_unix IS NULL`,
+		now.Unix(),
+		now.Format(time.RFC3339Nano),
+		userID,
+	); err != nil {
+		return err
+	}
+	return tx.Commit()
+}
+
+// prepareAdminAPITokenSlot removes the tokens of a user that ended more than
+// adminAPITokenHistoryTTL ago and checks that one more may be created.
+func (s *wafEventStore) prepareAdminAPITokenSlot(userID int64, now time.Time) error {
+	ended := now.Add(-adminAPITokenHistoryTTL).Unix()
+	if _, err := s.exec(
+		`DELETE FROM admin_api_tokens
+		  WHERE user_id = ? AND (revoked_at_unix <= ? OR expires_at_unix <= ?)`,
+		userID, ended, ended,
+	); err != nil {
+		return err
+	}
+	var active int
+	if err := s.queryRow(
+		`SELECT COUNT(*) FROM admin_api_tokens
+		  WHERE user_id = ? AND revoked_at_unix IS NULL AND (expires_at_unix IS NULL OR expires_at_unix > ?)`,
+		userID, now.Unix(),
+	).Scan(&active); err != nil {
+		return err
+	}
+	if active >= maxActiveAdminAPITokens {
+		return errAdminAuthTokenLimit
+	}
+	return nil
 }
 
 func (s *wafEventStore) listAdminPersonalAccessTokens(userID int64, now time.Time) ([]adminAPITokenRecord, error) {
@@ -837,13 +901,8 @@ func PostAdminMFASetup(c *gin.Context) {
 		c.JSON(http.StatusConflict, gin.H{"error": "admin mfa is already enabled"})
 		return
 	}
-	user, ok, err := store.verifyAdminCurrentPassword(principal.UserID, req.CurrentPassword)
-	if err != nil {
-		writeAdminCurrentPasswordCheckError(c, err)
-		return
-	}
+	user, ok := checkAdminCurrentPassword(c, store, principal, req.CurrentPassword)
 	if !ok {
-		c.JSON(http.StatusForbidden, gin.H{"error": errAdminAuthCurrentPassword.Error()})
 		return
 	}
 	setup, err := store.createAdminMFASetup(user, time.Now().UTC())
@@ -975,11 +1034,7 @@ func PostAdminMFADisable(c *gin.Context) {
 
 func verifyAdminMFASensitiveMutation(c *gin.Context, store *wafEventStore, principal adminauth.Principal, currentPassword string, code string) (string, bool) {
 	userID := principal.UserID
-	if _, ok, err := store.verifyAdminCurrentPassword(userID, currentPassword); err != nil {
-		writeAdminCurrentPasswordCheckError(c, err)
-		return "", false
-	} else if !ok {
-		c.JSON(http.StatusForbidden, gin.H{"error": errAdminAuthCurrentPassword.Error()})
+	if _, ok := checkAdminCurrentPassword(c, store, principal, currentPassword); !ok {
 		return "", false
 	}
 	now := time.Now().UTC()
@@ -1009,11 +1064,7 @@ func writeAdminMFALocked(c *gin.Context, store *wafEventStore, lockErr *adminMFA
 			"lock_seconds":    int(adminMFALockDuration / time.Second),
 		}, now)
 	}
-	retryAfter := int((lockErr.Until.Sub(now) + time.Second - 1) / time.Second)
-	if retryAfter < 1 {
-		retryAfter = 1
-	}
-	c.Header("Retry-After", strconv.Itoa(retryAfter))
+	setAdminRetryAfter(c, lockErr.Until, now)
 	c.JSON(http.StatusTooManyRequests, gin.H{"error": adminMFAErrorMessage(lockErr)})
 }
 

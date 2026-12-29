@@ -11,7 +11,7 @@ import (
 )
 
 func runDBImportPreviewCommand() {
-	config.LoadEnv()
+	config.LoadEnvForDBSetup()
 	initRuntimeDBStoreOrFatal("[DB][IMPORT][PREVIEW]")
 	if err := handler.ImportPreviewConfigStorage(previewBootstrapOptionsFromEnv()); err != nil {
 		log.Fatalf("[DB][IMPORT][PREVIEW][FATAL] %v", err)

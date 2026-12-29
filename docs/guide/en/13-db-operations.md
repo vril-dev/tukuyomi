@@ -14,9 +14,9 @@ chapter.
 
 Before launching a deployed runtime, run schema migration **explicitly**.
 The repository does not ship `admin.session_secret` in
-`data/conf/config.json`. Set it first to a random string of 16 characters
-or more, otherwise `make db-migrate` and the other commands stop
-(`make install` generates the value for you).
+`data/conf/config.json`. `make db-migrate` and `make db-import` run without
+it, but the server does not start until you set it to a random string of 16
+characters or more (`make install` generates the value for you).
 
 ```bash
 make db-migrate

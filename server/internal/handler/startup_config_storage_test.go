@@ -405,3 +405,29 @@ func saveStartupConfigForTest() func() {
 		config.HotLogRetentionDays = oldHotLogRetention
 	}
 }
+
+// The DB can be prepared before the config file holds admin.session_secret.
+// The secret of the file then counts, not the empty one in the DB.
+func TestAppConfigFromDBUsesSessionSecretOfFileWhenEmpty(t *testing.T) {
+	store := initConfigDBStoreForTest(t)
+	withoutSecret, err := config.DecodeAppConfigRaw([]byte("{}"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, _, err := store.writeAppConfigVersion("", withoutSecret, withoutSecret, configVersionSourceImport, "", "", 0); err != nil {
+		t.Fatal(err)
+	}
+	bootstrap := withoutSecret
+	bootstrap.Admin.SessionSecret = "secret-of-the-config-file"
+	cfg, rec, _, err := store.loadActiveAppConfig(bootstrap)
+	if err != nil || cfg.Admin.SessionSecret != bootstrap.Admin.SessionSecret {
+		t.Fatalf("session secret=%q err=%v want the one of the file", cfg.Admin.SessionSecret, err)
+	}
+	cfg.Admin.SessionSecret = "secret-of-the-settings"
+	if _, _, err := store.writeAppConfigVersion(rec.ETag, cfg, bootstrap, configVersionSourceImport, "", "", 0); err != nil {
+		t.Fatal(err)
+	}
+	if cfg, _, _, err := store.loadActiveAppConfig(bootstrap); err != nil || cfg.Admin.SessionSecret != "secret-of-the-settings" {
+		t.Fatalf("session secret=%q err=%v want the one of the DB", cfg.Admin.SessionSecret, err)
+	}
+}

@@ -180,6 +180,7 @@ func InitializeRuntime() error {
 	} else if created {
 		log.Printf("[CENTER][ADMIN] created initial owner from environment")
 	}
+	handler.WarnWithoutAdminUser()
 	if err := handler.InitAdminGuards(); err != nil {
 		return fmt.Errorf("initialize center admin guards: %w", err)
 	}

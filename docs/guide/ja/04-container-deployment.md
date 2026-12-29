@@ -163,9 +163,9 @@ docker build -f server/Dockerfile -t tukuyomi:local server
 config の copy、CRS の install（既定のバージョン）までを image build 内で完結
 させる構成が用意されています。
 
-この build は途中で DB を作るので、先に `data/conf/config.json` の
+先に `data/conf/config.json` の
 `admin.session_secret` に 16 文字以上の乱数を設定してください。リポジトリには
-この値が無く、無いままだと build が止まります。設定した値は image に入るので、
+この値が無く、無いままだと server は起動しません。設定した値は image に入るので、
 本番では配備時に render した `config.json` で置き換えます（4.9 節）。
 
 ```bash

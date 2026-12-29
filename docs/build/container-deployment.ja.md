@@ -141,7 +141,7 @@ docker build -f server/Dockerfile -t tukuyomi:local server
 
 - [Dockerfile.example](Dockerfile.example)
 
-このビルドは途中で DB を作るので、先に `data/conf/config.json` の `admin.session_secret` に 16 文字以上の乱数を設定してください。リポジトリにはこの値が無く、無いままだとビルドが止まります。設定した値はイメージに入るので、本番では配備時に生成した `config.json` で置き換えます。
+先に `data/conf/config.json` の `admin.session_secret` に 16 文字以上の乱数を設定してください。リポジトリにはこの値が無く、無いままだとサーバーは起動しません。設定した値はイメージに入るので、本番では配備時に生成した `config.json` で置き換えます。
 
 ビルド:
 

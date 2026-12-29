@@ -2,6 +2,8 @@ package adminseed
 
 import (
 	"bytes"
+	"crypto/rand"
+	"encoding/base64"
 	"encoding/json"
 	"fmt"
 	"io"
@@ -16,6 +18,12 @@ const (
 	BootstrapUsernameEnv = "TUKUYOMI_ADMIN_BOOTSTRAP_USERNAME"
 	BootstrapEmailEnv    = "TUKUYOMI_ADMIN_BOOTSTRAP_EMAIL"
 	BootstrapPasswordEnv = "TUKUYOMI_ADMIN_BOOTSTRAP_PASSWORD"
+
+	// PublishedPassword was the seed password up to v1.7.6. Everybody knows
+	// it, so it counts as no password.
+	PublishedPassword = "dev-only-change-this-password-please"
+
+	generatedPasswordBytes = 24
 )
 
 type UserSeedFile struct {
@@ -35,6 +43,7 @@ type PreparedUserSeedRecord struct {
 	Email              string
 	Role               adminauth.AdminRole
 	Password           string
+	PasswordGenerated  bool
 	MustChangePassword bool
 }
 
@@ -90,7 +99,14 @@ func PrepareUsers(raw []byte, validators Validators) ([]PreparedUserSeedRecord, 
 		if !ok {
 			return nil, fmt.Errorf("users[%d].role is invalid", index)
 		}
-		if err := validators.ValidatePassword(seed.Password); err != nil {
+		password := seed.Password
+		generated := password == "" || password == PublishedPassword
+		if generated {
+			if password, err = generatePassword(); err != nil {
+				return nil, err
+			}
+		}
+		if err := validators.ValidatePassword(password); err != nil {
 			return nil, fmt.Errorf("users[%d].password: %w", index, err)
 		}
 		mustChange := true
@@ -104,9 +120,20 @@ func PrepareUsers(raw []byte, validators Validators) ([]PreparedUserSeedRecord, 
 			Username:           username,
 			Email:              email,
 			Role:               role,
-			Password:           seed.Password,
+			Password:           password,
+			PasswordGenerated:  generated,
 			MustChangePassword: mustChange,
 		})
 	}
 	return prepared, nil
+}
+
+// generatePassword returns a random password like the installer
+// (secrets.token_urlsafe(24) in scripts/install_tukuyomi.sh).
+func generatePassword() (string, error) {
+	raw := make([]byte, generatedPasswordBytes)
+	if _, err := rand.Read(raw); err != nil {
+		return "", err
+	}
+	return base64.RawURLEncoding.EncodeToString(raw), nil
 }

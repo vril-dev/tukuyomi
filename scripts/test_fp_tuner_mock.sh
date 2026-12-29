@@ -11,7 +11,7 @@ fi
 API_BASE="${API_BASE:-http://localhost/tukuyomi-api}"
 ADMIN_BEARER_TOKEN="${ADMIN_BEARER_TOKEN:-}"
 WAF_ADMIN_USERNAME="${WAF_ADMIN_USERNAME:-${TUKUYOMI_ADMIN_BOOTSTRAP_USERNAME:-admin}}"
-WAF_ADMIN_PASSWORD="${WAF_ADMIN_PASSWORD:-${TUKUYOMI_ADMIN_BOOTSTRAP_PASSWORD:-dev-only-change-this-password-please}}"
+WAF_ADMIN_PASSWORD="${WAF_ADMIN_PASSWORD:-${TUKUYOMI_ADMIN_BOOTSTRAP_PASSWORD:-}}"
 TARGET_PATH="${TARGET_PATH:-tukuyomi.conf}"
 SIMULATE="${SIMULATE:-1}"
 
@@ -29,6 +29,10 @@ auth_args=()
 if [[ -n "${ADMIN_BEARER_TOKEN}" ]]; then
   auth_args=(-H "Authorization: Bearer ${ADMIN_BEARER_TOKEN}")
 else
+  if [[ -z "${WAF_ADMIN_PASSWORD}" ]]; then
+    echo "[fp-tuner-mock] WAF_ADMIN_PASSWORD or ADMIN_BEARER_TOKEN is required" >&2
+    exit 1
+  fi
   login_payload="$(jq -n --arg username "${WAF_ADMIN_USERNAME}" --arg password "${WAF_ADMIN_PASSWORD}" '{username: $username, password: $password}')"
   login_code="$(curl -sS -o "${LOGIN_RESP_FILE}" -w "%{http_code}" \
     -c "${COOKIE_JAR}" -b "${COOKIE_JAR}" \

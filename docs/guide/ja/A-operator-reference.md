@@ -259,16 +259,30 @@ MinIO integration test は通常回帰では skip されます。実行する場
 - CLI / automation は user ごとの **personal access token** を使う
 - Gateway と Center の管理 UI は username / password login と
   DB-backed session cookie を使う
-- seed ファイル（`make setup`）から作った管理者は、Gateway と Center の
+- 同梱の seed に password は無い。`make setup` は `admin` をランダムな password で
+  作り、1 回だけ表示する。seed ファイルから作った管理者は、Gateway と Center の
   どちらでも、初回の sign-in で password を変更し、新しい password で
   sign-in し直す。`TUKUYOMI_ADMIN_BOOTSTRAP_*` で作った管理者は、指定した
   password をそのまま使える。ただし、1.7.2 以前に作ってから password を一度も
   変えていない場合は、更新後に 1 回だけ変更が必要になる
 - `must_change_password` が有効な間にできるのは、session の確認、password
   の変更、sign-in に必要な MFA、sign-out だけ。それ以外の管理 API は、
-  その user の personal access token を使っても `403` を返す。変更後はその
-  token がまた使えるので、覚えの無いものは失効させる。Gateway と Center は
+  その user の personal access token を使っても `403` を返す。Gateway と Center は
   `admin.read_only=true` でも、この初回の password 変更はできる
+- user の役割は `owner`・`operator`・`viewer` の 3 つで、seed の `role` で決める。
+  `viewer` にできるのは、参照、自分の password の変更、自分の 2段階認証の設定、
+  自分の API token の失効だけ。それ以外の変更は、token を使っても `403` になる。
+  `operator` の権限は `owner` と同じ
+- password を変更すると、その user のほかの session が終わり、personal access
+  token もすべて失効する。有効な token は 1 人 20 個まで。失効または期限切れから
+  30 日たった token は、その user が次に token を作るときに一覧から消える
+- 同じ接続元の address（IPv6 は /64 単位）から、同じ user 名で password を連続
+  10 回間違えると、その address からはその user 名を 15 分間受け付けず、`429` と
+  `Retry-After` を返す。sign-in と、sign-in 済みの user による password の確認を
+  合わせて数え、正しい password が通ると 0 に戻る。回数はメモリーに持つ。HTTP
+  proxy の後ろで使う場合は `admin.trust_forwarded_for=true` を設定する。設定しないと
+  全員が proxy の address として数えられ、sign-in 画面に届く人なら誰でも、全員に
+  対して user 名をロックできてしまう
 - Center は `admin.read_only=true` のとき、参照以外の管理 API の request を
   すべて `403`（`read_only: true`）で拒否する。enrollment の承認、device の
   失効、rule・runtime・アプリ配布の割り当て、Remote SSH の session などが
@@ -362,8 +376,8 @@ sudo sysctl --system
 ### A.2.1　起動
 
 先に `data/conf/config.json` の `admin.session_secret` に 16 文字以上の乱数を
-設定する。リポジトリにはこの値が無く、無いままだと `make db-migrate` などの
-コマンドは止まる（`make install` はこの値を自動で生成する）。
+設定する。リポジトリにはこの値が無く、無いままだと server は
+起動しない（`make install` はこの値を自動で生成する）。
 
 ```bash
 make env-init
@@ -373,7 +387,7 @@ make db-import
 make compose-up
 ```
 
-管理 UI は `http://localhost:${CORAZA_PORT:-9090}/tukuyomi-ui` で開きます。
+管理 UI は `http://localhost:${CORAZA_PORT:-9090}/tukuyomi-ui` で開きます。空の DB では、`make db-import` が管理者 `admin` をランダムな password で作り、1 回だけ表示します。自分で決める場合は `WAF_ADMIN_PASSWORD=<password> make db-import` のように実行します。
 
 `make crs-install` は、既定のバージョンの OWASP CRS を stage し、DB `waf_rule_assets` へ import します。import のたびに、UI で編集した rule を含め、すべての WAF rule asset が置き換わります。別のバージョンの選び方と、すでに使っている環境の更新は第13章 13.8 節を参照してください。
 

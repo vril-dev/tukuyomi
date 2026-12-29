@@ -121,6 +121,7 @@ func runServerWithConfig(workerReady *workerReadyNotifier, configLoaded bool) {
 	} else if created {
 		log.Printf("[ADMIN][BOOTSTRAP] created initial owner from environment")
 	}
+	handler.WarnWithoutAdminUser()
 	applyRuntimeResourceLimits()
 	if err := handler.InitRequestCountryRuntime(); err != nil {
 		log.Fatalf("[FATAL] failed to initialize request country runtime: %v", err)
@@ -615,7 +616,7 @@ func runUpdateCountryDBCommand() {
 }
 
 func runDBMigrateCommand() {
-	config.LoadEnv()
+	config.LoadEnvForDBSetup()
 	if err := handler.MigrateLogsStatsStoreWithBackend(
 		"db",
 		config.DBDriver,
@@ -628,7 +629,7 @@ func runDBMigrateCommand() {
 }
 
 func runDBImportCommand() {
-	config.LoadEnv()
+	config.LoadEnvForDBSetup()
 	initRuntimeDBStoreOrFatal("[DB][IMPORT]")
 	if err := handler.ImportStartupConfigStorage(); err != nil {
 		log.Fatalf("[DB][IMPORT][FATAL] %v", err)
@@ -637,7 +638,7 @@ func runDBImportCommand() {
 }
 
 func runDBImportWAFRuleAssetsCommand() {
-	config.LoadEnv()
+	config.LoadEnvForDBSetup()
 	initRuntimeDBStoreOrFatal("[DB][IMPORT][WAF_RULE_ASSETS]")
 	if err := handler.ImportWAFRuleAssetsStorage(); err != nil {
 		log.Fatalf("[DB][IMPORT][WAF_RULE_ASSETS][FATAL] %v", err)
@@ -646,7 +647,7 @@ func runDBImportWAFRuleAssetsCommand() {
 }
 
 func runAdminBootstrapCommand() {
-	config.LoadEnv()
+	config.LoadEnvForDBSetup()
 	initRuntimeDBStoreOrFatal("[ADMIN][BOOTSTRAP][DB]")
 	created, err := handler.EnsureAdminBootstrapOwnerFromEnv()
 	if err != nil {

@@ -6,7 +6,7 @@ action="${1:-}"
 runtime_id="${RUNTIME:-${2:-}}"
 api_base="${PHP_FPM_API_BASE:-http://127.0.0.1:${CORAZA_PORT:-9090}/tukuyomi-api}"
 admin_username="${WAF_ADMIN_USERNAME:-${TUKUYOMI_ADMIN_BOOTSTRAP_USERNAME:-admin}}"
-admin_password="${WAF_ADMIN_PASSWORD:-${TUKUYOMI_ADMIN_BOOTSTRAP_PASSWORD:-dev-only-change-this-password-please}}"
+admin_password="${WAF_ADMIN_PASSWORD:-${TUKUYOMI_ADMIN_BOOTSTRAP_PASSWORD:-}}"
 
 case "${action}" in
   up|down|reload) ;;

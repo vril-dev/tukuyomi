@@ -241,10 +241,10 @@ make bench
 ベンチマークが性能の話であるのに対し、`make smoke` 系は **挙動の妥当性**
 を確認するための回帰検証です。次のようなコマンドが揃っています。
 
-`make smoke` と `make ci-local` は、管理者として管理 UI の API に sign in します。初期の
-管理者は password の変更が必要なので、初めて実行する前に `make compose-up` で起動し、
-管理 UI で password を変更して、環境変数 `WAF_ADMIN_PASSWORD` に新しい password を設定
-してください。
+`make smoke` と `make ci-local` は、環境変数 `WAF_ADMIN_PASSWORD` の password で、`admin`
+として管理 UI の API に sign in します。DB が空なら、この password で管理者を作ります。
+`make setup` がランダムな password で作った後なら、`make compose-up` で起動して管理 UI で
+password を変更し、`WAF_ADMIN_PASSWORD` に新しい password を設定してください。
 
 | コマンド | 主目的 | 使いどころ |
 |---|---|---|

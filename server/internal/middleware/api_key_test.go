@@ -239,3 +239,59 @@ func containsAll(value string, needles ...string) bool {
 	}
 	return true
 }
+
+func TestAdminAuthViewerMayOnlyReadAndProtectTheOwnSignIn(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+
+	restore := saveAuthConfig()
+	defer restore()
+	config.APIAuthDisable = false
+	principal := adminauth.Principal{UserID: 7, Username: "viewer"}
+	SetAdminAuthResolver(func(*gin.Context) (AdminAuthResult, bool, error) {
+		return AdminAuthResult{Principal: principal, Mode: string(principal.AuthKind)}, true, nil
+	})
+	defer SetAdminAuthResolver(nil)
+
+	r := gin.New()
+	api := r.Group("/api", AdminAuth())
+	ok := func(c *gin.Context) { c.Status(http.StatusOK) }
+	for _, method := range []string{http.MethodGet, http.MethodPost, http.MethodPut, http.MethodDelete} {
+		api.Handle(method, "/rules", ok)
+	}
+	api.PUT("/auth/password", ok)
+	api.PUT("/auth/account", ok)
+	api.POST("/auth/api-tokens", ok)
+	api.POST("/auth/api-tokens/:token_id/revoke", ok)
+	api.POST("/auth/mfa/enable", ok)
+
+	for _, tc := range []struct {
+		role   adminauth.AdminRole
+		kind   adminauth.AuthKind
+		method string
+		path   string
+		want   int
+	}{
+		{adminauth.AdminRoleViewer, adminauth.AuthKindSession, http.MethodGet, "/api/rules", http.StatusOK},
+		{adminauth.AdminRoleViewer, adminauth.AuthKindSession, http.MethodPost, "/api/rules", http.StatusForbidden},
+		{adminauth.AdminRoleViewer, adminauth.AuthKindSession, http.MethodPut, "/api/rules", http.StatusForbidden},
+		{adminauth.AdminRoleViewer, adminauth.AuthKindSession, http.MethodDelete, "/api/rules", http.StatusForbidden},
+		{adminauth.AdminRoleViewer, adminauth.AuthKindSession, http.MethodPut, "/api/auth/password", http.StatusOK},
+		{adminauth.AdminRoleViewer, adminauth.AuthKindSession, http.MethodPost, "/api/auth/mfa/enable", http.StatusOK},
+		{adminauth.AdminRoleViewer, adminauth.AuthKindSession, http.MethodPost, "/api/auth/api-tokens/3/revoke", http.StatusOK},
+		{adminauth.AdminRoleViewer, adminauth.AuthKindSession, http.MethodPost, "/api/auth/api-tokens", http.StatusForbidden},
+		{adminauth.AdminRoleViewer, adminauth.AuthKindSession, http.MethodPut, "/api/auth/account", http.StatusForbidden},
+		// A token made while the viewer could still make one has the write scope.
+		{adminauth.AdminRoleViewer, adminauth.AuthKindToken, http.MethodGet, "/api/rules", http.StatusOK},
+		{adminauth.AdminRoleViewer, adminauth.AuthKindToken, http.MethodPut, "/api/rules", http.StatusForbidden},
+		{adminauth.AdminRoleOperator, adminauth.AuthKindSession, http.MethodPut, "/api/rules", http.StatusOK},
+		{adminauth.AdminRoleOwner, adminauth.AuthKindSession, http.MethodPut, "/api/rules", http.StatusOK},
+	} {
+		principal.Role, principal.AuthKind = tc.role, tc.kind
+		principal.Scopes = []string{"admin:write"}
+		w := httptest.NewRecorder()
+		r.ServeHTTP(w, httptest.NewRequest(tc.method, tc.path, nil))
+		if w.Code != tc.want {
+			t.Errorf("%s %s %s %s: status=%d want %d body=%s", tc.role, tc.kind, tc.method, tc.path, w.Code, tc.want, w.Body.String())
+		}
+	}
+}

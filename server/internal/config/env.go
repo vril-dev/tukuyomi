@@ -184,14 +184,32 @@ var (
 )
 
 func LoadEnv() {
+	LoadEnvForDBSetup()
+	enforceSecureDefaults()
+	emitAdminExposureWarnings()
+}
+
+// LoadEnvForDBSetup loads the config for the commands that only prepare the
+// DB. They listen nowhere and sign nothing, so they run before the operator
+// has set admin.session_secret; the server does not start without it.
+func LoadEnvForDBSetup() {
 	_ = godotenv.Load()
 	path := strings.TrimSpace(os.Getenv("WAF_CONFIG_FILE"))
-	if err := ReloadFromConfigFile(path); err != nil {
+	if err := applyConfigFile(path); err != nil {
 		log.Fatalf("[CONFIG][FATAL] load %s: %v", ConfigFile, err)
 	}
 }
 
 func ReloadFromConfigFile(path string) error {
+	if err := applyConfigFile(path); err != nil {
+		return err
+	}
+	enforceSecureDefaults()
+	emitAdminExposureWarnings()
+	return nil
+}
+
+func applyConfigFile(path string) error {
 	path = strings.TrimSpace(path)
 	if path == "" {
 		path = "conf/config.json"
@@ -203,8 +221,6 @@ func ReloadFromConfigFile(path string) error {
 	}
 	ConfigFile = path
 	applyAppConfig(cfg)
-	enforceSecureDefaults()
-	emitAdminExposureWarnings()
 	return nil
 }
 
@@ -602,7 +618,7 @@ func enforceSecureDefaults() {
 		log.Fatal("[SECURITY] admin.api_auth_disable is enabled; set admin.allow_insecure_defaults=true only for local testing")
 	}
 	if isWeakAPIKey(AdminSessionSecret) {
-		log.Fatal("[SECURITY] admin.session_secret is weak; set a random secret with 16+ chars")
+		log.Fatal("[SECURITY] admin.session_secret is missing or weak; set a random secret with 16+ chars in the config file")
 	}
 }
 

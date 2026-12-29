@@ -513,7 +513,7 @@ export default function UserPanel({ onPasswordChanged }: { onPasswordChanged: ()
           <div className="space-y-2 text-xs text-neutral-700">
             {passwordUsername ? <p>{tx("Signed in as {username}.", { username: passwordUsername })}</p> : null}
             <p>{tx("This account is still using its initial or reset password. Choose a new password to open the rest of the console.")}</p>
-            <p>{tx("After the change, you will be signed out and need to sign in again with the new password.")}</p>
+            <p>{tx("After the change, you will be signed out and your API tokens are revoked. Sign in again with the new password.")}</p>
           </div>
 
           <form onSubmit={onChangePassword} className="space-y-4">

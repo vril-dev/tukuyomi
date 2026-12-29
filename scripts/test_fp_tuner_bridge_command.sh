@@ -10,7 +10,7 @@ BRIDGE_PORT="${BRIDGE_PORT:-18092}"
 SIMULATE="${SIMULATE:-1}"
 TARGET_PATH="${TARGET_PATH:-tukuyomi.conf}"
 WAF_ADMIN_USERNAME="${WAF_ADMIN_USERNAME:-${TUKUYOMI_ADMIN_BOOTSTRAP_USERNAME:-admin}}"
-WAF_ADMIN_PASSWORD="${WAF_ADMIN_PASSWORD:-${TUKUYOMI_ADMIN_BOOTSTRAP_PASSWORD:-dev-only-change-this-password-please}}"
+WAF_ADMIN_PASSWORD="${WAF_ADMIN_PASSWORD:-${TUKUYOMI_ADMIN_BOOTSTRAP_PASSWORD:-}}"
 BRIDGE_COMMAND="${BRIDGE_COMMAND:-${ROOT_DIR}/scripts/fp_tuner_provider_cmd_example.sh}"
 AUTO_DOWN="${FP_TUNER_BRIDGE_AUTO_DOWN:-0}"
 
@@ -27,6 +27,11 @@ CONFIG_ENV_FILE="${ROOT_DIR}/.env"
 HOST_CONFIG_FILE=""
 TEMP_CONFIG_CONTAINER_PATH=""
 HOST_TEMP_CONFIG_FILE=""
+
+if [[ -z "${WAF_ADMIN_PASSWORD}" ]]; then
+  echo "[fp-tuner-bridge] WAF_ADMIN_PASSWORD is required" >&2
+  exit 1
+fi
 
 require_cmd() {
   if ! command -v "$1" >/dev/null 2>&1; then

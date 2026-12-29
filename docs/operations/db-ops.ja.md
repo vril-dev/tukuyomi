@@ -6,7 +6,7 @@
 ファイルストレージへのランタイムでのフォールバックはありません。
 
 配備済みのランタイムを起動する前に、スキーママイグレーションを明示的に実行します。
-リポジトリの `data/conf/config.json` には `admin.session_secret` が含まれていないため、先に 16 文字以上のランダムな文字列を設定してください。設定しないと、`make db-migrate` などのコマンドは停止します（`make install` はこの値を自動で生成します）。
+リポジトリの `data/conf/config.json` には `admin.session_secret` が含まれていません。`make db-migrate` と `make db-import` はこの値が無くても動きますが、サーバーは 16 文字以上のランダムな文字列を設定するまで起動しません（`make install` はこの値を自動で生成します）。
 
 ```bash
 make db-migrate

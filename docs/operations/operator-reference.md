@@ -262,16 +262,32 @@ routing runs.
 - Keep a dedicated `admin.session_secret` server-side.
 - CLI and automation use per-user personal access tokens.
 - The embedded Gateway and Center admin UIs use username/password login and DB-backed session cookies.
-- An administrator created from a seed file (`make setup`) changes the password
-  at first sign-in on Gateway or Center, then signs in again. An administrator
+- The bundled seed holds no password: `make setup` creates `admin` with a random
+  one and prints it once. An administrator created from a seed file changes the
+  password at first sign-in on Gateway or Center, then signs in again. An administrator
   created from `TUKUYOMI_ADMIN_BOOTSTRAP_*` keeps the password you chose.
   The exception is one created by 1.7.2 or earlier whose first password was
   never changed: change it once after the upgrade.
   While `must_change_password` is set, you can check the session, change the
   password, complete sign-in MFA and sign out. Other admin API requests return
-  `403`, including those made with that user's personal access tokens. The
-  tokens work again after the change, so revoke any you do not recognize.
+  `403`, including those made with that user's personal access tokens.
   Gateway and Center allow this initial password change even with `admin.read_only=true`.
+- A user has the role `owner`, `operator` or `viewer`, which is set in the
+  `role` field of the seed. A `viewer` can read everything in the admin UI and
+  API, change the own password, manage the own two-step verification and revoke
+  the own API tokens; every other change returns `403`, also with a token. An
+  `operator` has the same rights as an `owner`.
+- Changing the password ends the user's other sessions and revokes all of the
+  user's personal access tokens. A user can have 20 active tokens. Revoked and
+  expired ones leave the list 30 days later, when the user creates another one.
+- After 10 consecutive wrong passwords for one user name from one client
+  address (one /64 for IPv6), that name is refused from that address for
+  15 minutes with `429` and `Retry-After`. The sign-in and the password checks
+  of signed-in users count together, and a correct password resets the count.
+  Other addresses are not affected. The counts are in memory, so a restart
+  clears them. Behind an HTTP proxy, set `admin.trust_forwarded_for=true`:
+  otherwise all clients share the address of the proxy, and anyone who reaches
+  the sign-in can lock a user name for all of them.
 - With `admin.read_only=true`, Center rejects every admin API request that is not
   a read with `403` and `read_only: true`: approving or rejecting enrollments,
   revoking devices, enrollment tokens, assignments of rules, runtimes and app
@@ -348,16 +364,17 @@ UI samples live under `docs/images/ui-samples/`.
 
 ### Startup
 
-First set `admin.session_secret` in `data/conf/config.json` to a random string of 16 characters or more. The repository does not ship this value, and without it `make db-migrate` and the other commands stop (`make install` generates it for you).
+First set `admin.session_secret` in `data/conf/config.json` to a random string of 16 characters or more. The repository does not ship this value, and the server does not start without it (`make install` generates it for you).
 
 ```bash
 make env-init
 make db-migrate
 make crs-install
+make db-import
 make compose-up
 ```
 
-Open the embedded admin UI at `http://localhost:${CORAZA_PORT:-9090}/tukuyomi-ui`.
+Open the embedded admin UI at `http://localhost:${CORAZA_PORT:-9090}/tukuyomi-ui`. In an empty DB, `make db-import` creates the administrator `admin` with a random password and prints it once. To choose the password yourself, run it as `WAF_ADMIN_PASSWORD=<password> make db-import`.
 
 `make crs-install` stages the default OWASP CRS version and imports it into DB `waf_rule_assets`. Each import replaces all WAF rule assets, including rules edited in the UI; see [Updating the OWASP CRS](../build/binary-deployment.md#updating-the-owasp-crs) for choosing another version and for updating an existing installation.
 

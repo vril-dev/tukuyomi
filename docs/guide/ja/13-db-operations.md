@@ -13,9 +13,9 @@ store を開き、schema bootstrap を実行し、**DB が利用不能または�
 
 配備済み runtime を起動する前に、schema migration を **明示的に実行** します。
 リポジトリの `data/conf/config.json` には `admin.session_secret` が入って
-いないため、先に 16 文字以上のランダムな文字列を設定してください。設定し
-ないと、`make db-migrate` などのコマンドは止まります（`make install` は、
-この値を自動で生成します）。
+いません。`make db-migrate` と `make db-import` はこの値が無くても動きますが、
+server は 16 文字以上のランダムな文字列を設定するまで起動しません
+（`make install` は、この値を自動で生成します）。
 
 ```bash
 make db-migrate

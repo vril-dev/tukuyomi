@@ -308,9 +308,19 @@ func postAdminPasswordLoginWithCookieNames(c *gin.Context, req adminLoginRequest
 		return
 	}
 	now := time.Now().UTC()
+	attemptName := adminauth.NormalizeAdminIdentifier(identifier)
+	if until := adminguard.PasswordLockedUntil(c.Request, attemptName, now); !until.IsZero() {
+		clearAdminAuthCookiesWithNames(c, cookieNames)
+		writeAdminPasswordLocked(c, until, now)
+		return
+	}
 	// The slot is taken after the body is read, so a client that sends its
 	// body slowly does not hold it.
 	if !acquireAdminPasswordCheck(c, passwordChecks) {
+		return
+	}
+	if !reserveAdminPasswordAttempt(c, attemptName, now) {
+		passwordChecks.Release()
 		return
 	}
 	principal, ok, err := func() (adminauth.Principal, bool, error) {
@@ -331,6 +341,7 @@ func postAdminPasswordLoginWithCookieNames(c *gin.Context, req adminLoginRequest
 		c.JSON(http.StatusUnauthorized, gin.H{"error": "invalid credentials"})
 		return
 	}
+	adminguard.ClearPasswordAttempts(c.Request, attemptName)
 	mfaEnabled, err := store.adminMFAEnabled(principal.UserID)
 	if err != nil {
 		c.JSON(http.StatusInternalServerError, gin.H{"error": "failed to load admin mfa status"})
@@ -366,6 +377,33 @@ func postAdminPasswordLoginWithCookieNames(c *gin.Context, req adminLoginRequest
 	principal.CredentialID = formatAdminCredentialID(sessionID)
 	adminauth.SetCookiesWithNames(c.Writer, cookieNames, sessionToken, csrfToken, expiresAt, requestIsHTTPS(c))
 	c.JSON(http.StatusOK, adminLoginSessionResponse(principal, expiresAt, cookieNames, c, nil))
+}
+
+// reserveAdminPasswordAttempt counts a password check for name and the client
+// address, or answers a locked pair.
+func reserveAdminPasswordAttempt(c *gin.Context, name string, now time.Time) bool {
+	lockedUntil, last := adminguard.ReservePasswordAttempt(c.Request, name, now)
+	if !lockedUntil.IsZero() {
+		writeAdminPasswordLocked(c, lockedUntil, now)
+		return false
+	}
+	if last {
+		log.Printf("[ADMIN][PASSWORD_CHECK][WARN] %d password attempts in a row from %s for one user name: unless the last one is correct, passwords for it are refused from there for %s", adminguard.PasswordMaxFailedAttempts, adminguard.ClientIP(c.Request), adminguard.PasswordLockDuration)
+	}
+	return true
+}
+
+func writeAdminPasswordLocked(c *gin.Context, until time.Time, now time.Time) {
+	setAdminRetryAfter(c, until, now)
+	c.JSON(http.StatusTooManyRequests, gin.H{"error": "too many failed password attempts; try again later"})
+}
+
+func setAdminRetryAfter(c *gin.Context, until time.Time, now time.Time) {
+	retryAfter := int((until.Sub(now) + time.Second - 1) / time.Second)
+	if retryAfter < 1 {
+		retryAfter = 1
+	}
+	c.Header("Retry-After", strconv.Itoa(retryAfter))
 }
 
 func adminLoginIdentifier(req adminLoginRequest) string {

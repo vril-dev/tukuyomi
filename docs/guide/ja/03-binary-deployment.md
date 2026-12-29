@@ -46,9 +46,9 @@ sudo usermod -aG docker "$USER"
 通ることを確認してください。ディストリビューションの Go パッケージが古い場合は、
 Go 公式 tarball から 1.26.12 以上を導入します。
 
-`make setup` を実行する前に、`data/conf/config.json` の `admin.session_secret` に
+`data/conf/config.json` の `admin.session_secret` に
 16 文字以上の乱数を設定してください。リポジトリにはこの値が無く、無いままだと
-`make setup` は DB の作成で止まります。バイナリを作るだけなら `make build` で
+サーバーは起動しません。バイナリを作るだけなら `make build` で
 足り、`make setup` は不要です。`make install` は、この値を自動で作ります。
 
 ```bash

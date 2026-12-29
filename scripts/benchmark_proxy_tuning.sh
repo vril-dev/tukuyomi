@@ -207,6 +207,7 @@ if [[ "${BENCH_PROFILE}" == "1" ]]; then
 fi
 
 benchmark_runtime_init "proxy"
+benchmark_runtime_admin_password "[proxy-bench]"
 proxy_api_init
 
 tmp_dir="$(mktemp -d)"

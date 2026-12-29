@@ -160,9 +160,9 @@ Sample:
 
 - [Dockerfile.example](Dockerfile.example)
 
-The build creates the DB, so first set `admin.session_secret` in
+First set `admin.session_secret` in
 `data/conf/config.json` to a random string of 16 or more characters. The
-repository does not ship one, and the build stops without it. The value ends up
+repository does not ship one, and the server does not start without it. The value ends up
 in the image; in production, replace it with a `config.json` rendered at deploy
 time.
 

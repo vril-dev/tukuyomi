@@ -60,6 +60,20 @@ benchmark_runtime_init() {
   export WAF_STORAGE_DB_DSN=""
 }
 
+# The isolated DB starts without users, so any password creates the owner.
+benchmark_runtime_admin_password() {
+  local label="$1"
+
+  if [[ -n "${WAF_ADMIN_PASSWORD:-}" || -n "${TUKUYOMI_ADMIN_BOOTSTRAP_PASSWORD:-}" ]]; then
+    return 0
+  fi
+  if [[ "${BENCH_ISOLATED_RUNTIME}" != "1" ]]; then
+    echo "${label}[ERROR] WAF_ADMIN_PASSWORD is required when BENCH_ISOLATED_RUNTIME=0" >&2
+    exit 1
+  fi
+  WAF_ADMIN_PASSWORD="benchmark-admin-password"
+}
+
 benchmark_runtime_seed_db() {
   local label="$1"
 

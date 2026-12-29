@@ -36,9 +36,9 @@ sudo usermod -aG docker "$USER"
 After logging in again, confirm that `docker ps` works. If the distribution Go
 package is too old, install Go 1.26.12 or newer from the official Go tarball.
 
-Before `make setup`, set `admin.session_secret` in `data/conf/config.json` to a
+Set `admin.session_secret` in `data/conf/config.json` to a
 random string of 16 or more characters. The repository does not ship one, and
-without it `make setup` stops when it creates the DB. To only build the binary,
+without it the server does not start. To only build the binary,
 `make build` is enough. `make install` generates the value for you.
 
 ```bash

@@ -279,16 +279,32 @@ run it, prepare an existing bucket and set
 - CLI / automation use **per-user personal access tokens**.
 - Gateway and Center admin UIs use username / password login plus a
   DB-backed session cookie.
-- An administrator created from a seed file (`make setup`) changes the password
-  at first sign-in on Gateway or Center, then signs in again. An administrator
+- The bundled seed holds no password: `make setup` creates `admin` with a random
+  one and prints it once. An administrator created from a seed file changes the
+  password at first sign-in on Gateway or Center, then signs in again. An administrator
   created from `TUKUYOMI_ADMIN_BOOTSTRAP_*` keeps the password you chose.
   The exception is one created by 1.7.2 or earlier whose first password was
   never changed: change it once after the upgrade.
   While `must_change_password` is set, you can check the session, change the
   password, complete sign-in MFA and sign out. Other admin API requests return
-  `403`, including those made with that user's personal access tokens. The
-  tokens work again after the change, so revoke any you do not recognize.
+  `403`, including those made with that user's personal access tokens.
   Gateway and Center allow this initial password change even with `admin.read_only=true`.
+- A user has the role `owner`, `operator` or `viewer`, set in the `role` field
+  of the seed. A `viewer` can read everything, change the own password, manage
+  the own two-step verification and revoke the own API tokens; every other
+  change returns `403`, also with a token. An `operator` has the same rights as
+  an `owner`.
+- Changing the password ends the user's other sessions and revokes all of the
+  user's personal access tokens. A user can have 20 active tokens. Revoked and
+  expired ones leave the list 30 days later, when the user creates another one.
+- After 10 consecutive wrong passwords for one user name from one client
+  address (one /64 for IPv6), that name is refused from that address for
+  15 minutes with `429` and `Retry-After`. The sign-in and the password checks
+  of signed-in users count together, and a correct password resets the count.
+  The counts are in memory. Behind an HTTP proxy, set
+  `admin.trust_forwarded_for=true`: otherwise all clients share the address of
+  the proxy, and anyone who reaches the sign-in can lock a user name for all of
+  them.
 - With `admin.read_only=true`, Center rejects every admin API request that is
   not a read with `403` and `read_only: true`, such as approving enrollments,
   revoking devices, assigning rules, runtimes and app deployments, and
@@ -389,9 +405,8 @@ main screens:
 ### A.2.1 Bringing it up
 
 First set `admin.session_secret` in `data/conf/config.json` to a random string
-of 16 characters or more. The repository does not ship this value, and
-without it `make db-migrate` and the other commands stop (`make install`
-generates it for you).
+of 16 characters or more. The repository does not ship this value, and the
+server does not start without it (`make install` generates it for you).
 
 ```bash
 make env-init
@@ -402,7 +417,10 @@ make compose-up
 ```
 
 Open the admin UI at
-`http://localhost:${CORAZA_PORT:-9090}/tukuyomi-ui`.
+`http://localhost:${CORAZA_PORT:-9090}/tukuyomi-ui`. In an empty DB,
+`make db-import` creates the administrator `admin` with a random password and
+prints it once. To choose the password yourself, run it as
+`WAF_ADMIN_PASSWORD=<password> make db-import`.
 
 `make crs-install` stages the default OWASP CRS version and imports
 it into DB `waf_rule_assets`. Each import replaces all WAF rule assets,

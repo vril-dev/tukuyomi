@@ -565,7 +565,7 @@ const JA_STRINGS: Record<string, string> = {
   "Change the initial password before continuing.": "続行する前に初期パスワードを変更してください。",
   "Signed in as {username}.": "{username} としてログインしています。",
   "This account is still using its initial or reset password. Choose a new password to open the rest of the console.": "このアカウントは、初期パスワードまたはリセットされたパスワードのままです。新しいパスワードを設定すると、コンソールのほかの画面を利用できるようになります。",
-  "After the change, you will be signed out and need to sign in again with the new password.": "変更後はいったんログアウトされます。新しいパスワードで再度ログインしてください。",
+  "After the change, you will be signed out and your API tokens are revoked. Sign in again with the new password.": "変更後はいったんログアウトされ、API トークンはすべて失効します。新しいパスワードで再度ログインしてください。",
   Account: "アカウント",
   Email: "メールアドレス",
   "Current password": "現在のパスワード",

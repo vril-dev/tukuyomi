@@ -107,6 +107,7 @@ if [[ -n "${UPSTREAM_PORT}" && ( "${UPSTREAM_PORT}" -lt 1 || "${UPSTREAM_PORT}" 
 fi
 
 benchmark_runtime_init "waf"
+benchmark_runtime_admin_password "[waf-bench]"
 proxy_api_init
 
 tmp_dir="$(mktemp -d)"

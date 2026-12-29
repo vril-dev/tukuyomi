@@ -39,9 +39,9 @@ The standard runtime sequence is:
 
 A shortcut exists that performs steps 1 through 3 as a unit, and the preview
 command we use in this chapter calls that shortcut internally. You do not
-need to run the three steps yourself. If you do run them by hand, first set
+need to run the three steps yourself. If you do run them by hand, also set
 `admin.session_secret` in `data/conf/config.json` to a random string of 16 or
-more characters. The repository does not ship one, and both commands stop
+more characters. The repository does not ship one, and the server does not start
 without it.
 
 ```bash
@@ -108,9 +108,12 @@ When startup succeeds, the following URLs are reachable from a browser:
 - Gateway UI: `http://localhost:9090/tukuyomi-ui`
 - Gateway API: `http://localhost:9090/tukuyomi-api`
 
-Open `tukuyomi-ui` and sign in as `admin` with the initial password in
-`seeds/conf/config-bundle.json`. On first sign-in, change the password when
-prompted.
+Open `tukuyomi-ui` and sign in as `admin` with the initial password that
+`make gateway-preview-up` printed in the line
+`[ADMIN][BOOTSTRAP] created initial admin user "admin" with a generated password`.
+It is random and shown only once. On first sign-in, change the password when
+prompted. To choose the password yourself, set `WAF_ADMIN_PASSWORD` for the
+command.
 Sign in again with the new password to open the status screen shown in Chapter 1.
 
 ## 2.5 Persisting preview state

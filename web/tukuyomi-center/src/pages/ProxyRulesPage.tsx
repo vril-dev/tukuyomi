@@ -341,6 +341,22 @@ export default function ProxyRulesPage() {
     }
   }
 
+  async function deleteBundle(bundle: ProxyRuleBundle) {
+    if (!window.confirm(tx("Delete rule bundle {revision}?", { revision: compactRevision(bundle.bundle_revision) }))) {
+      return;
+    }
+    setBusy(`delete:${bundle.bundle_revision}`);
+    try {
+      await apiPostJson(`/devices/${encodeURIComponent(deviceID)}/proxy-rules/bundles/${encodeURIComponent(bundle.bundle_revision)}/delete`, {});
+      setMessage({ kind: "success", text: tx("Rule bundle deleted.") });
+      await loadRules();
+    } catch (err) {
+      setMessage({ kind: "error", text: err instanceof Error ? err.message : tx("Failed to delete rule bundle") });
+    } finally {
+      setBusy("");
+    }
+  }
+
   async function clearAssignment() {
     setBusy("clear");
     try {
@@ -515,6 +531,11 @@ export default function ProxyRulesPage() {
                         {currentBundle || assigned ? null : (
                           <button onClick={() => void assignBundle(bundle)} disabled={busy !== "" || assigned}>
                             {tx("Assign")}
+                          </button>
+                        )}
+                        {assigned || applyStatus?.desired_bundle_revision === bundle.bundle_revision ? null : (
+                          <button className="danger" onClick={() => void deleteBundle(bundle)} disabled={busy !== ""}>
+                            {tx("Delete")}
                           </button>
                         )}
                       </div>

@@ -1179,18 +1179,6 @@ button.danger {
   width: 100%;
 }
 
-.remote-ssh-policy-user-field {
-  position: relative;
-  min-width: 280px;
-}
-
-.remote-ssh-policy-user-field .field-hint {
-  position: absolute;
-  top: calc(100% + 6px);
-  left: 0;
-  margin-top: 0;
-}
-
 .remote-ssh-center-service-warning {
   display: flex;
   flex-wrap: wrap;
@@ -2209,14 +2197,8 @@ button.danger {
     padding-bottom: 0;
   }
 
-  .remote-ssh-policy-field,
-  .remote-ssh-policy-user-field {
+  .remote-ssh-policy-field {
     min-width: min(100%, 320px);
-  }
-
-  .remote-ssh-policy-user-field .field-hint {
-    position: static;
-    margin-top: 6px;
   }
 
   .facts {

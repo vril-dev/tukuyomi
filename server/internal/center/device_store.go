@@ -937,6 +937,9 @@ func StoreDeviceConfigSnapshot(ctx context.Context, in DeviceConfigSnapshotInser
 		if err := upsertDeviceConfigSnapshotTx(ctx, tx, driver, out); err != nil {
 			return err
 		}
+		if err := pruneDeviceConfigSnapshotsTx(ctx, tx, driver, in.DeviceID); err != nil {
+			return err
+		}
 		result, err := tx.ExecContext(ctx, `
 UPDATE center_devices
    SET config_snapshot_revision = `+placeholder(driver, 1)+`,

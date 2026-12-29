@@ -155,10 +155,12 @@ Behavior:
   `TUKUYOMI_CENTER_API_ALLOW_CIDRS` for the Gateway/device API. Empty client
   and Gateway/device lists allow any source. The management API defaults to
   loopback plus private/local CIDRs.
-- `TUKUYOMI_CENTER_REQUIRE_SIGNED_DEVICE_UPLOAD_HEADERS=true` makes Center
-  reject device uploads that are not signed in request headers. Gateways older
-  than 1.6.7 do not send those headers, so turn it on after every Gateway runs
-  1.6.7 or later. The default is `false`.
+- Center rejects device uploads that are not signed in request headers. Gateways
+  older than 1.6.7 do not send those headers. While you still have such
+  Gateways, set `TUKUYOMI_CENTER_REQUIRE_SIGNED_DEVICE_UPLOAD_HEADERS=false`
+  and remove it after the last one is updated. The default is `true` since
+  1.8.0. An environment file that an earlier version installed still holds the
+  line with `false`, and `make install` keeps it: Center then warns at startup.
 - when `PREFIX` is under the invoking user's home directory,
   `INSTALL_CREATE_USER=auto` uses that user as the runtime user and skips
   `useradd`

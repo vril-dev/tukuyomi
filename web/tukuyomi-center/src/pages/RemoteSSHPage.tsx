@@ -19,7 +19,6 @@ type RemoteSSHPolicy = {
   device_id: string;
   enabled: boolean;
   max_ttl_sec: number;
-  allowed_run_as_user: string;
   require_reason: boolean;
   updated_by_username?: string;
   updated_at_unix: number;
@@ -92,7 +91,6 @@ type CenterSettingsResponse = {
 type PolicyForm = {
   enabled: boolean;
   maxTTLSec: string;
-  allowedRunAsUser: string;
   requireReason: boolean;
 };
 
@@ -149,7 +147,6 @@ function policyToForm(policy?: RemoteSSHPolicy): PolicyForm {
   return {
     enabled: Boolean(policy?.enabled),
     maxTTLSec: String(policy?.max_ttl_sec || DEFAULT_REMOTE_SSH_TTL),
-    allowedRunAsUser: policy?.allowed_run_as_user || "",
     requireReason: typeof policy?.require_reason === "boolean" ? policy.require_reason : true,
   };
 }
@@ -438,7 +435,6 @@ export default function RemoteSSHPage() {
       const payload = {
         enabled: policyForm.enabled,
         max_ttl_sec: boundedTTL(policyForm.maxTTLSec, DEFAULT_REMOTE_SSH_TTL),
-        allowed_run_as_user: policyForm.allowedRunAsUser.trim(),
         require_reason: policyForm.requireReason,
       };
       const data = await apiPutJson<RemoteSSHPolicyResponse>(`/devices/${encodeURIComponent(deviceID)}/remote-ssh/policy`, payload);
@@ -802,16 +798,6 @@ export default function RemoteSSHPage() {
                     onChange={(event) => setPolicyForm((current) => ({ ...current, maxTTLSec: event.target.value }))}
                     disabled={saving || enablingCenterService}
                   />
-                </label>
-                <label className="remote-ssh-policy-field remote-ssh-policy-user-field">
-                  <span>{tx("Run as user")}</span>
-                  <input
-                    value={policyForm.allowedRunAsUser}
-                    onChange={(event) => setPolicyForm((current) => ({ ...current, allowedRunAsUser: event.target.value }))}
-                    placeholder="tukuyomi"
-                    disabled={saving || enablingCenterService}
-                  />
-                  <span className="field-hint">{tx("Leave blank to use the Gateway config default.")}</span>
                 </label>
                 <button type="submit" disabled={saving || enablingCenterService}>
                   {saving ? tx("Saving...") : tx("Save policy")}

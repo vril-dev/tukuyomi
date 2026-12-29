@@ -219,6 +219,7 @@ type EdgeDeviceAuthStatus = {
   public_key_fingerprint_sha256?: string;
   enrollment_status?: string;
   center_url?: string;
+  center_url_refused?: boolean;
   center_product_id?: string;
   center_status_checked_at_unix?: number;
   center_status_error?: string;
@@ -837,7 +838,7 @@ export default function OptionsPanel() {
     }
   }
 
-  async function onEnrollEdgeDevice() {
+  async function onEnrollEdgeDevice(changesURL: boolean) {
     setEdgeEnrollSaving(true);
     setEdgeEnrollNotice("");
     setEdgeEnrollError("");
@@ -847,7 +848,7 @@ export default function OptionsPanel() {
       if (!centerURL) {
         throw new Error(tx("Center URL is required."));
       }
-      if (!enrollmentToken) {
+      if (!enrollmentToken && !changesURL) {
         throw new Error(tx("Enrollment token is required."));
       }
       const next = await apiPostJson<EdgeDeviceAuthStatus>("/edge/device-auth/enroll", {
@@ -864,9 +865,11 @@ export default function OptionsPanel() {
         deviceID: next.device_id || current.deviceID,
         keyID: next.key_id || current.keyID || "default",
       }));
-      setEdgeEnrollNotice(tx("Center enrollment request sent. Approve the pending device in Center."));
+      setEdgeEnrollNotice(
+        changesURL ? tx("Center URL changed.") : tx("Center enrollment request sent. Approve the pending device in Center."),
+      );
     } catch (err: unknown) {
-      setEdgeEnrollError(getErrorMessage(err, tx("Center enrollment request failed.")));
+      setEdgeEnrollError(getErrorMessage(err, changesURL ? tx("Center URL change failed.") : tx("Center enrollment request failed.")));
       try {
         const current = await apiGetJson<EdgeDeviceAuthStatus>("/edge/device-auth");
         setEdgeDeviceStatus(current);
@@ -977,7 +980,12 @@ export default function OptionsPanel() {
   const edgeNeedsReapproval = edgeDeviceStatus?.identity_configured === true && edgeReapprovalStatuses.has(edgeEnrollmentStatus);
   const edgeCanRequestApproval =
     edgeDeviceStatus?.identity_configured === true ? edgeRequestableStatuses.has(edgeEnrollmentStatus) : edgeDeviceStatus?.identity_configured !== undefined;
-  const edgeEnrollButtonText = edgeNeedsReapproval ? tx("Request re-approval") : tx("Request Center approval");
+  const edgeCanChangeCenterURL = edgeDeviceStatus?.center_url_refused === true && !edgeCanRequestApproval;
+  const edgeEnrollButtonText = edgeCanChangeCenterURL
+    ? tx("Change Center URL")
+    : edgeNeedsReapproval
+      ? tx("Request re-approval")
+      : tx("Request Center approval");
   const remoteSSHGatewayBusy = remoteSSHSaving || remoteSSHSigningKeyRefreshing;
   const remoteSSHValidationError = remoteSSHGatewayFormValidationError(remoteSSHGatewayForm, edgeSettings?.edge?.enabled === true);
   const remoteSSHSaveDisabled =
@@ -1075,6 +1083,11 @@ export default function OptionsPanel() {
                 {tx("This Gateway is no longer approved. Enter a new enrollment token to request re-approval with the same device identity.")}
                 </p>
               ) : null}
+              {edgeCanChangeCenterURL ? (
+                <p className="mt-1 text-xs text-amber-800">
+                  {tx("The saved Center URL uses http, so this Gateway does not connect to Center. Enter the https URL of the same Center. The approval stays, and no enrollment token is needed.")}
+                </p>
+              ) : null}
               {edgeEnrollmentStatus === "approved" ? (
                 <p className="mt-1 text-xs text-green-800">{tx("This Gateway is approved. New enrollment requests are disabled until Center removes approval.")}</p>
               ) : null}
@@ -1133,7 +1146,7 @@ export default function OptionsPanel() {
                 value={edgeEnrollForm.centerURL}
                 onChange={(e) => setEdgeEnrollForm((current) => ({ ...current, centerURL: e.target.value }))}
                 placeholder="https://center.example.com"
-                disabled={readOnly || edgeEnrollSaving || !edgeCanRequestApproval}
+                disabled={readOnly || edgeEnrollSaving || !(edgeCanRequestApproval || edgeCanChangeCenterURL)}
               />
             </label>
             <label className="grid gap-1">
@@ -1183,12 +1196,12 @@ export default function OptionsPanel() {
           <div className="flex flex-wrap items-center gap-2">
             <button
               type="button"
-              onClick={() => void onEnrollEdgeDevice()}
+              onClick={() => void onEnrollEdgeDevice(edgeCanChangeCenterURL)}
               disabled={
                 readOnly ||
                 edgeEnrollSaving ||
                 edgeStatusRefreshSaving ||
-                !edgeCanRequestApproval ||
+                !(edgeCanRequestApproval || edgeCanChangeCenterURL) ||
                 !edgeDeviceStatus?.store_available ||
                 !edgeDeviceStatus?.edge_enabled ||
                 !edgeDeviceStatus?.device_auth_enabled

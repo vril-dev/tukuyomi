@@ -158,8 +158,12 @@ Enable the per-device policy from the Center API:
 curl -X PUT "$CENTER/center-manage-api/devices/$DEVICE/remote-ssh/policy" \
   -H "Authorization: Bearer $TUKUYOMI_ADMIN_TOKEN" \
   -H "Content-Type: application/json" \
-  -d '{"enabled":true,"max_ttl_sec":900,"require_reason":true,"allowed_run_as_user":"tukuyomi"}'
+  -d '{"enabled":true,"max_ttl_sec":900,"require_reason":true}'
 ```
+
+The user of the shell is `remote_ssh.gateway.embedded_server.run_as_user` in the
+config of the Gateway. Center cannot choose it: since 1.8.0, the API answers `400`
+to a policy that has `allowed_run_as_user`.
 
 Start a local operator tunnel:
 

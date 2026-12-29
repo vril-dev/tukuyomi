@@ -1433,6 +1433,11 @@ const JA_STRINGS: Record<string, string> = {
     "この Gateway は現在承認されていません。同じ device identity のまま再承認を申請するには、新しい登録トークンを入力してください。",
   "This Gateway is approved. New enrollment requests are disabled until Center removes approval.":
     "この Gateway は承認済みです。Center 側で承認解除されるまで新しい登録申請は無効です。",
+  "The saved Center URL uses http, so this Gateway does not connect to Center. Enter the https URL of the same Center. The approval stays, and no enrollment token is needed.":
+    "保存されている Center URL が http のため、この Gateway は Center に接続しません。同じ Center の https の URL を入力してください。承認はそのまま残り、登録トークンは不要です。",
+  "Change Center URL": "Center URL を変更",
+  "Center URL changed.": "Center URL を変更しました。",
+  "Center URL change failed.": "Center URL の変更に失敗しました。",
   "Approval is pending in Center. Use Check Center status after approving it.":
     "Center 側で承認待ちです。承認後に Center 状態を確認してください。",
   "Identity ready": "Identity ready",

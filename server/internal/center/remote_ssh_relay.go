@@ -251,6 +251,9 @@ func verifyRemoteSSHGatewayStreamRequest(r *http.Request, now time.Time) (remote
 	if ts.After(now.Add(enrollmentFreshness)) || ts.Before(now.Add(-enrollmentFreshness)) {
 		return remoteSSHGatewayStreamRequest{}, ErrInvalidEnrollment
 	}
+	if err := AcceptDeviceSignature(r.Context(), deviceSignature{Scope: deviceSignatureScopeHeaders, DeviceID: req.DeviceID, KeyID: req.KeyID, Nonce: req.Nonce, Timestamp: req.Timestamp}, now); err != nil {
+		return remoteSSHGatewayStreamRequest{}, err
+	}
 	return req, nil
 }
 

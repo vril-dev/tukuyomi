@@ -128,7 +128,7 @@ device menu includes `Remote SSH`.
 The page has three operator areas:
 
 - **Policy**: enable or disable Remote SSH for this Gateway, set maximum TTL,
-  set the run-as user, and require a reason.
+  and require a reason.
 - **Web terminal**: open an interactive browser terminal through the Remote SSH
   relay.
 - **CLI handoff**: copy a `tukuyomi remote-ssh` command for operators who need

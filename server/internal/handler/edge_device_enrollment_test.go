@@ -2813,6 +2813,121 @@ func TestEdgeProxyRuleAssignmentBaseMatchesSameContentGeneration(t *testing.T) {
 	}
 }
 
+func TestCenterURLNeedsHTTPS(t *testing.T) {
+	old := config.AllowInsecureDefaults
+	t.Cleanup(func() { config.AllowInsecureDefaults = old })
+	for _, tc := range []struct {
+		url               string
+		refused, insecure bool
+	}{
+		{url: "https://center.example.test", refused: false},
+		{url: "http://127.0.0.1:9092/center-api", refused: false},
+		{url: "http://[::1]:9092", refused: false},
+		{url: "http://localhost:9092", refused: false},
+		{url: "http://center.example.test", refused: true},
+		{url: "http://192.0.2.10:9092/center-api", refused: true},
+		{url: "http://localhost.example.test", refused: true},
+		{url: "http://center.example.test", refused: false, insecure: true},
+		{url: "", refused: false},
+	} {
+		config.AllowInsecureDefaults = tc.insecure
+		if got := centerURLRefused(tc.url); got != tc.refused {
+			t.Fatalf("%q insecure=%v: refused=%v want %v", tc.url, tc.insecure, got, tc.refused)
+		}
+	}
+}
+
+// An update from an earlier version leaves an approved Gateway with an http
+// address of its Center.
+func TestApprovedGatewayChangesARefusedCenterURL(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+	t.Cleanup(setEdgeRuntimeForTest(true, true))
+	if err := InitLogsStatsStoreWithBackend("db", "sqlite", filepath.Join(t.TempDir(), "center-url.db"), "", 30); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { InitLogsStatsStore(false, "", 0) })
+	store := getLogsStatsStore()
+	identity := newEdgeDeviceIdentityForTest(t)
+	identity.EnrollmentStatus = edgeEnrollmentStatusApproved
+	identity.CenterURL = "http://center.example.test/center-api"
+	if err := upsertEdgeDeviceIdentity(store, identity); err != nil {
+		t.Fatal(err)
+	}
+
+	answer := http.StatusServiceUnavailable
+	center := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if !strings.HasSuffix(r.URL.Path, "/v1/device-status") {
+			t.Errorf("request to %s", r.URL.Path)
+		}
+		w.WriteHeader(answer)
+		_, _ = w.Write([]byte(`{"status":"approved"}`))
+	}))
+	t.Cleanup(center.Close)
+	oldCA := config.RemoteSSHGatewayCenterTLSCABundleFile
+	t.Cleanup(func() { config.RemoteSSHGatewayCenterTLSCABundleFile = oldCA })
+	config.RemoteSSHGatewayCenterTLSCABundleFile = filepath.Join(t.TempDir(), "ca.pem")
+	if err := os.WriteFile(config.RemoteSSHGatewayCenterTLSCABundleFile, pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: center.Certificate().Raw}), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	router := gin.New()
+	router.GET("/status", GetEdgeDeviceAuthStatus)
+	router.POST("/enroll", PostEdgeDeviceEnrollment)
+	router.POST("/refresh", PostEdgeDeviceStatusRefresh)
+	saved := func() string {
+		t.Helper()
+		rec, _, err := loadEdgeDeviceIdentity(store)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return rec.CenterURL
+	}
+
+	if rec := performEdgeDeviceRequest(router, http.MethodPost, "/refresh", ""); rec.Code != http.StatusBadRequest || !strings.Contains(rec.Body.String(), "must use https") {
+		t.Fatalf("refresh=%d %s", rec.Code, rec.Body.String())
+	}
+	if rec := performEdgeDeviceRequest(router, http.MethodGet, "/status", ""); !strings.Contains(rec.Body.String(), `"center_url_refused":true`) || !strings.Contains(rec.Body.String(), `"center_status_error":"center URL must use https`) {
+		t.Fatalf("status=%s", rec.Body.String())
+	}
+	change := func(url string) *httptest.ResponseRecorder {
+		return performEdgeDeviceRequest(router, http.MethodPost, "/enroll", `{"center_url":`+quoteJSON(url)+`}`)
+	}
+	if rec := change("http://192.0.2.10"); rec.Code != http.StatusBadRequest || saved() != identity.CenterURL {
+		t.Fatalf("change to another http address=%d saved=%s", rec.Code, saved())
+	}
+	if rec := change(center.URL); rec.Code != http.StatusBadGateway || saved() != identity.CenterURL {
+		t.Fatalf("change while the Center does not answer=%d saved=%s", rec.Code, saved())
+	}
+	answer = http.StatusOK
+	rec := change(center.URL)
+	if rec.Code < 200 || rec.Code > 299 || !strings.HasPrefix(saved(), center.URL) {
+		t.Fatalf("change=%d saved=%s body=%s", rec.Code, saved(), rec.Body.String())
+	}
+	if !strings.Contains(rec.Body.String(), `"center_url_refused":false`) || !strings.Contains(rec.Body.String(), `"enrollment_status":"approved"`) {
+		t.Fatalf("body=%s", rec.Body.String())
+	}
+	// From now on it is an ordinary approved Gateway again.
+	if rec := change("https://other.example.test"); rec.Code < 400 || !strings.HasPrefix(saved(), center.URL) {
+		t.Fatalf("change of an accepted address=%d saved=%s", rec.Code, saved())
+	}
+}
+
+func TestAppDeployScriptsAreRefusedAsRoot(t *testing.T) {
+	old := edgeAppDeployEUID
+	t.Cleanup(func() { edgeAppDeployEUID = old })
+	edgeAppDeployEUID = func() int { return 0 }
+	if err := checkEdgeAppDeployScriptUser("", " \n"); err != nil {
+		t.Fatalf("no scripts: %v", err)
+	}
+	if err := checkEdgeAppDeployScriptUser("", "echo ok"); err == nil {
+		t.Fatal("a script was accepted as root")
+	}
+	edgeAppDeployEUID = func() int { return 1000 }
+	if err := checkEdgeAppDeployScriptUser("echo ok", "echo ok"); err != nil {
+		t.Fatalf("as an ordinary user: %v", err)
+	}
+}
+
 func performEdgeDeviceRequest(router http.Handler, method string, path string, body string) *httptest.ResponseRecorder {
 	req := httptest.NewRequest(method, path, strings.NewReader(body))
 	if body != "" {

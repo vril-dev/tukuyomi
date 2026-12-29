@@ -165,6 +165,7 @@ type edgeDeviceAuthStatusResponse struct {
 	PublicKeyFingerprintSHA256 string `json:"public_key_fingerprint_sha256"`
 	EnrollmentStatus           string `json:"enrollment_status"`
 	CenterURL                  string `json:"center_url"`
+	CenterURLRefused           bool   `json:"center_url_refused"`
 	CenterProductID            string `json:"center_product_id"`
 	CenterStatusCheckedAtUnix  int64  `json:"center_status_checked_at_unix"`
 	CenterStatusError          string `json:"center_status_error"`
@@ -729,6 +730,7 @@ func currentEdgeDeviceAuthStatus() (edgeDeviceAuthStatusResponse, error) {
 	status.PublicKeyFingerprintSHA256 = rec.PublicKeyFingerprintSHA256
 	status.EnrollmentStatus = rec.EnrollmentStatus
 	status.CenterURL = rec.CenterURL
+	status.CenterURLRefused = centerURLRefused(rec.CenterURL)
 	status.CenterProductID = rec.CenterProductID
 	status.CenterStatusCheckedAtUnix = rec.CenterStatusCheckedAtUnix
 	status.CenterStatusError = rec.CenterStatusError
@@ -755,6 +757,11 @@ func enrollEdgeDevice(ctx context.Context, req edgeDeviceEnrollmentRequest) (edg
 	enrollCandidates, err := centerEnrollmentURLCandidates(req.CenterURL)
 	if err != nil {
 		return edgeDeviceAuthStatusResponse{}, edgeEnrollmentError{status: http.StatusBadRequest, message: err.Error()}
+	}
+	if identity, found, err := loadEdgeDeviceIdentity(store); err != nil {
+		return edgeDeviceAuthStatusResponse{}, err
+	} else if found && !edgeCanRequestEnrollment(identity.EnrollmentStatus) && centerURLRefused(identity.CenterURL) {
+		return changeRefusedEdgeCenterURL(ctx, req)
 	}
 	token := strings.TrimSpace(req.EnrollmentToken)
 	if token == "" {
@@ -840,6 +847,56 @@ func enrollEdgeDevice(ctx context.Context, req edgeDeviceEnrollmentRequest) (edg
 	return edgeDeviceStatusFromIdentity(identity), nil
 }
 
+// changeRefusedEdgeCenterURL gives an enrolled Gateway the https address of its
+// Center when the saved address is refused. The Center already knows the
+// device, so this takes no enrollment token. The saved address changes only
+// after the Center has answered at the new one.
+func changeRefusedEdgeCenterURL(ctx context.Context, req edgeDeviceEnrollmentRequest) (edgeDeviceAuthStatusResponse, error) {
+	edgeDeviceCenterRefreshMu.Lock()
+	defer edgeDeviceCenterRefreshMu.Unlock()
+
+	store := getLogsStatsStore()
+	if store == nil {
+		return edgeDeviceAuthStatusResponse{}, edgeEnrollmentError{status: http.StatusServiceUnavailable, message: "runtime DB store is not initialized"}
+	}
+	identity, err := prepareEdgeDeviceIdentity(store, req)
+	if err != nil {
+		return edgeDeviceAuthStatusResponse{}, err
+	}
+	candidates, err := centerDeviceStatusURLCandidates(req.CenterURL)
+	if err != nil {
+		return edgeDeviceAuthStatusResponse{}, edgeEnrollmentError{status: http.StatusBadRequest, message: err.Error()}
+	}
+	message := ""
+	for _, candidate := range candidates {
+		wireReq, err := signedEdgeDeviceStatusRequest(identity)
+		if err != nil {
+			return edgeDeviceAuthStatusResponse{}, err
+		}
+		status, body, err := sendEdgeDeviceStatus(ctx, candidate.EndpointURL, wireReq)
+		var payload edgeDeviceCenterStatusResponse
+		if err == nil && status >= 200 && status < 300 && json.Unmarshal(body, &payload) == nil && normalizeEdgeStatus(payload.Status) != "" {
+			identity.CenterURL = candidate.BaseURL
+			identity.CenterStatusError = ""
+			identity.UpdatedAtUnix = time.Now().UTC().Unix()
+			if err := upsertEdgeDeviceIdentity(store, identity); err != nil {
+				return edgeDeviceAuthStatusResponse{}, err
+			}
+			TriggerEdgeDeviceStatusRefresh()
+			return edgeDeviceStatusFromIdentity(identity), nil
+		}
+		if err != nil {
+			message = err.Error()
+		} else {
+			message = centerHTTPErrorMessage("center did not accept the device at the new URL", status, body)
+		}
+		if !shouldTryCenterDeviceAPIBaseFallback(status, body, err) {
+			break
+		}
+	}
+	return edgeDeviceAuthStatusResponse{}, edgeEnrollmentError{status: http.StatusBadGateway, message: message}
+}
+
 func refreshEdgeDeviceCenterStatus(ctx context.Context) (edgeDeviceAuthStatusResponse, error) {
 	edgeDeviceCenterRefreshMu.Lock()
 	defer edgeDeviceCenterRefreshMu.Unlock()
@@ -863,17 +920,24 @@ func refreshEdgeDeviceCenterStatus(ctx context.Context) (edgeDeviceAuthStatusRes
 	}
 	statusCandidates, err := centerDeviceStatusURLCandidates(identity.CenterURL)
 	if err != nil {
+		if identity.CenterStatusError != err.Error() {
+			identity.CenterStatusError = err.Error()
+			if updateErr := upsertEdgeDeviceIdentity(store, identity); updateErr != nil {
+				return edgeDeviceAuthStatusResponse{}, updateErr
+			}
+		}
 		return edgeDeviceAuthStatusResponse{}, edgeEnrollmentError{status: http.StatusBadRequest, message: err.Error()}
-	}
-	wireReq, err := signedEdgeDeviceStatusRequest(identity)
-	if err != nil {
-		return edgeDeviceAuthStatusResponse{}, err
 	}
 	var centerHTTPStatus int
 	var centerBody []byte
 	var centerBaseURL string
 	centerStatusAccepted := false
 	for i, candidate := range statusCandidates {
+		// The Center accepts each signature once.
+		wireReq, signErr := signedEdgeDeviceStatusRequest(identity)
+		if signErr != nil {
+			return edgeDeviceAuthStatusResponse{}, signErr
+		}
 		centerHTTPStatus, centerBody, err = sendEdgeDeviceStatus(ctx, candidate.EndpointURL, wireReq)
 		if err == nil && centerHTTPStatus >= 200 && centerHTTPStatus < 300 && json.Valid(centerBody) {
 			centerBaseURL = candidate.BaseURL
@@ -1513,6 +1577,27 @@ func centerDeviceAPIBaseIsLocalLoopbackWithPath(u *url.URL) bool {
 	return err == nil && addr.IsLoopback()
 }
 
+// errCenterURLNeedsHTTPS refuses a Center behind plain HTTP. The replies of
+// the Center install configurations and programs on this host, and only the
+// certificate shows that they come from the Center.
+var errCenterURLNeedsHTTPS = errors.New("center URL must use https; http is allowed for loopback addresses, and with admin.allow_insecure_defaults=true for local testing")
+
+// centerURLAllowsHTTP is remoteSSHCenterURLAllowsHTTP and accepts the name
+// localhost too.
+func centerURLAllowsHTTP(u *url.URL) bool {
+	return remoteSSHCenterURLAllowsHTTP(u) || strings.EqualFold(u.Hostname(), "localhost")
+}
+
+// centerURLRefused reports whether the saved Center URL uses HTTP in a way that
+// this version refuses.
+func centerURLRefused(centerURL string) bool {
+	if strings.TrimSpace(centerURL) == "" {
+		return false
+	}
+	_, err := normalizeCenterDeviceAPIBaseURL(centerURL)
+	return errors.Is(err, errCenterURLNeedsHTTPS)
+}
+
 func normalizeCenterDeviceAPIBaseURL(raw string) (string, error) {
 	raw = strings.TrimSpace(raw)
 	if raw == "" || len(raw) > 2048 {
@@ -1527,6 +1612,9 @@ func normalizeCenterDeviceAPIBaseURL(raw string) (string, error) {
 	}
 	if u.Scheme != "http" && u.Scheme != "https" {
 		return "", fmt.Errorf("center URL scheme must be http or https")
+	}
+	if u.Scheme == "http" && !centerURLAllowsHTTP(u) {
+		return "", errCenterURLNeedsHTTPS
 	}
 	if u.RawQuery != "" || u.Fragment != "" {
 		return "", fmt.Errorf("center URL must not include query or fragment")
@@ -3146,6 +3234,9 @@ func applyEdgeAppDeployAssignment(ctx context.Context, identity edgeDeviceIdenti
 	if err == nil {
 		err = checkEdgeAppDeployRuntimeBinding(binding)
 	}
+	if err == nil {
+		err = checkEdgeAppDeployScriptUser(normalized.PreSwitchScript, normalized.PostSwitchScript)
+	}
 	if err != nil {
 		status.ApplyState = "blocked"
 		status.ApplyError = err.Error()
@@ -4284,10 +4375,30 @@ func restartEdgeAppDeployRuntime(binding edgeAppDeployBinding, behavior string) 
 	}
 }
 
+// edgeAppDeployEUID is replaced in tests.
+var edgeAppDeployEUID = os.Geteuid
+
+// checkEdgeAppDeployScriptUser refuses scripts from the Center while the Gateway
+// runs as root, as startEdgeRemoteSSHShell refuses a shell.
+func checkEdgeAppDeployScriptUser(scripts ...string) error {
+	if edgeAppDeployEUID() != 0 {
+		return nil
+	}
+	for _, script := range scripts {
+		if strings.TrimSpace(script) != "" {
+			return fmt.Errorf("app deploy scripts do not run while the Gateway runs as root; run the Gateway as an unprivileged user or remove the scripts")
+		}
+	}
+	return nil
+}
+
 func runEdgeAppDeployScript(ctx context.Context, script string, cwd string, timeoutSec int64, binding edgeAppDeployBinding, packageRevision string, parsed appdeploybundle.Parsed) (string, error) {
 	script = strings.TrimSpace(script)
 	if script == "" {
 		return "", nil
+	}
+	if err := checkEdgeAppDeployScriptUser(script); err != nil {
+		return "", err
 	}
 	if timeoutSec <= 0 {
 		timeoutSec = 60
@@ -6360,6 +6471,7 @@ func edgeDeviceStatusFromIdentity(identity edgeDeviceIdentityRecord) edgeDeviceA
 		PublicKeyFingerprintSHA256: identity.PublicKeyFingerprintSHA256,
 		EnrollmentStatus:           identity.EnrollmentStatus,
 		CenterURL:                  identity.CenterURL,
+		CenterURLRefused:           centerURLRefused(identity.CenterURL),
 		CenterProductID:            identity.CenterProductID,
 		CenterStatusCheckedAtUnix:  identity.CenterStatusCheckedAtUnix,
 		CenterStatusError:          identity.CenterStatusError,

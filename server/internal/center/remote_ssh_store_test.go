@@ -38,7 +38,6 @@ func TestRemoteSSHPolicyAndSessionLifecycle(t *testing.T) {
 		Enabled:           true,
 		MaxTTLSec:         120,
 		RequireReason:     true,
-		AllowedRunAsUser:  "tukuyomi",
 		UpdatedByUserID:   1,
 		UpdatedByUsername: "owner",
 		UpdatedAtUnix:     1000,
@@ -46,7 +45,7 @@ func TestRemoteSSHPolicyAndSessionLifecycle(t *testing.T) {
 	if err != nil {
 		t.Fatalf("UpsertRemoteSSHPolicy: %v", err)
 	}
-	if !policy.Enabled || policy.MaxTTLSec != 120 || policy.AllowedRunAsUser != "tukuyomi" || !policy.RequireReason {
+	if !policy.Enabled || policy.MaxTTLSec != 120 || !policy.RequireReason {
 		t.Fatalf("policy not normalized as expected: %+v", policy)
 	}
 
@@ -337,12 +336,12 @@ func TestRemoteSSHCenterSigningKeyRotation(t *testing.T) {
 		t.Fatalf("loaded key=%q want rotated=%q", loaded, after)
 	}
 	if _, err := UpsertRemoteSSHPolicy(ctx, RemoteSSHPolicyUpdate{
-		DeviceID:         "edge-remote-rotate",
-		Enabled:          true,
-		MaxTTLSec:        120,
-		AllowedRunAsUser: "tukuyomi",
-		RequireReason:    true,
-		UpdatedAtUnix:    1000,
+		DeviceID:  "edge-remote-rotate",
+		Enabled:   true,
+		MaxTTLSec: 120,
+
+		RequireReason: true,
+		UpdatedAtUnix: 1000,
 	}); err != nil {
 		t.Fatalf("UpsertRemoteSSHPolicy: %v", err)
 	}

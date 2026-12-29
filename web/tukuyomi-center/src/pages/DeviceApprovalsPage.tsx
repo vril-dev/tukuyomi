@@ -296,6 +296,7 @@ export default function DeviceApprovalsPage({ focusApprovals = false }: { focusA
   const [configSnapshotNextOffset, setConfigSnapshotNextOffset] = useState(0);
   const [configSnapshotLoading, setConfigSnapshotLoading] = useState(false);
   const [configSnapshotMessage, setConfigSnapshotMessage] = useState("");
+  const [deletingSnapshot, setDeletingSnapshot] = useState("");
   const [configSnapshotViewer, setConfigSnapshotViewer] = useState<{ revision: string; payload: string } | null>(null);
   const [tokenForm, setTokenForm] = useState({
     label: "",
@@ -475,7 +476,37 @@ export default function DeviceApprovalsPage({ focusApprovals = false }: { focusA
     }
   }
 
+  async function deleteConfigSnapshot(snapshot: DeviceConfigSnapshotRecord) {
+    if (!window.confirm(tx("Delete config snapshot {revision}?", { revision: shortRevision(snapshot.revision) }))) {
+      return;
+    }
+    setDeletingSnapshot(snapshot.revision);
+    setConfigSnapshotMessage("");
+    try {
+      await apiPostJson(`/devices/${encodeURIComponent(snapshot.device_id)}/config-snapshots/${encodeURIComponent(snapshot.revision)}/delete`, {});
+      await loadConfigSnapshots(snapshot.device_id, configSnapshotOffset);
+    } catch (err) {
+      const fallback = tx("Failed to delete config snapshot");
+      setConfigSnapshotMessage(err instanceof Error ? err.message || fallback : fallback);
+    } finally {
+      setDeletingSnapshot("");
+    }
+  }
+
   async function revokeToken(tokenID: number) {
+    const count = devices.filter(
+      (device) => device.status === "approved" && normalizeTokenID(device.enrollment_token_id) === tokenID,
+    ).length;
+    if (
+      !window.confirm(
+        tx(
+          "Revoke this enrollment token? The approval of {count} device(s) that used it is revoked too, and its pending requests are rejected.",
+          { count },
+        ),
+      )
+    ) {
+      return;
+    }
     setRevokingTokenID(tokenID);
     setTokenMessage("");
     setTokenMessageTone("success");
@@ -662,7 +693,7 @@ export default function DeviceApprovalsPage({ focusApprovals = false }: { focusA
                 <div className="device-detail-section-header">
                   <div>
                     <h3>{tx("Config snapshots")}</h3>
-                    <p className="section-note">{tx("Latest 6 snapshots are shown per page. History rows do not include JSON payloads until opened.")}</p>
+                    <p className="section-note">{tx("Latest 6 snapshots are shown per page. History rows do not include JSON payloads until opened. Center keeps the newest 50 snapshots.")}</p>
                   </div>
                   {configSnapshotLoading ? <span className="section-note">{tx("Loading config snapshots...")}</span> : null}
                 </div>
@@ -688,6 +719,16 @@ export default function DeviceApprovalsPage({ focusApprovals = false }: { focusA
                               <a className="button-link" href={configSnapshotRevisionPath(snapshot.device_id, snapshot.revision, true)}>
                                 {tx("Download JSON")}
                               </a>
+                              {snapshot.revision !== managedDevice.config_snapshot_revision ? (
+                                <button
+                                  type="button"
+                                  className="danger"
+                                  onClick={() => void deleteConfigSnapshot(snapshot)}
+                                  disabled={deletingSnapshot === snapshot.revision}
+                                >
+                                  {deletingSnapshot === snapshot.revision ? tx("Deleting...") : tx("Delete")}
+                                </button>
+                              ) : null}
                             </div>
                           </td>
                           <td title={snapshot.revision}>R: {shortRevision(snapshot.revision)}</td>

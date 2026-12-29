@@ -84,6 +84,11 @@ archive that was built again has another hash and cannot replace the file. The
 Center UI has no import, and it offers no download of an artifact that Center
 built itself, so for those the backup is the only way back.
 
+To free the space of an artifact that you no longer need, delete it with
+`POST /center-api/runtime-artifacts/<artifact revision>/delete`. The Center UI has
+no button for this. An artifact that is assigned to a device answers `409`. A
+Gateway that has installed the artifact keeps its runtime.
+
 Runtime requests are a delivery queue. A request can be canceled before Gateway
 picks it up; after dispatch, the Gateway-side apply status and runtime
 inventory are authoritative. Runtime removal is guarded on both sides: Center
@@ -196,12 +201,19 @@ http://host.docker.internal:9092
 ```
 
 If the Docker runtime does not provide `host.docker.internal`, configure the
-preview/container host-gateway mapping or use a reachable Center address.
+preview/container host-gateway mapping or use a reachable Center address. The
+Gateway preview sets `admin.allow_insecure_defaults` to `true`, so it accepts this
+`http://` address.
 
 ## Center URL Rules
 
-Gateway accepts an HTTP or HTTPS Center URL with no userinfo credentials. The
-path can be empty, `/`, or `/v1/enroll`, or it can be the base path of the
+Gateway accepts an HTTPS Center URL with no userinfo credentials. `http://` is
+accepted only for `localhost` and loopback addresses. For a local test on another
+address, set `admin.allow_insecure_defaults` to `true` in `conf/config.json` and
+restart Gateway. Over HTTP, anyone on the path could change the replies of
+Center, and those replies install configurations and programs on the Gateway.
+
+The path can be empty, `/`, or `/v1/enroll`, or it can be the base path of the
 Center's Gateway API (`/center-api` by default) or of a reverse proxy in
 front of the Center. A trailing `/v1/enroll` is removed. A query or a fragment
 is not accepted. Gateway normalizes the enrollment request to Center
@@ -221,7 +233,23 @@ the request would arrive as a GET without its body; `307` and `308` keep the
 method and the body. Set the Center URL to the address that Center redirects
 to.
 
-Use HTTPS outside local preview or other trusted test networks.
+### Change an http Center URL after an update
+
+Before 1.8.0, Gateway accepted any `http://` Center URL. After the update, such a
+Gateway no longer connects to Center: it takes no assignments and sends no
+status. Its proxy and WAF keep working. `Options > Center Enrollment` shows the
+reason and lets you enter the `https://` URL of the same Center:
+
+1. Make Center reachable over HTTPS. If its certificate comes from a private CA,
+   put the CA into `remote_ssh.gateway.center_tls_ca_bundle_file` of the Gateway and
+   restart Gateway.
+2. Open `Options > Center Enrollment`, enter the `https://` URL and click
+   `Change Center URL`. Gateway asks Center for the device status at the new
+   address and saves the address only when Center answers.
+
+The device keeps its identity and its approval, and no enrollment token is needed.
+The same request in the admin API is `POST /edge/device-auth/enroll` with only
+`center_url` in the body.
 
 ## Identity and Fingerprint
 
@@ -345,9 +373,9 @@ case. When Gateway cannot read a domain, the snapshot carries a short generic
 text for it, not the error: the error of a configuration can contain its values.
 
 When a Gateway is upgraded to a version that redacts these fields, it sends one
-new snapshot, because the content of the snapshot changed. Center keeps earlier
-snapshots and has no function to delete them. A snapshot that an older Gateway
-sent may still hold secrets in clear text; rotate the SMTP password, webhook
+new snapshot, because the content of the snapshot changed. A snapshot that an
+older Gateway sent may still hold secrets in clear text: delete it from the
+`Config snapshots` table, and rotate the SMTP password, webhook
 URLs and tokens, the bot defense challenge secret and the environment secrets
 that were configured on Gateways that were registered with Center.
 
@@ -375,11 +403,34 @@ headers are `X-Tukuyomi-Device-ID`, `X-Tukuyomi-Key-ID`,
 `X-Tukuyomi-Signature`. A reverse proxy between Gateway and Center must pass
 them unchanged; the bundled `center-protected` Gateway route does.
 
-Gateways older than 1.6.7 sign only the JSON body. Center accepts their
-uploads by default and logs a warning at most once a minute. After every
-Gateway runs 1.6.7 or later, set
-`TUKUYOMI_CENTER_REQUIRE_SIGNED_DEVICE_UPLOAD_HEADERS=true` on Center so it
-rejects uploads without the headers before reading the body.
+Gateways older than 1.6.7 sign only the JSON body. Center rejects their
+uploads with `401` before it reads the body. Update those Gateways first, or set
+`TUKUYOMI_CENTER_REQUIRE_SIGNED_DEVICE_UPLOAD_HEADERS=false` on Center until they
+are updated. Center then accepts these uploads and logs a warning at most once a
+minute.
+
+Center accepts each signed request of a Gateway once. It stores the signature
+until the time window of the request ends, and answers `409` when the same
+request arrives again. Gateway signs a request anew each time it sends it.
+
+## Stored Data in Center
+
+For each device, Center keeps the newest 50 configuration snapshots and the newest
+10 WAF rule bundles that the Gateway reported, besides those in use. It deletes
+older ones when a new one arrives and when Center starts.
+
+These items can be deleted from their tables. An item in use has no `Delete`
+button, or the request answers `409`:
+
+| Item | Page | Stays while |
+| --- | --- | --- |
+| Configuration snapshot | `Device Status` | it is the current one |
+| Rule bundle of the proxy | `Proxy Rules` | it is assigned, or it is the last one that the device was asked to apply |
+| WAF rule bundle | `WAF Rules` | it is assigned, the device runs it, or OpenAPI rules were deployed with it |
+| App package | `Runtime App Deploy` | the device was asked to deploy it, or runs it |
+
+The API path is the one of the item with `/delete` at the end, as a `POST`
+request. A deleted item cannot be used for a rollback.
 
 Center reads at most four configuration snapshot or rule artifact uploads and
 one daemon log archive upload at the same time. Other uploads of those kinds
@@ -398,6 +449,10 @@ again.
   `IoT / Edge Mode`, then restart Gateway.
 - `enrollment token is required`: paste a Center-created token into Gateway
   `Center Enrollment`.
+- `center URL must use https`: see [Center URL Rules](#center-url-rules).
+- `device request replay rejected` (`409`): the same signed request reached
+  Center twice. Check whether a proxy between Gateway and Center sends requests
+  again.
 - `invalid enrollment token`: the token is wrong, revoked, expired, exhausted,
   or belongs to a different Center database.
 - `local device identity already exists with a different device_id` (or `different key_id`): use

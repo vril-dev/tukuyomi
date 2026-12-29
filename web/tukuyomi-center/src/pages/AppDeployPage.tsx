@@ -720,6 +720,26 @@ export default function AppDeployPage() {
     }
   };
 
+  const deletePackage = async (pkg: AppDeployPackageRecord) => {
+    if (!deviceID || !window.confirm(tx("Delete app package {revision}?", { revision: compactRevision(pkg.package_revision) }))) {
+      return;
+    }
+    setBusy(`delete:${pkg.package_revision}`);
+    setPackageMessage(null);
+    try {
+      await apiPostJson(
+        `/devices/${encodeURIComponent(deviceID)}/app-deployments/packages/${encodeURIComponent(pkg.package_revision)}/delete`,
+        {},
+      );
+      await loadDeployments();
+      setPackageMessage({ kind: "success", text: tx("App package deleted.") });
+    } catch (err) {
+      setPackageMessage({ kind: "error", text: err instanceof Error ? err.message : tx("Failed to delete app package") });
+    } finally {
+      setBusy("");
+    }
+  };
+
   const openFile = async (file: AppDeployPackageFileRecord) => {
     if (!deviceID || !selectedPackage) {
       return;
@@ -1112,6 +1132,16 @@ export default function AppDeployPage() {
                               onClick={() => void openDiff(pkg)}
                             >
                               {operationLabel}
+                            </button>
+                          ) : null}
+                          {!isCurrent && !requested ? (
+                            <button
+                              type="button"
+                              className="danger"
+                              disabled={busy === `delete:${pkg.package_revision}`}
+                              onClick={() => void deletePackage(pkg)}
+                            >
+                              {tx("Delete")}
                             </button>
                           ) : null}
                         </div>

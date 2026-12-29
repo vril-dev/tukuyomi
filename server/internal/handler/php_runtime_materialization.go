@@ -198,7 +198,7 @@ func joinRuntimeErrors(kind string, byRuntime map[string]error, more error) erro
 		names = append(names, name)
 	}
 	sort.Strings(names)
-	failed := make([]error, 0, len(names)+1)
+	failed := make([]error, 0, len(names))
 	for _, name := range names {
 		failed = append(failed, fmt.Errorf("%s %q: %w", kind, name, byRuntime[name]))
 	}
@@ -421,7 +421,7 @@ func buildPHPRuntimePoolConfig(vhost VhostConfig, runtimeDir string, poolName st
 	listenEndpoint := phpFPMSocketPath(runtimeDir, poolName)
 	allowedClients := ""
 	tcpReason := "the path of a socket below " + runtimeDir + " would be too long"
-	if rootDir := filepath.Dir(filepath.Dir(runtimeDir)); listenEndpoint != "" && phpFPMSocketsUnsupported(absoluteRuntimePath(rootDir)) {
+	if rootDir := phpRuntimeRootDirFromInventoryPath(currentPHPRuntimeInventoryPath()); listenEndpoint != "" && phpFPMSocketsUnsupported(absoluteRuntimePath(rootDir)) {
 		listenEndpoint = ""
 		tcpReason = "the file system of " + rootDir + " has no Unix sockets"
 	}

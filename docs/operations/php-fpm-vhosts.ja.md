@@ -235,6 +235,8 @@ daemon Runtime App の必須項目は次のとおりです。
 - `env`
 - `persistent_paths`
 
+Runtime App は種類を問わず、Gateway 自身の環境変数（`TUKUYOMI_*`、`WAF_*`、`persistent_storage.backend` が `s3` のときの `AWS_*`）を引き継がずに起動します。アプリに要る変数は `env` に設定してください。
+
 daemon mode では、`hostname`、`listen_port`、`document_root`、rewrite、アクセスルール、Basic 認証などの web runtime 用項目を拒否します。`runtime_id` も空のままです。Gateway は `command` を `app_root` 配下の相対パスとして解決し、シェルを介さずに実行します。絶対パスや `..` による親ディレクトリへの脱出は拒否されます。
 
 このため、Runtime Apps を保存できる権限は、Gateway のホストでプログラムを動かせる権限と同じです。

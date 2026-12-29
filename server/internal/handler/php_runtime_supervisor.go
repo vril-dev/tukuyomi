@@ -21,6 +21,7 @@ import (
 	"syscall"
 	"time"
 
+	"tukuyomi/internal/childenv"
 	"tukuyomi/internal/daemonruntime"
 	"tukuyomi/internal/procgroup"
 	"tukuyomi/internal/runtimefiles"
@@ -979,6 +980,7 @@ func (s *phpRuntimeSupervisor) start(mat PHPRuntimeMaterializedStatus, signature
 		return err
 	}
 	cmd := exec.Command(binaryPath, "-F", "-y", configPath)
+	cmd.Env = childenv.ForApp()
 	cmd.Stdout = logFile
 	cmd.Stderr = logFile
 	if uint32(os.Geteuid()) != identity.UID || uint32(os.Getegid()) != identity.GID {

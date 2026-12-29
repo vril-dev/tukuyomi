@@ -17,6 +17,7 @@ import (
 
 	"tukuyomi/internal/config"
 	"tukuyomi/internal/crsselection"
+	"tukuyomi/internal/logredact"
 )
 
 var baseWAF coraza.WAF
@@ -92,7 +93,7 @@ func buildWAFWithRoot(files []string, root fs.FS) (coraza.WAF, error) {
 	cfg := coraza.NewWAFConfig().
 		WithDebugLogger(debuglog.Default().WithLevel(debuglog.LevelInfo)).
 		WithErrorCallback(func(m types.MatchedRule) {
-			log.Printf("[WAF] Blocked: URI=%q, MSG=%q, MATCHED=%q", m.URI(), m.Message(), convertCorazaMatchData(m.MatchedDatas()))
+			log.Printf("[WAF] Blocked: URI=%q, MSG=%q, MATCHED=%q", logredact.URI(m.URI()), m.Message(), loggedMatchData(m.MatchedDatas()))
 		})
 	if root != nil {
 		cfg = cfg.WithRootFS(root)
@@ -115,7 +116,7 @@ func buildWAFWithDirectives(raw []byte) (coraza.WAF, error) {
 	cfg := coraza.NewWAFConfig().
 		WithDebugLogger(debuglog.Default().WithLevel(debuglog.LevelInfo)).
 		WithErrorCallback(func(m types.MatchedRule) {
-			log.Printf("[WAF] Blocked: URI=%q, MSG=%q, MATCHED=%q", m.URI(), m.Message(), convertCorazaMatchData(m.MatchedDatas()))
+			log.Printf("[WAF] Blocked: URI=%q, MSG=%q, MATCHED=%q", logredact.URI(m.URI()), m.Message(), loggedMatchData(m.MatchedDatas()))
 		}).
 		WithDirectives(string(raw)).
 		WithDirectives(builtinRequestBodyDirectives)
@@ -564,4 +565,12 @@ func getWAFForExtraRule(extraRule string) (coraza.WAF, error) {
 func ValidateStandaloneRule(rulePath string, raw []byte) error {
 	_, err := buildWAFWithDirectives(raw)
 	return err
+}
+
+func loggedMatchData(datas []types.MatchData) []MatchData {
+	out := convertCorazaMatchData(datas)
+	for i := range out {
+		out[i].Value = logredact.MatchedValue(out[i].Value)
+	}
+	return out
 }

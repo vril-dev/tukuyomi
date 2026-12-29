@@ -37,6 +37,9 @@ type redaction struct {
 	// path is dotted. "*" matches every array element or object member.
 	path string
 	kind redactKind
+	// keepInExport leaves a value that only may hold a secret in the config
+	// export of the Gateway, which is a seed for a restore.
+	keepInExport bool
 }
 
 // credentialNameParts are matched in the lower-cased name of a header or a query
@@ -92,16 +95,16 @@ var domainRedactions = map[string][]redaction{
 	},
 	"scheduled_tasks": {
 		{path: "tasks.*.env.*"},
-		{path: "tasks.*.command"},
-		{path: "tasks.*.args.*"},
+		{path: "tasks.*.command", keepInExport: true},
+		{path: "tasks.*.args.*", keepInExport: true},
 	},
 	"vhosts": {
 		{path: "vhosts.*.env.*"},
-		{path: "vhosts.*.php_value.*"},
-		{path: "vhosts.*.php_admin_value.*"},
-		{path: "vhosts.*.args.*"},
-		{path: "vhosts.*.basic_auth.users.*.password_hash"},
-		{path: "vhosts.*.access_rules.*.basic_auth.users.*.password_hash"},
+		{path: "vhosts.*.php_value.*", keepInExport: true},
+		{path: "vhosts.*.php_admin_value.*", keepInExport: true},
+		{path: "vhosts.*.args.*", keepInExport: true},
+		{path: "vhosts.*.basic_auth.users.*.password_hash", keepInExport: true},
+		{path: "vhosts.*.access_rules.*.basic_auth.users.*.password_hash", keepInExport: true},
 	},
 	"sites":                        nil,
 	"tls_bindings":                 nil,
@@ -135,6 +138,27 @@ func RedactDomainRaw(domain string, raw []byte) ([]byte, []string, error) {
 	if !ok {
 		return nil, nil, ErrNoRedactionPolicy
 	}
+	return redactDomainRaw(domain, raw, rules)
+}
+
+// RedactDomainForExport replaces the secrets of one configuration domain in
+// the config export of the Gateway.
+func RedactDomainForExport(domain string, raw []byte) ([]byte, error) {
+	rules, ok := domainRedactions[domain]
+	if !ok {
+		return nil, ErrNoRedactionPolicy
+	}
+	var exported []redaction
+	for _, rule := range rules {
+		if !rule.keepInExport {
+			exported = append(exported, rule)
+		}
+	}
+	redacted, _, err := redactDomainRaw(domain, raw, exported)
+	return redacted, err
+}
+
+func redactDomainRaw(domain string, raw []byte, rules []redaction) ([]byte, []string, error) {
 	if len(rules) == 0 {
 		compacted, err := compactJSONRaw(raw)
 		if err != nil {

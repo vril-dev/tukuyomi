@@ -69,12 +69,14 @@ var (
 	ServerReadTimeout                      time.Duration
 	ServerReadHeaderTimeout                time.Duration
 	ServerWriteTimeout                     time.Duration
+	ServerSendTimeout                      time.Duration
 	ServerIdleTimeout                      time.Duration
 	ServerGracefulShutdownTimeout          time.Duration
 	ServerMaxHeaderBytes                   int
 	ServerMaxHeaderCount                   int
 	ServerMaxCookieBytes                   int
 	ServerMaxCookiePairs                   int
+	ServerForwardRequestTrailers           bool
 	ServerMaxConcurrentReqs                int
 	ServerMaxQueuedReqs                    int
 	ServerQueuedRequestTimeout             time.Duration
@@ -181,6 +183,10 @@ var (
 	TracingInsecure     bool
 	TracingSampleRatio  float64
 	RequestLogEnabled   bool
+	// RequestLogQueryValues and RequestLogMatchedValues decide whether logs
+	// and events keep query values and the text a WAF rule matched.
+	RequestLogQueryValues   bool
+	RequestLogMatchedValues = true
 )
 
 func LoadEnv() {
@@ -372,12 +378,14 @@ func applyAppConfig(cfg appConfigFile) {
 	ServerReadTimeout = time.Duration(parseServerTimeoutSec(strconv.Itoa(cfg.Server.ReadTimeoutSec), 30, false)) * time.Second
 	ServerReadHeaderTimeout = time.Duration(parseServerTimeoutSec(strconv.Itoa(cfg.Server.ReadHeaderTimeoutSec), 5, false)) * time.Second
 	ServerWriteTimeout = time.Duration(parseServerTimeoutSec(strconv.Itoa(cfg.Server.WriteTimeoutSec), 0, true)) * time.Second
+	ServerSendTimeout = time.Duration(parseServerTimeoutSec(strconv.Itoa(cfg.Server.SendTimeoutSec), DefaultServerSendTimeoutSec, false)) * time.Second
 	ServerIdleTimeout = time.Duration(parseServerTimeoutSec(strconv.Itoa(cfg.Server.IdleTimeoutSec), 120, false)) * time.Second
 	ServerGracefulShutdownTimeout = time.Duration(parseServerTimeoutSec(strconv.Itoa(cfg.Server.GracefulShutdownTimeoutSec), 30, false)) * time.Second
 	ServerMaxHeaderBytes = parseServerMaxHeaderBytes(strconv.Itoa(cfg.Server.MaxHeaderBytes))
 	ServerMaxHeaderCount = parseServerMaxHeaderCount(strconv.Itoa(cfg.Server.MaxHeaderCount))
 	ServerMaxCookieBytes = parseServerMaxCookieBytes(strconv.Itoa(cfg.Server.MaxCookieBytes))
 	ServerMaxCookiePairs = parseServerMaxCookiePairs(strconv.Itoa(cfg.Server.MaxCookiePairs))
+	ServerForwardRequestTrailers = cfg.Server.ForwardRequestTrailers
 	ServerMaxConcurrentReqs = parseServerConcurrency(strconv.Itoa(cfg.Server.MaxConcurrentRequests))
 	ServerMaxQueuedReqs = parseServerQueueSize(strconv.Itoa(cfg.Server.MaxQueuedRequests))
 	ServerQueuedRequestTimeout = time.Duration(parseServerQueueTimeoutMS(strconv.Itoa(cfg.Server.QueuedRequestTimeoutMS))) * time.Millisecond
@@ -601,6 +609,8 @@ func applyAppConfig(cfg appConfigFile) {
 	AllowInsecureDefaults = cfg.Admin.AllowInsecureDefaults
 
 	RequestLogEnabled = cfg.Observability.RequestLog.Enabled
+	RequestLogQueryValues = cfg.Observability.RequestLog.QueryValues
+	RequestLogMatchedValues = cfg.Observability.RequestLog.MatchedValues
 	TracingEnabled = cfg.Observability.Tracing.Enabled
 	TracingServiceName = strings.TrimSpace(cfg.Observability.Tracing.ServiceName)
 	TracingOTLPEndpoint = strings.TrimSpace(cfg.Observability.Tracing.OTLPEndpoint)
@@ -825,7 +835,7 @@ func parseServerTimeoutSec(v string, def int, allowZero bool) int {
 }
 
 func parseServerMaxHeaderBytes(v string) int {
-	n := parseIntDefault(v, 1<<20)
+	n := parseIntDefault(v, DefaultServerMaxHeaderBytes)
 	if n < 1024 {
 		return 1024
 	}
@@ -835,9 +845,11 @@ func parseServerMaxHeaderBytes(v string) int {
 	return n
 }
 
-// Defaults for server.max_header_count, server.max_cookie_bytes and
-// server.max_cookie_pairs.
+// Defaults for server.max_header_bytes, server.max_header_count,
+// server.max_cookie_bytes, server.max_cookie_pairs and server.send_timeout_sec.
 const (
+	DefaultServerMaxHeaderBytes = 64 << 10
+	DefaultServerSendTimeoutSec = 60
 	DefaultServerMaxHeaderCount = 100
 	DefaultServerMaxCookieBytes = 16 << 10
 	DefaultServerMaxCookiePairs = 200

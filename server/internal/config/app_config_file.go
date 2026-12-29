@@ -80,12 +80,14 @@ type appServerConfig struct {
 	ReadTimeoutSec              int                             `json:"read_timeout_sec"`
 	ReadHeaderTimeoutSec        int                             `json:"read_header_timeout_sec"`
 	WriteTimeoutSec             int                             `json:"write_timeout_sec"`
+	SendTimeoutSec              int                             `json:"send_timeout_sec"`
 	IdleTimeoutSec              int                             `json:"idle_timeout_sec"`
 	GracefulShutdownTimeoutSec  int                             `json:"graceful_shutdown_timeout_sec"`
 	MaxHeaderBytes              int                             `json:"max_header_bytes"`
 	MaxHeaderCount              int                             `json:"max_header_count"`
 	MaxCookieBytes              int                             `json:"max_cookie_bytes"`
 	MaxCookiePairs              int                             `json:"max_cookie_pairs"`
+	ForwardRequestTrailers      bool                            `json:"forward_request_trailers"`
 	MaxConcurrentRequests       int                             `json:"max_concurrent_requests"`
 	MaxQueuedRequests           int                             `json:"max_queued_requests"`
 	QueuedRequestTimeoutMS      int                             `json:"queued_request_timeout_ms"`
@@ -374,6 +376,10 @@ type appObservabilityConfig struct {
 
 type appRequestLogConfig struct {
 	Enabled bool `json:"enabled"`
+	// QueryValues keeps the values of query parameters in the logs and
+	// events. MatchedValues keeps the text that a WAF rule matched.
+	QueryValues   bool `json:"query_values"`
+	MatchedValues bool `json:"matched_values"`
 }
 
 type appTracingConfig struct {
@@ -391,9 +397,10 @@ func defaultAppConfigFile() appConfigFile {
 			ReadTimeoutSec:              30,
 			ReadHeaderTimeoutSec:        5,
 			WriteTimeoutSec:             0,
+			SendTimeoutSec:              DefaultServerSendTimeoutSec,
 			IdleTimeoutSec:              120,
 			GracefulShutdownTimeoutSec:  30,
-			MaxHeaderBytes:              1 << 20,
+			MaxHeaderBytes:              DefaultServerMaxHeaderBytes,
 			MaxHeaderCount:              DefaultServerMaxHeaderCount,
 			MaxCookieBytes:              DefaultServerMaxCookieBytes,
 			MaxCookiePairs:              DefaultServerMaxCookiePairs,
@@ -610,7 +617,9 @@ func defaultAppConfigFile() appConfigFile {
 		},
 		Observability: appObservabilityConfig{
 			RequestLog: appRequestLogConfig{
-				Enabled: false,
+				Enabled:       false,
+				QueryValues:   false,
+				MatchedValues: true,
 			},
 			Tracing: appTracingConfig{
 				Enabled:      false,
@@ -922,6 +931,7 @@ func validateAppConfigFile(cfg appConfigFile) error {
 	if cfg.Server.ReadTimeoutSec < 0 ||
 		cfg.Server.ReadHeaderTimeoutSec < 0 ||
 		cfg.Server.WriteTimeoutSec < 0 ||
+		cfg.Server.SendTimeoutSec < 0 ||
 		cfg.Server.IdleTimeoutSec < 0 ||
 		cfg.Server.GracefulShutdownTimeoutSec < 0 {
 		return fmt.Errorf("server timeout values must be >= 0")

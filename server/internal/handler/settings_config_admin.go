@@ -62,12 +62,14 @@ type settingsListenerAdminServerConfig struct {
 	ReadTimeoutSec              int                                         `json:"read_timeout_sec"`
 	ReadHeaderTimeoutSec        int                                         `json:"read_header_timeout_sec"`
 	WriteTimeoutSec             int                                         `json:"write_timeout_sec"`
+	SendTimeoutSec              int                                         `json:"send_timeout_sec"`
 	IdleTimeoutSec              int                                         `json:"idle_timeout_sec"`
 	GracefulShutdownTimeoutSec  int                                         `json:"graceful_shutdown_timeout_sec"`
 	MaxHeaderBytes              int                                         `json:"max_header_bytes"`
 	MaxHeaderCount              int                                         `json:"max_header_count"`
 	MaxCookieBytes              int                                         `json:"max_cookie_bytes"`
 	MaxCookiePairs              int                                         `json:"max_cookie_pairs"`
+	ForwardRequestTrailers      bool                                        `json:"forward_request_trailers"`
 	MaxConcurrentRequests       int                                         `json:"max_concurrent_requests"`
 	MaxQueuedRequests           int                                         `json:"max_queued_requests"`
 	QueuedRequestTimeoutMS      int                                         `json:"queued_request_timeout_ms"`
@@ -258,8 +260,14 @@ type settingsListenerAdminTracingConfig struct {
 	SampleRatio  float64 `json:"sample_ratio"`
 }
 
+type settingsListenerAdminRequestLogConfig struct {
+	QueryValues   bool `json:"query_values"`
+	MatchedValues bool `json:"matched_values"`
+}
+
 type settingsListenerAdminObservabilityConfig struct {
-	Tracing settingsListenerAdminTracingConfig `json:"tracing"`
+	RequestLog settingsListenerAdminRequestLogConfig `json:"request_log"`
+	Tracing    settingsListenerAdminTracingConfig    `json:"tracing"`
 }
 
 type settingsListenerAdminRateLimitConfig struct {
@@ -614,12 +622,14 @@ func buildSettingsListenerAdminConfig(cfg config.AppConfigFile) settingsListener
 			ReadTimeoutSec:              cfg.Server.ReadTimeoutSec,
 			ReadHeaderTimeoutSec:        cfg.Server.ReadHeaderTimeoutSec,
 			WriteTimeoutSec:             cfg.Server.WriteTimeoutSec,
+			SendTimeoutSec:              cfg.Server.SendTimeoutSec,
 			IdleTimeoutSec:              cfg.Server.IdleTimeoutSec,
 			GracefulShutdownTimeoutSec:  cfg.Server.GracefulShutdownTimeoutSec,
 			MaxHeaderBytes:              cfg.Server.MaxHeaderBytes,
 			MaxHeaderCount:              cfg.Server.MaxHeaderCount,
 			MaxCookieBytes:              cfg.Server.MaxCookieBytes,
 			MaxCookiePairs:              cfg.Server.MaxCookiePairs,
+			ForwardRequestTrailers:      cfg.Server.ForwardRequestTrailers,
 			MaxConcurrentRequests:       cfg.Server.MaxConcurrentRequests,
 			MaxQueuedRequests:           cfg.Server.MaxQueuedRequests,
 			QueuedRequestTimeoutMS:      cfg.Server.QueuedRequestTimeoutMS,
@@ -808,6 +818,10 @@ func buildSettingsListenerAdminConfig(cfg config.AppConfigFile) settingsListener
 			AuditFile:       cfg.FPTuner.AuditFile,
 		},
 		Observability: settingsListenerAdminObservabilityConfig{
+			RequestLog: settingsListenerAdminRequestLogConfig{
+				QueryValues:   cfg.Observability.RequestLog.QueryValues,
+				MatchedValues: cfg.Observability.RequestLog.MatchedValues,
+			},
 			Tracing: settingsListenerAdminTracingConfig{
 				Enabled:      cfg.Observability.Tracing.Enabled,
 				ServiceName:  cfg.Observability.Tracing.ServiceName,
@@ -825,12 +839,14 @@ func applySettingsListenerAdminConfig(cfg *config.AppConfigFile, next settingsLi
 	cfg.Server.ReadTimeoutSec = next.Server.ReadTimeoutSec
 	cfg.Server.ReadHeaderTimeoutSec = next.Server.ReadHeaderTimeoutSec
 	cfg.Server.WriteTimeoutSec = next.Server.WriteTimeoutSec
+	cfg.Server.SendTimeoutSec = next.Server.SendTimeoutSec
 	cfg.Server.IdleTimeoutSec = next.Server.IdleTimeoutSec
 	cfg.Server.GracefulShutdownTimeoutSec = next.Server.GracefulShutdownTimeoutSec
 	cfg.Server.MaxHeaderBytes = next.Server.MaxHeaderBytes
 	cfg.Server.MaxHeaderCount = next.Server.MaxHeaderCount
 	cfg.Server.MaxCookieBytes = next.Server.MaxCookieBytes
 	cfg.Server.MaxCookiePairs = next.Server.MaxCookiePairs
+	cfg.Server.ForwardRequestTrailers = next.Server.ForwardRequestTrailers
 	cfg.Server.MaxConcurrentRequests = next.Server.MaxConcurrentRequests
 	cfg.Server.MaxQueuedRequests = next.Server.MaxQueuedRequests
 	cfg.Server.QueuedRequestTimeoutMS = next.Server.QueuedRequestTimeoutMS
@@ -967,6 +983,8 @@ func applySettingsListenerAdminConfig(cfg *config.AppConfigFile, next settingsLi
 	cfg.FPTuner.ApprovalTTLSec = next.FPTuner.ApprovalTTLSec
 	cfg.FPTuner.AuditFile = next.FPTuner.AuditFile
 
+	cfg.Observability.RequestLog.QueryValues = next.Observability.RequestLog.QueryValues
+	cfg.Observability.RequestLog.MatchedValues = next.Observability.RequestLog.MatchedValues
 	cfg.Observability.Tracing.Enabled = next.Observability.Tracing.Enabled
 	cfg.Observability.Tracing.ServiceName = next.Observability.Tracing.ServiceName
 	cfg.Observability.Tracing.OTLPEndpoint = next.Observability.Tracing.OTLPEndpoint

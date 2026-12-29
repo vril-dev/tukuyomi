@@ -76,6 +76,15 @@ bundle format. That export is intentionally separate from the Center config
 snapshot sent during signed status polling; the Center snapshot is a fleet
 status payload, not an import seed.
 
+In that file, secrets are `[redacted]`: the values listed in
+[Notifications](operator-reference.md#notifications), the bot
+defense `challenge_secret`, credentials in proxy URLs, headers and query
+rewrites, credentials in IP reputation feed URLs, the `env` values of Runtime
+Apps and scheduled tasks, and the secrets of the app config. Commands, arguments,
+PHP values and Basic authentication hashes stay, because a restore needs them, so
+treat the file as confidential. Before you import it, replace every `[redacted]`:
+`make db-import` refuses a file that still holds one and lists the places.
+
 ## Driver Selection
 
 The DB connection bootstrap is configured in `data/conf/config.json` under
@@ -114,6 +123,14 @@ The SQLite DB file and its `-wal` / `-shm` / `-journal` files are owner-only
 `0600` on every start. If it cannot (for example, the file belongs to another
 user or the filesystem refuses `chmod`), the start fails. Run backups,
 monitoring and other DB reads as the runtime user.
+
+Treat the DB and its backups as secrets, also with MySQL and PostgreSQL. The DB
+holds these values in a form that can be read back: the device private key of
+the Gateway, the Remote SSH signing key of the Center, TOTP secrets, and the
+secrets of the settings, such as `admin.session_secret`, SMTP passwords and the
+`env` of Runtime Apps. tukuyomi does not encrypt them, because the key would have
+to be on the same host. Use disk or volume encryption and encrypted backups.
+Passwords, sessions, API tokens and recovery codes are stored only as hashes.
 
 DSN requirements:
 

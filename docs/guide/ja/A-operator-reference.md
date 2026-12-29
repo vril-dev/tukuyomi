@@ -827,6 +827,13 @@ bot behavior の判定では、1 つの IP address について、集計期間�
 - WAF / access event は **DB-backed**。security audit は別の file /
   evidence stream として残り、file rotation 設定は file-backed audit /
   legacy log stream に適用される
+- log と event には、query の parameter 名だけを残し、値は `[redacted]` にする
+  （`original_query`、`rewritten_query`、`[WAF] Blocked` の行）。
+  `observability.request_log.query_values=true` で値も残す。WAF の rule が一致した
+  文字列（`matched_value`）は、誤検知の調整に使うため既定で残す。client が送った
+  password や token が入ることがある。`observability.request_log.matched_values=false`
+  で、これも `[redacted]` にする。どちらも **Settings > Observability** で設定し、
+  再起動の後の新しい記録に効く。security audit には別の設定がある
 - optional OTLP tracing は `observability.tracing`
 
 ### A.5.8　Notifications
@@ -839,12 +846,18 @@ bot behavior の判定では、1 つの IP address について、集計期間�
   host、port がすべて同じ場合だけ。それ以外への redirect では通知に失敗する
 - メールの件名の接頭辞（`subject_prefix`）は 1 行で指定する。改行があると、
   設定の検証もメールの送信も失敗する
+- `GET /notifications` と管理 UI は、Webhook の URL、header の値、SMTP の user 名と
+  password を `[redacted]` と表示する。`[redacted]` のまま保存すると、同じ `name` の
+  sink に保存済みの値を残す。保存済みの値が無ければ保存に失敗し、その項目を示す
 - `/notifications/test` で test 通知
 - `/notifications/status` で sink / runtime 状態確認
 
 ### A.5.9　Bot Defense
 
 `paths.bot_defense_file` の既定は `conf/bot-defense.json`。
+
+API と管理 UI は `challenge_secret` を `[redacted]` と表示する。`[redacted]` のまま
+保存すると、保存済みの値を残す。
 
 主な機能:
 

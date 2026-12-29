@@ -92,6 +92,14 @@ Gateway Status の `Download config` は、この seed／restore 用 bundle form
 config snapshot とは意図的に分けています。Center snapshot は fleet status
 payload であり、import seed ではありません。
 
+このファイルでは、秘密の値は `[redacted]` になります。対象は、付録 A の通知の節に
+挙げた値、bot defense の `challenge_secret`、proxy の URL・header・query 書き換えに
+含まれる認証情報、IP reputation の feed URL に含まれる認証情報、Runtime App と
+scheduled task の `env` の値、app config の秘密の値です。command、引数、PHP の値、
+Basic 認証の hash は、復元に要るため残ります。ファイルは機密として扱ってください。
+import する前に、`[redacted]` をすべて実際の値に置き換えます。残っていると
+`make db-import` は取り込まず、残っている場所を一覧で示します。
+
 ## 13.2　Driver Selection
 
 DB 接続 bootstrap は `data/conf/config.json` の `storage` block で設定します。
@@ -130,6 +138,14 @@ SQLite の DB file と、その `-wal` / `-shm` / `-journal` file は、所有�
 file system が `chmod` を受け付けないなどの理由で変更できない場合は、起動に
 失敗します。backup や監視など DB を読む作業は、runtime user として実行
 してください。
+
+DB とその backup は、MySQL や PostgreSQL の場合も含めて機密として扱ってください。
+DB には、Gateway の device 秘密鍵、Center の Remote SSH 署名鍵、TOTP の secret、設定に
+含まれる秘密の値（`admin.session_secret`、SMTP の password、Runtime App の `env` など）が、
+元の値に戻せる形で入っています。tukuyomi はこれらを暗号化しません。暗号化しても、
+その鍵を同じ host に置くことになるためです。disk や volume の暗号化と、暗号化した
+backup を使ってください。password、session、API token、recovery code は hash だけを
+保存します。
 
 DSN 要件:
 

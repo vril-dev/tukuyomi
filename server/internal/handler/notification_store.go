@@ -268,7 +268,7 @@ func GetNotificationRules(c *gin.Context) {
 		savedAt = configVersionSavedAt(rec)
 		c.JSON(http.StatusOK, gin.H{
 			"etag":          rec.ETag,
-			"raw":           string(dbRaw),
+			"raw":           redactPolicyRawForAdmin(notificationConfigBlobKey, string(dbRaw)),
 			"enabled":       rt.Raw.Enabled,
 			"sinks":         len(rt.Raw.Sinks),
 			"enabled_sinks": countEnabledNotificationSinks(rt.Raw.Sinks),
@@ -282,7 +282,7 @@ func GetNotificationRules(c *gin.Context) {
 	status := GetNotificationStatus()
 	c.JSON(http.StatusOK, gin.H{
 		"etag":          bypassconf.ComputeETag(raw),
-		"raw":           string(raw),
+		"raw":           redactPolicyRawForAdmin(notificationConfigBlobKey, string(raw)),
 		"enabled":       cfg.Enabled,
 		"sinks":         len(cfg.Sinks),
 		"enabled_sinks": countEnabledNotificationSinks(cfg.Sinks),
@@ -300,7 +300,12 @@ func ValidateNotificationRules(c *gin.Context) {
 	if !ok {
 		return
 	}
-	rt, err := ValidateNotificationRaw(in.Raw)
+	raw, err := restoreRedactedPolicySecrets(notificationPolicyJSONDomain.Spec, in.Raw)
+	if err != nil {
+		respondPolicyValidationError(c, err)
+		return
+	}
+	rt, err := ValidateNotificationRaw(raw)
 	if err != nil {
 		respondPolicyValidationError(c, err)
 		return
@@ -325,13 +330,18 @@ func PutNotificationRules(c *gin.Context) {
 	if !ok {
 		return
 	}
-	rt, err := ValidateNotificationRaw(in.Raw)
+	raw, err := restoreRedactedPolicySecrets(notificationPolicyJSONDomain.Spec, in.Raw)
+	if err != nil {
+		respondPolicyValidationError(c, err)
+		return
+	}
+	rt, err := ValidateNotificationRaw(raw)
 	if err != nil {
 		respondPolicyValidationError(c, err)
 		return
 	}
 
-	normalizedRaw, err := normalizeNotificationPolicyRaw(in.Raw)
+	normalizedRaw, err := normalizeNotificationPolicyRaw(raw)
 	if err != nil {
 		respondPolicyValidationError(c, err)
 		return

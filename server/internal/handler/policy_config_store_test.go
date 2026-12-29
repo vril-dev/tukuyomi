@@ -1,6 +1,7 @@
 package handler
 
 import (
+	"bytes"
 	"database/sql"
 	"encoding/json"
 	"errors"
@@ -313,5 +314,108 @@ func TestPolicyHostScopesRejectDuplicateNormalizedHosts(t *testing.T) {
 				}
 			}
 		})
+	}
+}
+
+// GET hides the secrets of the notification and bot defense policies, and a
+// PUT of that answer keeps them.
+func TestPolicySecretsAreRedactedAndKept(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+	store := initConfigDBStoreForTest(t)
+	t.Cleanup(func() {
+		_ = applyNotificationPolicyRaw([]byte(`{"enabled":false}`))
+		_ = applyBotDefensePolicyRaw([]byte(`{"enabled":false}`))
+	})
+	for _, tc := range []struct {
+		name     string
+		spec     policyJSONConfigSpec
+		get, put gin.HandlerFunc
+		stored   string
+		secrets  []string
+		edit     func(string) string
+		edited   string
+		unknown  string
+	}{
+		{
+			name: "notifications", spec: notificationPolicyJSONDomain.Spec,
+			get: GetNotificationRules, put: PutNotificationRules,
+			stored: `{"enabled":true,"cooldown_seconds":60,"sinks":[
+				{"name":"chat","type":"webhook","enabled":true,"webhook_url":"https://hooks.example.test/T0/hook-secret","headers":{"X-Key":"header-secret"}},
+				{"name":"mail","type":"email","enabled":true,"smtp_address":"mail.example.test:587","smtp_username":"user-secret","smtp_password":"smtp-secret","from":"a@example.test","to":["b@example.test"]}]}`,
+			secrets: []string{"hook-secret", "header-secret", "user-secret", "smtp-secret"},
+			// The sinks change places, so a secret must follow the name.
+			edit: func(raw string) string {
+				var cfg notificationConfig
+				if err := json.Unmarshal([]byte(raw), &cfg); err != nil {
+					t.Fatal(err)
+				}
+				cfg.CooldownSeconds = 61
+				cfg.Sinks[0], cfg.Sinks[1] = cfg.Sinks[1], cfg.Sinks[0]
+				return mustJSON(cfg)
+			},
+			edited:  `"cooldown_seconds": 61`,
+			unknown: `{"enabled":true,"sinks":[{"name":"new","type":"webhook","enabled":true,"webhook_url":"[redacted]"}]}`,
+		},
+		{
+			name: "bot defense", spec: botDefensePolicyJSONDomain.Spec,
+			get: GetBotDefenseRules, put: PutBotDefenseRules,
+			stored:  `{"default":{"enabled":true,"mode":"suspicious","challenge_secret":"default-secret-1234"},"hosts":{"a.example.test":{"enabled":true,"challenge_secret":"host-secret-1234"}}}`,
+			secrets: []string{"default-secret-1234", "host-secret-1234"},
+			edit:    func(raw string) string { return strings.Replace(raw, `"mode": "suspicious"`, `"mode": "always"`, 1) },
+			edited:  `"mode": "always"`,
+			unknown: `{"default":{"enabled":true},"hosts":{"new.example.test":{"enabled":true,"challenge_secret":"[redacted]"}}}`,
+		},
+	} {
+		r := gin.New()
+		r.GET("/policy", tc.get)
+		r.PUT("/policy", tc.put)
+		call := func(method, raw, etag string) (int, string) {
+			body, _ := json.Marshal(map[string]string{"raw": raw})
+			req := httptest.NewRequest(method, "/policy", bytes.NewReader(body))
+			req.Header.Set("Content-Type", "application/json")
+			req.Header.Set("If-Match", etag)
+			w := httptest.NewRecorder()
+			r.ServeHTTP(w, req)
+			return w.Code, w.Body.String()
+		}
+		get := func() (raw, etag string) {
+			code, body := call(http.MethodGet, "", "")
+			var out struct{ Raw, ETag string }
+			if err := json.Unmarshal([]byte(body), &out); err != nil || code != http.StatusOK {
+				t.Fatalf("%s: GET %d %s", tc.name, code, body)
+			}
+			for _, secret := range tc.secrets {
+				if strings.Contains(body, secret) {
+					t.Fatalf("%s: GET shows %q: %s", tc.name, secret, body)
+				}
+			}
+			return out.Raw, out.ETag
+		}
+		_, etag := get()
+		if code, body := call(http.MethodPut, tc.stored, etag); code != http.StatusOK {
+			t.Fatalf("%s: PUT %d %s", tc.name, code, body)
+		}
+		raw, etag := get()
+		if code, body := call(http.MethodPut, tc.edit(raw), etag); code != http.StatusOK {
+			t.Fatalf("%s: PUT of the redacted policy %d %s", tc.name, code, body)
+		}
+		stored, _, _, err := store.loadActivePolicyJSONConfig(tc.spec)
+		if err != nil || !strings.Contains(string(stored), tc.edited) {
+			t.Fatalf("%s: err=%v stored=%s", tc.name, err, stored)
+		}
+		for _, secret := range tc.secrets {
+			if strings.Count(string(stored), secret) != 1 {
+				t.Fatalf("%s: %q was lost or copied: %s", tc.name, secret, stored)
+			}
+		}
+		_, etag = get()
+		if code, body := call(http.MethodPut, tc.unknown, etag); code != http.StatusUnprocessableEntity || !strings.Contains(body, "redacted") {
+			t.Fatalf("%s: PUT of a marker without a stored value %d %s", tc.name, code, body)
+		}
+	}
+	var sinks notificationConfig
+	stored, _, _, _ := store.loadActivePolicyJSONConfig(notificationPolicyJSONDomain.Spec)
+	if err := json.Unmarshal(stored, &sinks); err != nil || sinks.Sinks[0].Name != "mail" || sinks.Sinks[0].SMTPPassword != "smtp-secret" || !strings.HasSuffix(sinks.Sinks[1].WebhookURL, "hook-secret") {
+		t.Fatalf("the secrets did not follow the sinks: %+v err=%v", sinks.Sinks, err)
 	}
 }

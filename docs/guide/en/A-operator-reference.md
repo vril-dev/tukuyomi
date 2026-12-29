@@ -901,6 +901,14 @@ or `ua_churn_threshold` above that limit cannot be reached.
 - WAF / access events are **DB-backed**. The security audit remains
   on a separate file / evidence stream; file rotation settings apply
   to file-backed audit / legacy log streams.
+- Logs and events show the names of query parameters and `[redacted]` in place of
+  their values (`original_query`, `rewritten_query`, the `[WAF] Blocked` line).
+  `observability.request_log.query_values=true` keeps the values. The text that a
+  WAF rule matched (`matched_value`) stays by default, because the false positive
+  tuning needs it, and can hold a password or a token that a client sent;
+  `observability.request_log.matched_values=false` replaces it too. Both are under
+  **Settings > Observability** and apply to new entries after a restart. The
+  security audit has its own settings.
 - Optional OTLP tracing under `observability.tracing`.
 
 ### A.5.8 Notifications
@@ -914,12 +922,19 @@ or `ua_churn_threshold` above that limit cannot be reached.
   Otherwise delivery fails.
 - Set the email subject prefix (`subject_prefix`) on one line. Line breaks
   cause both configuration validation and mail delivery to fail.
+- `GET /notifications` and the admin UI show `[redacted]` for the webhook URL,
+  the header values and the SMTP user name and password. Saving `[redacted]`
+  keeps the stored value of the sink with the same `name`; without a stored
+  value, saving fails and names the field.
 - Test notifications via `/notifications/test`.
 - Sink / runtime status via `/notifications/status`.
 
 ### A.5.9 Bot defense
 
 `paths.bot_defense_file` defaults to `conf/bot-defense.json`.
+
+The API and the admin UI show `challenge_secret` as `[redacted]`. Saving
+`[redacted]` keeps the stored secret.
 
 Major features:
 

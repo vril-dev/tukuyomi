@@ -822,6 +822,7 @@ curl -sS \
 
 - `/metrics` は TLS、アップストリーム HA、レート制限、セマンティック、リクエストセキュリティのカウンタを公開します
 - WAF ／アクセスイベントは DB を正(SoT)として保持します。セキュリティ監査は別系統のファイル／エビデンスストリームとして残り、ファイルローテーション設定はファイルベースの監査／レガシーログストリームに適用されます
+- ログとイベントには、クエリのパラメーターの名前だけを残し、値は `[redacted]` にします（`original_query`、`rewritten_query`、`[WAF] Blocked` の行）。`observability.request_log.query_values=true` にすると値も残します。WAF のルールが一致した文字列（`matched_value`）は、誤検知の調整に使うため既定で残します。クライアントが送ったパスワードやトークンが入ることがあります。`observability.request_log.matched_values=false` にすると、これも `[redacted]` にします。どちらも **Settings > Observability** で設定でき、再起動の後の新しい記録に効きます。セキュリティ監査には別の設定があります
 - 任意の OTLP トレーシングは `observability.tracing` で設定します
 
 ### 通知
@@ -832,12 +833,15 @@ curl -sS \
 - `webhook`、`email` に対応します
 - Webhook の通知先がリダイレクトを返したとき、たどるのは、元の URL とスキーム、ホスト、ポートがすべて同じ場合だけです。それ以外へのリダイレクトでは、通知に失敗します。
 - メールの件名の接頭辞（`subject_prefix`）は 1 行で指定してください。改行があると設定の検証とメールの送信に失敗します。
+- `GET /notifications` と管理 UI は、Webhook の URL、ヘッダーの値、SMTP のユーザー名とパスワードを `[redacted]` と表示します。`[redacted]` のまま保存すると、同じ `name` の通知先に保存済みの値を残します。保存済みの値が無ければ保存に失敗し、その項目を示します。
 - `/notifications/test` でテスト通知を送信できます
 - `/notifications/status` でシンク／ランタイムの状態を確認できます
 
 ### ボット防御
 
 `paths.bot_defense_file` の既定は `conf/bot-defense.json` です。
+
+API と管理 UI は `challenge_secret` を `[redacted]` と表示します。`[redacted]` のまま保存すると、保存済みの値を残します。
 
 主な機能:
 

@@ -476,9 +476,21 @@ func TestBlockedLogLineIsReadableAndStaysOnOneLine(t *testing.T) {
 		"files":      func() (coraza.WAF, error) { return buildWAF([]string{path}) },
 		"directives": func() (coraza.WAF, error) { return buildWAFWithDirectives([]byte(rules)) },
 	}
-	for name, build := range builders {
+	query, matched := config.RequestLogQueryValues, config.RequestLogMatchedValues
+	t.Cleanup(func() { config.RequestLogQueryValues, config.RequestLogMatchedValues = query, matched })
+	for name, tc := range map[string]struct {
+		builder                string
+		queryValues, matchText bool
+		uri, matched           string
+	}{
+		"files":          {"files", true, true, `URI="/search?q=attack\nsecond"`, `"ARGS" "q" "attack\nsecond"`},
+		"directives":     {"directives", true, true, `URI="/search?q=attack\nsecond"`, `"ARGS" "q" "attack\nsecond"`},
+		"defaults":       {"files", false, true, `URI="/search?q=[redacted]"`, `"ARGS" "q" "attack\nsecond"`},
+		"without values": {"directives", false, false, `URI="/search?q=[redacted]"`, `"ARGS" "q" "[redacted]"`},
+	} {
 		t.Run(name, func(t *testing.T) {
-			w, err := build()
+			config.RequestLogQueryValues, config.RequestLogMatchedValues = tc.queryValues, tc.matchText
+			w, err := builders[tc.builder]()
 			if err != nil {
 				t.Fatalf("build waf: %v", err)
 			}
@@ -495,9 +507,9 @@ func TestBlockedLogLineIsReadableAndStaysOnOneLine(t *testing.T) {
 
 			got := buf.String()
 			for _, want := range []string{
-				`URI="/search?q=attack\nsecond"`,
+				tc.uri,
 				`MSG="test attack"`,
-				`"ARGS" "q" "attack\nsecond"`,
+				tc.matched,
 			} {
 				if !strings.Contains(got, want) {
 					t.Fatalf("log %q does not contain %q", got, want)

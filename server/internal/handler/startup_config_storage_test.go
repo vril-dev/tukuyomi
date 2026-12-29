@@ -301,11 +301,35 @@ func TestBuildRuntimeConfigBundleExportUsesDBAndRedactsSecrets(t *testing.T) {
 		t.Fatalf("write secret proxy config: %v", err)
 	}
 
+	for spec, raw := range map[policyJSONConfigSpec]string{
+		notificationPolicyJSONDomain.Spec: `{"sinks":[{"name":"mail","type":"email","enabled":true,"smtp_address":"mail.example.test:587","smtp_password":"secret-smtp","from":"a@example.test","to":["b@example.test"]}]}`,
+		botDefensePolicyJSONDomain.Spec:   `{"default":{"challenge_secret":"secret-bot-challenge"}}`,
+	} {
+		normalize := normalizeNotificationPolicyRaw
+		if spec == botDefensePolicyJSONDomain.Spec {
+			normalize = normalizeBotDefensePolicyRaw
+		}
+		normalized, err := normalize(raw)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err := store.writePolicyJSONConfigVersion("", spec, normalized, configVersionSourceApply, "", "test secrets", 0); err != nil {
+			t.Fatal(err)
+		}
+	}
+	tasks := ScheduledTaskConfigFile{Tasks: []ScheduledTaskRecord{{Name: "backup", Schedule: "0 3 * * *", Command: "/usr/bin/backup --all", Env: map[string]string{"DB_PASSWORD": "secret-task-env"}}}}
+	if _, err := store.writeScheduledTaskConfigVersion("", tasks, configVersionSourceApply, "", "test secrets", 0); err != nil {
+		t.Fatal(err)
+	}
+
 	raw, err := BuildRuntimeConfigBundleExport()
 	if err != nil {
 		t.Fatalf("export config bundle: %v", err)
 	}
 	if strings.Contains(string(raw), "very-strong-random-session-secret-12345") ||
+		strings.Contains(string(raw), "secret-smtp") ||
+		strings.Contains(string(raw), "secret-bot-challenge") ||
+		strings.Contains(string(raw), "secret-task-env") ||
 		strings.Contains(string(raw), "secret-hash-key") ||
 		strings.Contains(string(raw), "secret-client-key") ||
 		strings.Contains(string(raw), "secret-upstream-client-key") {
@@ -326,6 +350,40 @@ func TestBuildRuntimeConfigBundleExportUsesDBAndRedactsSecrets(t *testing.T) {
 	}
 	if !strings.Contains(string(bundle.Bootstrap.AppConfig), "[redacted]") {
 		t.Fatalf("app_config was not redacted: %s", bundle.Bootstrap.AppConfig)
+	}
+	if !strings.Contains(string(bundle.Domains[configbundle.DomainScheduledTasks]), "/usr/bin/backup --all") {
+		t.Fatalf("the export lost the command of a task: %s", bundle.Domains[configbundle.DomainScheduledTasks])
+	}
+
+	// The export is refused as a seed until every marker is replaced, and the
+	// refusal comes before the first domain is written.
+	exportPath := filepath.Join(tmp, "export.json")
+	if err := os.WriteFile(exportPath, raw, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv(startupSeedBundleFileEnv, exportPath)
+	_, before, _, err := store.loadActiveProxyConfig()
+	if err != nil {
+		t.Fatal(err)
+	}
+	err = ImportStartupConfigStorage()
+	for _, path := range []string{"notifications.sinks[0].smtp_password", "bot_defense.default.challenge_secret", "scheduled_tasks.tasks[0].env.DB_PASSWORD"} {
+		if err == nil || !strings.Contains(err.Error(), path) {
+			t.Fatalf("import of a redacted export: err=%v want the path %s", err, path)
+		}
+	}
+	if _, after, _, err := store.loadActiveProxyConfig(); err != nil || after.VersionID != before.VersionID {
+		t.Fatalf("the refused import wrote the proxy domain: version %d -> %d err=%v", before.VersionID, after.VersionID, err)
+	}
+	filled := strings.NewReplacer(
+		`_key": "[redacted]"`, `_key": ""`,
+		"[redacted]", "filled-in-again-1234",
+	).Replace(string(raw))
+	if err := os.WriteFile(exportPath, []byte(filled), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := ImportStartupConfigStorage(); err != nil {
+		t.Fatalf("import of the filled in export: %v", err)
 	}
 }
 

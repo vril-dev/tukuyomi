@@ -959,6 +959,14 @@ Key ideas:
 
 - `/metrics` exposes TLS, upstream HA, rate limit, semantic, and request-security counters
 - WAF/access events are DB-backed. Security audit remains a separate file/evidence stream; file rotation settings apply to file-backed audit/legacy log streams.
+- Logs and events show the names of query parameters and `[redacted]` in place of
+  their values (`original_query`, `rewritten_query`, the `[WAF] Blocked` line).
+  `observability.request_log.query_values=true` keeps the values. The text that a
+  WAF rule matched (`matched_value`) stays by default, because the false positive
+  tuning needs it, and can hold a password or a token that a client sent;
+  `observability.request_log.matched_values=false` replaces it too. Both are under
+  **Settings > Observability** and apply to new entries after a restart. The
+  security audit has its own settings.
 - optional OTLP tracing is configured under `observability.tracing`
 
 ### Notifications
@@ -971,12 +979,19 @@ Key ideas:
   Otherwise delivery fails.
 - Set the email subject prefix (`subject_prefix`) on one line. Line breaks
   cause both configuration validation and mail delivery to fail.
+- `GET /notifications` and the admin UI show `[redacted]` for the webhook URL,
+  the header values and the SMTP user name and password. Saving `[redacted]`
+  keeps the stored value of the sink with the same `name`; without a stored
+  value, saving fails and names the field.
 - `/notifications/test` sends a test notification
 - `/notifications/status` shows sink/runtime state
 
 ### Bot Defense
 
 `paths.bot_defense_file` defaults to `conf/bot-defense.json`.
+
+The API and the admin UI show `challenge_secret` as `[redacted]`. Saving
+`[redacted]` keeps the stored secret.
 
 Capabilities include:
 

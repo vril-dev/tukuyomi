@@ -10,6 +10,7 @@ import (
 	"strings"
 	"sync"
 
+	"tukuyomi/internal/childenv"
 	"tukuyomi/internal/runtimefiles"
 )
 
@@ -601,7 +602,7 @@ func psgiRuntimeExtlibPath(mat PSGIRuntimeMaterializedStatus) string {
 }
 
 func psgiRuntimeLaunchEnv(mat PSGIRuntimeMaterializedStatus) []string {
-	env := os.Environ()
+	env := childenv.ForApp()
 	keys := make([]string, 0, len(mat.Env))
 	for key := range mat.Env {
 		keys = append(keys, key)

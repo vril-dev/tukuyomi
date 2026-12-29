@@ -301,8 +301,8 @@ const JA_STRINGS: Record<string, string> = {
   "Timeout seconds": "timeout 秒数",
   Triggers: "trigger 設定",
   Type: "種別",
-  "Use http or https. The runtime sends aggregate alert state changes to this endpoint.":
-    "http または https を使います。runtime は集約された alert state 変更をこの endpoint に送信します。",
+  "Use http or https. The runtime sends aggregate alert state changes to this endpoint. Stored secrets are shown as [redacted]. Leave the value to keep the secret, or enter a new one.":
+    "http または https を使います。runtime は集約された alert state 変更をこの endpoint に送信します。保存済みの秘密の値は [redacted] と表示されます。そのままにすると保存済みの値を残し、変える場合は新しい値を入力します。",
   "Webhook URL": "webhook URL",
   "Test send failed": "テスト送信に失敗しました",
   Mode: "モード",
@@ -1164,6 +1164,8 @@ const JA_STRINGS: Record<string, string> = {
   "Challenge cookie name and browser telemetry cookie name must differ when browser or device signals are enabled.":
     "browser signals または device signals を有効にする場合、チャレンジCookie名とブラウザ telemetry Cookie名は別にする必要があります。",
   "Challenge secret": "チャレンジシークレット",
+  "Stored secrets are shown as [redacted]. Leave the value to keep the secret, or enter a new one.":
+    "保存済みの秘密の値は [redacted] と表示されます。そのままにすると保存済みの値を残し、変える場合は新しい値を入力します。",
   "Challenge secret is empty. Runtime will generate an ephemeral secret for this scope, so active challenge cookies will rotate on restart.":
     "チャレンジシークレットが空です。この scope では runtime が一時シークレットを生成するため、再起動すると有効な challenge cookie が切り替わります。",
   "Challenge status code": "チャレンジ時ステータスコード",
@@ -1249,8 +1251,8 @@ const JA_STRINGS: Record<string, string> = {
   "Key by": "キーの単位",
   "Last refresh": "最終更新",
   "Last saved": "最終保存",
-  "Leave blank only if you intentionally want an ephemeral in-memory secret.":
-    "意図的に一時的な in-memory secret を使いたい場合だけ空欄にしてください。",
+  "Leave blank only if you intentionally want an ephemeral in-memory secret. Stored secrets are shown as [redacted]. Leave the value to keep the secret, or enter a new one.":
+    "意図的に一時的な in-memory secret を使いたい場合だけ空欄にしてください。保存済みの秘密の値は [redacted] と表示されます。そのままにすると保存済みの値を残し、変える場合は新しい値を入力します。",
   Lists: "一覧設定",
   "Log only": "ログのみ",
   "Log threshold": "ログ閾値",

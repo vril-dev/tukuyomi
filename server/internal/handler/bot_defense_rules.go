@@ -36,7 +36,7 @@ func GetBotDefenseRules(c *gin.Context) {
 		savedAt = configVersionSavedAt(rec)
 		c.JSON(http.StatusOK, gin.H{
 			"etag":                      rec.ETag,
-			"raw":                       string(dbRaw),
+			"raw":                       redactPolicyRawForAdmin(botDefenseConfigBlobKey, string(dbRaw)),
 			"enabled":                   rt.Raw.Enabled,
 			"dry_run":                   rt.Raw.DryRun,
 			"mode":                      rt.Raw.Mode,
@@ -58,7 +58,7 @@ func GetBotDefenseRules(c *gin.Context) {
 
 	c.JSON(http.StatusOK, gin.H{
 		"etag":                      bypassconf.ComputeETag(raw),
-		"raw":                       string(raw),
+		"raw":                       redactPolicyRawForAdmin(botDefenseConfigBlobKey, string(raw)),
 		"enabled":                   cfg.Enabled,
 		"dry_run":                   cfg.DryRun,
 		"mode":                      cfg.Mode,
@@ -135,7 +135,12 @@ func ValidateBotDefenseRules(c *gin.Context) {
 		return
 	}
 
-	rt, err := ValidateBotDefenseRaw(in.Raw)
+	raw, err := restoreRedactedPolicySecrets(botDefensePolicyJSONDomain.Spec, in.Raw)
+	if err != nil {
+		respondPolicyValidationError(c, err)
+		return
+	}
+	rt, err := ValidateBotDefenseRaw(raw)
 	if err != nil {
 		respondPolicyValidationError(c, err)
 		return
@@ -172,13 +177,18 @@ func PutBotDefenseRules(c *gin.Context) {
 		return
 	}
 
-	rt, err := ValidateBotDefenseRaw(in.Raw)
+	raw, err := restoreRedactedPolicySecrets(botDefensePolicyJSONDomain.Spec, in.Raw)
+	if err != nil {
+		respondPolicyValidationError(c, err)
+		return
+	}
+	rt, err := ValidateBotDefenseRaw(raw)
 	if err != nil {
 		respondPolicyValidationError(c, err)
 		return
 	}
 
-	normalizedRaw, err := normalizeBotDefensePolicyRaw(in.Raw)
+	normalizedRaw, err := normalizeBotDefensePolicyRaw(raw)
 	if err != nil {
 		respondPolicyValidationError(c, err)
 		return

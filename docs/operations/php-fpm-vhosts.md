@@ -240,6 +240,10 @@ Optional daemon controls:
 - `env`
 - `persistent_paths`
 
+Runtime Apps of every kind start without the variables that belong to the
+Gateway: `TUKUYOMI_*`, `WAF_*`, and `AWS_*` when `persistent_storage.backend` is
+`s3`. Set a variable that the app needs in `env`.
+
 Daemon mode rejects web runtime fields such as `hostname`, `listen_port`,
 `document_root`, rewrites, access rules, and basic auth. It also keeps
 `runtime_id` empty. Gateway resolves `command` under `app_root`, executes it

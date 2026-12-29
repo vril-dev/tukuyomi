@@ -92,6 +92,7 @@ stdout / stderr は、自動的に `data/scheduled-tasks/logs/` へ保存され�
 補足:
 
 - 実行結果のぶれを避けるため、パスは絶対パスで指定することを推奨します
+- タスクは、runner の環境変数のうち `TUKUYOMI_*` と `WAF_SECURITY_AUDIT_*` を引き継ぎません。`WAF_CONFIG_FILE`、`WAF_STORAGE_*`、`AWS_*` は、`tukuyomi archive-waf-logs` などのコマンドに要るため引き継ぎます。`WAF_STORAGE_DB_DSN` には DB のパスワードが入ることがあります
 - ステータスは、外部スケジューラーが 1 回実行の runner を起動したタイミングで更新されます
 - UI に表示されるログパスは `data/scheduled-tasks/logs/` 配下です
 - タスクが `timeout_sec` に達すると、シェルと、そのシェルが起動したすべてのプロセス（同じプロセスグループ）を停止し、結果を `timeout` と記録します。`setsid` などで新しいセッションに切り離されたプロセスは停止しません

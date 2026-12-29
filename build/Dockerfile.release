@@ -1,6 +1,6 @@
 # syntax=docker/dockerfile:1.7
 
-FROM --platform=$BUILDPLATFORM node:24-alpine AS ui-builder
+FROM --platform=$BUILDPLATFORM node:26-alpine AS ui-builder
 
 WORKDIR /src/web/tukuyomi-admin
 
@@ -10,7 +10,7 @@ RUN npm ci
 COPY web/tukuyomi-admin/ ./
 RUN npm run build
 
-FROM --platform=$BUILDPLATFORM node:24-alpine AS center-ui-builder
+FROM --platform=$BUILDPLATFORM node:26-alpine AS center-ui-builder
 
 WORKDIR /src/web/tukuyomi-center
 
@@ -21,7 +21,7 @@ COPY web/tukuyomi-center/ ./
 RUN npm run build
 
 
-FROM --platform=$BUILDPLATFORM golang:1.26.12-alpine3.24 AS go-builder
+FROM --platform=$BUILDPLATFORM golang:1.27.5-alpine3.24 AS go-builder
 
 ARG TARGETOS
 ARG TARGETARCH
@@ -63,7 +63,7 @@ RUN set -eux; \
     cp "${binpath}/geoipupdate" /out/geoipupdate
 
 
-FROM --platform=$BUILDPLATFORM alpine:3.25.0 AS package
+FROM --platform=$BUILDPLATFORM alpine:3.25.1 AS package
 
 ARG TARGETOS
 ARG TARGETARCH

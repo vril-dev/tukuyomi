@@ -1,4 +1,4 @@
-FROM node:24-alpine AS ui-builder
+FROM node:26-alpine AS ui-builder
 
 WORKDIR /src/web/tukuyomi-admin
 
@@ -8,7 +8,7 @@ RUN npm ci
 COPY web/tukuyomi-admin/ ./
 RUN npm run build
 
-FROM node:24-alpine AS center-ui-builder
+FROM node:26-alpine AS center-ui-builder
 
 WORKDIR /src/web/tukuyomi-center
 
@@ -18,7 +18,7 @@ RUN npm ci
 COPY web/tukuyomi-center/ ./
 RUN npm run build
 
-FROM golang:1.26.12-alpine3.24 AS builder
+FROM golang:1.27.5-alpine3.24 AS builder
 
 ARG VERSION
 
@@ -33,7 +33,7 @@ COPY --from=ui-builder /src/web/tukuyomi-admin/dist ./internal/handler/admin_ui_
 COPY --from=center-ui-builder /src/web/tukuyomi-center/dist ./internal/center/center_ui_dist
 RUN go build -ldflags "-X tukuyomi/internal/buildinfo.Version=${VERSION}" -o /out/tukuyomi ./cmd/server
 
-FROM alpine:3.25.0 AS seed-builder
+FROM alpine:3.25.1 AS seed-builder
 
 RUN apk add --no-cache jq
 COPY seeds/ /seeds/
@@ -42,7 +42,7 @@ RUN jq '.domains.admin_users = {users: []}' /seeds/conf/config-bundle.json > /se
     && mv /seeds/conf/config-bundle.json.tmp /seeds/conf/config-bundle.json \
     && rm -f /seeds/conf/admin-users.json
 
-FROM alpine:3.25.0
+FROM alpine:3.25.1
 
 RUN apk add --no-cache bash curl tar ca-certificates
 

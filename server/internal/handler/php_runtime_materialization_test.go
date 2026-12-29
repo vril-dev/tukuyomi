@@ -1,6 +1,8 @@
 package handler
 
 import (
+	"net"
+	"net/url"
 	"os"
 	"path/filepath"
 	"strings"
@@ -440,8 +442,12 @@ func TestApplyAndRollbackVhostConfigRawMaterializesRuntimeFiles(t *testing.T) {
 	if !strings.Contains(string(configBody), "include = "+expectedInclude) {
 		t.Fatalf("php-fpm.conf missing absolute include path: %s", string(configBody))
 	}
-	if !strings.Contains(string(poolBody), "listen = app.example.com:9081") {
-		t.Fatalf("pool file missing listen directive: %s", string(poolBody))
+	if socket := phpFPMSocketPath(runtimeDir, "app-php"); socket == "" {
+		if !strings.Contains(string(poolBody), "\nlisten = app.example.com:9081\n") {
+			t.Fatalf("pool file missing listen directive: %s", string(poolBody))
+		}
+	} else if !strings.Contains(string(poolBody), "\nlisten = "+socket+"\n") || !strings.Contains(string(poolBody), "\nlisten.mode = 0660\n") || strings.Contains(string(poolBody), "9081") {
+		t.Fatalf("pool file does not listen on %s: %s", socket, string(poolBody))
 	}
 	expectedDocroot, err := filepath.Abs("apps/app/public")
 	if err != nil {
@@ -1301,5 +1307,133 @@ func TestRuntimeMaterializationReplacesLinkedFilesInsteadOfWritingThroughThem(t 
 	}
 	if got := readVictim(manifestVictim); got != "keep" {
 		t.Fatalf("manifest victim was written through a link: %q", got)
+	}
+}
+
+// A user of a runtime can block the files of that runtime, here with a
+// directory in the place of the configuration. The Gateway starts, and the other
+// runtimes run.
+func TestStartupGoesOnWhenRuntimeFilesCannotBeWritten(t *testing.T) {
+	restore := resetPHPProxyFoundationForTest(t)
+	defer restore()
+	t.Chdir(t.TempDir())
+	docroot := filepath.Join("apps", "public")
+	if err := os.MkdirAll(docroot, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	inventory := PHPRuntimeInventoryFile{Runtimes: []PHPRuntimeRecord{{RuntimeID: "php82"}, {RuntimeID: "php83"}}}
+	vhosts := VhostConfigFile{Vhosts: []VhostConfig{
+		{Name: "blocked", Mode: "php-fpm", Hostname: "127.0.0.1", ListenPort: 9301, DocumentRoot: docroot, RuntimeID: "php82", GeneratedTarget: "blocked"},
+		{Name: "good", Mode: "php-fpm", Hostname: "127.0.0.1", ListenPort: 9302, DocumentRoot: docroot, RuntimeID: "php83", GeneratedTarget: "good"},
+	}}
+	_, rootDir, err := buildPHPRuntimeMaterializations(inventory, vhosts)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.MkdirAll(filepath.Join(rootDir, "php82", "php-fpm.conf", "x"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+
+	err = refreshPHPRuntimeMaterializationWithConfig(inventory, vhosts)
+	if !IsRuntimeStartFailure(err) || !strings.Contains(err.Error(), "php82") || strings.Contains(err.Error(), "php83") {
+		t.Fatalf("err=%v want a start failure of php82 alone", err)
+	}
+	if WarnRuntimeStartFailure("test", err) != nil {
+		t.Fatal("the startup would end")
+	}
+	if _, err := os.Stat(filepath.Join(rootDir, "php83", "pools", "good.conf")); err != nil {
+		t.Fatalf("the other runtime has no files: %v", err)
+	}
+	sup := &phpRuntimeSupervisor{
+		processes: map[string]*phpRuntimeManagedProcess{}, statuses: map[string]PHPRuntimeProcessStatus{},
+		restarts: map[string]phpRuntimeRestartState{}, manuallyStopped: map[string]bool{},
+	}
+	_ = sup.reconcile(PHPRuntimeMaterializationSnapshot())
+	if status := sup.statuses["php82"]; status.LastAction != "materialize_failed" || status.LastError == "" || status.Running {
+		t.Fatalf("status of the blocked runtime: %+v", status)
+	}
+	if status := sup.statuses["php83"]; status.LastAction == "materialize_failed" {
+		t.Fatalf("status of the other runtime: %+v", status)
+	}
+
+	// The next refresh works again once the obstacle is gone.
+	if err := os.RemoveAll(filepath.Join(rootDir, "php82")); err != nil {
+		t.Fatal(err)
+	}
+	if err := refreshPHPRuntimeMaterializationWithConfig(inventory, vhosts); err != nil {
+		t.Fatalf("after the obstacle was removed: %v", err)
+	}
+	info, err := os.Stat(filepath.Join(rootDir, "php82", phpFPMSocketDirName))
+	if err != nil || info.Mode().Perm() != 0o750 {
+		t.Fatalf("socket directory: %v err=%v want mode 0750", info.Mode(), err)
+	}
+}
+
+// The supervisor of a version before 1.8.0 runs the pool on TCP while a worker
+// of this version is activated. Only then does the worker use TCP: otherwise any
+// user of the host could answer in place of a PHP-FPM that is down.
+func TestDialFastCGIUsesTCPOnlyForAPoolThatListensThere(t *testing.T) {
+	restore := resetPHPProxyFoundationForTest(t)
+	defer restore()
+	t.Chdir(t.TempDir())
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer ln.Close()
+	port := ln.Addr().(*net.TCPAddr).Port
+	vhost := VhostConfig{Name: "app", Mode: "php-fpm", Hostname: "127.0.0.1", ListenPort: port, RuntimeID: "php82", GeneratedTarget: "app"}
+	target := &url.URL{Scheme: "fcgi", Host: ln.Addr().String()}
+	pool, ok := managedPHPFPMPool(vhost, target)
+	if !ok {
+		t.Skip("the path of the temporary directory is too long for a socket")
+	}
+	write := func(body string) {
+		if err := os.MkdirAll(filepath.Dir(pool.file), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(pool.file, []byte(body), 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+	write(buildPHPRuntimePoolConfig(vhost, pool.runtimeDir, "app", "", phpFPMPoolSettings{}))
+	if conn, err := dialFastCGI(t.Context(), target, vhost); err == nil {
+		t.Fatalf("connected to %s for a pool that listens on a socket", conn.RemoteAddr())
+	}
+	write("[app]\nlisten = " + ln.Addr().String() + "\npm = ondemand\n")
+	conn, err := dialFastCGI(t.Context(), target, vhost)
+	if err != nil {
+		t.Fatalf("pool of an earlier version: %v", err)
+	}
+	_ = conn.Close()
+
+	// An SMB share, for example.
+	defer func(old func(string) bool) { phpFPMSocketsUnsupported = old }(phpFPMSocketsUnsupported)
+	if err := os.MkdirAll("data/php-fpm", 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if phpFPMSocketsUnsupported("data/php-fpm") {
+		t.Fatal("the temporary directory has no Unix sockets")
+	}
+	if left, _ := filepath.Glob("data/php-fpm/.socket-check*"); len(left) != 0 {
+		t.Fatalf("left behind: %v", left)
+	}
+	phpFPMSocketsUnsupported = func(string) bool { return true }
+	body := buildPHPRuntimePoolConfig(vhost, pool.runtimeDir, "app", "", phpFPMPoolSettings{})
+	if strings.Contains(body, "listen.mode") || !strings.Contains(body, "listen.allowed_clients = 127.0.0.1\n") {
+		t.Fatalf("pool without Unix sockets: %s", body)
+	}
+	write(body)
+	if conn, err = dialFastCGI(t.Context(), target, vhost); err != nil {
+		t.Fatalf("pool without Unix sockets: %v", err)
+	}
+	_ = conn.Close()
+
+	// A target that is not the address of the app is another FastCGI server.
+	vhost.ListenPort++
+	if conn, err := dialFastCGI(t.Context(), target, vhost); err != nil {
+		t.Fatalf("other FastCGI server: %v", err)
+	} else {
+		_ = conn.Close()
 	}
 }

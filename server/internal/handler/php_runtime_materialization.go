@@ -1,20 +1,28 @@
 package handler
 
 import (
+	"bytes"
+	"errors"
 	"fmt"
+	"log"
+	"net"
 	"net/netip"
+	"net/url"
 	"os"
 	"path/filepath"
 	"sort"
 	"strconv"
 	"strings"
 	"sync"
+	"syscall"
 
 	"tukuyomi/internal/childenv"
 	"tukuyomi/internal/runtimefiles"
 )
 
 type PHPRuntimeMaterializedStatus struct {
+	// Error says why the files of the runtime could not be written.
+	Error           string   `json:"error,omitempty"`
 	RuntimeID       string   `json:"runtime_id"`
 	BinaryPath      string   `json:"binary_path"`
 	RunUser         string   `json:"run_user,omitempty"`
@@ -113,50 +121,35 @@ func refreshPHPRuntimeMaterializationWithConfig(inventory PHPRuntimeInventoryFil
 		return err
 	}
 	if len(desired) == 0 {
-		if err := os.RemoveAll(rootDir); err != nil {
-			return err
-		}
 		phpRuntimeMaterializationMu.Lock()
 		phpRuntimeMaterialized = map[string]PHPRuntimeMaterializedStatus{}
 		phpRuntimeMaterializationMu.Unlock()
-		return nil
+		return asRuntimeStartFailure(os.RemoveAll(rootDir))
 	}
 	if err := os.MkdirAll(rootDir, 0o755); err != nil {
-		return err
+		return asRuntimeStartFailure(err)
 	}
+	// The files belong to the user of the runtime, who can get in the way of
+	// writing them. That keeps down this runtime and no other.
+	failed := map[string]error{}
 	for runtimeID, materialized := range desired {
-		if err := writePHPRuntimeMaterialization(materialized); err != nil {
-			return err
+		err := writePHPRuntimeMaterialization(materialized)
+		if err == nil {
+			err = deleteStalePoolFiles(materialized)
 		}
-		if err := deleteStalePoolFiles(materialized); err != nil {
-			return err
-		}
-		desired[runtimeID] = materialized
-	}
-
-	entries, err := os.ReadDir(rootDir)
-	if err == nil {
-		for _, entry := range entries {
-			if !entry.IsDir() {
-				continue
-			}
-			runtimeID := entry.Name()
-			if _, ok := desired[runtimeID]; ok {
-				continue
-			}
-			dir := filepath.Join(rootDir, runtimeID)
-			if err := runtimefiles.ValidateChildDir(rootDir, runtimeID, dir); err != nil {
-				return err
-			}
-			if err := os.RemoveAll(dir); err != nil {
-				return err
-			}
+		if err != nil {
+			failed[runtimeID] = err
 		}
 	}
+	staleErr := removeStaleRuntimeDirs(rootDir, func(name string) bool {
+		_, ok := desired[name]
+		return ok
+	})
 
 	next := make(map[string]PHPRuntimeMaterializedStatus, len(desired))
 	for runtimeID, materialized := range desired {
 		next[runtimeID] = PHPRuntimeMaterializedStatus{
+			Error:           errorText(failed[runtimeID]),
 			RuntimeID:       runtimeID,
 			BinaryPath:      materialized.BinaryPath,
 			RunUser:         materialized.RunUser,
@@ -172,7 +165,51 @@ func refreshPHPRuntimeMaterializationWithConfig(inventory PHPRuntimeInventoryFil
 	phpRuntimeMaterializationMu.Lock()
 	phpRuntimeMaterialized = next
 	phpRuntimeMaterializationMu.Unlock()
-	return nil
+	return asRuntimeStartFailure(joinRuntimeErrors("php runtime", failed, staleErr))
+}
+
+// removeStaleRuntimeDirs removes the directories below rootDir of runtimes that
+// are no longer used.
+func removeStaleRuntimeDirs(rootDir string, used func(name string) bool) error {
+	entries, err := os.ReadDir(rootDir)
+	if err != nil {
+		return nil
+	}
+	var failed []error
+	for _, entry := range entries {
+		if !entry.IsDir() || used(entry.Name()) {
+			continue
+		}
+		dir := filepath.Join(rootDir, entry.Name())
+		err := runtimefiles.ValidateChildDir(rootDir, entry.Name(), dir)
+		if err == nil {
+			err = os.RemoveAll(dir)
+		}
+		if err != nil {
+			failed = append(failed, fmt.Errorf("remove unused runtime directory: %w", err))
+		}
+	}
+	return errors.Join(failed...)
+}
+
+func joinRuntimeErrors(kind string, byRuntime map[string]error, more error) error {
+	names := make([]string, 0, len(byRuntime))
+	for name := range byRuntime {
+		names = append(names, name)
+	}
+	sort.Strings(names)
+	failed := make([]error, 0, len(names)+1)
+	for _, name := range names {
+		failed = append(failed, fmt.Errorf("%s %q: %w", kind, name, byRuntime[name]))
+	}
+	return errors.Join(append(failed, more)...)
+}
+
+func errorText(err error) string {
+	if err == nil {
+		return ""
+	}
+	return err.Error()
 }
 
 func buildPHPRuntimeMaterializations(inventory PHPRuntimeInventoryFile, vhosts VhostConfigFile) (map[string]phpRuntimeMaterialization, string, error) {
@@ -226,7 +263,7 @@ func buildPHPRuntimeMaterializations(inventory PHPRuntimeInventoryFile, vhosts V
 		if !containsString(mat.DocumentRoots, vhost.DocumentRoot) {
 			mat.DocumentRoots = append(mat.DocumentRoots, vhost.DocumentRoot)
 		}
-		mat.Pools[poolFile] = buildPHPRuntimePoolConfig(vhost, poolName, slowLogFile, poolSettings)
+		mat.Pools[poolFile] = buildPHPRuntimePoolConfig(vhost, mat.RuntimeDir, poolName, slowLogFile, poolSettings)
 		out[vhost.RuntimeID] = mat
 	}
 	for runtimeID, mat := range out {
@@ -246,6 +283,13 @@ func writePHPRuntimeMaterialization(mat phpRuntimeMaterialization) error {
 		return err
 	}
 	if err := runtimefiles.MkdirAll(mat.RuntimeDir, poolDir, 0o755); err != nil {
+		return err
+	}
+	socketDir := filepath.Join(mat.RuntimeDir, phpFPMSocketDirName)
+	if err := runtimefiles.ValidateChildDir(mat.RuntimeDir, phpFPMSocketDirName, socketDir); err != nil {
+		return err
+	}
+	if err := runtimefiles.MkdirAll(mat.RuntimeDir, socketDir, 0o750); err != nil {
 		return err
 	}
 	if len(mat.SlowLogFiles) > 0 {
@@ -308,10 +352,84 @@ include = %s
 `, pidPath, errorLogPath, includePath)) + "\n"
 }
 
-func buildPHPRuntimePoolConfig(vhost VhostConfig, poolName string, slowLogFile string, poolSettings phpFPMPoolSettings) string {
+// phpFPMSocketDirName is the directory of the sockets below the directory of a
+// runtime. Only the user and the group of the runtime can enter it.
+const phpFPMSocketDirName = "sockets"
+
+// maxUnixSocketPathBytes is the size of sockaddr_un.sun_path less its final NUL.
+const maxUnixSocketPathBytes = 107
+
+// phpFPMSocketPath returns the socket of a pool, or "" when the path is too long
+// for a socket. The pool then listens on hostname and listen_port, where every
+// user of the host can call it.
+func phpFPMSocketPath(runtimeDir string, poolName string) string {
+	path := absoluteRuntimePath(filepath.Join(runtimeDir, phpFPMSocketDirName, poolName+".sock"))
+	if len(path) > maxUnixSocketPathBytes {
+		return ""
+	}
+	return path
+}
+
+// phpFPMSocketsUnsupported reports whether the file system of dir refuses Unix
+// sockets, as SMB shares and some shared folders of container hosts do. It is
+// replaced in tests.
+var phpFPMSocketsUnsupported = func(dir string) bool {
+	path := filepath.Join(dir, ".socket-check-"+strconv.Itoa(os.Getpid()))
+	_ = os.Remove(path)
+	listener, err := net.Listen("unix", path)
+	if err == nil {
+		_ = listener.Close()
+		return false
+	}
+	return errors.Is(err, syscall.EPERM) || errors.Is(err, syscall.EOPNOTSUPP) || errors.Is(err, syscall.ENOSYS)
+}
+
+// phpFPMPool is the pool of a Runtime App that tukuyomi manages.
+type phpFPMPool struct {
+	runtimeDir  string
+	file        string
+	socket      string
+	tcpEndpoint string
+}
+
+// managedPHPFPMPool returns the pool behind target when target is hostname and
+// listen_port of the Runtime App.
+func managedPHPFPMPool(vhost VhostConfig, target *url.URL) (phpFPMPool, bool) {
+	if normalizeVhostMode(vhost.Mode) != "php-fpm" || vhost.RuntimeID == "" || vhost.GeneratedTarget == "" ||
+		target.Port() != strconv.Itoa(vhost.ListenPort) || !proxyTargetHostMatchesRuntime(target.Hostname(), vhost.Hostname) {
+		return phpFPMPool{}, false
+	}
+	runtimeDir := filepath.Join(phpRuntimeRootDirFromInventoryPath(currentPHPRuntimeInventoryPath()), "runtime", vhost.RuntimeID)
+	pool := phpFPMPool{
+		runtimeDir:  runtimeDir,
+		file:        filepath.Join(runtimeDir, "pools", vhost.GeneratedTarget+".conf"),
+		socket:      phpFPMSocketPath(runtimeDir, vhost.GeneratedTarget),
+		tcpEndpoint: runtimeListenEndpoint(vhost.Hostname, vhost.ListenPort),
+	}
+	return pool, pool.socket != ""
+}
+
+// listensOnTCP reports whether the pool file gives the TCP address: the versions
+// before 1.8.0 write it, and this one where the file system has no Unix sockets.
+func (p phpFPMPool) listensOnTCP() bool {
+	body, err := runtimefiles.ReadTail(p.runtimeDir, p.file, runtimeSignatureFileMaxBytes)
+	return err == nil && bytes.Contains(body, []byte("\nlisten = "+p.tcpEndpoint+"\n"))
+}
+
+func buildPHPRuntimePoolConfig(vhost VhostConfig, runtimeDir string, poolName string, slowLogFile string, poolSettings phpFPMPoolSettings) string {
 	docroot := absoluteRuntimePath(vhost.DocumentRoot)
-	listenEndpoint := runtimeListenEndpoint(vhost.Hostname, vhost.ListenPort)
-	allowedClients := phpFPMListenAllowedClients(vhost.Hostname)
+	listenEndpoint := phpFPMSocketPath(runtimeDir, poolName)
+	allowedClients := ""
+	tcpReason := "the path of a socket below " + runtimeDir + " would be too long"
+	if rootDir := filepath.Dir(filepath.Dir(runtimeDir)); listenEndpoint != "" && phpFPMSocketsUnsupported(absoluteRuntimePath(rootDir)) {
+		listenEndpoint = ""
+		tcpReason = "the file system of " + rootDir + " has no Unix sockets"
+	}
+	if listenEndpoint == "" {
+		listenEndpoint = runtimeListenEndpoint(vhost.Hostname, vhost.ListenPort)
+		allowedClients = phpFPMListenAllowedClients(vhost.Hostname)
+		log.Printf("[RUNTIME_APPS][WARN] php-fpm pool %q listens on %s, where every user of this host can call it: %s", poolName, listenEndpoint, tcpReason)
+	}
 	base := strings.TrimSpace(fmt.Sprintf(`
 [%s]
 listen = %s
@@ -326,6 +444,9 @@ chdir = %s
 	appendPHPRuntimeDefaultPoolDirective(&b, poolSettings, "pm.max_requests", "200")
 	appendPHPRuntimeDefaultPoolDirective(&b, poolSettings, "catch_workers_output", "yes")
 	appendPHPRuntimeDefaultPoolDirective(&b, poolSettings, "decorate_workers_output", "no")
+	if strings.HasPrefix(listenEndpoint, "/") {
+		b.WriteString("listen.mode = 0660\n")
+	}
 	if allowedClients != "" {
 		b.WriteString("listen.allowed_clients = ")
 		b.WriteString(allowedClients)
@@ -418,6 +539,8 @@ func containsString(values []string, target string) bool {
 }
 
 type PSGIRuntimeMaterializedStatus struct {
+	// Error says why the files of the process could not be written.
+	Error           string            `json:"error,omitempty"`
 	ProcessID       string            `json:"process_id"`
 	VhostName       string            `json:"vhost_name"`
 	RuntimeID       string            `json:"runtime_id"`
@@ -470,54 +593,38 @@ func refreshPSGIRuntimeMaterializationWithConfig(inventory PSGIRuntimeInventoryF
 		return err
 	}
 	if len(desired) == 0 {
-		if err := os.RemoveAll(rootDir); err != nil {
-			return err
-		}
 		psgiRuntimeMaterializationMu.Lock()
 		psgiRuntimeMaterialized = map[string]PSGIRuntimeMaterializedStatus{}
 		psgiRuntimeMaterializationMu.Unlock()
-		return nil
+		return asRuntimeStartFailure(os.RemoveAll(rootDir))
 	}
 	if err := os.MkdirAll(rootDir, 0o755); err != nil {
-		return err
+		return asRuntimeStartFailure(err)
 	}
+	// As for PHP-FPM, one process whose files cannot be written keeps down only
+	// itself.
+	failed := map[string]error{}
 	for processID, materialized := range desired {
 		if err := writePSGIRuntimeMaterialization(materialized); err != nil {
-			return err
-		}
-		desired[processID] = materialized
-	}
-
-	entries, err := os.ReadDir(rootDir)
-	if err == nil {
-		for _, entry := range entries {
-			if !entry.IsDir() {
-				continue
-			}
-			processID := entry.Name()
-			if _, ok := desired[processID]; ok {
-				continue
-			}
-			dir := filepath.Join(rootDir, processID)
-			if err := runtimefiles.ValidateChildDir(rootDir, processID, dir); err != nil {
-				return err
-			}
-			if err := os.RemoveAll(dir); err != nil {
-				return err
-			}
+			failed[processID] = err
 		}
 	}
+	staleErr := removeStaleRuntimeDirs(rootDir, func(name string) bool {
+		_, ok := desired[name]
+		return ok
+	})
 
 	next := make(map[string]PSGIRuntimeMaterializedStatus, len(desired))
 	for processID, materialized := range desired {
 		cp := materialized
 		cp.Env = cloneStringMap(materialized.Env)
+		cp.Error = errorText(failed[processID])
 		next[processID] = cp
 	}
 	psgiRuntimeMaterializationMu.Lock()
 	psgiRuntimeMaterialized = next
 	psgiRuntimeMaterializationMu.Unlock()
-	return nil
+	return asRuntimeStartFailure(joinRuntimeErrors("psgi process", failed, staleErr))
 }
 
 func buildPSGIRuntimeMaterializations(inventory PSGIRuntimeInventoryFile, vhosts VhostConfigFile) (map[string]PSGIRuntimeMaterializedStatus, string, error) {

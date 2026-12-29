@@ -367,8 +367,12 @@ without a route/default route selecting them.
 
 Notes:
 
-- `hostname` and `listen_port` are the **PHP-FPM FastCGI listen
-  target**.
+- `hostname` and `listen_port` are the **address of the PHP-FPM app in
+  the proxy rules**. PHP-FPM itself listens on a Unix socket that only the
+  user and the group of the runtime can open, so other users of the host
+  cannot call it. If the path of the socket would be longer than 107 bytes,
+  or the file system has no Unix sockets (an SMB share, for example), it
+  listens on `hostname` and `listen_port`, and the log shows a warning.
 - They are **not treated as an HTTP upstream** like
   `http://<hostname>:<listen_port>`.
 - `generated_target` is the server-owned name for the generated backend
@@ -389,6 +393,13 @@ When at least one `php-fpm` Runtime App is enabled, tukuyomi
   the runtime.
 - Deleting **the last referencing Runtime App** stops the runtime.
 - Runtime state is visible at `/options`.
+- If the files of a runtime cannot be written, only that runtime stays down: the
+  Gateway starts, logs a `[RUNTIME_APPS][WARN]` line, and the state is
+  `materialize_failed`.
+- Request bodies are read to their end before the app gets them, and PHP-FPM
+  responses up to 256 MiB before the client gets them, so a slow client does not
+  hold a worker. What exceeds 256 KiB goes to temporary files in `data/tmp`, at
+  most 1 GiB in total.
 - Generated slowlog paths are visible with runtime state when slow request
   logging is enabled.
 - If the `php-fpm` master exits on its own, tukuyomi starts it again after
@@ -402,7 +413,7 @@ When at least one `php-fpm` Runtime App is enabled, tukuyomi
 - Each `php-fpm` master runs in its own process group. When the master has
   exited, tukuyomi kills (`SIGKILL`) the workers that are still running. A
   worker that outlives its master, for example after the master was killed,
-  keeps the listen port, and the runtime could not start again. After
+  keeps the socket, and the runtime could not start again. After
   `make php-fpm-down` or a reload the master has ended its workers itself, so
   nothing is left to kill. If the Gateway is process 1 of a container, the
   killed workers stay in the process table as defunct entries until the

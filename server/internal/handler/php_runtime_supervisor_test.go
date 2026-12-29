@@ -202,7 +202,12 @@ func TestPHPRuntimeSupervisorStartsRestartsAndStopsRuntime(t *testing.T) {
 		t.Fatalf("InitPHPRuntimeSupervisor: %v", err)
 	}
 
-	waitForTCPState(t, "127.0.0.1:9211", true)
+	socket := phpFPMSocketPath(filepath.Join(tmp, "runtime", "php82"), "app-php")
+	if socket == "" {
+		t.Skipf("the path of the temporary directory is too long for a socket: %s", tmp)
+	}
+	waitForListenState(t, "unix", socket, true)
+	waitForTCPState(t, "127.0.0.1:9211", false)
 	statuses := PHPRuntimeProcessSnapshot()
 	if len(statuses) != 1 {
 		t.Fatalf("process count=%d want=1", len(statuses))
@@ -228,6 +233,7 @@ func TestPHPRuntimeSupervisorStartsRestartsAndStopsRuntime(t *testing.T) {
       "document_root": "` + filepath.ToSlash(docroot) + `",
       "runtime_id": "php82",
       "generated_target": "app-php",
+      "php_value": {"memory_limit": "64M"},
       "linked_upstream_name": "app"
     }
   ]
@@ -236,15 +242,17 @@ func TestPHPRuntimeSupervisorStartsRestartsAndStopsRuntime(t *testing.T) {
 		t.Fatalf("ApplyVhostConfigRaw: %v", err)
 	}
 
-	waitForTCPState(t, "127.0.0.1:9211", false)
-	waitForTCPState(t, "127.0.0.1:9212", true)
+	waitForListenState(t, "unix", socket, true)
+	if updated := PHPRuntimeProcessSnapshot(); len(updated) != 1 || !updated[0].Running || updated[0].PID == statuses[0].PID {
+		t.Fatalf("the runtime was not restarted: before %+v after %+v", statuses, updated)
+	}
 
 	_, etag, _, _ = VhostConfigSnapshot()
 	if _, _, err := ApplyVhostConfigRaw(etag, defaultVhostConfigRaw); err != nil {
 		t.Fatalf("ApplyVhostConfigRaw(delete): %v", err)
 	}
 
-	waitForTCPState(t, "127.0.0.1:9212", false)
+	waitForListenState(t, "unix", socket, false)
 	if len(PHPRuntimeProcessSnapshot()) != 0 {
 		t.Fatalf("process snapshot should be empty after deleting the last vhost: %+v", PHPRuntimeProcessSnapshot())
 	}
@@ -1327,10 +1335,16 @@ for pool in sorted(glob.glob(os.path.join(base, "pools", "*.conf"))):
                 break
     if not listen:
         continue
-    host, port = listen.rsplit(":", 1)
-    sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
-    sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
-    sock.bind((host, int(port)))
+    if listen.startswith("/"):
+        if os.path.exists(listen):
+            os.unlink(listen)
+        sock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+        sock.bind(listen)
+    else:
+        host, port = listen.rsplit(":", 1)
+        sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+        sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+        sock.bind((host, int(port)))
     sock.listen(16)
     sockets.append(sock)
 
@@ -1358,9 +1372,14 @@ func closedLocalTCPPort(t *testing.T) int {
 
 func waitForTCPState(t *testing.T, address string, wantOpen bool) {
 	t.Helper()
+	waitForListenState(t, "tcp", address, wantOpen)
+}
+
+func waitForListenState(t *testing.T, network string, address string, wantOpen bool) {
+	t.Helper()
 	deadline := time.Now().Add(5 * time.Second)
 	for time.Now().Before(deadline) {
-		conn, err := net.DialTimeout("tcp", address, 100*time.Millisecond)
+		conn, err := net.DialTimeout(network, address, 100*time.Millisecond)
 		if wantOpen {
 			if err == nil {
 				_ = conn.Close()

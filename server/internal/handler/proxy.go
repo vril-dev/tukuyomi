@@ -1473,6 +1473,7 @@ func serveProxyRequest(c *proxyServeContext) {
 			writeProxyRequestBodyReadError(c.Writer, c.Request, err)
 			return
 		}
+		defer closeSpooledRequestBody(c.Request)
 		if err := maybeBufferProxyRequestBody(c.Request); err != nil {
 			c.JSON(bufferedProxyRequestBodyErrorStatus(err), map[string]any{"error": err.Error()})
 			return
@@ -1600,6 +1601,7 @@ func serveProxyRequest(c *proxyServeContext) {
 		return
 	}
 
+	defer closeSpooledRequestBody(c.Request)
 	if err := maybeBufferProxyRequestBody(c.Request); err != nil {
 		c.JSON(bufferedProxyRequestBodyErrorStatus(err), map[string]any{"error": err.Error()})
 		return

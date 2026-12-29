@@ -1151,6 +1151,7 @@ func TestServeProxyRunsFastCGITryFilesAndStaticAssets(t *testing.T) {
 	if err := InitVhostRuntime(vhostPath, 2); err != nil {
 		t.Fatalf("InitVhostRuntime: %v", err)
 	}
+	forwardManagedPHPFPMSocketForTest(t, port)
 	if err := InitProxyRuntime(proxyPath, 2); err != nil {
 		t.Fatalf("InitProxyRuntime: %v", err)
 	}
@@ -1503,8 +1504,8 @@ func TestRuntimeAppReceivesFullBodyAfterWAFInspection(t *testing.T) {
 	if err != nil {
 		t.Fatalf("buildFastCGIRequest: %v", err)
 	}
-	if string(fcgiBody) != body || params["CONTENT_LENGTH"] != strconv.Itoa(len(body)) {
-		t.Fatalf("fastcgi body=%d bytes CONTENT_LENGTH=%q, want %d", len(fcgiBody), params["CONTENT_LENGTH"], len(body))
+	if got, _ := io.ReadAll(fcgiBody.Reader()); string(got) != body || params["CONTENT_LENGTH"] != strconv.Itoa(len(body)) {
+		t.Fatalf("fastcgi body=%d bytes CONTENT_LENGTH=%q, want %d", len(got), params["CONTENT_LENGTH"], len(body))
 	}
 }
 
@@ -1653,6 +1654,7 @@ func TestServeProxyReturnsGeneric500ForFastCGIStderrOnly(t *testing.T) {
 	if err := InitVhostRuntime(vhostPath, 2); err != nil {
 		t.Fatalf("InitVhostRuntime: %v", err)
 	}
+	forwardManagedPHPFPMSocketForTest(t, port)
 	if err := InitProxyRuntime(proxyPath, 2); err != nil {
 		t.Fatalf("InitProxyRuntime: %v", err)
 	}
@@ -1729,12 +1731,14 @@ func TestReadFastCGIResponseKeepsStderrOfCutResponse(t *testing.T) {
 		"in the padding":  len(full) - 1,
 	} {
 		t.Run(name, func(t *testing.T) {
-			stdout, stderr, err := readFastCGIResponse(bytes.NewReader(full[:cut]))
+			stdout := &fastCGIStdout{r: bufio.NewReader(bytes.NewReader(full[:cut]))}
+			finished := 0
+			resp, err := readFastCGIResponse(stdout, nil, func() { finished++ })
 			if !errors.Is(err, io.ErrUnexpectedEOF) {
 				t.Fatalf("err=%v want io.ErrUnexpectedEOF", err)
 			}
-			if stdout != nil || string(stderr) != "PHP Fatal error" {
-				t.Fatalf("stdout=%q stderr=%q", stdout, stderr)
+			if resp != nil || string(stdout.stderr) != "PHP Fatal error" || finished != 1 {
+				t.Fatalf("resp=%v stderr=%q finished=%d", resp, stdout.stderr, finished)
 			}
 		})
 	}
@@ -1839,6 +1843,40 @@ func TestServeProxyRunsFastCGIOverUnixSocket(t *testing.T) {
 	if !strings.Contains(body, "script=/index.php") || !strings.Contains(body, "path_info=/extra") || !strings.Contains(body, "query=lang=ja") {
 		t.Fatalf("unexpected body=%q", body)
 	}
+}
+
+// forwardManagedPHPFPMSocketForTest passes connections on the socket of the
+// first Runtime App on to the test server at port.
+func forwardManagedPHPFPMSocketForTest(t *testing.T, port int) {
+	t.Helper()
+	endpoint := net.JoinHostPort("127.0.0.1", strconv.Itoa(port))
+	pool, ok := managedPHPFPMPool(currentVhostConfig().Vhosts[0], &url.URL{Scheme: "fcgi", Host: endpoint})
+	if !ok {
+		return // the path is too long, so the app listens on TCP
+	}
+	listener, err := net.Listen("unix", pool.socket)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = listener.Close() })
+	go func() {
+		for {
+			in, err := listener.Accept()
+			if err != nil {
+				return
+			}
+			go func() {
+				defer in.Close()
+				out, err := net.Dial("tcp", endpoint)
+				if err != nil {
+					return
+				}
+				defer out.Close()
+				go func() { _, _ = io.Copy(out, in) }()
+				_, _ = io.Copy(in, out)
+			}()
+		}
+	}()
 }
 
 func startTestFastCGIServer(t *testing.T, network string, address string) (net.Listener, string) {
@@ -2703,5 +2741,154 @@ func TestServeProxyRuntimeAppWritesNothingAfterTheClientHasGone(t *testing.T) {
 	}
 	if rec.Body.Len() != 0 {
 		t.Fatalf("wrote %q to a client that has gone", rec.Body.String())
+	}
+}
+
+// fastCGIRecordStream returns a complete FastCGI response with stdout.
+func fastCGIRecordStream(t *testing.T, stdout io.Reader) io.Reader {
+	t.Helper()
+	pr, pw := io.Pipe()
+	t.Cleanup(func() { _ = pr.Close() })
+	go func() {
+		err := writeFastCGIStream(pw, fcgiStdout, fcgiRequestID, stdout)
+		if err == nil {
+			err = writeFastCGIRecord(pw, fcgiEndRequest, fcgiRequestID, make([]byte, 8))
+		}
+		_ = pw.CloseWithError(err)
+	}()
+	return pr
+}
+
+func TestReadFastCGIResponseHeaders(t *testing.T) {
+	get := httptest.NewRequest(http.MethodGet, "http://app.example.com/", nil)
+	head := httptest.NewRequest(http.MethodHead, "http://app.example.com/", nil)
+	for _, tc := range []struct {
+		name, stdout string
+		req          *http.Request
+		status       int
+		body         string
+		length       int64
+		badHeader    bool
+	}{
+		{"crlf", "Status: 404 Gone Away\r\nX-A: 1\r\n\r\nbody\r\n\r\nmore", get, 404, "body\r\n\r\nmore", 12, false},
+		{"lf, and a blank crlf line in the body", "X-A: 1\n\nbody\r\n\r\nmore", get, 200, "body\r\n\r\nmore", 12, false},
+		{"head", "X-A: 1\r\n\r\nbody", head, 200, "", 4, false},
+		{"no body", "X-A: 1\r\n\r\n", get, 200, "", 0, false},
+		{"empty", "", get, 0, "", 0, true},
+		{"no blank line", "X-A: 1\r\nbody", get, 0, "", 0, true},
+		{"header too large", "X-A: " + strings.Repeat("a", maxFastCGIHeaderBytes) + "\r\n\r\nbody", get, 0, "", 0, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			finished := 0
+			stdout := &fastCGIStdout{r: bufio.NewReader(fastCGIRecordStream(t, strings.NewReader(tc.stdout)))}
+			resp, err := readFastCGIResponse(stdout, tc.req, func() { finished++ })
+			if finished != 1 {
+				t.Fatalf("finish was called %d times", finished)
+			}
+			if tc.badHeader {
+				if !errors.Is(err, errFastCGIResponseHeader) {
+					t.Fatalf("err=%v want errFastCGIResponseHeader", err)
+				}
+				return
+			}
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer resp.Body.Close()
+			body, err := io.ReadAll(resp.Body)
+			if err != nil || resp.StatusCode != tc.status || string(body) != tc.body || resp.ContentLength != tc.length || resp.Header.Get("Status") != "" {
+				t.Fatalf("status=%d body=%q length=%d err=%v", resp.StatusCode, body, resp.ContentLength, err)
+			}
+		})
+	}
+}
+
+type countedPattern struct{ left int64 }
+
+func (c *countedPattern) Read(p []byte) (int, error) {
+	if c.left == 0 {
+		return 0, io.EOF
+	}
+	n := int(min(int64(len(p)), c.left))
+	for i := range p[:n] {
+		p[i] = 'x'
+	}
+	c.left -= int64(n)
+	return n, nil
+}
+
+// A response up to maxFastCGISpoolBytes frees the app before the client reads
+// it. A larger one goes on while the client reads, and none is held in memory.
+func TestReadFastCGIResponseDoesNotKeepLargeBodiesInMemory(t *testing.T) {
+	t.Chdir(t.TempDir())
+	req := httptest.NewRequest(http.MethodGet, "http://app.example.com/", nil)
+	for _, tc := range []struct {
+		name  string
+		size  int64
+		reads bool
+	}{
+		{"within the limit", 80 << 20, false},
+		{"over the limit", maxFastCGISpoolBytes + 5<<20, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var before, during runtime.MemStats
+			runtime.GC()
+			runtime.ReadMemStats(&before)
+			finished := false
+			source := io.MultiReader(strings.NewReader("X-A: 1\r\n\r\n"), &countedPattern{left: tc.size})
+			resp, err := readFastCGIResponse(&fastCGIStdout{r: bufio.NewReader(fastCGIRecordStream(t, source))}, req, func() { finished = true })
+			if err != nil {
+				t.Fatal(err)
+			}
+			if finished == tc.reads {
+				t.Fatalf("app free before the client reads: %v", finished)
+			}
+			if wantLength := map[bool]int64{false: tc.size, true: -1}[tc.reads]; resp.ContentLength != wantLength {
+				t.Fatalf("ContentLength=%d want %d", resp.ContentLength, wantLength)
+			}
+			runtime.GC()
+			runtime.ReadMemStats(&during)
+			if grown := int64(during.HeapAlloc) - int64(before.HeapAlloc); grown > 8<<20 {
+				t.Fatalf("the response holds %d bytes of memory", grown)
+			}
+			n, err := io.Copy(io.Discard, resp.Body)
+			if err != nil || n != tc.size {
+				t.Fatalf("read %d of %d bytes, err=%v", n, tc.size, err)
+			}
+			_ = resp.Body.Close()
+			if !finished {
+				t.Fatal("the app is not free after Close")
+			}
+		})
+	}
+}
+
+// A client that leaves ends the request at the app, also while the app is
+// silent.
+func TestFastCGIRequestEndsWhenClientLeaves(t *testing.T) {
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer ln.Close()
+	closed := make(chan struct{})
+	go func() {
+		conn, err := ln.Accept()
+		if err != nil {
+			return
+		}
+		_, _ = io.Copy(io.Discard, conn)
+		close(closed)
+	}()
+	ctx, cancel := context.WithCancel(context.Background())
+	req := httptest.NewRequest(http.MethodGet, "http://app.example.com/index.php", nil).WithContext(ctx)
+	time.AfterFunc(50*time.Millisecond, cancel)
+	if _, err := buildFastCGIVhostResponse(req, &url.URL{Scheme: "fcgi", Host: ln.Addr().String()}, VhostConfig{Name: "app"}, vhostResolvedRequest{ScriptName: "/index.php"}); err == nil {
+		t.Fatal("no error after the client left")
+	}
+	select {
+	case <-closed:
+	case <-time.After(5 * time.Second):
+		t.Fatal("the connection to the app is still open")
 	}
 }

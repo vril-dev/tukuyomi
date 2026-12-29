@@ -550,7 +550,7 @@ DB `app_config` controls how request bodies reach the WAF under `waf.request_bod
 - Rule IDs `1090200` to `1090299` are reserved for rules that tukuyomi appends after the configured rule assets. Do not use them in custom rules.
 - Rules that Center generates from an OpenAPI description use `60000` to `69999` by default (`policy.rule_id_base`). See [OpenAPI Allow Rules](openapi-allow-rules.md).
 - Runtime visibility: `waf_request_body_mode`, `waf_request_body_inspect_limit_bytes` and `waf_request_body_oversize_action` in `/tukuyomi-api/status`. Block and dry-run events decided by the body policy carry `request_body_reason` (`rule`, `oversize`, `parse_error` or `arguments_limit`).
-- `buffer_request_body` in the proxy config buffers at most 64 MiB and answers `413` beyond that. A client body that ends before its declared `Content-Length`, or before the end of a chunked body, gets `400`. With `buffer_request_body` the upstream is not called; without it the upload to the upstream stops there, and the failed attempt is neither counted against the upstream for passive health and the circuit breaker nor retried.
+- `buffer_request_body` in the proxy config buffers at most 64 MiB and answers `413` beyond that. What exceeds 256 KiB goes to temporary files in `data/tmp`, at most 1 GiB for all requests together; when these are full, the answer is `503`. A client body that ends before its declared `Content-Length`, or before the end of a chunked body, gets `400`. With `buffer_request_body` the upstream is not called; without it the upload to the upstream stops there, and the failed attempt is neither counted against the upstream for passive health and the circuit breaker nor retried.
 
 ### Runtime Backend Operations
 

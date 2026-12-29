@@ -820,6 +820,15 @@ bot behavior の判定では、1 つの IP address について、集計期間�
   このとき `admin.trusted_cidrs` を信頼する proxy として、A.5.13 と同じく
   `X-Forwarded-For` を右から読む。`X-Real-IP` は使わないので、proxy は
   `X-Forwarded-For` に書き足すか上書きする
+- 既定では loopback と **すべての private address** を信頼するため、同じ private
+  network のほかの host や container から管理 UI を開ける。絞るには、運用者が使う
+  address だけを並べ、loopback は残す（例:
+  `["127.0.0.1/32", "::1/128", "192.168.10.5/32"]`）
+- private address を持つ HTTP proxy や load balancer の後ろに置くと、どの request も
+  その信頼された address から届き、**internet 上の client からも管理 UI を開ける**。
+  `admin.trust_forwarded_for=true` を設定し、外部から管理 UI を開くと `403` になる
+  ことを確かめる。または、proxy で管理用の path を転送しないか、
+  `admin.listen_addr` で管理 UI の port を分けて公開しない
 - `admin.rate_limit` で管理面専用 throttle を追加。bucket は接続元の
   アドレスだけで分ける（PROXY protocol 有効時は client のアドレス）。
   同じ HTTP proxy の後ろの client や、同じアドレスから使う API token は

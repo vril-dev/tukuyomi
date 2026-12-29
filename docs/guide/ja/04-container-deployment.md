@@ -213,8 +213,15 @@ Tier 1 の official な mutable single-instance で **最低限必要な writabl
 
 `/app/db/tukuyomi.db` は image の中に作られます。`/app/db` を mount せず、MySQL /
 PostgreSQL も使わないと、task や Pod を置き換えるたびに、管理 user、proxy 設定、
-WAF rule の変更が image を作ったときの状態に戻ります。sample artifact は `/app/db`
-を mount していません。
+WAF rule の変更が image を作ったときの状態に戻ります。SQLite は local disk か block
+volume に置きます。Kubernetes の sample は `/app/db` に block volume を mount し、
+volume が network file system になる ECS と Azure Container Apps の sample は
+PostgreSQL を使います。空の DB を準備する手順は
+`docs/build/container-deployment.ja.md` にあります。
+
+image は root ではなく user と group **`10001`** で動作するので、mount する
+directory の所有者を合わせてください。1.8.0 より前の image は root で動作して
+いました。更新の前に、既存の file の所有者を変更してください。
 
 ephemeral local state を許容しない運用なら、これらを platform 側で mount して
 ください。
@@ -303,6 +310,8 @@ server-side に閉じ込める値は次のとおりです。
   不要なら `deny_external` に絞る
 - non-loopback listener で `full_external` に上書きする場合は、front-side の
   allowlist / auth を必須として扱う
+- 既定の `admin.trusted_cidrs` は private address をすべて信頼する。特に load
+  balancer の後ろでは、A.5.6 のとおりに絞る
 - `admin.trusted_cidrs` を public network へ広げた場合も埋め込み管理 UI / API
   はその trusted source へ再露出される。起動時の warning だけに頼らない
 - base WAF と CRS asset は import 後 DB `waf_rule_assets`。image-baked file は
@@ -337,7 +346,7 @@ ECS service 側も single-instance に固定します。
 - `docs/build/ecs-single-instance.task-definition.example.json`
 - `docs/build/ecs-single-instance.service.example.json`
 
-サンプルでは次を別 EFS mount として分けています。
+サンプルでは PostgreSQL の DB を使い、次を別 EFS mount として分けています。
 
 - `/app/conf`
 - `/app/data/scheduled-tasks`
@@ -377,6 +386,7 @@ Deployment は次で固定します。
 このサンプルでは次を別 PVC として分けています。
 
 - `tukuyomi-conf`
+- `tukuyomi-db`（block storage、`ReadWriteOnce`）
 - `tukuyomi-scheduled-tasks`
 - `tukuyomi-audit`
 - `tukuyomi-persistent`

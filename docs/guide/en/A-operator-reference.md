@@ -896,6 +896,17 @@ or `ua_churn_threshold` above that limit cannot be reached.
   `admin.trusted_cidrs` as the trusted proxies, as in A.5.13.
   `X-Real-IP` is not used, so the proxy must append to or overwrite
   `X-Forwarded-For`.
+- By default, loopback and **all private addresses** are trusted, so
+  every host and container of the same private network can open the
+  admin UI. To narrow it, list only the addresses that operators use
+  and keep loopback, for example
+  `["127.0.0.1/32", "::1/128", "192.168.10.5/32"]`.
+- Behind an HTTP proxy or load balancer with a private address, every
+  request comes from that trusted address, and **clients on the
+  internet can open the admin UI**. Set
+  `admin.trust_forwarded_for=true` and check from outside that the UI
+  answers `403`. Or do not forward the admin paths at the proxy, or
+  move the admin UI to an unpublished port with `admin.listen_addr`.
 - `admin.rate_limit` adds throttling specifically for the admin
   surface. Buckets are keyed by the connecting address only (the client
   address when PROXY protocol is enabled), so clients behind one HTTP

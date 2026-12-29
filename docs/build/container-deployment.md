@@ -25,6 +25,7 @@ This is the official supported path today.
   - `/app/audit`
   - `/app/data/persistent` when using local `persistent_storage`
   - `/app/data/php-fpm` when bundled runtimes are used
+  - `/app/db` when the database is SQLite
 - live admin mutation is allowed
 
 This is the path documented below for ECS, AKS, GKE, Azure Container Apps, and
@@ -134,6 +135,9 @@ Dedicated scheduler role:
   - `/app/data/persistent` when using local `persistent_storage`
   - `/app/data/php-fpm` when bundled runtimes are used
 
+The frontends and the scheduler run on different hosts, so they need the same
+MySQL or PostgreSQL database.
+
 This does not imply distributed mutable runtime support. It only makes
 scheduler ownership explicit when the frontend is replicated.
 
@@ -204,10 +208,57 @@ Minimum writable paths for the official mutable single-instance path:
 - `/app/data/persistent` when `persistent_storage.backend=local`
 - `/app/db` when `storage.db_driver=sqlite` (the default)
 
-`/app/db/tukuyomi.db` is created inside the image. Unless you mount `/app/db` or
-use MySQL / PostgreSQL, every replacement of the task or Pod returns the admin
+### Database
+
+`/app/db/tukuyomi.db` is created inside the image. Without a volume on `/app/db` and
+without MySQL / PostgreSQL, every replacement of the task or Pod returns the admin
 users, the proxy settings, and your WAF rule changes to the state of the image
-build. The sample artifacts do not mount `/app/db`.
+build, and `scheduled-task-runner` reads another database than `coraza`.
+
+- **SQLite** needs a local disk or a block volume. It does not work reliably on
+  a network file system such as EFS or Azure Files. A new Docker volume
+  (`-v tukuyomi-db:/app/db`) starts with the database of the image. In Kubernetes
+  and with a host directory the volume starts empty: the Kubernetes sample copies
+  the database of the image into it with the init container `prepare-db`.
+- **MySQL / PostgreSQL** is what the ECS and Azure Container Apps samples use. Set
+  `WAF_STORAGE_DB_DRIVER` (`mysql` or `pgsql`) and `WAF_STORAGE_DB_DSN` for both
+  containers. Prepare an empty database once, before the first start:
+
+```bash
+docker run --rm \
+  -v "$PWD/conf/config.json:/app/conf/config.json:ro" \
+  -e WAF_STORAGE_DB_DRIVER=pgsql \
+  -e WAF_STORAGE_DB_DSN='postgres://user:password@db.example.internal:5432/tukuyomi' \
+  tukuyomi:deploy sh -c '
+    /app/scripts/stage_waf_rule_assets.sh /app/data/tmp/waf-import &&
+    /app/tukuyomi db-migrate &&
+    WAF_RULE_ASSET_FS_ROOT=/app/data/tmp/waf-import /app/tukuyomi db-import-waf-rule-assets &&
+    /app/tukuyomi db-import'
+```
+
+  `db-import` replaces the settings in the database, so do not run it again for
+  an update. The server brings the schema up to date when it starts.
+
+### User of the container
+
+The images run as the user and group `10001`, not as root. Directories that you
+mount need that owner:
+
+- host directory: `chown -R 10001:10001 <directory>`, or start the container with
+  `--user <uid>:<gid>` of the owner. The Compose files of the repository use
+  `PUID` and `GUID`
+- Kubernetes: `securityContext.fsGroup: 10001`, as in the sample
+- ECS with EFS: create the directories with owner `10001:10001`, or use an access
+  point with that POSIX user
+- Azure Files: `mountOptions` with `uid=10001,gid=10001`, as in the sample
+
+Images before 1.8.0 ran as root. When you update such a deployment, change the
+owner of the existing files first; otherwise the server stops because it cannot
+write to its database.
+
+To listen on a port below 1024, map it outside the container (for example
+`-p 443:9443`), or allow it for the container
+(`net.ipv4.ip_unprivileged_port_start=0`, which Docker sets by default).
 
 Mount those from your platform unless you intentionally accept ephemeral local
 state.
@@ -291,6 +342,7 @@ Keep these server-side:
   execution to a dedicated singleton role
 - default `tukuyomi` posture is `admin.external_mode=api_only_external`; use `deny_external` when remote admin API access is unnecessary
 - if you override to `full_external` on a non-loopback listener, treat front-side allowlists/auth as mandatory
+- the default `admin.trusted_cidrs` trust every private address, so other hosts and containers of the same network reach the admin UI; see "Admin Surface Hardening" in the [operator reference](../operations/operator-reference.md#admin-surface-hardening) to narrow it, above all behind a load balancer
 - widening `admin.trusted_cidrs` to public or catch-all networks also re-exposes the embedded admin UI/API to those sources and only triggers a warning
 - base WAF and CRS assets are DB `waf_rule_assets` after import; image-baked files are seed material, not runtime authority
 - managed bypass override rules are DB `waf_rule_assets` of kind `bypass_extra_rule`, and re-importing WAF rule assets replaces them; `extra_rule` values remain logical compatibility references
@@ -323,7 +375,8 @@ Sample artifacts:
 - [ecs-single-instance.task-definition.example.json](ecs-single-instance.task-definition.example.json)
 - [ecs-single-instance.service.example.json](ecs-single-instance.service.example.json)
 
-These samples use separate EFS-backed mounts for:
+These samples use a PostgreSQL database (`WAF_STORAGE_DB_DSN` from a secret, see
+[Database](#database)) and separate EFS-backed mounts for:
 
 - `/app/conf`
 - `/app/data/scheduled-tasks`
@@ -365,6 +418,7 @@ Sample artifact:
 The sample uses separate PVCs for:
 
 - `tukuyomi-conf`
+- `tukuyomi-db` (block storage, `ReadWriteOnce`)
 - `tukuyomi-scheduled-tasks`
 - `tukuyomi-audit`
 - `tukuyomi-persistent`
@@ -402,7 +456,8 @@ Sample artifact:
 
 - [azure-container-apps-single-instance.example.yaml](azure-container-apps-single-instance.example.yaml)
 
-The sample expects Azure Files storage definitions already present in the
+The sample expects a PostgreSQL database whose DSN is a Key Vault secret (see
+[Database](#database)), and Azure Files storage definitions already present in the
 Container Apps environment for:
 
 - `proxyconf`

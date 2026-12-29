@@ -963,6 +963,8 @@ Key ideas:
 - `admin.external_mode`: `deny_external`, `api_only_external`, `full_external`
 - `admin.trusted_cidrs` controls trusted peers
 - `admin.trust_forwarded_for=true` is honored only when the direct peer is already trusted. `X-Forwarded-For` is read from the right as for public requests, with `admin.trusted_cidrs` as the trusted proxies; `X-Real-IP` is not used, so the proxy must append to or overwrite `X-Forwarded-For`
+- By default, loopback and all private addresses are trusted, so every host and container of the same private network can open the admin UI and its sign-in. To narrow it, list only the addresses that operators use and keep loopback, for example `["127.0.0.1/32", "::1/128", "192.168.10.5/32"]`
+- Behind an HTTP proxy or load balancer with a private address, every request comes from that trusted address: **clients on the internet can then open the admin UI**. Set `admin.trust_forwarded_for=true` so that the client address decides, and check from outside that the UI answers `403`. Or do not forward the admin paths (`/tukuyomi-ui` and `/tukuyomi-api` by default) at the proxy, or give the admin UI a port of its own with `admin.listen_addr` and do not publish it
 - `admin.rate_limit` adds a dedicated admin throttle. Buckets are keyed by the connecting address only (the client address when PROXY protocol is enabled), so clients behind one HTTP proxy, and API tokens used from one address, share a bucket. It is disabled by default; the MFA attempt limits do not depend on it
 
 ### Observability

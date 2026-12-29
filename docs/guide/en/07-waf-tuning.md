@@ -166,6 +166,15 @@ that send an absolute URL as the request target
 so a `@beginsWith /...` condition matches the same requests on every
 protocol. To narrow by host name, use `REQUEST_HEADERS:Host`.
 
+From 1.7.6, `REQUEST_URI` is percent-decoded once, like
+`REQUEST_FILENAME`: a request for `/%61pi/legacy/run` also matches
+`@beginsWith /api/legacy/`. `REQUEST_URI_RAW` keeps the path and query as
+received. In `@rx`, `^` and `$` match only at the start and end of the
+whole value. After an upgrade, check your custom rules: move a condition on
+encoded text such as `%2e` to `REQUEST_URI_RAW`, remove `t:urlDecode` from
+`REQUEST_URI` unless you want to decode twice, and add `(?m)` to a pattern
+that needs `^` and `$` at every line break.
+
 From 1.7.3, a rule on `REQUEST_HEADERS:Transfer-Encoding` can also detect
 a body without `Content-Length` on HTTP/2 and HTTP/3. The Gateway supplies
 `chunked` to the WAF alone. After an upgrade, check custom rules on this

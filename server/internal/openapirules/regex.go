@@ -8,9 +8,9 @@ import (
 	"unicode/utf8"
 )
 
-// Coraza compiles @rx arguments with the (?sm) flags, so ^ and $ match at
-// every line break. Generated value checks therefore anchor with \A and \z,
-// which always mean the start and end of the whole value.
+// Coraza before 3.9.0 compiles @rx arguments with the (?sm) flags, so ^ and $
+// match at every line break; 3.9.0 uses (?s). Generated value checks therefore
+// anchor with \A and \z, which always mean the start and end of the whole value.
 const (
 	rxStart = `\A`
 	rxEnd   = `\z`
@@ -118,10 +118,10 @@ func alternation(values []string) string {
 var errPatternQuote = errors.New("pattern ends with a lone backslash")
 
 // convertPattern rewrites an OpenAPI pattern so that it can sit inside a
-// double-quoted SecLang operator and keeps its meaning under Coraza's (?sm)
-// flags. The pattern is searched for, as OpenAPI and JSON Schema specify,
+// double-quoted SecLang operator and keeps its meaning under the flags that
+// Coraza adds, (?sm) or (?s). The pattern is searched for, as OpenAPI and JSON Schema specify,
 // and its ^, $ and . keep their single-line meaning. "%" is written as
-// \x{25}, because Coraza 3.8.2 reads "%{" in an @rx argument as the start of
+// \x{25}, because Coraza from 3.8.2 reads "%{" in an @rx argument as the start of
 // a macro. It fails when Go's RE2 engine cannot compile the pattern, for
 // example because it uses a look-ahead or a back-reference.
 func convertPattern(p string) (string, error) {

@@ -104,6 +104,8 @@ func TestRequestBodyBenignBodiesPassAndAreForwardedIntact(t *testing.T) {
 		{"application/json", `{"name":"alice","tags":["a","b"]}`},
 		{"application/x-amz-json-1.1", `{"TableName":"orders","Key":{"id":{"S":"1"}}}`},
 		{"multipart/form-data; boundary=XX", "--XX\r\nContent-Disposition: form-data; name=\"name\"\r\n\r\nalice\r\n--XX--\r\n"},
+		{"multipart/form-data; boundary=XX", "--XX\r\nContent-Disposition: form-data; name=\"f\"; filename=\"a.pdf\"; filename*=UTF-8''%E8%B3%87%E6%96%99.pdf\r\n\r\nvalue\r\n--XX--\r\n"},
+		{"multipart/form-data; boundary=XX", multipartFiles(100)},
 		{"text/plain", "<script> is not parsed for text/plain"},
 		{"application/octet-stream", "<script>"},
 	}
@@ -254,6 +256,14 @@ func TestRequestBodyOversizeReject(t *testing.T) {
 	}
 }
 
+func multipartFiles(n int) string {
+	var b strings.Builder
+	for i := 0; i < n; i++ {
+		b.WriteString("--XX\r\nContent-Disposition: form-data; name=\"f\"; filename=\"" + strconv.Itoa(i) + ".txt\"\r\n\r\nx\r\n")
+	}
+	return b.String() + "--XX--\r\n"
+}
+
 func TestRequestBodyMalformedBodiesAreRejected(t *testing.T) {
 	setRequestBodyPolicy(t, config.WAFRequestBodyModeEnforce, config.DefaultWAFRequestBodyInspectLimit, config.WAFRequestBodyOversizeInspectPrefix)
 	e := newRequestBodyTestEngine(t)
@@ -263,6 +273,11 @@ func TestRequestBodyMalformedBodiesAreRejected(t *testing.T) {
 	}{
 		{"invalid json", "application/json", `{"q":`, requestBodyRuleBodyError},
 		{"unterminated multipart", "multipart/form-data; boundary=XX", "--XX\r\nContent-Disposition: form-data; name=\"q\"\r\n\r\nvalue", requestBodyRuleMultipartStrict},
+		// Backends read these bodies differently, so Coraza 3.9.0 reports them.
+		{"multipart file named by filename* only", "multipart/form-data; boundary=XX", "--XX\r\nContent-Disposition: form-data; name=\"q\"; filename*=UTF-8''a.txt\r\n\r\nvalue\r\n--XX--\r\n", requestBodyRuleMultipartStrict},
+		{"apostrophes in an unquoted boundary", "multipart/form-data; boundary=x'y'z", "--x'y'z\r\nContent-Disposition: form-data; name=\"q\"\r\n\r\nvalue\r\n--x'y'z--\r\n", requestBodyRuleMultipartStrict},
+		{"backslash in a multipart field name", "multipart/form-data; boundary=XX", "--XX\r\nContent-Disposition: form-data; name=\"i\\d\"\r\n\r\nvalue\r\n--XX--\r\n", requestBodyRuleMultipartStrict},
+		{"more than 100 files", "multipart/form-data; boundary=XX", multipartFiles(101), requestBodyRuleMultipartStrict},
 	}
 	for _, tc := range cases {
 		req := newBodyRequest(tc.contentType, tc.body)
@@ -270,7 +285,7 @@ func TestRequestBodyMalformedBodiesAreRejected(t *testing.T) {
 		if err != nil {
 			t.Fatalf("%s: InspectRequest() error = %v", tc.name, err)
 		}
-		if d.Interruption == nil || d.Interruption.Status != http.StatusBadRequest || d.RequestBody.Reason != requestBodyReasonParseError {
+		if d.Interruption == nil || d.Interruption.RuleID != tc.ruleID || d.Interruption.Status != http.StatusBadRequest || d.RequestBody.Reason != requestBodyReasonParseError {
 			t.Fatalf("%s: interruption=%+v body=%+v", tc.name, d.Interruption, d.RequestBody)
 		}
 	}
@@ -299,6 +314,14 @@ func TestRequestBodyArgumentsLimit(t *testing.T) {
 	d, err = e.InspectRequest(req)
 	if err != nil || d.Interruption == nil || d.RequestBody.Reason != requestBodyReasonArgumentsLimit {
 		t.Fatalf("1001 body arguments: err=%v interruption=%+v body=%+v", err, d.Interruption, d.RequestBody)
+	}
+
+	// From Coraza 3.9.0 the text and attribute values of an XML body count too.
+	for n, blocked := range map[int]bool{1000: false, 1001: true} {
+		d, err = e.InspectRequest(newBodyRequest("application/xml", "<r>"+strings.Repeat("<a>1</a>", n)+"</r>"))
+		if err != nil || (d.Interruption != nil) != blocked || (blocked && d.RequestBody.Reason != requestBodyReasonArgumentsLimit) {
+			t.Fatalf("%d XML values: err=%v interruption=%+v body=%+v", n, err, d.Interruption, d.RequestBody)
+		}
 	}
 
 	setRequestBodyPolicy(t, config.WAFRequestBodyModeOff, config.DefaultWAFRequestBodyInspectLimit, config.WAFRequestBodyOversizeInspectPrefix)

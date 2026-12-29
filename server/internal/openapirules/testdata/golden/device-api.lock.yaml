@@ -1,6 +1,6 @@
 # Rule ID lock. Keep it with the overrides; it keeps rule IDs stable when the rules are generated again.
 # source sha256: 02ce9c1f314c8c01d47bdefe0d2934a1fc794183958f320b9a9e148aa3e590aa
-# generator: tukuyomi-openapi-rules/3
+# generator: tukuyomi-openapi-rules/4
 # mode: detect
 lock_version: 1
 rule_id_base: 60000

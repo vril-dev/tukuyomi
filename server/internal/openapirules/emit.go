@@ -204,11 +204,13 @@ func (e *emitter) emit() error {
 		// The path rules below read the decoded path, and @restpath reads the
 		// raw one when it holds a "%": an encoded slash or backslash makes them
 		// disagree about where the segments are. No operation is declared for
-		// such a path, so it is answered like any other unknown endpoint.
+		// such a path, so it is answered like any other unknown endpoint. The
+		// escape is read from REQUEST_URI_RAW, because Coraza 3.9.0 decodes
+		// REQUEST_URI.
 		e.comment("=== an encoded slash or backslash in the path ===")
 		e.rule("REQUEST_FILENAME", "@rx "+rxStart+scope+`(?:/|`+rxEnd+")",
 			e.policyActions(separatorID, ir.Policy.UnknownEndpoint, ir.Policy.Mode, statusNotFound, "unknown endpoint", "normalisePath")+",chain")
-		e.chained("REQUEST_URI", "@rx (?i)"+rxStart+`[^?]*%(?:2f|5c)`, "t:none")
+		e.chained("REQUEST_URI_RAW", "@rx (?i)"+rxStart+`[^?]*%(?:2f|5c)`, "t:none")
 	}
 
 	for _, entry := range e.paths() {
@@ -257,7 +259,7 @@ func (e *emitter) emitPath(entry pathEntry, scope string) error {
 	e.line("")
 	e.comment(fmt.Sprintf("=== path %s%s ===", ir.ScopePrefix, entry.path))
 	// @rx decides whether the path matches: it means the same in Coraza 3.8.1
-	// and 3.8.2, whose @restpath arguments differ.
+	// and in later versions, whose @restpath arguments differ.
 	e.rule("REQUEST_FILENAME", "!@rx "+rxStart+scope+restpathPlaceholder.ReplaceAllString(tmpl, `[^?/]+`)+rxEnd,
 		fmt.Sprintf("id:%d,phase:2,t:none,t:normalisePath,pass,nolog,skipAfter:%s", pathID, pathEnd))
 	if hasPathParam(parts) {

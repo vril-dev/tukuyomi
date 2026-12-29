@@ -417,7 +417,9 @@ DB `app_config` の `waf.request_body` で、リクエストボディを WAF に
 - `inspect_limit_bytes`（1024〜1048576、既定 16384）: 読み込んで検査するのは最大でこのバイト数までです。残りのボディはそのまま upstream へ流すため、リクエストごとのメモリー使用量は上限内に収まります。検査の負荷は検査するサイズに比例して増えます。CRS を使う場合、平文で 1 KiB あたりおよそ 4 ms の CPU を使うため、上限を上げるのは 1 リクエストあたりの CPU の増加を許容できる場合に限ってください
 - `oversize_action`: `inspect_prefix`（既定）は先頭の `inspect_limit_bytes` だけを検査し、ボディ全体を転送します。`reject` は転送せずに `413` を返します
 - multipart のアップロードでは、フィールド名、フィールドの値、ファイル名を検査します。ファイルの中身は CRS の引数ルールの照合対象になりません。上限を超える大きなファイルの後ろに置かれたフィールドは検査されません
-- `enforce` では、WAF が解析できないボディ（tukuyomi が上限で切ったものを除く）と、クエリまたはボディの引数が 1000 個を超えるリクエストにも `400` を返します。Coraza は `SecArgumentsLimit` を超えた引数を捨てるためです。`detect` ではドライランのイベントとして記録し、`off` では適用しません
+- `enforce` では、WAF が解析できないボディ（tukuyomi が上限で切ったものを除く）と、クエリまたはボディの引数が 1000 個を超えるリクエストにも `400` を返します。Coraza は `SecArgumentsLimit` を超えた引数を捨てるためです。1.7.6 から、XML のボディでは、テキストと属性の値を 1 つずつ引数として数えます。`detect` ではドライランのイベントとして記録し、`off` では適用しません
+- 1.7.6 から、`enforce` では、ファイルが 100 個を超える multipart のボディと、アプリケーションによって読み方が変わる multipart のボディにも `400` を返します。後者に当たるのは、`filename` が無く `filename*` だけのパート、引用符で囲んだフィールド名の中のバックスラッシュ、引用符の無い `name` や `filename` の中の `{`・`}`・`*`、英数字と `+_-.` 以外の文字を含む引用符の無い boundary です。どちらも、ボディ全体が `inspect_limit_bytes` に収まる場合だけが対象です。上限を上げるには、`tukuyomi.conf` などのベースルールのファイルに `SecUploadFileLimit` や `SecArgumentsLimit` を書きます
+- 1.7.6 から、`REQUEST_URI` には、パーセントエンコーディングを 1 回デコードしたパスとクエリが入ります。受け取ったままの値は `REQUEST_URI_RAW` に入ります。`@rx` の `^` と `$` は、値の先頭と末尾だけに合います。更新後は、`REQUEST_URI` でエンコードされた文字列を探すルール、`REQUEST_URI` に `t:urlDecode` を付けたルール、`^` と `$` が改行ごとに合うことを前提にしたルールを確認してください
 - ルール ID `1090200`〜`1090299` は、tukuyomi が設定済みのルールアセットの後ろに追加するルール用に予約しています。カスタムルールでは使わないでください
 - Center が OpenAPI の仕様書から作るルールは、既定でルール ID `60000`〜`69999` を使います（`policy.rule_id_base`）。詳しくは [OpenAPI 許可ルール](openapi-allow-rules.ja.md) を見てください
 - ランタイムでの可視化は、`/tukuyomi-api/status` の `waf_request_body_mode`、`waf_request_body_inspect_limit_bytes`、`waf_request_body_oversize_action` で確認できます。ボディの判定で決まった遮断とドライランのイベントには、`request_body_reason`（`rule`、`oversize`、`parse_error`、`arguments_limit`）が付きます

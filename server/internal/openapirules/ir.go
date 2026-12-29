@@ -17,7 +17,7 @@ package openapirules
 
 // GeneratorVersion names the output format. It is written into every
 // generated file and changes only when the generated rules change shape.
-const GeneratorVersion = "tukuyomi-openapi-rules/3"
+const GeneratorVersion = "tukuyomi-openapi-rules/4"
 
 // IRVersion is the version of the intermediate representation format.
 const IRVersion = 1

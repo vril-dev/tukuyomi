@@ -66,7 +66,7 @@ skips the remaining paths and continues to the CRS.
 | path in `paths` | `REQUEST_FILENAME` with `t:normalisePath` and `@rx`, anchored with `\A` and `\z`; each path parameter is one segment without `?`, read into `ARGS_PATH` by two `@restpath` rules | none; paths with more fixed segments are tried first, then paths with more fixed text, so `/files/{name}:cancel` comes before `/files/{name}` |
 | method | `REQUEST_METHOD` with `@streq` (or `@rx` when HEAD is accepted for GET) | `405` when the path matches but no method does |
 | path outside every declared path, under the scope prefix | `REQUEST_FILENAME` with `@rx` | `404` |
-| encoded slash (`%2F`) or backslash (`%5C`) in the path under the scope prefix, not in the query | `REQUEST_FILENAME` with `@rx`, chained with `REQUEST_URI` and `@rx` | `404`, as for an unknown endpoint (`policy.unknown_endpoint`) |
+| encoded slash (`%2F`) or backslash (`%5C`) in the path under the scope prefix, not in the query | `REQUEST_FILENAME` with `@rx`, chained with `REQUEST_URI_RAW` and `@rx` | `404`, as for an unknown endpoint (`policy.unknown_endpoint`) |
 | `integer`, `number`, `boolean`, `enum`, known `format` | `@rx` on the value | `400` |
 | `pattern` | `@rx` with the pattern | `400` |
 | integer `minimum` / `maximum` | `@lt` / `@gt` | `400` |
@@ -295,7 +295,7 @@ several rule sets with separate ranges.
 
 The same description, overrides and lock file always produce the same bytes.
 The rule file, the IR, the lock file and every schema start with the sha256
-of the description, the generator version (`tukuyomi-openapi-rules/3`) and
+of the description, the generator version (`tukuyomi-openapi-rules/4`) and
 the mode. For a single uploaded file the sha256 is that of the file, as
 `sha256sum` prints it. For several files it covers each file in path order:
 its name, its length and its contents.
@@ -305,10 +305,11 @@ revision.
 
 ## Coraza behaviour the rules work around
 
-Gateways from 1.7.1 run Coraza 3.8.2; Gateways of 1.7.0 run Coraza 3.8.1.
-The path rules, the parameter checks and the CRS exclusions are written to
-behave the same on both, so Center can deploy them to a mix of versions.
-Where the two differ, the table says so.
+Gateways from 1.7.6 run Coraza 3.9.0, Gateways of 1.7.1 to 1.7.5 run Coraza
+3.8.2, and Gateways of 1.7.0 run Coraza 3.8.1. The path rules, the parameter
+checks and the CRS exclusions are written to behave the same on all of them,
+so Center can deploy them to a mix of versions. Where the versions differ, the
+table says so. What it says about 3.8.2 also applies to 3.9.0.
 
 | Behaviour | How the rules handle it |
 | --- | --- |
@@ -319,14 +320,14 @@ Where the two differ, the table says so.
 | a fixed text such as `(x` is a broken expression for 3.8.1 | generation fails, because a 1.7.0 Gateway would refuse the whole rule file |
 | 3.8.1 reads a rule file only up to a line longer than 65536 bytes, without an error | generation fails instead of writing such a rule |
 | `setvar` on the first rule of a chain runs even when the rest of the chain does not match | the last rule of the chain sets the violation variable |
-| `@rx` adds `(?sm)`, so `^` and `$` match at every line break | value checks use `\A` and `\z`; patterns from the description run with `(?-sm)` |
+| before 3.9.0, `@rx` adds `(?sm)`, so `^` and `$` match at every line break; 3.9.0 adds `(?s)`, so they match only at the start and end of the value | value checks use `\A` and `\z`; patterns from the description run with `(?-sm)` |
 | 3.8.2 expands macros such as `%{tx.name}` in `@rx` | `%` in a pattern from the description is written as `\x{25}` |
 | in 3.8.2, `\s` in `@rx` also matches the vertical tab, and `(?i)` folds ASCII letters only | a pattern from the description keeps its own `\s` and `(?i)`, so such a pattern can accept slightly different values on the two versions |
 | `t:length` counts bytes, while `maxLength` counts characters | the byte length is checked first and only a longer value has its characters counted with `@rx`; above 1000 characters, the RE2 limit, the check counts bytes against four times the limit (`LENGTH_IN_BYTES`) |
 | 3.8.1 leaves `REQUEST_BODY_LENGTH` at `0` under the JSON body processor | the size check also reads `Content-Length` and the length of `TX:json_request_body`. A chunked JSON body that is too large gets `413` from the `size` check in 3.8.2 and from the `size_json` check in 3.8.1; a JSON body cut at the inspection limit gets `413` in 3.8.2 and `400` from the `parse_error` check in 3.8.1 |
 | `@validateSchema` reads the body from `TX:json_request_body` and returns true for a violation; a body that cannot be parsed leaves it silent | the rule matches on a violation, and a separate rule on `REQBODY_ERROR` rejects a body that cannot be parsed |
 | `REQUEST_FILENAME` keeps `//` and `/./` | path rules apply `t:normalisePath` |
-| 3.8.2 `@restpath` takes the segments from the raw path when it holds a `%`, so with an encoded slash in the fixed part of the path no path parameter is read and its checks do not run | a path with `%2F` or `%5C` in the path (not the query) under the scope prefix is rejected as an unknown endpoint before the path rules |
+| 3.8.2 `@restpath` takes the segments from the raw path when it holds a `%`, so with an encoded slash in the fixed part of the path no path parameter is read and its checks do not run | a path with `%2F` or `%5C` in the path (not the query) under the scope prefix is rejected as an unknown endpoint before the path rules. The rule reads `REQUEST_URI_RAW`, because 3.9.0 decodes `REQUEST_URI` |
 | `ctl:ruleRemoveTargetByTag` with `ARGS:id` also removes `ARGS:ID` | the guard that keeps form fields in the CRS ignores case |
 | Coraza lower-cases argument names with Unicode rules, so `ARGS:id` also removes a field named `İd`; `(?i)` does not match it, and in 3.8.2 folds ASCII letters only | the guard also matches every form field name that is not ASCII |
 | `@validateSchema` treats `format` as an annotation | known formats are added to the schema as `pattern` |
@@ -335,6 +336,20 @@ Where the two differ, the table says so.
 Tests in `server/internal/openapirules/coraza_behavior_test.go` pin the
 behaviour of the Coraza version tukuyomi is built with, so a Coraza upgrade
 that changes it fails the tests.
+
+## Upgrading to 1.7.6
+
+Rules generated by 1.7.3 to 1.7.5 (`tukuyomi-openapi-rules/3` in the first
+lines of the rule file) lose one check on Gateways from 1.7.6: a path with
+`%2F` or `%5C` is no longer rejected, and the checks on its path parameters
+may not run. These rules look for the escape in `REQUEST_URI`, which Coraza
+3.9.0 decodes. The other checks work as before.
+
+Rules generated by 1.7.6 look in `REQUEST_URI_RAW` and work on Gateways from
+1.7.0. Upgrade in the order of the next section: Center, then a new revision
+of every rule set, then the Gateways. Without Center, generate the files
+again with the `tukuyomi openapi-rules` command of 1.7.6, passing the same
+`-lock`, and import them before you restart the Gateway.
 
 ## Upgrading from 1.7.0
 

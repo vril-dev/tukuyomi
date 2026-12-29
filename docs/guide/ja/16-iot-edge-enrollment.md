@@ -259,8 +259,8 @@ Gateway が受け付ける Center URL には、いくつかの制約がありま
 1.8.0 より前は、どの `http://` のアドレスも指定できました。そのような Gateway
 は、更新すると **Center に接続しなくなります**。proxy と WAF は動き続けます。
 Center に HTTPS で接続できるようにしてから、`Options > Center Enrollment` を
-開き、`https://` の URL を入力して `Center URL を変更` を押してください。承認は
-そのまま残り、登録トークンは不要です。
+開き、`https://` の URL を入力して `Center URL を変更` を押してください。ホスト名は
+変えられません。承認はそのまま残り、登録トークンは不要です。
 
 ## 16.6　Identity と Fingerprint
 

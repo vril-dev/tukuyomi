@@ -137,7 +137,15 @@ Gateway がたどるリダイレクトは、Center URL とスキーム、ホス�
 1. Center に HTTPS で接続できるようにします。証明書がプライベート CA のものなら、その CA を Gateway の `remote_ssh.gateway.center_tls_ca_bundle_file` に設定し、Gateway を再起動します。
 2. `Options > Center Enrollment` を開き、`https://` の URL を入力して `Center URL を変更` を押します。Gateway は新しいアドレスの Center にデバイスのステータスを問い合わせ、応答があったときだけアドレスを保存します。
 
+ホスト名やアドレスは変えられません。ポートは変えられます。パスは、保存されているパス、パスなし、`/center-api` のどれかです。保存されている URL が IP アドレスの場合など、Center の証明書のホスト名が URL と違うときは、`remote_ssh.gateway.center_tls_server_name` に証明書のホスト名を設定してください。
+
 デバイスの識別子と承認はそのまま残り、登録トークンは不要です。管理 API では、`center_url` だけを本文に入れて `POST /edge/device-auth/enroll` を送ります。
+
+別のホスト名に移す場合は、登録し直します。承認を必須にしている Gateway では、手順 3 が終わるまでプロキシが止まります。
+
+1. `conf/config.json` の `admin.allow_insecure_defaults` を `true` にして Gateway を再起動し、もう一度、元のアドレスの Center に接続できるようにします。
+2. Center でデバイスを失効し、Gateway で `Center 状態を確認` を押します。
+3. `admin.allow_insecure_defaults` を `false` に戻して Gateway を再起動し、新しい URL と新しい登録トークンで承認を申請します。
 
 ## 識別子とフィンガープリント
 

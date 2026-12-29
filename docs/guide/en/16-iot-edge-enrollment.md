@@ -380,7 +380,8 @@ Before 1.8.0, any `http://` address was accepted. After the update, a
 Gateway with such an address **no longer connects to Center**, while its
 proxy and WAF keep working. Make Center reachable over HTTPS, then open
 `Options > Center Enrollment`, enter the `https://` URL and click
-`Change Center URL`. The approval stays, and no enrollment token is needed.
+`Change Center URL`. The host name must stay the same. The approval stays,
+and no enrollment token is needed.
 
 ## 16.6 Identity and fingerprint
 

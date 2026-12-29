@@ -2837,6 +2837,27 @@ func TestCenterURLNeedsHTTPS(t *testing.T) {
 	}
 }
 
+func TestHTTPSCenterURLKeepsTheHost(t *testing.T) {
+	for _, tc := range []struct{ saved, requested, want string }{
+		{"http://center.example.test:9092", "https://center.example.test", "https://center.example.test"},
+		{"http://center.example.test:9092", "https://CENTER.example.test:9443/center-api/v1/enroll", "https://center.example.test:9443/center-api"},
+		{"http://center.example.test/site/center-api", "https://center.example.test/site/center-api", "https://center.example.test/site/center-api"},
+		{"http://192.0.2.10:9092", "https://192.0.2.10:9443", "https://192.0.2.10:9443"},
+		{"http://[2001:db8::1]:9092", "https://[2001:db8::1]", "https://[2001:db8::1]"},
+		{"http://center.example.test", "https://other.example.test", ""},
+		{"http://center.example.test", "https://center.example.test.other.test", ""},
+		{"http://center.example.test", "https://center.example.test@other.test", ""},
+		{"http://center.example.test", "http://127.0.0.1:9092", ""},
+		{"http://center.example.test", "http://center.example.test:9093", ""},
+		{"http://center.example.test", "https://center.example.test/other", ""},
+	} {
+		got, err := httpsCenterURL(tc.saved, tc.requested)
+		if got != tc.want || (err == nil) != (tc.want != "") {
+			t.Fatalf("%s to %s: got %q err=%v want %q", tc.saved, tc.requested, got, err, tc.want)
+		}
+	}
+}
+
 // An update from an earlier version leaves an approved Gateway with an http
 // address of its Center.
 func TestApprovedGatewayChangesARefusedCenterURL(t *testing.T) {
@@ -2849,7 +2870,8 @@ func TestApprovedGatewayChangesARefusedCenterURL(t *testing.T) {
 	store := getLogsStatsStore()
 	identity := newEdgeDeviceIdentityForTest(t)
 	identity.EnrollmentStatus = edgeEnrollmentStatusApproved
-	identity.CenterURL = "http://center.example.test/center-api"
+	// The final dot makes it another name than localhost, which may use http.
+	identity.CenterURL = "http://localhost.:9092/center-api"
 	if err := upsertEdgeDeviceIdentity(store, identity); err != nil {
 		t.Fatal(err)
 	}
@@ -2863,8 +2885,12 @@ func TestApprovedGatewayChangesARefusedCenterURL(t *testing.T) {
 		_, _ = w.Write([]byte(`{"status":"approved"}`))
 	}))
 	t.Cleanup(center.Close)
-	oldCA := config.RemoteSSHGatewayCenterTLSCABundleFile
-	t.Cleanup(func() { config.RemoteSSHGatewayCenterTLSCABundleFile = oldCA })
+	oldCA, oldName := config.RemoteSSHGatewayCenterTLSCABundleFile, config.RemoteSSHGatewayCenterTLSServerName
+	t.Cleanup(func() {
+		config.RemoteSSHGatewayCenterTLSCABundleFile, config.RemoteSSHGatewayCenterTLSServerName = oldCA, oldName
+	})
+	config.RemoteSSHGatewayCenterTLSServerName = "example.com"
+	centerURL := "https://localhost.:" + strconv.Itoa(center.Listener.Addr().(*net.TCPAddr).Port)
 	config.RemoteSSHGatewayCenterTLSCABundleFile = filepath.Join(t.TempDir(), "ca.pem")
 	if err := os.WriteFile(config.RemoteSSHGatewayCenterTLSCABundleFile, pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: center.Certificate().Raw}), 0o600); err != nil {
 		t.Fatal(err)
@@ -2895,19 +2921,23 @@ func TestApprovedGatewayChangesARefusedCenterURL(t *testing.T) {
 	if rec := change("http://192.0.2.10"); rec.Code != http.StatusBadRequest || saved() != identity.CenterURL {
 		t.Fatalf("change to another http address=%d saved=%s", rec.Code, saved())
 	}
-	if rec := change(center.URL); rec.Code != http.StatusBadGateway || saved() != identity.CenterURL {
+	// Another server must not take over the approved device.
+	if rec := change(center.URL); rec.Code != http.StatusBadRequest || saved() != identity.CenterURL || !strings.Contains(rec.Body.String(), "keep the host") {
+		t.Fatalf("change to another host=%d saved=%s body=%s", rec.Code, saved(), rec.Body.String())
+	}
+	if rec := change(centerURL); rec.Code != http.StatusBadGateway || saved() != identity.CenterURL {
 		t.Fatalf("change while the Center does not answer=%d saved=%s", rec.Code, saved())
 	}
 	answer = http.StatusOK
-	rec := change(center.URL)
-	if rec.Code < 200 || rec.Code > 299 || !strings.HasPrefix(saved(), center.URL) {
+	rec := change(centerURL)
+	if rec.Code < 200 || rec.Code > 299 || !strings.HasPrefix(saved(), centerURL) {
 		t.Fatalf("change=%d saved=%s body=%s", rec.Code, saved(), rec.Body.String())
 	}
 	if !strings.Contains(rec.Body.String(), `"center_url_refused":false`) || !strings.Contains(rec.Body.String(), `"enrollment_status":"approved"`) {
 		t.Fatalf("body=%s", rec.Body.String())
 	}
 	// From now on it is an ordinary approved Gateway again.
-	if rec := change("https://other.example.test"); rec.Code < 400 || !strings.HasPrefix(saved(), center.URL) {
+	if rec := change("https://other.example.test"); rec.Code < 400 || !strings.HasPrefix(saved(), centerURL) {
 		t.Fatalf("change of an accepted address=%d saved=%s", rec.Code, saved())
 	}
 }

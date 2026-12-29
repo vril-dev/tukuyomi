@@ -849,8 +849,8 @@ func enrollEdgeDevice(ctx context.Context, req edgeDeviceEnrollmentRequest) (edg
 
 // changeRefusedEdgeCenterURL gives an enrolled Gateway the https address of its
 // Center when the saved address is refused. The Center already knows the
-// device, so this takes no enrollment token. The saved address changes only
-// after the Center has answered at the new one.
+// device, so this takes no enrollment token, and the host stays the same. The
+// saved address changes only after the Center has answered at the new one.
 func changeRefusedEdgeCenterURL(ctx context.Context, req edgeDeviceEnrollmentRequest) (edgeDeviceAuthStatusResponse, error) {
 	edgeDeviceCenterRefreshMu.Lock()
 	defer edgeDeviceCenterRefreshMu.Unlock()
@@ -863,7 +863,11 @@ func changeRefusedEdgeCenterURL(ctx context.Context, req edgeDeviceEnrollmentReq
 	if err != nil {
 		return edgeDeviceAuthStatusResponse{}, err
 	}
-	candidates, err := centerDeviceStatusURLCandidates(req.CenterURL)
+	centerURL, err := httpsCenterURL(identity.CenterURL, req.CenterURL)
+	if err != nil {
+		return edgeDeviceAuthStatusResponse{}, edgeEnrollmentError{status: http.StatusBadRequest, message: err.Error()}
+	}
+	candidates, err := centerDeviceStatusURLCandidates(centerURL)
 	if err != nil {
 		return edgeDeviceAuthStatusResponse{}, edgeEnrollmentError{status: http.StatusBadRequest, message: err.Error()}
 	}
@@ -1596,6 +1600,47 @@ func centerURLRefused(centerURL string) bool {
 	}
 	_, err := normalizeCenterDeviceAPIBaseURL(centerURL)
 	return errors.Is(err, errCenterURLNeedsHTTPS)
+}
+
+// httpsCenterURL returns the https address of the Center at saved. The host
+// comes from saved, and only the port and a known path from requested: whoever
+// changes the address must not lead an approved device to another server.
+func httpsCenterURL(saved, requested string) (string, error) {
+	normalized, err := normalizeCenterDeviceAPIBaseURL(requested)
+	if err != nil {
+		return "", err
+	}
+	next, err := url.Parse(normalized)
+	if err != nil {
+		return "", err
+	}
+	current, err := url.Parse(strings.TrimSpace(saved))
+	if err != nil {
+		return "", err
+	}
+	currentPath, err := normalizeCenterDeviceAPIBasePath(current.Path)
+	if err != nil {
+		return "", err
+	}
+	if next.Scheme != "https" || !strings.EqualFold(next.Hostname(), current.Hostname()) {
+		return "", fmt.Errorf("the new center URL must use https and keep the host %s", current.Hostname())
+	}
+	host := current.Hostname()
+	if next.Port() != "" {
+		port, err := strconv.ParseUint(next.Port(), 10, 16)
+		if err != nil {
+			return "", fmt.Errorf("center URL port is invalid")
+		}
+		host = net.JoinHostPort(host, strconv.FormatUint(port, 10))
+	} else if strings.Contains(host, ":") {
+		host = "[" + host + "]"
+	}
+	for _, known := range []string{currentPath, "", centerProtectedDefaultGatewayAPIPath} {
+		if next.Path == known {
+			return (&url.URL{Scheme: "https", Host: host, Path: known}).String(), nil
+		}
+	}
+	return "", fmt.Errorf("the new center URL must keep the path of the saved one, or have none or %s", centerProtectedDefaultGatewayAPIPath)
 }
 
 func normalizeCenterDeviceAPIBaseURL(raw string) (string, error) {

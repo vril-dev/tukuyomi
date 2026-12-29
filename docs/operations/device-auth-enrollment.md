@@ -247,9 +247,23 @@ reason and lets you enter the `https://` URL of the same Center:
    `Change Center URL`. Gateway asks Center for the device status at the new
    address and saves the address only when Center answers.
 
+The host name or address must stay the same. The port can change, and the path can
+be the saved one, none, or `/center-api`. When the certificate of Center names
+another host, for example because the saved URL has an IP address, set
+`remote_ssh.gateway.center_tls_server_name` to that name.
+
 The device keeps its identity and its approval, and no enrollment token is needed.
 The same request in the admin API is `POST /edge/device-auth/enroll` with only
 `center_url` in the body.
+
+To move the device to another host name, enroll it again. A Gateway that requires
+approval stops its proxy until step 3 is done:
+
+1. Set `admin.allow_insecure_defaults` to `true` in `conf/config.json` and restart
+   Gateway, so that it reaches Center at the old address once more.
+2. Revoke the device in Center, and click `Check Center status` on the Gateway.
+3. Set `admin.allow_insecure_defaults` back to `false`, restart Gateway, and request
+   the approval with the new URL and a new enrollment token.
 
 ## Identity and Fingerprint
 

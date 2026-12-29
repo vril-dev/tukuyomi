@@ -1085,7 +1085,7 @@ export default function OptionsPanel() {
               ) : null}
               {edgeCanChangeCenterURL ? (
                 <p className="mt-1 text-xs text-amber-800">
-                  {tx("The saved Center URL uses http, so this Gateway does not connect to Center. Enter the https URL of the same Center. The approval stays, and no enrollment token is needed.")}
+                  {tx("The saved Center URL uses http, so this Gateway does not connect to Center. Enter the https URL with the same host name. The approval stays, and no enrollment token is needed.")}
                 </p>
               ) : null}
               {edgeEnrollmentStatus === "approved" ? (

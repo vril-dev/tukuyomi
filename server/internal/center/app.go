@@ -24,6 +24,7 @@ import (
 	"tukuyomi/internal/handler"
 	"tukuyomi/internal/middleware"
 	"tukuyomi/internal/observability"
+	"tukuyomi/internal/sendtimeout"
 )
 
 const (
@@ -280,6 +281,7 @@ func Run(ctx context.Context, cfg RuntimeConfig) error {
 		return fmt.Errorf("listen center: %w", err)
 	}
 	defer listener.Close()
+	listener = sendtimeout.Listener(listener, config.ServerSendTimeout)
 
 	srv := &http.Server{
 		Addr:              addr,

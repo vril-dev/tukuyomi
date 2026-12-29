@@ -63,16 +63,24 @@ Env typically required for container startup:
 - `server.read_timeout_sec`: inbound read budget for request line +
   headers + body in total. On HTTP/3, from 1.7.3, the limit applies
   to each request body separately and starts after the headers arrive.
-- `server.write_timeout_sec`: upper bound for response write. The default is
-  0 (no limit); only when you set it does tukuyomi close the connection of a
-  slow client.
+- `server.write_timeout_sec`: upper bound for the time of a whole response. The
+  default is 0 (no limit). When you set it, it also ends long downloads and
+  event streams.
+- `server.send_timeout_sec`: closes a response when the client accepts no data
+  for this long (default 60, at most 3600; `0` means the default). Every write
+  that makes progress starts it again, so long downloads and event streams are
+  not limited. It covers HTTP/1.1, WebSocket, HTTP/2 and HTTP/3 streams, the
+  admin listener and the Center.
 - `server.idle_timeout_sec`: upper bound for keep-alive idle between
   requests.
 - `server.graceful_shutdown_timeout_sec`: upper bound for draining
   live connections on deploy / reload. **Force-close after the
   budget.**
 - `server.max_header_bytes`: upper bound for the request line and
-  headers together (default 1 MiB, kept between 1 KiB and 16 MiB).
+  headers together (default 64 KiB, kept between 1 KiB and 16 MiB). The
+  WAF inspects all of it, so a large value lets one request take seconds
+  of CPU time. The default was 1 MiB before 1.8.0, and settings saved by
+  an earlier version keep that value: lower it in the settings.
   Over HTTP/1, a request line that alone is over the bound gets `414`,
   a longer header block gets `431`, and the connection is closed.
   HTTP/2 and HTTP/3 use it as the header list limit.

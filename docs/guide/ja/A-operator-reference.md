@@ -59,13 +59,19 @@ container 起動で通常必要になる env:
 - `server.read_timeout_sec`: request line + header + body 全体の inbound
   read budget。1.7.3 から、HTTP/3 では header を受け取った後、request
   ごとに body の読み取りにこの上限を適用する
-- `server.write_timeout_sec`: response write の上限。既定は 0（上限なし）で、
-  設定したときだけ、slow client の接続を close する
+- `server.write_timeout_sec`: response 全体にかかる時間の上限。既定は 0（上限なし）。
+  設定すると、時間のかかる download や event stream も打ち切られる
+- `server.send_timeout_sec`: client がデータをまったく受け取らない時間の上限
+  （既定 60 秒、最大 3600 秒。`0` は既定値）。超えると response を打ち切る。書き込みが
+  少しでも進むたびに数え直すので、長い download や event stream は制限しない。対象は
+  HTTP/1.1、WebSocket、HTTP/2 と HTTP/3 の stream、管理 listener、Center
 - `server.idle_timeout_sec`: keep-alive の request 間 idle 時間の上限
 - `server.graceful_shutdown_timeout_sec`: deploy / reload 時に live
   connection を drain する上限。**超過後は force close**
 - `server.max_header_bytes`: request line と header を合わせた上限（既定
-  1 MiB、1 KiB〜16 MiB の範囲に収める）。HTTP/1 では、request line だけで
+  64 KiB、1 KiB〜16 MiB の範囲に収める）。WAF はこの全体を検査するので、大きくすると
+  1 件の request が秒単位の CPU 時間を使える。1.8.0 より前の既定は 1 MiB で、前の版で
+  保存した設定にはその値が残るため、設定画面で下げる。HTTP/1 では、request line だけで
   上限を超えると `414`、header まで含めて超えると `431` を返し、connection を
   閉じる。HTTP/2・HTTP/3 では header list の上限として使う
 - `server.max_header_count`: public request 1 件の header field 数の上限

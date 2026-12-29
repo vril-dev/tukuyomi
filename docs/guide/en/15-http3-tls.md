@@ -85,9 +85,11 @@ boundary**:
   request line + headers + body in total**. On HTTP/3, from 1.7.3,
   the limit applies to each request body separately and starts after
   the headers arrive.
-- `server.write_timeout_sec` is the **upper bound on response
-  write**. The default is 0 (no limit); only when you set it does
-  tukuyomi close the connection of a slow client.
+- `server.write_timeout_sec` is the **upper bound on the time of a
+  whole response**. The default is 0 (no limit).
+- `server.send_timeout_sec` closes a response when the client
+  **accepts no data** for this long. The default is 60 seconds; a
+  response that moves on is not limited.
 - `server.idle_timeout_sec` is the **upper bound on keep-alive idle
   between requests**.
 - `server.graceful_shutdown_timeout_sec` is the upper bound on
@@ -281,9 +283,9 @@ fronting LB; for direct exposure it pays to run this once.
 - ACME auto TLS is configured on TLS bindings. **Port 80 reachability is
   required** for HTTP-01, and the certificate cache lives under the
   `acme/` namespace of `persistent_storage`.
-- Inbound timeouts are bounded by **five settings**:
+- Inbound timeouts are bounded by **six settings**:
   `read_header_timeout_sec` / `read_timeout_sec` /
-  `write_timeout_sec` / `idle_timeout_sec` /
+  `write_timeout_sec` / `send_timeout_sec` / `idle_timeout_sec` /
   `graceful_shutdown_timeout_sec`.
 - For direct HTTP/3 exposure, **open both TCP and UDP**.
 - Validate HTTP/3 via the dedicated **`make http3-public-entry-smoke`**.

@@ -223,8 +223,13 @@ defaults:
   no empty chunked body to an HTTP/1 upstream and no empty DATA frame to
   an HTTP/2 upstream. `POST`, `PUT` and `PATCH` without a body carry
   `Content-Length: 0`.
-- Trailers that an HTTP/2 or HTTP/3 client announces in the `Trailer` header
-  are forwarded to an HTTP/2 or HTTP/1 upstream, whether or not the request
+- Request trailers are not forwarded by default: they arrive after the body, when
+  the WAF has decided and the request is already at the upstream. Set
+  `server.forward_request_trailers=true` if an application reads them. (Versions
+  1.7.4 to 1.7.6 always forwarded those of HTTP/2 and HTTP/3 clients. Response
+  trailers, which gRPC uses, are not affected.)
+- With that setting, trailers that an HTTP/2 or HTTP/3 client announces in the
+  `Trailer` header are forwarded to an HTTP/2 or HTTP/1 upstream, whether or not the request
   has body data. The Gateway reads their values when the body ends, so they
   can carry a value that the client knows only then, such as a checksum or a
   final status. A request that announces trailers goes to an HTTP/1 upstream

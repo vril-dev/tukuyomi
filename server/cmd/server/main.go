@@ -21,6 +21,7 @@ import (
 	"tukuyomi/internal/middleware"
 	"tukuyomi/internal/observability"
 	"tukuyomi/internal/overloadstate"
+	"tukuyomi/internal/sendtimeout"
 	"tukuyomi/internal/serverruntime"
 	"tukuyomi/internal/waf"
 )
@@ -428,11 +429,16 @@ func runServerWithConfig(workerReady *workerReadyNotifier, configLoaded bool) {
 		ReadTimeout:       config.ServerReadTimeout,
 		ReadHeaderTimeout: config.ServerReadHeaderTimeout,
 		WriteTimeout:      config.ServerWriteTimeout,
+		SendTimeout:       config.ServerSendTimeout,
 		IdleTimeout:       config.ServerIdleTimeout,
 		MaxHeaderBytes:    config.ServerMaxHeaderBytes,
 		MaxHeaderCount:    config.ServerMaxHeaderCount,
 	}
 	handler.RegisterNativeHTTP1ServerMetricsSource(publicSrv)
+	if config.ServerMaxHeaderBytes > config.DefaultServerMaxHeaderBytes {
+		// Settings of earlier versions hold their default of 1 MiB.
+		log.Printf("[SERVER][WARN] server.max_header_bytes=%d lets one request take seconds of WAF inspection; the default is %d", config.ServerMaxHeaderBytes, config.DefaultServerMaxHeaderBytes)
+	}
 	serverruntime.ResetHTTP2Status()
 	serverruntime.ResetHTTP3Status()
 	if splitAdminListener {
@@ -440,7 +446,7 @@ func runServerWithConfig(workerReady *workerReadyNotifier, configLoaded bool) {
 		if err != nil {
 			fatalf("[FATAL] create admin listener: %v", err)
 		}
-		adminListener = lifecycle.TrackListener("admin", adminListener)
+		adminListener = sendtimeout.Listener(lifecycle.TrackListener("admin", adminListener), config.ServerSendTimeout)
 		adminSrv := &http.Server{
 			Addr:              config.AdminListenAddr,
 			Handler:           adminEngine,
@@ -548,10 +554,11 @@ func runServerWithConfig(workerReady *workerReadyNotifier, configLoaded bool) {
 			http2Status := serverruntime.HTTP2StatusSnapshot()
 			log.Printf("[SERVER] http2 enabled advertised=%t", http2Status.Advertised)
 		}
-		log.Printf("[SERVER] read_timeout=%s read_header_timeout=%s write_timeout=%s idle_timeout=%s max_header_bytes=%d max_header_count=%d max_cookie_bytes=%d max_cookie_pairs=%d",
+		log.Printf("[SERVER] read_timeout=%s read_header_timeout=%s write_timeout=%s send_timeout=%s idle_timeout=%s max_header_bytes=%d max_header_count=%d max_cookie_bytes=%d max_cookie_pairs=%d",
 			config.ServerReadTimeout,
 			config.ServerReadHeaderTimeout,
 			config.ServerWriteTimeout,
+			config.ServerSendTimeout,
 			config.ServerIdleTimeout,
 			config.ServerMaxHeaderBytes,
 			config.ServerMaxHeaderCount,
@@ -578,10 +585,11 @@ func runServerWithConfig(workerReady *workerReadyNotifier, configLoaded bool) {
 	}
 
 	log.Printf("[INFO] starting server on %s inherited=%t engine=native_http1", config.ListenAddr, publicInherited)
-	log.Printf("[SERVER] read_timeout=%s read_header_timeout=%s write_timeout=%s idle_timeout=%s max_header_bytes=%d max_header_count=%d max_cookie_bytes=%d max_cookie_pairs=%d",
+	log.Printf("[SERVER] read_timeout=%s read_header_timeout=%s write_timeout=%s send_timeout=%s idle_timeout=%s max_header_bytes=%d max_header_count=%d max_cookie_bytes=%d max_cookie_pairs=%d",
 		config.ServerReadTimeout,
 		config.ServerReadHeaderTimeout,
 		config.ServerWriteTimeout,
+		config.ServerSendTimeout,
 		config.ServerIdleTimeout,
 		config.ServerMaxHeaderBytes,
 		config.ServerMaxHeaderCount,

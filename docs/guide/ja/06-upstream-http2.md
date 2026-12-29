@@ -217,7 +217,12 @@ Status API では、現在の HTTP/2 / h2c 関連設定を次の field で確認
   HTTP/1 の upstream には空の chunked body を送らず、HTTP/2 の upstream には
   空の DATA frame を送らない。body の無い `POST`、`PUT`、`PATCH` には
   `Content-Length: 0` を付ける
-- HTTP/2 または HTTP/3 の client が `Trailer` header で予告した trailer は、
+- request の trailer は、既定では転送しない。trailer は body の後に届くため、その
+  ときには WAF の判定が終わり、request はすでに upstream に届いている。アプリが
+  trailer を読む場合は `server.forward_request_trailers=true` を設定する（1.7.4〜1.7.6 は、
+  HTTP/2 と HTTP/3 の client の trailer を常に転送していた）。gRPC が使う response の
+  trailer には影響しない
+- この設定を有効にした場合、HTTP/2 または HTTP/3 の client が `Trailer` header で予告した trailer は、
   body のデータの有無にかかわらず、HTTP/2 と HTTP/1 のどちらの upstream へも
   転送する。値は body の終わりで読むので、client が最後にしか分からない値
   （チェックサムや最終ステータスなど）も届く。trailer を予告した request は、

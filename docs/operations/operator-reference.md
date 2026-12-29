@@ -55,13 +55,23 @@ Container startup usually needs only:
   helper remain separate control/edge helpers.
 - `server.read_header_timeout_sec` applies only to the request line and headers.
 - `server.read_timeout_sec` limits the time to read the request line, headers and body. On HTTP/3, from 1.7.3, the limit applies to each request body separately and starts after the headers arrive.
-- `server.write_timeout_sec` bounds response writes. The default is 0 (no
-  limit); only when you set it is a slow client closed rather than allowed to
-  hold a data-plane goroutine indefinitely.
+- `server.write_timeout_sec` bounds the time of a whole response. The default is 0
+  (no limit). When you set it, it also ends long downloads and event streams.
+- `server.send_timeout_sec` closes a response when the client accepts no data for
+  this long (default 60, at most 3600; `0` means the default). Every write that
+  makes progress starts it again, so long downloads and event streams are not
+  limited, and a pause of the upstream does not count. It covers HTTP/1.1,
+  WebSocket and other upgraded connections, HTTP/2 and HTTP/3 streams, the admin
+  listener and the Center. Before 1.8.0, a client that stopped reading could
+  hold its upstream connection without limit.
 - `server.idle_timeout_sec` bounds keep-alive idle time between requests.
 - `server.graceful_shutdown_timeout_sec` bounds deploy/reload drain time before force-closing live connections.
 - `server.max_header_bytes` bounds the request line and headers together
-  (default 1 MiB, kept between 1 KiB and 16 MiB). Over HTTP/1, a request line
+  (default 64 KiB, kept between 1 KiB and 16 MiB). The WAF inspects all of it: a
+  query of 1 MiB took it about 5 seconds of CPU time in a test, one of 64 KiB about
+  0.3 seconds. The default was 1 MiB before 1.8.0, and settings saved by an
+  earlier version keep that value: lower it in the settings. A warning in the
+  startup log names a larger value. Over HTTP/1, a request line
   that alone is over the bound gets `414 URI Too Long`, a longer header block
   gets `431 Request Header Fields Too Large`, and the connection is closed.
   HTTP/2 and HTTP/3 use it as the header list limit.

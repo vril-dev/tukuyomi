@@ -574,7 +574,13 @@ Request body inspection (since 1.6.0, applied after a restart):
   `inspect_limit_bytes` (1 KiB to 1 MiB); the rest streams through.
   `oversize_action: reject` answers `413` instead.
 - `enforce` also answers `400` for unparseable bodies and for more than
-  1000 arguments.
+  1000 arguments. From 1.7.6, each text and attribute value of an XML body
+  counts as an argument. A multipart body that fits within
+  `inspect_limit_bytes` also gets `400` for more than 100 files, or when
+  applications can read it in different ways (such as a part with
+  `filename*` but no `filename`). Set
+  `SecArgumentsLimit` or `SecUploadFileLimit` in a base rule file to raise
+  the limits.
 - Rule IDs `1090200` to `1090299` are reserved for tukuyomi.
 - Rules generated from OpenAPI descriptions in Center use `60000` to
   `69999` by default.

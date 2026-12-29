@@ -529,7 +529,13 @@ request body の検査（1.6.0 から。再起動後に反映）:
 - form、multipart、JSON、XML の body を `inspect_limit_bytes`（1 KiB〜
   1 MiB）まで検査し、残りはそのまま流す。`oversize_action: reject` なら
   代わりに `413` を返す
-- `enforce` では、解析できない body と 1000 個を超える引数にも `400` を返す
+- `enforce` では、解析できない body と 1000 個を超える引数にも `400` を返す。
+  1.7.6 からは、XML の body のテキストと属性の値も 1 つずつ引数として数える。
+  `inspect_limit_bytes` に収まる multipart の body では、ファイルが 100 個を
+  超える場合と、`filename` が無く `filename*` だけの part のように、
+  アプリケーションによって読み方が変わる場合にも `400` を返す。上限を上げる
+  には、base rule のファイルに `SecArgumentsLimit` や `SecUploadFileLimit` を
+  書く
 - rule ID `1090200`〜`1090299` は tukuyomi 用に予約
 - Center が OpenAPI の仕様書から作るルールは、既定で rule ID `60000`〜`69999` を使う
 

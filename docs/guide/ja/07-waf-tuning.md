@@ -159,6 +159,15 @@ HTTP/3 の request でも同じ形になるため、`@beginsWith /...` の条件
 protocol でも同じ request に一致します。host 名で絞りたいときは
 `REQUEST_HEADERS:Host` を使います。
 
+1.7.6 からは、`REQUEST_URI` も `REQUEST_FILENAME` と同じく、`%XX` を 1 回
+decode した値になります。たとえば `/%61pi/legacy/run` への request も
+`@beginsWith /api/legacy/` に一致します。受け取ったままの path と query は
+`REQUEST_URI_RAW` に入ります。`@rx` の `^` と `$` は、値全体の先頭と末尾だけに
+一致します。更新後は custom rule を確認してください。`%2e` のように encode
+された文字列を探す条件は `REQUEST_URI_RAW` に移します。`REQUEST_URI` に付けた
+`t:urlDecode` は、2 回 decode したい場合を除いて外します。`^` と `$` を改行ごとに
+一致させたい pattern には `(?m)` を付けます。
+
 1.7.3 からは、`REQUEST_HEADERS:Transfer-Encoding` を見る rule で、HTTP/2 や
 HTTP/3 の `Content-Length` の無い body も検出できます。Gateway が WAF にだけ
 `chunked` を渡します。更新後は、この header を見る custom rule と、`GET` や

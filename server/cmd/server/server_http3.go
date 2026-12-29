@@ -14,6 +14,7 @@ import (
 
 	"tukuyomi/internal/config"
 	"tukuyomi/internal/handler"
+	"tukuyomi/internal/sendtimeout"
 	"tukuyomi/internal/serverruntime"
 )
 
@@ -42,7 +43,7 @@ func buildManagedServerHTTP3ServerForAddr(listenAddr string, tlsConfig *tls.Conf
 	}
 	srv := &http3.Server{
 		Addr:           listenAddr,
-		Handler:        handler.WithProxyResponseAbort(wrapHTTP3RequestHandler(appHandler, config.ServerReadTimeout)),
+		Handler:        sendtimeout.Handler(handler.WithProxyResponseAbort(wrapHTTP3RequestHandler(appHandler, config.ServerReadTimeout)), config.ServerSendTimeout, 0),
 		TLSConfig:      tlsConfig.Clone(),
 		MaxHeaderBytes: config.ServerMaxHeaderBytes,
 		IdleTimeout:    config.ServerIdleTimeout,

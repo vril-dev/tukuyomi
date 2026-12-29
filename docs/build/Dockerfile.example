@@ -62,7 +62,13 @@ RUN find /app/conf -type f -name '*.bak' -delete \
     && WAF_RULE_ASSET_FS_ROOT=/app/data/tmp/waf-import WAF_CONFIG_FILE=/app/conf/config.json /app/tukuyomi db-import-waf-rule-assets \
     && GATEWAY_PREVIEW_PUBLIC_ADDR=:9090 GATEWAY_PREVIEW_ADMIN_ADDR= WAF_CONFIG_FILE=/app/conf/config.json /app/tukuyomi db-import-preview \
     && rm -rf /app/data/tmp/waf-import \
-    && touch /app/conf/crs-disabled.conf
+    && touch /app/conf/crs-disabled.conf \
+    && addgroup -g 10001 tukuyomi \
+    && adduser -D -H -h /app -u 10001 -G tukuyomi tukuyomi \
+    && chown -R tukuyomi:tukuyomi /app/conf /app/db /app/audit /app/cache /app/data
+
+# Directories that are mounted over these need the same owner.
+USER 10001:10001
 
 ENV WAF_CONFIG_FILE=/app/conf/config.json
 

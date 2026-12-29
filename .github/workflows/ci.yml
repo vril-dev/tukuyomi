@@ -235,6 +235,8 @@ jobs:
           mv "${tmp_proxy}" data/conf/proxy.json
 
       - name: Import startup config and WAF assets into DB
+        env:
+          WAF_ADMIN_PASSWORD: "ci-smoke-admin-password"
         run: |
           make db-import
           make crs-install
@@ -244,7 +246,7 @@ jobs:
           WAF_LISTEN_PORT: "9090"
           WAF_API_KEY_PRIMARY: "dev-only-change-this-key-please"
           TUKUYOMI_ADMIN_BOOTSTRAP_USERNAME: "admin"
-          TUKUYOMI_ADMIN_BOOTSTRAP_PASSWORD: "dev-only-change-this-password-please"
+          TUKUYOMI_ADMIN_BOOTSTRAP_PASSWORD: "ci-smoke-admin-password"
           TUKUYOMI_ADMIN_BOOTSTRAP_EMAIL: "admin@example.test"
         run: |
           set -euo pipefail

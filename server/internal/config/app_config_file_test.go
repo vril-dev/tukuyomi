@@ -5,6 +5,7 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 )
 
 const testRemoteSSHCenterSigningPublicKey = "ed25519:AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA="
@@ -558,5 +559,31 @@ func TestRequestHeaderLimitsLoadAndApply(t *testing.T) {
 				t.Fatalf("loadAppConfigFile err=%v want the resource limit error", err)
 			}
 		})
+	}
+}
+
+// A new installation gets these limits. A setting that an earlier version did
+// not store gets them too, and 0 means the default.
+func TestSendTimeoutAndHeaderSizeDefaults(t *testing.T) {
+	prevSend, prevBytes := ServerSendTimeout, ServerMaxHeaderBytes
+	t.Cleanup(func() { ServerSendTimeout, ServerMaxHeaderBytes = prevSend, prevBytes })
+	for raw, want := range map[string]time.Duration{
+		`{}`:                                  60 * time.Second,
+		`{"server":{"send_timeout_sec":0}}`:   60 * time.Second,
+		`{"server":{"send_timeout_sec":300}}`: 300 * time.Second,
+	} {
+		cfg, err := DecodeAppConfigRaw([]byte(raw))
+		if err != nil {
+			t.Fatal(err)
+		}
+		applyAppConfig(cfg)
+		if ServerSendTimeout != want || ServerMaxHeaderBytes != 64<<10 {
+			t.Errorf("%s: send timeout=%v max header bytes=%d want %v 65536", raw, ServerSendTimeout, ServerMaxHeaderBytes, want)
+		}
+	}
+	negative := defaultAppConfigFile()
+	negative.Server.SendTimeoutSec = -1
+	if _, err := NormalizeAndValidateAppConfigFile(negative); err == nil {
+		t.Error("a negative send_timeout_sec was accepted")
 	}
 }

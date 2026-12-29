@@ -3,11 +3,14 @@ package handler
 import (
 	"bytes"
 	"encoding/json"
+	"errors"
 	"io"
+	"log"
 	"net/http"
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"regexp"
 	"strconv"
 	"strings"
 	"sync"
@@ -16,6 +19,8 @@ import (
 
 	"github.com/gin-gonic/gin"
 	"tukuyomi/internal/adminauth"
+	"tukuyomi/internal/adminguard"
+	"tukuyomi/internal/adminseed"
 	"tukuyomi/internal/config"
 	"tukuyomi/internal/middleware"
 )
@@ -306,8 +311,52 @@ func TestAdminAuthRequiresPasswordChangeForSessionsAndTokens(t *testing.T) {
 	}
 	res = httptest.NewRecorder()
 	r.ServeHTTP(res, tokenReq)
-	if res.Code != http.StatusOK {
-		t.Fatalf("token after password change status=%d body=%s", res.Code, res.Body.String())
+	if res.Code != http.StatusUnauthorized {
+		t.Fatalf("token after password change status=%d body=%s want 401", res.Code, res.Body.String())
+	}
+}
+
+func TestAdminAPITokensAreLimitedAndOldOnesRemoved(t *testing.T) {
+	store := setupAdminPasswordCheckTest(t)
+	now := time.Unix(1_800_000_000, 0).UTC()
+	create := func(at time.Time, expiresAt *time.Time) (int64, error) {
+		_, id, err := store.createAdminPersonalAccessToken(1, "label", []string{"admin:read"}, expiresAt, config.AdminSessionSecret, at)
+		return id, err
+	}
+	expiry := now.Add(time.Hour)
+	expired, err := create(now, &expiry)
+	if err != nil {
+		t.Fatal(err)
+	}
+	revoked, err := create(now, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := store.revokeAdminPersonalAccessToken(1, revoked, now); err != nil {
+		t.Fatal(err)
+	}
+	later := now.Add(2 * time.Hour)
+	for i := 0; i < maxActiveAdminAPITokens; i++ {
+		if _, err := create(later, nil); err != nil {
+			t.Fatalf("token %d: %v", i+1, err)
+		}
+	}
+	if _, err := create(later, nil); !errors.Is(err, errAdminAuthTokenLimit) {
+		t.Fatalf("one token too many: err=%v", err)
+	}
+	for _, id := range []int64{expired, revoked} {
+		if _, found, err := store.loadAdminPersonalAccessToken(1, id, later); err != nil || !found {
+			t.Fatalf("token %d left the list early: found=%v err=%v", id, found, err)
+		}
+	}
+	_, _ = create(now.Add(adminAPITokenHistoryTTL+2*time.Hour), nil)
+	for _, id := range []int64{expired, revoked} {
+		if _, found, err := store.loadAdminPersonalAccessToken(1, id, later); err != nil || found {
+			t.Fatalf("token %d is kept after %v: found=%v err=%v", id, adminAPITokenHistoryTTL, found, err)
+		}
+	}
+	if tokens, err := store.listAdminPersonalAccessTokens(1, later); err != nil || len(tokens) != maxActiveAdminAPITokens {
+		t.Fatalf("tokens=%d err=%v want the %d without an end", len(tokens), err, maxActiveAdminAPITokens)
 	}
 }
 
@@ -969,6 +1018,55 @@ func TestImportAdminUsersSeedStorageCreatesInitialOwner(t *testing.T) {
 	}
 }
 
+// The bundled seed holds no password: the import makes one and shows it once.
+func TestImportBundledAdminUsersSeedGeneratesPassword(t *testing.T) {
+	store := initConfigDBStoreForTest(t)
+	t.Setenv("WAF_DB_IMPORT_SEED_BUNDLE_FILE", filepath.Join("..", "..", "..", "seeds", "conf", "config-bundle.json"))
+	var logged bytes.Buffer
+	log.SetOutput(&logged)
+	t.Cleanup(func() { log.SetOutput(os.Stderr) })
+
+	if err := importAdminUsersSeedStorage(); err != nil {
+		t.Fatal(err)
+	}
+	match := regexp.MustCompile(`generated password: (\S+)`).FindStringSubmatch(logged.String())
+	if match == nil {
+		t.Fatalf("the generated password was not shown: %s", logged.String())
+	}
+	now := time.Now().UTC()
+	principal, ok, err := store.authenticateAdminPassword("admin", match[1], now)
+	if err != nil || !ok || !principal.MustChangePassword {
+		t.Fatalf("shown password: ok=%v must_change=%v err=%v", ok, principal.MustChangePassword, err)
+	}
+	if _, ok, _ := store.authenticateAdminPassword("admin", adminseed.PublishedPassword, now); ok {
+		t.Fatal("the published password signs in")
+	}
+	logged.Reset()
+	if err := importAdminUsersSeedStorage(); err != nil || logged.Len() != 0 {
+		t.Fatalf("second import: err=%v log=%s", err, logged.String())
+	}
+}
+
+func TestImportAdminUsersSeedUsesOwnerFromEnv(t *testing.T) {
+	store := initConfigDBStoreForTest(t)
+	t.Setenv("WAF_DB_IMPORT_SEED_BUNDLE_FILE", filepath.Join("..", "..", "..", "seeds", "conf", "config-bundle.json"))
+	t.Setenv(AdminBootstrapUsernameEnv, "boss")
+	t.Setenv(AdminBootstrapPasswordEnv, adminseed.PublishedPassword)
+	if err := importAdminUsersSeedStorage(); err == nil || !strings.Contains(err.Error(), AdminBootstrapPasswordEnv) {
+		t.Fatalf("published password in the environment: err=%v", err)
+	}
+	t.Setenv(AdminBootstrapPasswordEnv, "correct horse battery staple")
+	if err := importAdminUsersSeedStorage(); err != nil {
+		t.Fatal(err)
+	}
+	if count, err := store.countAdminUsers(); err != nil || count != 1 {
+		t.Fatalf("users=%d err=%v want only the owner of the environment", count, err)
+	}
+	if _, ok, err := store.authenticateAdminPassword("boss", "correct horse battery staple", time.Now().UTC()); err != nil || !ok {
+		t.Fatalf("owner of the environment: ok=%v err=%v", ok, err)
+	}
+}
+
 func TestPrepareAdminUsersSeedRejectsPasswordChangeDisabled(t *testing.T) {
 	raw := []byte(`{
   "users": [
@@ -1498,6 +1596,59 @@ func TestAdminLoginTooLongPasswordIsUnauthorized(t *testing.T) {
 	RegisterAdminAuthRoutes(r)
 	if res := postAdminLoginForTest(r, "admin", strings.Repeat("a", 1025)); res.Code != http.StatusUnauthorized {
 		t.Fatalf("status=%d body=%s want 401", res.Code, res.Body.String())
+	}
+}
+
+// Ten wrong passwords lock the user name for the client address, for the
+// sign-in and for the password checks of a session, and for no other address.
+func TestAdminPasswordAttemptsAreLimited(t *testing.T) {
+	setupAdminPasswordCheckTest(t)
+	const password = "correct horse battery staple"
+	r := gin.New()
+	registerAdminAuthManagementRoutesForTest(r)
+	session, csrf := loginAdminForTest(t, r, "admin", password)
+
+	for _, name := range []string{"admin", "nobody"} {
+		for i := 0; i < adminguard.PasswordMaxFailedAttempts; i++ {
+			if res := postAdminLoginForTest(r, name, "wrong password"); res.Code != http.StatusUnauthorized {
+				t.Fatalf("%s attempt %d: status=%d body=%s", name, i+1, res.Code, res.Body.String())
+			}
+		}
+		res := postAdminLoginForTest(r, name, password)
+		if res.Code != http.StatusTooManyRequests {
+			t.Fatalf("%s after the limit: status=%d body=%s want 429", name, res.Code, res.Body.String())
+		}
+		if after, err := strconv.Atoi(res.Header().Get("Retry-After")); err != nil || after < 1 || after > int(adminguard.PasswordLockDuration/time.Second) {
+			t.Fatalf("%s Retry-After=%q", name, res.Header().Get("Retry-After"))
+		}
+	}
+	// loginAdminForTest signs in from another address.
+	loginAdminForTest(t, r, "admin", password)
+
+	putAccount := func(current string) int {
+		body, _ := json.Marshal(map[string]string{"current_password": current, "username": "admin"})
+		req := httptest.NewRequest(http.MethodPut, config.APIBasePath+"/auth/account", bytes.NewReader(body))
+		req.Header.Set("Content-Type", "application/json")
+		req.Header.Set(adminauth.CSRFHeaderName, csrf.Value)
+		req.AddCookie(session)
+		req.AddCookie(csrf)
+		res := httptest.NewRecorder()
+		r.ServeHTTP(res, req)
+		return res.Code
+	}
+	for i := 0; i < adminguard.PasswordMaxFailedAttempts-1; i++ {
+		if code := putAccount("wrong password"); code != http.StatusForbidden {
+			t.Fatalf("session attempt %d: status=%d want 403", i+1, code)
+		}
+	}
+	if code := putAccount(password); code != http.StatusOK {
+		t.Fatalf("correct password on the last attempt: status=%d want 200", code)
+	}
+	for i := 0; i < adminguard.PasswordMaxFailedAttempts; i++ {
+		putAccount("wrong password")
+	}
+	if code := putAccount(password); code != http.StatusTooManyRequests {
+		t.Fatalf("session after the limit: status=%d want 429", code)
 	}
 }
 

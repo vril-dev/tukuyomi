@@ -235,6 +235,8 @@ daemon Runtime App の必須項目は次のとおりです。
 - `env`
 - `persistent_paths`
 
+Runtime App は種類を問わず、Gateway 自身の環境変数（`TUKUYOMI_*`、`WAF_*`、`persistent_storage.backend` が `s3` のときの `AWS_*`）を引き継がずに起動します。アプリに要る変数は `env` に設定してください。
+
 daemon mode では、`hostname`、`listen_port`、`document_root`、rewrite、アクセスルール、Basic 認証などの web runtime 用項目を拒否します。`runtime_id` も空のままです。Gateway は `command` を `app_root` 配下の相対パスとして解決し、シェルを介さずに実行します。絶対パスや `..` による親ディレクトリへの脱出は拒否されます。
 
 このため、Runtime Apps を保存できる権限は、Gateway のホストでプログラムを動かせる権限と同じです。
@@ -314,7 +316,8 @@ Runtime App 保存後の処理は次のとおりです。
 
 補足:
 
-- `hostname` と `listen_port` は PHP-FPM の FastCGI 待ち受けターゲットです
+- `hostname` と `listen_port` は、プロキシルールで PHP-FPM のアプリを指すアドレスです
+- PHP-FPM は、ランタイムのユーザーとグループだけが開ける Unix ソケット（ランタイムのディレクトリの `sockets/`）で待ち受けます。同じホストのほかのユーザーからは呼び出せません。`hostname` と `listen_port` は、プロキシルールでこのアプリを指すための名前で、このポートでは何も待ち受けません。ソケットのパスが 107 バイトを超える場合と、ファイルシステムが Unix ソケットに対応していない場合（Azure Files などの SMB 共有、コンテナのホストの一部の共有フォルダ）は、`hostname` と `listen_port` で待ち受け、ログに警告を出します
 - `http://<hostname>:<listen_port>` のような HTTP upstream としては扱いません
 - `generated_target` はサーバー側が所有する生成バックエンドのエイリアス / pool 名です。管理 UI では運用者の入力項目として表示しません
 - 通常運用では、運用者が明示した direct upstream へルーティングします
@@ -332,6 +335,8 @@ Runtime App を保存しただけでは、外からのリクエストは届き�
 
 API で行う場合は、`PUT /tukuyomi-api/runtime-apps` と `PUT /tukuyomi-api/proxy-rules` に、直前の GET で得た etag を `If-Match` に付けて、`{"raw": "<JSON を文字列にしたもの>"}` を送ります。
 
+リクエストの本文は最後まで読んでからアプリに渡し、PHP-FPM の応答は 256 MiB まで先に読み取ってからクライアントに返します。このため、遅いクライアントがアプリのワーカーを占有しません。これより大きい応答は、クライアントの速さに合わせて送ります。256 KiB を超える分は `data/tmp` の一時ファイルに置きます。一時ファイルは全リクエストの合計で 1 GiB までで、足りないときは、大きい本文のリクエストに `503` を返します。
+
 ## プロセスライフサイクル
 
 有効な `php-fpm` Runtime App がある場合、tukuyomi は有効な `runtime_id` ごとに 1 つの `php-fpm` master process を監視します。
@@ -339,6 +344,7 @@ API で行う場合は、`PUT /tukuyomi-api/runtime-apps` と `PUT /tukuyomi-api
 - `php-fpm` Runtime App の追加または変更により、対象ランタイムの起動または再起動が発生することがある
 - 最後に参照している `php-fpm` Runtime App を削除すると、そのランタイムは停止する
 - ランタイムの状態は `/options` で確認できる
+- ランタイムのファイルを書けないとき（ランタイムのユーザーが、同じ場所にディレクトリを置いた場合など）は、そのランタイムだけが止まる。Gateway は起動し、`[RUNTIME_APPS][WARN]` の行をログに出し、状態は `materialize_failed` になる
 - slow request logging が有効な場合、生成された slowlog path も runtime state から確認できる
 - `php-fpm` master が自分で終了した場合、tukuyomi は 2 秒待ってから起動し直す。1 分間に 5 回起動し直しても終了するときは、ランタイムの状態が `restart_limited` になり、その 1 分が過ぎてから次の起動を試みる。原因を直した後は、`make php-fpm-up` ですぐに起動できる。次の起動を待っているランタイムには `make php-fpm-reload` も同じように働くが、`make php-fpm-down` で止めたランタイムは起動しない。master 自身の出力は、ランタイムのディレクトリにある `php-fpm-supervisor.log` に残る
 - `php-fpm` master は、それぞれ独立したプロセスグループで起動する。master が終了した後にまだ動いている worker は、tukuyomi が `SIGKILL` で終了させる。worker だけが残ると、worker が待ち受けポートを持ったままになり、ランタイムを起動し直せなくなるため。`make php-fpm-down` や reload のときは、master 自身が worker を終了させるので、終了させるものは残っていない。Gateway がコンテナーの PID 1 の場合、終了させた worker は、コンテナーが止まるまで defunct（ゾンビ）としてプロセステーブルに残る。Gateway は、自分で起動していないプロセスを回収しないため。init プロセスを付けてコンテナーを起動する（`docker run --init`、Compose では `init: true`）

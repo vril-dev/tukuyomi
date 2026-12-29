@@ -77,6 +77,9 @@ func deviceUploadSignatureMiddleware(endpoint string, requireHeaders bool) gin.H
 			c.AbortWithStatusJSON(http.StatusUnprocessableEntity, gin.H{"error": err.Error()})
 			return
 		}
+		if !acceptDeviceRequest(c, deviceSignature{Scope: deviceSignatureScopeHeaders, DeviceID: signed.DeviceID, KeyID: signed.KeyID, Nonce: signed.Nonce, Timestamp: signed.Timestamp}) {
+			return
+		}
 		c.Request.Body = newDeviceUploadContentReader(c.Request.Body, signed.ContentSHA256)
 		c.Set(deviceUploadSignerContextKey, signed.DeviceID)
 		c.Next()
@@ -200,5 +203,5 @@ func logDeviceUploadLegacyWarning(endpoint string) {
 		return
 	}
 	lastDeviceUploadLegacyWarning = now
-	log.Printf("[CENTER][DEVICE_UPLOAD][WARN] accepted %s without signed upload headers; upgrade the Gateway, then set %s=true", endpoint, RequireSignedDeviceUploadHeadersEnv)
+	log.Printf("[CENTER][DEVICE_UPLOAD][WARN] accepted %s without signed upload headers; upgrade the Gateway, then remove %s=false", endpoint, RequireSignedDeviceUploadHeadersEnv)
 }

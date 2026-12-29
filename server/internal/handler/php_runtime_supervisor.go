@@ -21,6 +21,7 @@ import (
 	"syscall"
 	"time"
 
+	"tukuyomi/internal/childenv"
 	"tukuyomi/internal/daemonruntime"
 	"tukuyomi/internal/procgroup"
 	"tukuyomi/internal/runtimefiles"
@@ -857,6 +858,15 @@ func (s *phpRuntimeSupervisor) shutdown() error {
 }
 
 func (s *phpRuntimeSupervisor) ensureRuntime(mat PHPRuntimeMaterializedStatus) error {
+	if mat.Error != "" {
+		s.mu.Lock()
+		defer s.mu.Unlock()
+		// One that runs goes on with the files it has read.
+		if s.processes[mat.RuntimeID] == nil {
+			s.updateStatusLocked(mat, nil, false, 0, "materialize_failed", mat.Error)
+		}
+		return errors.New(mat.Error)
+	}
 	signature, err := phpRuntimeMaterializationSignature(mat)
 	if err != nil {
 		s.updateStatus(mat, nil, false, 0, "reconcile_error", err.Error())
@@ -979,6 +989,7 @@ func (s *phpRuntimeSupervisor) start(mat PHPRuntimeMaterializedStatus, signature
 		return err
 	}
 	cmd := exec.Command(binaryPath, "-F", "-y", configPath)
+	cmd.Env = childenv.ForApp()
 	cmd.Stdout = logFile
 	cmd.Stderr = logFile
 	if uint32(os.Geteuid()) != identity.UID || uint32(os.Getegid()) != identity.GID {
@@ -1472,6 +1483,14 @@ func (s *psgiRuntimeSupervisor) shutdown() error {
 }
 
 func (s *psgiRuntimeSupervisor) ensureProcess(mat PSGIRuntimeMaterializedStatus) error {
+	if mat.Error != "" {
+		s.mu.Lock()
+		defer s.mu.Unlock()
+		if s.processes[mat.ProcessID] == nil {
+			s.updateStatusLocked(mat, nil, false, 0, "materialize_failed", mat.Error)
+		}
+		return errors.New(mat.Error)
+	}
 	signature, err := psgiRuntimeMaterializationSignature(mat)
 	if err != nil {
 		s.updateStatus(mat, nil, false, 0, "reconcile_error", err.Error())

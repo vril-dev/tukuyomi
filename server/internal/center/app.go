@@ -24,6 +24,7 @@ import (
 	"tukuyomi/internal/handler"
 	"tukuyomi/internal/middleware"
 	"tukuyomi/internal/observability"
+	"tukuyomi/internal/sendtimeout"
 )
 
 const (
@@ -66,7 +67,8 @@ type RuntimeConfig struct {
 	CenterAPIAllowCIDRs          []string
 	ExperimentalAppDeployEnabled bool
 	// RequireSignedDeviceUploadHeaders rejects device uploads from Gateways
-	// that do not sign the upload in headers (Gateways older than 1.6.7).
+	// that do not sign the upload in headers (Gateways older than 1.6.7)
+	// before it reads the body.
 	RequireSignedDeviceUploadHeaders bool
 }
 
@@ -79,7 +81,7 @@ func RuntimeConfigFromEnv() (RuntimeConfig, error) {
 	if err != nil {
 		return RuntimeConfig{}, err
 	}
-	requireSignedDeviceUploadHeaders, err := parseCenterBoolEnv(RequireSignedDeviceUploadHeadersEnv, false)
+	requireSignedDeviceUploadHeaders, err := parseCenterBoolEnv(RequireSignedDeviceUploadHeadersEnv, true)
 	if err != nil {
 		return RuntimeConfig{}, err
 	}
@@ -175,11 +177,15 @@ func InitializeRuntime() error {
 	} else if stats.Total() > 0 || stats.RuntimeArtifactBlobColumnDropped || stats.AppPackageBlobColumnDropped || stats.RuntimePayloadOrphansRemoved > 0 || stats.AppPayloadOrphansRemoved > 0 {
 		log.Printf("[CENTER][PAYLOAD] migrated legacy DB blobs to file storage runtime_artifacts=%d app_packages=%d dropped_runtime_blob_column=%v dropped_app_blob_column=%v vacuumed=%v removed_runtime_payload_orphans=%d removed_app_payload_orphans=%d", stats.RuntimeArtifacts, stats.AppPackages, stats.RuntimeArtifactBlobColumnDropped, stats.AppPackageBlobColumnDropped, stats.Vacuumed, stats.RuntimePayloadOrphansRemoved, stats.AppPayloadOrphansRemoved)
 	}
+	if err := PruneDeviceRecords(context.Background()); err != nil {
+		return fmt.Errorf("prune center device records: %w", err)
+	}
 	if created, err := handler.EnsureAdminBootstrapOwnerFromEnv(); err != nil {
 		return fmt.Errorf("bootstrap center admin owner: %w", err)
 	} else if created {
 		log.Printf("[CENTER][ADMIN] created initial owner from environment")
 	}
+	handler.WarnWithoutAdminUser()
 	if err := handler.InitAdminGuards(); err != nil {
 		return fmt.Errorf("initialize center admin guards: %w", err)
 	}
@@ -216,7 +222,7 @@ func NewEngine(cfg RuntimeConfig) (*gin.Engine, error) {
 
 	r := gin.New()
 	if config.RequestLogEnabled {
-		r.Use(gin.Logger())
+		r.Use(gin.LoggerWithConfig(gin.LoggerConfig{SkipQueryString: !config.RequestLogQueryValues}))
 	}
 	r.Use(gin.Recovery())
 	r.Use(observability.GinTracingMiddleware())
@@ -228,7 +234,10 @@ func NewEngine(cfg RuntimeConfig) (*gin.Engine, error) {
 		c.JSON(http.StatusOK, gin.H{"status": "ok", "mode": "center"})
 	})
 
-	registerDeviceEnrollmentRoutes(r, RuntimeConfig{ExperimentalAppDeployEnabled: cfg.ExperimentalAppDeployEnabled})
+	registerDeviceEnrollmentRoutes(r, RuntimeConfig{
+		ExperimentalAppDeployEnabled:     cfg.ExperimentalAppDeployEnabled,
+		RequireSignedDeviceUploadHeaders: cfg.RequireSignedDeviceUploadHeaders,
+	})
 	handler.RegisterRequiredAdminAuthRoutesAtWithCookieNames(r, apiBase, centerAdminAuthCookieNames)
 	registerCenterAPI(r, RuntimeConfig{
 		ListenAddr:                   strings.TrimSpace(cfg.ListenAddr),
@@ -279,6 +288,7 @@ func Run(ctx context.Context, cfg RuntimeConfig) error {
 		return fmt.Errorf("listen center: %w", err)
 	}
 	defer listener.Close()
+	listener = sendtimeout.Listener(listener, config.ServerSendTimeout)
 
 	srv := &http.Server{
 		Addr:              addr,
@@ -294,6 +304,10 @@ func Run(ctx context.Context, cfg RuntimeConfig) error {
 	defer stop()
 
 	errCh := make(chan error, 1)
+	if !cfg.RequireSignedDeviceUploadHeaders {
+		// The environment file of earlier versions holds this line.
+		log.Printf("[CENTER][WARN] %s=false accepts uploads without signed headers; remove it when every Gateway runs 1.6.7 or later", RequireSignedDeviceUploadHeadersEnv)
+	}
 	go func() {
 		if cfg.TLSEnabled {
 			tlsConfig, err := config.BuildServerTLSConfig(cfg.TLSCertFile, cfg.TLSKeyFile, cfg.TLSMinVersion)

@@ -125,6 +125,9 @@ func StoreRuleArtifactBundle(ctx context.Context, in RuleArtifactBundleInsert) (
 				return err
 			}
 		}
+		if err := pruneReportedWAFRuleBundlesTx(ctx, tx, driver, in.DeviceID); err != nil {
+			return err
+		}
 		out.Stored = true
 		return tx.Commit()
 	})

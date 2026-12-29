@@ -112,7 +112,7 @@ Gateway は更新後のステータスが `approved` 以外であれば、プロ
 `Device Status` では、承認状態、最後のステータス確認時刻、Gateway から報告されたプラットフォーム情報、設定スナップショットの履歴を確認できます。
 スナップショット表には、マスク済みの Gateway JSON ペイロードが上限付きで保存され、必要に応じて表示またはダウンロードできます。
 
-Gateway は、スナップショットを送る前に、シークレットを `[redacted]` に置き換えます。対象は、通知の認証情報とヘッダーの値、bot defense の challenge secret、定期タスクと仮想ホストの `env` の値と引数、定期タスクのコマンド、仮想ホストの PHP 設定、アップストリーム URL・フィード URL・各エンドポイント URL の認証情報、認証情報らしい名前のプロキシヘッダーとクエリパラメーター、アプリケーション設定のシークレットです。Gateway が設定を読めなかったときは、スナップショットにエラーを引用せず、定型の文だけを入れます。以前のバージョンの Gateway が送ったスナップショットにはシークレットが平文で残っている可能性があり、Center はスナップショットを削除しないため、更新後にそれらのシークレットを変更してください。`Proxy Rules` 画面で現在のプロキシルールを取り込むと、除かれた値が `[redacted]` と表示されます。検証と割り当ての前に、`[redacted]` を実際の値に置き換えてください。`[redacted]` を含んだままのルールは、Center も Gateway も受け付けません。
+Gateway は、スナップショットを送る前に、シークレットを `[redacted]` に置き換えます。対象は、通知の認証情報とヘッダーの値、bot defense の challenge secret、定期タスクと仮想ホストの `env` の値と引数、定期タスクのコマンド、仮想ホストの PHP 設定、アップストリーム URL・フィード URL・各エンドポイント URL の認証情報、認証情報らしい名前のプロキシヘッダーとクエリパラメーター、アプリケーション設定のシークレットです。Gateway が設定を読めなかったときは、スナップショットにエラーを引用せず、定型の文だけを入れます。以前のバージョンの Gateway が送ったスナップショットには、シークレットが平文で残っている可能性があります。更新後に、表からそのスナップショットを削除し、それらのシークレットを変更してください。Center は、デバイスごとに新しいスナップショット 50 件を残し、それより古いものを削除します。`Proxy Rules` 画面で現在のプロキシルールを取り込むと、除かれた値が `[redacted]` と表示されます。検証と割り当ての前に、`[redacted]` を実際の値に置き換えてください。`[redacted]` を含んだままのルールは、Center も Gateway も受け付けません。
 
 この Center スナップショットは、Gateway Status の `Download config` で取得するファイルとは別物です。`Download config` の出力は seed／restore に使う `config-bundle.json` artifact です。一方、Center スナップショットはデバイス identity、revision metadata、domain ごとの `etag`／`raw` を持つ署名付き fleet status payload です。
 
@@ -129,7 +129,7 @@ runtime の削除は、Center と Gateway の両側で安全確認を行いま�
 
 runtime が稼働中のとき、Gateway はインストールのために一度停止し、完了後に起動し直します。停止後にインストールが失敗した場合も runtime を起動し直し、失敗は apply status として報告します。
 
-`Runtime App Deploy` は、`php-fpm`、`psgi`、`daemon` の Runtime Apps へ小さなアプリケーションパッケージを配信する試験的なデバイス画面です。運用者は deployment root（配備ルート）を定義し、ZIP package を Center へアップロードし、package 間の差分を確認してから、1 回限りの deploy または rollback request を作成します。必要に応じて、切り替え前後に Gateway 上でシェルスクリプトを実行できます。各スクリプトは専用のプロセスグループでタイムアウト付き（既定は 60 秒、最大 900 秒）で実行され、タイムアウトになると Gateway は子プロセスを含むグループ全体を停止します。スクリプトが終了した後に Gateway が出力を読む時間は最大 5 秒です。スクリプトが残した子プロセスがステータス更新を止めることはありませんが、常駐サービスの起動にスクリプトは使わないでください。
+`Runtime App Deploy` は、`php-fpm`、`psgi`、`daemon` の Runtime Apps へ小さなアプリケーションパッケージを配信する試験的なデバイス画面です。運用者は deployment root（配備ルート）を定義し、ZIP package を Center へアップロードし、package 間の差分を確認してから、1 回限りの deploy または rollback request を作成します。必要に応じて、切り替え前後に Gateway 上でシェルスクリプトを実行できます。ただし、root で動作している Gateway は、スクリプトを含む request を拒否します。各スクリプトは専用のプロセスグループでタイムアウト付き（既定は 60 秒、最大 900 秒）で実行され、タイムアウトになると Gateway は子プロセスを含むグループ全体を停止します。スクリプトが終了した後に Gateway が出力を読む時間は最大 5 秒です。スクリプトが残した子プロセスがステータス更新を止めることはありませんが、常駐サービスの起動にスクリプトは使わないでください。
 
 この画面は Center 管理を前提にしています。package 履歴、deployment profile、差分 preview、手動 rollback の選択は Center に残り、Gateway は検証済み request を実行します。baseline adoption（初回採用）は明示的な操作です。デバイスが登録された、または Runtime App を報告しただけで、Center が Gateway のソースを黙って取得することはありません。
 
@@ -175,7 +175,9 @@ HTTP/2 や HTTP/3 の `POST`・`PUT`・`PATCH` で長さが分からず、`Conte
 
 設定スナップショット、ルールの artifact、アプリ配布の baseline、daemon のログアーカイブは、Gateway から Center への大きなアップロードです。1.6.7 から Gateway は、これらに **JSON の本文だけでなくリクエストヘッダーでも署名** します。Center は、**本文を読む前に** デバイスとその承認を確かめられます。Gateway と Center の間にリバースプロキシを置く場合は、`X-Tukuyomi-*` のリクエストヘッダーを変更せずに通してください。`center-protected` のルートは、そのまま通します。
 
-1.6.7 より前の Gateway は、本文にだけ署名します。Center は既定でこのアップロードも受け付けて警告をログに出すので、Center と Gateway はどちらから更新してもかまいません。すべての Gateway を 1.6.7 以降にしたら、Center に `TUKUYOMI_CENTER_REQUIRE_SIGNED_DEVICE_UPLOAD_HEADERS=true` を設定し、署名の無いアップロードを読まずに拒否するようにしてください。
+1.6.7 より前の Gateway は、本文にだけ署名します。1.8.0 から、Center は既定でこのアップロードを拒否します。**Center より先に、その Gateway を更新してください**。先に更新できない場合は、すべての Gateway が 1.6.7 以降になるまで、Center に `TUKUYOMI_CENTER_REQUIRE_SIGNED_DEVICE_UPLOAD_HEADERS=false` を設定します。1.6.7 以降の Gateway と Center は、どちらから更新してもかまいません。
+
+Center は、署名付きのリクエストをそれぞれ 1 回だけ受け付け、同じリクエストがもう一度届くと `409` を返します。
 
 Center は、これらのアップロードを同時に読む数も制限します。上限を超えたスナップショット、ルール、ログのアップロードには `503` を返し、Gateway は後のステータス更新で送り直します。baseline のアップロードは、代わりに短い待ち行列で待たせます。待てなかったものは、その採用の依頼が失敗になるので、依頼し直してください。
 
@@ -227,13 +229,16 @@ http://host.docker.internal:9092
 
 Docker runtime が `host.docker.internal` を提供しない場合は、preview /
 コンテナ側に **host-gateway mapping を設定** するか、到達可能な Center
-アドレスを指定してください。
+アドレスを指定してください。Gateway の preview は
+`admin.allow_insecure_defaults` を有効にして起動するので、この `http://` の
+アドレスを受け付けます。
 
 ## 16.5　Center URL ルール
 
 Gateway が受け付ける Center URL には、いくつかの制約があります。
 
-- **HTTP または HTTPS** のみ
+- **HTTPS**。`http://` を使えるのは、`localhost` と loopback アドレス、または
+  local test 用に `admin.allow_insecure_defaults` を `true` にした場合だけ
 - **userinfo credential は指定不可**
 - path は **空 / `/` / `/v1/enroll`** のほか、Center の Gateway 向け API の
   基底 path（既定は `/center-api`）や、手前のリバースプロキシで付けた基底
@@ -251,7 +256,11 @@ Gateway が受け付ける Center URL には、いくつかの制約がありま
   が失敗する。POST request への `301`、`302`、`303` の redirect も、本文のない
   request として届いてしまうため失敗する
 
-local preview や信頼済み test network 以外では、**HTTPS を使ってください**。
+1.8.0 より前は、どの `http://` のアドレスも指定できました。そのような Gateway
+は、更新すると **Center に接続しなくなります**。proxy と WAF は動き続けます。
+Center に HTTPS で接続できるようにしてから、`Options > Center Enrollment` を
+開き、`https://` の URL を入力して `Center URL を変更` を押してください。承認は
+そのまま残り、登録トークンは不要です。
 
 ## 16.6　Identity と Fingerprint
 

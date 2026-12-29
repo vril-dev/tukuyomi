@@ -129,8 +129,10 @@ Center API からデバイスポリシーを有効化します。
 curl -X PUT "$CENTER/center-manage-api/devices/$DEVICE/remote-ssh/policy" \
   -H "Authorization: Bearer $TUKUYOMI_ADMIN_TOKEN" \
   -H "Content-Type: application/json" \
-  -d '{"enabled":true,"max_ttl_sec":900,"require_reason":true,"allowed_run_as_user":"tukuyomi"}'
+  -d '{"enabled":true,"max_ttl_sec":900,"require_reason":true}'
 ```
+
+シェルのユーザーは、Gateway の設定の `remote_ssh.gateway.embedded_server.run_as_user` で決まります。Center からは選べません。1.8.0 から、`allowed_run_as_user` を含むポリシーには API が `400` を返します。
 
 手元の運用端末でトンネルを起動します。
 

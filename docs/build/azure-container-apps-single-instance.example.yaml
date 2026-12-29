@@ -1,10 +1,17 @@
 name: tukuyomi
 type: Microsoft.App/containerApps
 location: <LOCATION>
+identity:
+  type: SystemAssigned
 properties:
   managedEnvironmentId: /subscriptions/<SUBSCRIPTION_ID>/resourceGroups/<RESOURCE_GROUP_NAME>/providers/Microsoft.App/managedEnvironments/<ENVIRONMENT_NAME>
   configuration:
     activeRevisionsMode: Single
+    # The database is outside the container app, because SQLite needs a local disk.
+    secrets:
+      - name: db-dsn
+        keyVaultUrl: <DB_DSN_SECRET>
+        identity: system
     ingress:
       external: true
       targetPort: 9090
@@ -15,6 +22,10 @@ properties:
         env:
           - name: WAF_CONFIG_FILE
             value: /app/conf/config.json
+          - name: WAF_STORAGE_DB_DRIVER
+            value: pgsql
+          - name: WAF_STORAGE_DB_DSN
+            secretRef: db-dsn
         volumeMounts:
           - volumeName: proxy-conf
             mountPath: /app/conf
@@ -31,6 +42,10 @@ properties:
         env:
           - name: WAF_CONFIG_FILE
             value: /app/conf/config.json
+          - name: WAF_STORAGE_DB_DRIVER
+            value: pgsql
+          - name: WAF_STORAGE_DB_DSN
+            secretRef: db-dsn
           - name: PROXY_BIN
             value: /app/tukuyomi
         command:
@@ -70,15 +85,20 @@ properties:
       - name: proxy-conf
         storageType: AzureFile
         storageName: proxyconf
+        mountOptions: uid=10001,gid=10001,dir_mode=0750,file_mode=0640
       - name: proxy-scheduled-tasks
         storageType: AzureFile
         storageName: proxyscheduledtasks
+        mountOptions: uid=10001,gid=10001,dir_mode=0750,file_mode=0640
       - name: proxy-audit
         storageType: AzureFile
         storageName: proxyaudit
+        mountOptions: uid=10001,gid=10001,dir_mode=0750,file_mode=0640
       - name: proxy-persistent
         storageType: AzureFile
         storageName: proxypersistent
+        mountOptions: uid=10001,gid=10001,dir_mode=0750,file_mode=0640
       - name: proxy-php-fpm
         storageType: AzureFile
         storageName: proxyphpfpm
+        mountOptions: uid=10001,gid=10001,dir_mode=0750,file_mode=0750

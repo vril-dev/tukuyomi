@@ -20,6 +20,7 @@ import (
 
 	"tukuyomi/internal/config"
 	"tukuyomi/internal/proxybuffer"
+	"tukuyomi/internal/sendtimeout"
 )
 
 type nativeHTTP1Server struct {
@@ -30,6 +31,7 @@ type nativeHTTP1Server struct {
 	ReadTimeout         time.Duration
 	ReadHeaderTimeout   time.Duration
 	WriteTimeout        time.Duration
+	SendTimeout         time.Duration
 	IdleTimeout         time.Duration
 	TLSHandshakeTimeout time.Duration
 
@@ -250,6 +252,7 @@ func (s *nativeHTTP1Server) serveConn(baseCtx context.Context, conn net.Conn, tl
 			s.wg.Done()
 		})
 	}
+	conn = sendtimeout.Conn(conn, s.SendTimeout)
 	var tlsState *tls.ConnectionState
 	if tlsConfig != nil {
 		tlsConn := tls.Server(conn, tlsConfig)
@@ -427,7 +430,7 @@ func (s *nativeHTTP1Server) serveHTTP2Conn(ctx context.Context, conn net.Conn) {
 	if baseHandler == nil {
 		baseHandler = http.DefaultServeMux
 	}
-	handler := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+	handler := sendtimeout.Handler(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		reqCtx, reqState := withNewProxyRequestContextState(r.Context())
 		// x/net fills in the announced trailers when the body ends.
 		reqState.RequestTrailer = &r.Trailer
@@ -436,7 +439,7 @@ func (s *nativeHTTP1Server) serveHTTP2Conn(ctx context.Context, conn net.Conn) {
 			// x/net resets the stream instead of ending it.
 			panic(http.ErrAbortHandler)
 		}
-	})
+	}), s.SendTimeout, s.WriteTimeout)
 	baseConfig := &http.Server{
 		Handler:           handler,
 		ReadTimeout:       s.ReadTimeout,

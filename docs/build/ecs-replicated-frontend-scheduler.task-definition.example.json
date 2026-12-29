@@ -19,6 +19,16 @@
         {
           "name": "PROXY_BIN",
           "value": "/app/tukuyomi"
+        },
+        {
+          "name": "WAF_STORAGE_DB_DRIVER",
+          "value": "pgsql"
+        }
+      ],
+      "secrets": [
+        {
+          "name": "WAF_STORAGE_DB_DSN",
+          "valueFrom": "<DB_DSN_SECRET>"
         }
       ],
       "command": [

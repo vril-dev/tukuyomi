@@ -55,13 +55,23 @@ Container startup usually needs only:
   helper remain separate control/edge helpers.
 - `server.read_header_timeout_sec` applies only to the request line and headers.
 - `server.read_timeout_sec` limits the time to read the request line, headers and body. On HTTP/3, from 1.7.3, the limit applies to each request body separately and starts after the headers arrive.
-- `server.write_timeout_sec` bounds response writes. The default is 0 (no
-  limit); only when you set it is a slow client closed rather than allowed to
-  hold a data-plane goroutine indefinitely.
+- `server.write_timeout_sec` bounds the time of a whole response. The default is 0
+  (no limit). When you set it, it also ends long downloads and event streams.
+- `server.send_timeout_sec` closes a response when the client accepts no data for
+  this long (default 60, at most 3600; `0` means the default). Every write that
+  makes progress starts it again, so long downloads and event streams are not
+  limited, and a pause of the upstream does not count. It covers HTTP/1.1,
+  WebSocket and other upgraded connections, HTTP/2 and HTTP/3 streams, the admin
+  listener and the Center. Before 1.8.0, a client that stopped reading could
+  hold its upstream connection without limit.
 - `server.idle_timeout_sec` bounds keep-alive idle time between requests.
 - `server.graceful_shutdown_timeout_sec` bounds deploy/reload drain time before force-closing live connections.
 - `server.max_header_bytes` bounds the request line and headers together
-  (default 1 MiB, kept between 1 KiB and 16 MiB). Over HTTP/1, a request line
+  (default 64 KiB, kept between 1 KiB and 16 MiB). The WAF inspects all of it: a
+  query of 1 MiB took it about 5 seconds of CPU time in a test, one of 64 KiB about
+  0.3 seconds. The default was 1 MiB before 1.8.0, and settings saved by an
+  earlier version keep that value: lower it in the settings. A warning in the
+  startup log names a larger value. Over HTTP/1, a request line
   that alone is over the bound gets `414 URI Too Long`, a longer header block
   gets `431 Request Header Fields Too Large`, and the connection is closed.
   HTTP/2 and HTTP/3 use it as the header list limit.
@@ -262,16 +272,32 @@ routing runs.
 - Keep a dedicated `admin.session_secret` server-side.
 - CLI and automation use per-user personal access tokens.
 - The embedded Gateway and Center admin UIs use username/password login and DB-backed session cookies.
-- An administrator created from a seed file (`make setup`) changes the password
-  at first sign-in on Gateway or Center, then signs in again. An administrator
+- The bundled seed holds no password: `make setup` creates `admin` with a random
+  one and prints it once. An administrator created from a seed file changes the
+  password at first sign-in on Gateway or Center, then signs in again. An administrator
   created from `TUKUYOMI_ADMIN_BOOTSTRAP_*` keeps the password you chose.
   The exception is one created by 1.7.2 or earlier whose first password was
   never changed: change it once after the upgrade.
   While `must_change_password` is set, you can check the session, change the
   password, complete sign-in MFA and sign out. Other admin API requests return
-  `403`, including those made with that user's personal access tokens. The
-  tokens work again after the change, so revoke any you do not recognize.
+  `403`, including those made with that user's personal access tokens.
   Gateway and Center allow this initial password change even with `admin.read_only=true`.
+- A user has the role `owner`, `operator` or `viewer`, which is set in the
+  `role` field of the seed. A `viewer` can read everything in the admin UI and
+  API, change the own password, manage the own two-step verification and revoke
+  the own API tokens; every other change returns `403`, also with a token. An
+  `operator` has the same rights as an `owner`.
+- Changing the password ends the user's other sessions and revokes all of the
+  user's personal access tokens. A user can have 20 active tokens. Revoked and
+  expired ones leave the list 30 days later, when the user creates another one.
+- After 10 consecutive wrong passwords for one user name from one client
+  address (one /64 for IPv6), that name is refused from that address for
+  15 minutes with `429` and `Retry-After`. The sign-in and the password checks
+  of signed-in users count together, and a correct password resets the count.
+  Other addresses are not affected. The counts are in memory, so a restart
+  clears them. Behind an HTTP proxy, set `admin.trust_forwarded_for=true`:
+  otherwise all clients share the address of the proxy, and anyone who reaches
+  the sign-in can lock a user name for all of them.
 - With `admin.read_only=true`, Center rejects every admin API request that is not
   a read with `403` and `read_only: true`: approving or rejecting enrollments,
   revoking devices, enrollment tokens, assignments of rules, runtimes and app
@@ -348,16 +374,17 @@ UI samples live under `docs/images/ui-samples/`.
 
 ### Startup
 
-First set `admin.session_secret` in `data/conf/config.json` to a random string of 16 characters or more. The repository does not ship this value, and without it `make db-migrate` and the other commands stop (`make install` generates it for you).
+First set `admin.session_secret` in `data/conf/config.json` to a random string of 16 characters or more. The repository does not ship this value, and the server does not start without it (`make install` generates it for you).
 
 ```bash
 make env-init
 make db-migrate
 make crs-install
+make db-import
 make compose-up
 ```
 
-Open the embedded admin UI at `http://localhost:${CORAZA_PORT:-9090}/tukuyomi-ui`.
+Open the embedded admin UI at `http://localhost:${CORAZA_PORT:-9090}/tukuyomi-ui`. In an empty DB, `make db-import` creates the administrator `admin` with a random password and prints it once. To choose the password yourself, run it as `WAF_ADMIN_PASSWORD=<password> make db-import`.
 
 `make crs-install` stages the default OWASP CRS version and imports it into DB `waf_rule_assets`. Each import replaces all WAF rule assets, including rules edited in the UI; see [Updating the OWASP CRS](../build/binary-deployment.md#updating-the-owasp-crs) for choosing another version and for updating an existing installation.
 
@@ -523,7 +550,7 @@ DB `app_config` controls how request bodies reach the WAF under `waf.request_bod
 - Rule IDs `1090200` to `1090299` are reserved for rules that tukuyomi appends after the configured rule assets. Do not use them in custom rules.
 - Rules that Center generates from an OpenAPI description use `60000` to `69999` by default (`policy.rule_id_base`). See [OpenAPI Allow Rules](openapi-allow-rules.md).
 - Runtime visibility: `waf_request_body_mode`, `waf_request_body_inspect_limit_bytes` and `waf_request_body_oversize_action` in `/tukuyomi-api/status`. Block and dry-run events decided by the body policy carry `request_body_reason` (`rule`, `oversize`, `parse_error` or `arguments_limit`).
-- `buffer_request_body` in the proxy config buffers at most 64 MiB and answers `413` beyond that. A client body that ends before its declared `Content-Length`, or before the end of a chunked body, gets `400`. With `buffer_request_body` the upstream is not called; without it the upload to the upstream stops there, and the failed attempt is neither counted against the upstream for passive health and the circuit breaker nor retried.
+- `buffer_request_body` in the proxy config buffers at most 64 MiB and answers `413` beyond that. What exceeds 256 KiB goes to temporary files in `data/tmp`, at most 1 GiB for all requests together; when these are full, the answer is `503`. A client body that ends before its declared `Content-Length`, or before the end of a chunked body, gets `400`. With `buffer_request_body` the upstream is not called; without it the upload to the upstream stops there, and the failed attempt is neither counted against the upstream for passive health and the circuit breaker nor retried.
 
 ### Runtime Backend Operations
 
@@ -936,12 +963,22 @@ Key ideas:
 - `admin.external_mode`: `deny_external`, `api_only_external`, `full_external`
 - `admin.trusted_cidrs` controls trusted peers
 - `admin.trust_forwarded_for=true` is honored only when the direct peer is already trusted. `X-Forwarded-For` is read from the right as for public requests, with `admin.trusted_cidrs` as the trusted proxies; `X-Real-IP` is not used, so the proxy must append to or overwrite `X-Forwarded-For`
+- By default, loopback and all private addresses are trusted, so every host and container of the same private network can open the admin UI and its sign-in. To narrow it, list only the addresses that operators use and keep loopback, for example `["127.0.0.1/32", "::1/128", "192.168.10.5/32"]`
+- Behind an HTTP proxy or load balancer with a private address, every request comes from that trusted address: **clients on the internet can then open the admin UI**. Set `admin.trust_forwarded_for=true` so that the client address decides, and check from outside that the UI answers `403`. Or do not forward the admin paths (`/tukuyomi-ui` and `/tukuyomi-api` by default) at the proxy, or give the admin UI a port of its own with `admin.listen_addr` and do not publish it
 - `admin.rate_limit` adds a dedicated admin throttle. Buckets are keyed by the connecting address only (the client address when PROXY protocol is enabled), so clients behind one HTTP proxy, and API tokens used from one address, share a bucket. It is disabled by default; the MFA attempt limits do not depend on it
 
 ### Observability
 
 - `/metrics` exposes TLS, upstream HA, rate limit, semantic, and request-security counters
 - WAF/access events are DB-backed. Security audit remains a separate file/evidence stream; file rotation settings apply to file-backed audit/legacy log streams.
+- Logs and events show the names of query parameters and `[redacted]` in place of
+  their values (`original_query`, `rewritten_query`, the `[WAF] Blocked` line).
+  `observability.request_log.query_values=true` keeps the values. The text that a
+  WAF rule matched (`matched_value`) stays by default, because the false positive
+  tuning needs it, and can hold a password or a token that a client sent;
+  `observability.request_log.matched_values=false` replaces it too. Both are under
+  **Settings > Observability** and apply to new entries after a restart. The
+  security audit has its own settings.
 - optional OTLP tracing is configured under `observability.tracing`
 
 ### Notifications
@@ -954,12 +991,19 @@ Key ideas:
   Otherwise delivery fails.
 - Set the email subject prefix (`subject_prefix`) on one line. Line breaks
   cause both configuration validation and mail delivery to fail.
+- `GET /notifications` and the admin UI show `[redacted]` for the webhook URL,
+  the header values and the SMTP user name and password. Saving `[redacted]`
+  keeps the stored value of the sink with the same `name`; without a stored
+  value, saving fails and names the field.
 - `/notifications/test` sends a test notification
 - `/notifications/status` shows sink/runtime state
 
 ### Bot Defense
 
 `paths.bot_defense_file` defaults to `conf/bot-defense.json`.
+
+The API and the admin UI show `challenge_secret` as `[redacted]`. Saving
+`[redacted]` keeps the stored secret.
 
 Capabilities include:
 

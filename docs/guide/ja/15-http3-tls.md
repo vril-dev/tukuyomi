@@ -81,8 +81,10 @@ TLS とは直接の関係は薄いですが、HTTPS / HTTP/3 を direct entrypoi
 - `server.read_timeout_sec` は **request line + header + body 全体** の
   inbound read budget。1.7.3 から、HTTP/3 では header を受け取った後、
   request ごとに body の読み取りにこの上限を適用する。
-- `server.write_timeout_sec` は **response write の上限**。既定は 0（上限
-  なし）で、設定したときだけ、slow client の接続を close する。
+- `server.write_timeout_sec` は **response 全体にかかる時間の上限**。既定は 0
+  （上限なし）。
+- `server.send_timeout_sec` は、client が **データをまったく受け取らない時間** の
+  上限。既定は 60 秒で、少しでも進んでいる response は制限しない。
 - `server.idle_timeout_sec` は keep-alive の **request 間 idle 時間** の
   上限。
 - `server.graceful_shutdown_timeout_sec` は deploy / reload 時に live
@@ -269,8 +271,8 @@ release readiness や operator validation には有用ですが、通常の高�
   必須**。証明書 cache は
   `persistent_storage` の `acme/` namespace。
 - inbound timeout は `read_header_timeout_sec` / `read_timeout_sec` /
-  `write_timeout_sec` / `idle_timeout_sec` / `graceful_shutdown_timeout_sec`
-  の 5 段階で boundary を作る。
+  `write_timeout_sec` / `send_timeout_sec` / `idle_timeout_sec` /
+  `graceful_shutdown_timeout_sec` の 6 つで boundary を作る。
 - HTTP/3 を direct 公開するときは **TCP / UDP の両方** を開ける。
 - HTTP/3 の確認は **`make http3-public-entry-smoke`** を別に回す。
   通常 smoke には混ぜない。

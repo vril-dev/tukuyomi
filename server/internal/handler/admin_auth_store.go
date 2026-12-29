@@ -11,6 +11,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"log"
 	"net/http"
 	"os"
 	"strconv"
@@ -95,6 +96,9 @@ func EnsureAdminBootstrapOwnerFromEnv() (bool, error) {
 		return false, nil
 	}
 
+	if password == adminseed.PublishedPassword {
+		return false, fmt.Errorf("%s holds a password published with earlier versions; set another one", AdminBootstrapPasswordEnv)
+	}
 	passwordHash, err := adminauth.HashPassword(password)
 	if err != nil {
 		return false, err
@@ -106,7 +110,28 @@ func EnsureAdminBootstrapOwnerFromEnv() (bool, error) {
 	return true, nil
 }
 
+// WarnWithoutAdminUser tells how to create the first administrator when the
+// server starts without one.
+func WarnWithoutAdminUser() {
+	store := getLogsStatsStore()
+	if store == nil {
+		return
+	}
+	if count, err := store.countAdminUsers(); err != nil || count > 0 {
+		return
+	}
+	log.Printf("[ADMIN][BOOTSTRAP][WARN] no admin user exists, so nobody can sign in; run db-import, or start once with %s and %s", AdminBootstrapUsernameEnv, AdminBootstrapPasswordEnv)
+}
+
+// importAdminUsersSeedStorage creates the first users. An owner named in the
+// environment takes the place of the seed.
 func importAdminUsersSeedStorage() error {
+	if created, err := EnsureAdminBootstrapOwnerFromEnv(); err != nil {
+		return err
+	} else if created {
+		log.Printf("[ADMIN][BOOTSTRAP] created initial owner from environment")
+		return nil
+	}
 	raw, found, err := readStartupSeedFile("", startupAdminUsersSeedName)
 	if err != nil {
 		return fmt.Errorf("read admin users seed file: %w", err)
@@ -142,6 +167,11 @@ func importAdminUsersSeedStorage() error {
 		}
 		if _, err := store.createAdminUser(user.Username, user.Email, user.Role, passwordHash, user.MustChangePassword, now); err != nil {
 			return err
+		}
+		if user.PasswordGenerated {
+			// The only place that shows it: the DB holds the hash.
+			log.Printf("[ADMIN][BOOTSTRAP] created initial admin user %q with a generated password: %s", user.Username, user.Password)
+			log.Printf("[ADMIN][BOOTSTRAP] save this password now; the first sign-in asks for a new one")
 		}
 	}
 	return nil
@@ -452,6 +482,9 @@ func (s *wafEventStore) createAdminPersonalAccessToken(userID int64, label strin
 	now = now.UTC()
 	if now.IsZero() {
 		now = time.Now().UTC()
+	}
+	if err := s.prepareAdminAPITokenSlot(userID, now); err != nil {
+		return adminauth.PersonalAccessToken{}, 0, err
 	}
 	pat, err := adminauth.GeneratePersonalAccessToken()
 	if err != nil {

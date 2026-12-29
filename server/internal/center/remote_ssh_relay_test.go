@@ -282,6 +282,41 @@ func TestRevokingDeviceEndsRunningRemoteSSHRelay(t *testing.T) {
 	}
 }
 
+func TestClosingRemoteSSHSessionEndsItsRelay(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+	setupRemoteSSHStoreTest(t)
+	ctx := context.Background()
+	insertRemoteSSHApprovedDeviceForTest(t, "edge-remote-closed")
+	if _, err := UpsertRemoteSSHPolicy(ctx, RemoteSSHPolicyUpdate{DeviceID: "edge-remote-closed", Enabled: true, MaxTTLSec: 600, RequireReason: true, UpdatedAtUnix: 1000}); err != nil {
+		t.Fatalf("UpsertRemoteSSHPolicy: %v", err)
+	}
+	session, err := CreateRemoteSSHSession(ctx, RemoteSSHSessionCreate{DeviceID: "edge-remote-closed", Reason: "maintenance", OperatorPublicKey: remoteSSHPublicKeyForTest(t), CreatedAtUnix: time.Now().UTC().Unix()})
+	if err != nil {
+		t.Fatalf("CreateRemoteSSHSession: %v", err)
+	}
+	gateway, operator, attached := startRemoteSSHRelayForTest(t, session.SessionID)
+	if !relayCarriesDataForTest(t, gateway, operator) {
+		t.Fatal("the relay does not carry data before the session is closed")
+	}
+	router := gin.New()
+	router.POST("/sessions/:session_id/close", postCenterRemoteSSHSessionClose)
+	rec := httptest.NewRecorder()
+	router.ServeHTTP(rec, httptest.NewRequest(http.MethodPost, "/sessions/"+session.SessionID+"/close", nil))
+	if rec.Code != http.StatusOK {
+		t.Fatalf("close code=%d body=%s", rec.Code, rec.Body.String())
+	}
+	for i := 0; i < 2; i++ {
+		select {
+		case err := <-attached:
+			if err == nil || !strings.Contains(err.Error(), "operator closed") {
+				t.Fatalf("attach error=%v, want the relay to end because the operator closed the session", err)
+			}
+		case <-time.After(2 * time.Second):
+			t.Fatal("the relay of the closed session is still running")
+		}
+	}
+}
+
 func loadRemoteSSHSessionForTest(ctx context.Context, sessionID string) (RemoteSSHSessionRecord, string, bool, error) {
 	var rec RemoteSSHSessionRecord
 	var token string

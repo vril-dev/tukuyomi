@@ -103,8 +103,10 @@ type wafRuleAssignmentRequest struct {
 }
 
 type remoteSSHPolicyUpdateRequest struct {
-	Enabled          bool   `json:"enabled"`
-	MaxTTLSec        int64  `json:"max_ttl_sec"`
+	Enabled   bool  `json:"enabled"`
+	MaxTTLSec int64 `json:"max_ttl_sec"`
+	// AllowedRunAsUser never had an effect. A client that still sends a user
+	// is told where the user is set.
 	AllowedRunAsUser string `json:"allowed_run_as_user"`
 	RequireReason    *bool  `json:"require_reason"`
 }
@@ -163,15 +165,18 @@ func registerCenterDeviceAdminRoutes(api *gin.RouterGroup, runtimeCfg RuntimeCon
 	api.GET("/devices/:device_id/config-snapshot", getCenterDeviceConfigSnapshot)
 	api.GET("/devices/:device_id/config-snapshots", getCenterDeviceConfigSnapshots)
 	api.GET("/devices/:device_id/config-snapshots/:revision", getCenterDeviceConfigSnapshotRevision)
+	api.POST("/devices/:device_id/config-snapshots/:revision/delete", postCenterDeviceItemDelete(DeleteDeviceConfigSnapshot))
 	api.GET("/devices/:device_id/runtime-deployment", getCenterDeviceRuntimeDeployment)
 	api.GET("/devices/:device_id/proxy-rules", getCenterDeviceProxyRules)
 	api.POST("/devices/:device_id/proxy-rules/validate", postCenterDeviceProxyRulesValidate)
 	api.POST("/devices/:device_id/proxy-rules/bundles", postCenterDeviceProxyRuleBundle)
 	api.GET("/devices/:device_id/proxy-rules/bundles/:revision", getCenterDeviceProxyRuleBundle)
+	api.POST("/devices/:device_id/proxy-rules/bundles/:revision/delete", postCenterDeviceItemDelete(DeleteProxyRuleBundle))
 	api.POST("/devices/:device_id/proxy-rules/assignments", postCenterDeviceProxyRuleAssignment)
 	api.POST("/devices/:device_id/proxy-rules/assignments/clear", postCenterDeviceProxyRuleAssignmentClear)
 	api.GET("/devices/:device_id/waf-rules", getCenterDeviceWAFRules)
 	api.GET("/devices/:device_id/waf-rules/bundles/:revision", getCenterDeviceWAFRuleBundle)
+	api.POST("/devices/:device_id/waf-rules/bundles/:revision/delete", postCenterDeviceItemDelete(DeleteWAFRuleBundle))
 	api.GET("/devices/:device_id/waf-rules/bundles/:revision/download", getCenterDeviceWAFRuleBundleDownload)
 	api.POST("/devices/:device_id/waf-rules/bundles/import", postCenterDeviceWAFRuleBundleImport)
 	api.GET("/devices/:device_id/waf-rules/bundles/:revision/files", getCenterDeviceWAFRuleBundleFile)
@@ -189,6 +194,7 @@ func registerCenterDeviceAdminRoutes(api *gin.RouterGroup, runtimeCfg RuntimeCon
 	if runtimeCfg.ExperimentalAppDeployEnabled {
 		api.GET("/devices/:device_id/app-deployments", getCenterDeviceAppDeployments)
 		api.GET("/devices/:device_id/app-deployments/packages/:revision", getCenterDeviceAppDeployPackage)
+		api.POST("/devices/:device_id/app-deployments/packages/:revision/delete", postCenterDeviceItemDelete(DeleteAppDeployPackage))
 		api.GET("/devices/:device_id/app-deployments/packages/:revision/diff", getCenterDeviceAppDeployPackageDiff)
 		api.GET("/devices/:device_id/app-deployments/packages/:revision/download", getCenterDeviceAppDeployPackageDownload)
 		api.GET("/devices/:device_id/app-deployments/packages/:revision/files", getCenterDeviceAppDeployPackageFile)
@@ -202,6 +208,7 @@ func registerCenterDeviceAdminRoutes(api *gin.RouterGroup, runtimeCfg RuntimeCon
 	api.POST("/devices/:device_id/runtime-assignments/remove", postCenterDeviceRuntimeAssignmentRemoval)
 	api.POST("/devices/:device_id/runtime-assignments/clear", postCenterDeviceRuntimeAssignmentClear)
 	api.POST("/runtime-artifacts/import", postCenterRuntimeArtifactImport)
+	api.POST("/runtime-artifacts/:revision/delete", postCenterRuntimeArtifactDelete)
 	api.GET("/runtime-builder/capabilities", getCenterRuntimeBuilderCapabilities)
 	api.GET("/devices/:device_id/runtime-builds", getCenterDeviceRuntimeBuilds)
 	api.POST("/devices/:device_id/runtime-builds", postCenterDeviceRuntimeBuild)
@@ -299,6 +306,9 @@ func postDeviceStatus(c *gin.Context) {
 	verified, err := VerifyDeviceStatusRequest(req, record.PublicKeyPEM, time.Now().UTC())
 	if err != nil {
 		c.JSON(http.StatusUnprocessableEntity, gin.H{"error": err.Error()})
+		return
+	}
+	if !acceptDeviceRequest(c, deviceSignature{Scope: deviceSignatureScopeBody, DeviceID: req.DeviceID, KeyID: req.KeyID, Nonce: req.Nonce, Timestamp: req.Timestamp}) {
 		return
 	}
 	checkedAt := time.Now().UTC().Unix()
@@ -464,6 +474,9 @@ func postDeviceConfigSnapshot(c *gin.Context) {
 		c.JSON(http.StatusUnprocessableEntity, gin.H{"error": err.Error()})
 		return
 	}
+	if !acceptDeviceRequest(c, deviceSignature{Scope: deviceSignatureScopeBody, DeviceID: req.DeviceID, KeyID: req.KeyID, Nonce: req.Nonce, Timestamp: req.Timestamp}) {
+		return
+	}
 	receivedAt := time.Now().UTC().Unix()
 	snapshot, err := StoreDeviceConfigSnapshot(c.Request.Context(), DeviceConfigSnapshotInsert{
 		DeviceID:       verified.DeviceID,
@@ -533,6 +546,9 @@ func postRuleArtifactBundle(c *gin.Context) {
 	verified, err := VerifyRuleArtifactBundleRequest(req, record.PublicKeyPEM, time.Now().UTC())
 	if err != nil {
 		c.JSON(http.StatusUnprocessableEntity, gin.H{"error": err.Error()})
+		return
+	}
+	if !acceptDeviceRequest(c, deviceSignature{Scope: deviceSignatureScopeBody, DeviceID: req.DeviceID, KeyID: req.KeyID, Nonce: req.Nonce, Timestamp: req.Timestamp}) {
 		return
 	}
 	parsed, err := edgeartifactbundle.Parse(verified.BundleBytes)
@@ -620,6 +636,9 @@ func postRuntimeArtifactDownload(c *gin.Context) {
 		c.JSON(http.StatusUnprocessableEntity, gin.H{"error": err.Error()})
 		return
 	}
+	if !acceptDeviceRequest(c, deviceSignature{Scope: deviceSignatureScopeBody, DeviceID: req.DeviceID, KeyID: req.KeyID, Nonce: req.Nonce, Timestamp: req.Timestamp}) {
+		return
+	}
 	artifact, body, err := RuntimeArtifactDownloadForDevice(
 		c.Request.Context(),
 		verified.DeviceID,
@@ -691,6 +710,9 @@ func postProxyRulesBundleDownload(c *gin.Context) {
 		c.JSON(http.StatusUnprocessableEntity, gin.H{"error": err.Error()})
 		return
 	}
+	if !acceptDeviceRequest(c, deviceSignature{Scope: deviceSignatureScopeBody, DeviceID: req.DeviceID, KeyID: req.KeyID, Nonce: req.Nonce, Timestamp: req.Timestamp}) {
+		return
+	}
 	bundle, body, err := ProxyRuleBundleDownloadForDevice(c.Request.Context(), verified.DeviceID, verified.BundleRevision, verified.PayloadHash)
 	if err != nil {
 		switch {
@@ -752,6 +774,9 @@ func postWAFRuleArtifactDownload(c *gin.Context) {
 		c.JSON(http.StatusUnprocessableEntity, gin.H{"error": err.Error()})
 		return
 	}
+	if !acceptDeviceRequest(c, deviceSignature{Scope: deviceSignatureScopeBody, DeviceID: req.DeviceID, KeyID: req.KeyID, Nonce: req.Nonce, Timestamp: req.Timestamp}) {
+		return
+	}
 	bundle, body, err := WAFRuleArtifactDownloadForDevice(c.Request.Context(), verified.DeviceID, verified.BundleRevision)
 	if err != nil {
 		switch {
@@ -809,6 +834,9 @@ func postAppDeployPackageDownload(c *gin.Context) {
 	verified, err := VerifyAppDeployPackageDownloadRequest(req, record.PublicKeyPEM, time.Now().UTC())
 	if err != nil {
 		c.JSON(http.StatusUnprocessableEntity, gin.H{"error": err.Error()})
+		return
+	}
+	if !acceptDeviceRequest(c, deviceSignature{Scope: deviceSignatureScopeBody, DeviceID: req.DeviceID, KeyID: req.KeyID, Nonce: req.Nonce, Timestamp: req.Timestamp}) {
 		return
 	}
 	pkg, body, err := AppDeployPackageDownloadForDevice(
@@ -873,6 +901,9 @@ func postAppDeployBaselineUpload(c *gin.Context) {
 	verified, err := VerifyAppDeployBaselineUploadRequest(req, record.PublicKeyPEM, time.Now().UTC())
 	if err != nil {
 		c.JSON(http.StatusUnprocessableEntity, gin.H{"error": err.Error()})
+		return
+	}
+	if !acceptDeviceRequest(c, deviceSignature{Scope: deviceSignatureScopeBody, DeviceID: req.DeviceID, KeyID: req.KeyID, Nonce: req.Nonce, Timestamp: req.Timestamp}) {
 		return
 	}
 	var request AppDeployRequestRecord
@@ -957,6 +988,9 @@ func postDaemonLogArchiveUpload(c *gin.Context) {
 	verified, err := VerifyDaemonLogArchiveUploadRequest(req, record.PublicKeyPEM, time.Now().UTC())
 	if err != nil {
 		c.JSON(http.StatusUnprocessableEntity, gin.H{"error": err.Error()})
+		return
+	}
+	if !acceptDeviceRequest(c, deviceSignature{Scope: deviceSignatureScopeBody, DeviceID: req.DeviceID, KeyID: req.KeyID, Nonce: req.Nonce, Timestamp: req.Timestamp}) {
 		return
 	}
 	archive, created, err := StoreDaemonLogArchive(c.Request.Context(), DaemonLogArchiveImport{
@@ -1919,6 +1953,10 @@ func putCenterDeviceRemoteSSHPolicy(c *gin.Context) {
 		c.JSON(http.StatusBadRequest, gin.H{"error": "invalid remote ssh policy payload"})
 		return
 	}
+	if strings.TrimSpace(req.AllowedRunAsUser) != "" {
+		c.JSON(http.StatusBadRequest, gin.H{"error": "allowed_run_as_user is not supported; the shell runs as remote_ssh.gateway.embedded_server.run_as_user of the Gateway"})
+		return
+	}
 	requireReason := true
 	if req.RequireReason != nil {
 		requireReason = *req.RequireReason
@@ -1928,7 +1966,6 @@ func putCenterDeviceRemoteSSHPolicy(c *gin.Context) {
 		DeviceID:          deviceID,
 		Enabled:           req.Enabled,
 		MaxTTLSec:         req.MaxTTLSec,
-		AllowedRunAsUser:  req.AllowedRunAsUser,
 		RequireReason:     requireReason,
 		UpdatedByUserID:   principal.UserID,
 		UpdatedByUsername: centerAdminActor(c),

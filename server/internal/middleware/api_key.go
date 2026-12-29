@@ -72,6 +72,10 @@ func adminAuthWithResolver(resolver AdminAuthResolver, allowDisabled bool) gin.H
 				c.AbortWithStatusJSON(http.StatusForbidden, gin.H{"error": "admin token scope does not allow this request"})
 				return
 			}
+			if !adminRoleAllowsRequest(result.Principal, c.Request.Method, c.FullPath()) {
+				c.AbortWithStatusJSON(http.StatusForbidden, gin.H{"error": "admin role does not allow this request"})
+				return
+			}
 			setAdminAuthContext(c, result)
 			c.Next()
 			return
@@ -94,6 +98,31 @@ func adminPrincipalAllowsMethod(principal adminauth.Principal, method string) bo
 		case "admin:write":
 			return true
 		case required:
+			return true
+		}
+	}
+	return false
+}
+
+// viewerOwnAccountRoutes are the routes with which a viewer protects the own
+// sign-in.
+var viewerOwnAccountRoutes = []string{
+	"/auth/password",
+	"/auth/api-tokens/:token_id/revoke",
+	"/auth/mfa/setup",
+	"/auth/mfa/enable",
+	"/auth/mfa/recovery-codes/regenerate",
+	"/auth/mfa/disable",
+}
+
+// adminRoleAllowsRequest limits a viewer to reads and to
+// viewerOwnAccountRoutes. An operator has the rights of an owner.
+func adminRoleAllowsRequest(principal adminauth.Principal, method string, route string) bool {
+	if principal.Role != adminauth.AdminRoleViewer || isAdminReadMethod(method) {
+		return true
+	}
+	for _, suffix := range viewerOwnAccountRoutes {
+		if strings.HasSuffix(route, suffix) {
 			return true
 		}
 	}

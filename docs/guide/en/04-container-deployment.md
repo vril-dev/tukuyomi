@@ -167,9 +167,9 @@ This uses the repository Dockerfile together with the up-to-date
 `docs/build/Dockerfile.example` does the UI build, the Go build, runtime
 config copy, and CRS install (the default version) all inside the image build.
 
-The build creates the DB, so first set `admin.session_secret` in
+First set `admin.session_secret` in
 `data/conf/config.json` to a random string of 16 or more characters. The
-repository does not ship one, and the build stops without it. The value ends up
+repository does not ship one, and the server does not start without it. The value ends up
 in the image; in production, replace it with a `config.json` rendered at deploy
 time (§4.9).
 
@@ -220,7 +220,14 @@ writable paths are:
 `/app/db/tukuyomi.db` is created inside the image. Unless you mount `/app/db` or
 use MySQL / PostgreSQL, every replacement of the task or Pod returns the admin
 users, the proxy settings, and your WAF rule changes to the state of the image
-build. The sample artifacts do not mount `/app/db`.
+build. SQLite needs a local disk or a block volume: the Kubernetes sample mounts
+one on `/app/db`, and the ECS and Azure Container Apps samples, whose volumes are
+network file systems, use PostgreSQL. `docs/build/container-deployment.md` shows how
+to prepare an empty database.
+
+The images run as the user and group **`10001`**, not as root, and mounted
+directories need that owner. Images before 1.8.0 ran as root: change the owner of
+the existing files before you update.
 
 If your operations cannot tolerate ephemeral local state, mount these from
 the platform side.
@@ -311,6 +318,8 @@ Values to keep server-side only:
   to `deny_external` when remote admin API is not needed
 - For non-loopback listeners with `full_external`, treat front-side
   allowlisting / authentication as mandatory
+- The default `admin.trusted_cidrs` trust every private address. Narrow them as
+  in A.5.6, above all behind a load balancer
 - Widening `admin.trusted_cidrs` to a public network re-exposes the
   embedded admin UI / API; the startup warning alone is not a safeguard
 - Base WAF and CRS assets become DB `waf_rule_assets` after import.
@@ -344,7 +353,8 @@ Sample artifacts:
 - `docs/build/ecs-single-instance.task-definition.example.json`
 - `docs/build/ecs-single-instance.service.example.json`
 
-The samples mount each of the following as a separate EFS:
+The samples use a PostgreSQL database and mount each of the following as a
+separate EFS:
 
 - `/app/conf`
 - `/app/data/scheduled-tasks`
@@ -384,6 +394,7 @@ Sample: `docs/build/kubernetes-single-instance.example.yaml`
 The sample uses separate PVCs:
 
 - `tukuyomi-conf`
+- `tukuyomi-db` (block storage, `ReadWriteOnce`)
 - `tukuyomi-scheduled-tasks`
 - `tukuyomi-audit`
 - `tukuyomi-persistent`

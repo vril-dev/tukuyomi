@@ -55,6 +55,7 @@ func runConfiguredPublicListeners(
 			ReadTimeout:       config.ServerReadTimeout,
 			ReadHeaderTimeout: config.ServerReadHeaderTimeout,
 			WriteTimeout:      config.ServerWriteTimeout,
+			SendTimeout:       config.ServerSendTimeout,
 			IdleTimeout:       config.ServerIdleTimeout,
 			MaxHeaderBytes:    config.ServerMaxHeaderBytes,
 			MaxHeaderCount:    config.ServerMaxHeaderCount,

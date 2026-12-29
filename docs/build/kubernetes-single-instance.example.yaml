@@ -38,6 +38,47 @@ spec:
       labels:
         app: tukuyomi
     spec:
+      # The user of the image. fsGroup lets it write to the volumes.
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 10001
+        runAsGroup: 10001
+        fsGroup: 10001
+      initContainers:
+        # The image holds a prepared database. An empty volume gets a copy of it,
+        # and a volume from an earlier version gets the schema of this one.
+        - name: prepare-db
+          image: <IMAGE_URI>
+          env:
+            - name: WAF_CONFIG_FILE
+              value: /app/conf/config.json
+            - name: WAF_STORAGE_DB_PATH
+              value: /volume/tukuyomi.db
+          command:
+            - /bin/sh
+            - -c
+          args:
+            - |
+              set -eu
+              if [ ! -e /volume/tukuyomi.db ]; then
+                # Recent writes are in the -wal file. The database itself comes
+                # last, so that an interrupted copy starts again.
+                rm -rf /volume/new
+                mkdir /volume/new
+                cp /app/db/tukuyomi.db* /volume/new/
+                rm -f /volume/new/tukuyomi.db-shm
+                if [ -e /volume/new/tukuyomi.db-wal ]; then
+                  mv /volume/new/tukuyomi.db-wal /volume/
+                fi
+                mv /volume/new/tukuyomi.db /volume/
+                rmdir /volume/new
+              fi
+              /app/tukuyomi db-migrate
+          volumeMounts:
+            - name: proxy-conf
+              mountPath: /app/conf
+            - name: proxy-db
+              mountPath: /volume
       containers:
         - name: coraza
           image: <IMAGE_URI>
@@ -64,6 +105,8 @@ spec:
           volumeMounts:
             - name: proxy-conf
               mountPath: /app/conf
+            - name: proxy-db
+              mountPath: /app/db
             - name: proxy-scheduled-tasks
               mountPath: /app/data/scheduled-tasks
             - name: proxy-audit
@@ -101,6 +144,8 @@ spec:
           volumeMounts:
             - name: proxy-conf
               mountPath: /app/conf
+            - name: proxy-db
+              mountPath: /app/db
             - name: proxy-scheduled-tasks
               mountPath: /app/data/scheduled-tasks
             - name: proxy-audit
@@ -113,6 +158,11 @@ spec:
         - name: proxy-conf
           persistentVolumeClaim:
             claimName: tukuyomi-conf
+        # A block volume (ReadWriteOnce). SQLite needs a local disk: on a network
+        # file system, use MySQL or PostgreSQL instead.
+        - name: proxy-db
+          persistentVolumeClaim:
+            claimName: tukuyomi-db
         - name: proxy-scheduled-tasks
           persistentVolumeClaim:
             claimName: tukuyomi-scheduled-tasks

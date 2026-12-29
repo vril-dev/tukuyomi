@@ -3263,6 +3263,16 @@ func TestCenterDeviceEnrollmentApprovalFlow(t *testing.T) {
 	if !strings.Contains(ruleUpload.Body.String(), `"status":"stored"`) || !strings.Contains(ruleUpload.Body.String(), `"bundle_revision":"`+ruleBundle.Revision+`"`) {
 		t.Fatalf("rule artifact upload response unexpected: %s", ruleUpload.Body.String())
 	}
+	ruleReplay := performRequest(engine, http.MethodPost, "/v1/rule-artifact-bundle", string(ruleBody), map[string]string{
+		"Content-Type": "application/json",
+	})
+	if ruleReplay.Code != http.StatusConflict || !strings.Contains(ruleReplay.Body.String(), ErrDeviceRequestReplay.Error()) {
+		t.Fatalf("replayed rule artifact upload code=%d body=%s", ruleReplay.Code, ruleReplay.Body.String())
+	}
+	ruleBody, err = json.Marshal(signedRuleArtifactBundleForTest(t, enrollmentFixture, "nonce-rule-artifact-again", time.Now().UTC(), ruleBundle))
+	if err != nil {
+		t.Fatalf("marshal rule artifact bundle: %v", err)
+	}
 	ruleUploadDuplicate := performRequest(engine, http.MethodPost, "/v1/rule-artifact-bundle", string(ruleBody), map[string]string{
 		"Content-Type": "application/json",
 	})

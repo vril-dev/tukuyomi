@@ -1,7 +1,9 @@
 package handler
 
 import (
+	"bytes"
 	"database/sql"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"log"
@@ -17,6 +19,7 @@ import (
 	"tukuyomi/internal/cacheconf"
 	"tukuyomi/internal/config"
 	"tukuyomi/internal/crsselection"
+	"tukuyomi/internal/edgeconfigsnapshot"
 	"tukuyomi/internal/runtimefiles"
 )
 
@@ -243,6 +246,97 @@ func bindRawPolicyPutBody(c *gin.Context) (rawPolicyPutBody, bool) {
 	}
 
 	return in, true
+}
+
+// redactPolicyRawForAdmin replaces the secrets of a policy in an admin API
+// response. Whoever may read the settings does not need them.
+func redactPolicyRawForAdmin(domain string, raw string) string {
+	if strings.TrimSpace(raw) == "" {
+		return raw
+	}
+	redacted, _, err := edgeconfigsnapshot.RedactDomainRaw(domain, []byte(raw))
+	if err != nil {
+		return ""
+	}
+	var out bytes.Buffer
+	if err := json.Indent(&out, redacted, "", "  "); err != nil {
+		return ""
+	}
+	return out.String()
+}
+
+// restoreRedactedPolicySecrets puts the stored secrets back where a policy from
+// redactPolicyRawForAdmin still holds the marker, so an edit of another field
+// keeps them. A marker without a stored value is an error.
+func restoreRedactedPolicySecrets(spec policyJSONConfigSpec, raw string) (string, error) {
+	if _, found, err := edgeconfigsnapshot.RedactedMarker(spec.Domain, []byte(raw)); err != nil || !found {
+		// The validation that follows reports a policy that is not JSON.
+		return raw, nil
+	}
+	store := getLogsStatsStore()
+	if store == nil {
+		return "", errConfigDBStoreRequired
+	}
+	storedRaw, _, found, err := store.loadActivePolicyJSONConfig(spec)
+	if err != nil {
+		return "", err
+	}
+	var next, stored any
+	decoder := json.NewDecoder(strings.NewReader(raw))
+	decoder.UseNumber()
+	if err := decoder.Decode(&next); err != nil {
+		return "", err
+	}
+	if found {
+		if err := json.Unmarshal(storedRaw, &stored); err != nil {
+			return "", err
+		}
+	}
+	restoreRedactedValues(next, stored)
+	restored := mustJSON(next)
+	if path, found, _ := edgeconfigsnapshot.RedactedMarker(spec.Domain, []byte(restored)); found {
+		return "", fmt.Errorf("%s contains a redacted value without a stored one; enter the actual value", path)
+	}
+	return restored, nil
+}
+
+// restoreRedactedValues copies strings from stored to the same place in next
+// where next holds the marker. Array elements belong together by their name.
+func restoreRedactedValues(next, stored any) {
+	switch n := next.(type) {
+	case map[string]any:
+		s, _ := stored.(map[string]any)
+		for key, value := range n {
+			if value == edgeconfigsnapshot.RedactedValue {
+				if text, ok := s[key].(string); ok {
+					n[key] = text
+				}
+				continue
+			}
+			restoreRedactedValues(value, s[key])
+		}
+	case []any:
+		s, _ := stored.([]any)
+		byName := map[string]any{}
+		for _, item := range s {
+			if name := namedConfigElement(item); name != "" {
+				if _, twice := byName[name]; twice {
+					byName[name] = nil
+					continue
+				}
+				byName[name] = item
+			}
+		}
+		for _, item := range n {
+			restoreRedactedValues(item, byName[namedConfigElement(item)])
+		}
+	}
+}
+
+func namedConfigElement(item any) string {
+	element, _ := item.(map[string]any)
+	name, _ := element["name"].(string)
+	return strings.TrimSpace(name)
 }
 
 func respondPolicyValidationError(c *gin.Context, err error) {

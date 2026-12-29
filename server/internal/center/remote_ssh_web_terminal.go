@@ -171,6 +171,8 @@ func postCenterRemoteSSHSessionClose(c *gin.Context) {
 		respondRemoteSSHError(c, err)
 		return
 	}
+	// A session of the command line has no web terminal, only the relay.
+	remoteSSHRelayHub.terminate(sessionID, "operator closed")
 	c.JSON(http.StatusOK, gin.H{"status": "closed"})
 }
 

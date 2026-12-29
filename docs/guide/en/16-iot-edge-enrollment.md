@@ -128,8 +128,9 @@ and endpoint URLs, credential-like proxy headers and query parameters, and the
 secrets of the application settings. When the Gateway cannot read a
 configuration, the snapshot says so in general terms and does not quote the
 error. Snapshots that an older Gateway sent can still hold secrets in clear
-text, and Center does not delete snapshots, so rotate those secrets after the
-upgrade. When you import the current proxy rules on the `Proxy Rules` page, the
+text, so delete them from the table and rotate those secrets after the
+upgrade. Center keeps the newest 50 snapshots of each device and deletes older
+ones. When you import the current proxy rules on the `Proxy Rules` page, the
 removed values appear as `[redacted]`. Replace each marker with the actual value
 before you validate and assign the rules; Center and the Gateway both refuse
 rules that still contain the marker.
@@ -181,7 +182,8 @@ Runtime Apps. Operators define deployment roots, upload a ZIP package
 to Center, review the package-to-package diff, and then create a
 one-shot deploy or rollback request. Optional pre-switch and post-switch
 shell scripts run on the Gateway during that request. Each script runs in its
-own process group with a timeout (60 seconds by default, 900 at most). When the
+own process group with a timeout (60 seconds by default, 900 at most). A Gateway
+that runs as root refuses a request that has a script. When the
 timeout ends, the Gateway stops the whole group, children included. After a
 script ends, the Gateway reads its output for 5 more seconds at most, so a
 child that a script leaves running does not hold up the status refresh; do not
@@ -285,11 +287,14 @@ JSON body**, so Center can check the device and its approval **before it
 reads the body**. A reverse proxy between Gateway and Center must pass the
 `X-Tukuyomi-*` request headers unchanged; the `center-protected` route does.
 
-Gateways older than 1.6.7 sign only the body. Center still accepts their
-uploads by default and logs a warning, so Center and Gateways can be
-upgraded in any order. Once every Gateway runs 1.6.7 or later, set
-`TUKUYOMI_CENTER_REQUIRE_SIGNED_DEVICE_UPLOAD_HEADERS=true` on Center to
-reject unsigned uploads without reading them.
+Gateways older than 1.6.7 sign only the body. Since 1.8.0, Center rejects
+their uploads by default. **Update those Gateways before Center**, or set
+`TUKUYOMI_CENTER_REQUIRE_SIGNED_DEVICE_UPLOAD_HEADERS=false` on Center until
+every Gateway runs 1.6.7 or later. Gateways from 1.6.7 on and Center can be
+updated in any order.
+
+Center accepts each signed request once and answers `409` when the same
+request arrives again.
 
 Center also limits how many of these uploads it reads at the same time.
 A snapshot, rule artifact, or log upload over the limit gets `503`, and the
@@ -344,13 +349,16 @@ http://host.docker.internal:9092
 
 If your Docker runtime does not provide `host.docker.internal`,
 **configure host-gateway mapping** on the preview / container side, or
-specify a reachable Center address.
+specify a reachable Center address. The Gateway preview turns
+`admin.allow_insecure_defaults` on, so it accepts this `http://` address.
 
 ## 16.5 Center URL rules
 
 The Center URL accepted by the Gateway has constraints:
 
-- **HTTP or HTTPS** only.
+- **HTTPS**. `http://` is accepted only for `localhost` and loopback
+  addresses, or with `admin.allow_insecure_defaults` set to `true` for a
+  local test.
 - **No userinfo credentials.**
 - The path can be empty, `/`, or `/v1/enroll`, or it can be the base path of
   the Center's Gateway API (`/center-api` by default) or of a reverse proxy
@@ -368,7 +376,11 @@ The Center URL accepted by the Gateway has constraints:
   another host fails the request, and so does a `301`, `302` or `303`
   redirect of a POST request, which would arrive without its body.
 
-Outside local previews and trusted test networks, **use HTTPS**.
+Before 1.8.0, any `http://` address was accepted. After the update, a
+Gateway with such an address **no longer connects to Center**, while its
+proxy and WAF keep working. Make Center reachable over HTTPS, then open
+`Options > Center Enrollment`, enter the `https://` URL and click
+`Change Center URL`. The approval stays, and no enrollment token is needed.
 
 ## 16.6 Identity and fingerprint
 

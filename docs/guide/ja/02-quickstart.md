@@ -38,9 +38,9 @@ tukuyomi は、ライセンスの都合上、リポジトリに OWASP CRS 本体
 
 この 1〜3 をひとまとめにして実行する shortcut も用意されており、preview 起動コ
 マンドはその shortcut を内部で呼んでいます。読者が手で 1〜3 を順番に叩く必要は
-ありません。手で実行する場合は、先に `data/conf/config.json` の
+ありません。手で実行する場合は、`data/conf/config.json` の
 `admin.session_secret` に 16 文字以上の乱数を設定してください。リポジトリには
-この値が無く、無いままだとどちらのコマンドも止まります。
+この値が無く、無いままだと server は起動しません。
 
 ```bash
 make db-migrate
@@ -103,8 +103,10 @@ make gateway-preview-up
 - Gateway UI: `http://localhost:9090/tukuyomi-ui`
 - Gateway API: `http://localhost:9090/tukuyomi-api`
 
-`tukuyomi-ui` を開き、ユーザー名 `admin` と、`seeds/conf/config-bundle.json` に
-ある初期パスワードでサインインします。
+`tukuyomi-ui` を開き、ユーザー名 `admin` と、`make gateway-preview-up` が
+`[ADMIN][BOOTSTRAP] created initial admin user "admin" with a generated password`
+の行に表示した初期パスワードでサインインします。初期パスワードは乱数で、表示は
+1 回だけです。自分で決めたいときは、環境変数 `WAF_ADMIN_PASSWORD` を付けて実行します。
 初回は画面の案内に従ってパスワードを変更してください。新しいパスワードで
 サインインし直すと、ステータス画面（第1章の画面）を開けます。
 

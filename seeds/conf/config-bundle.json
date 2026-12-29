@@ -5,7 +5,6 @@
         {
           "email": "",
           "must_change_password": true,
-          "password": "dev-only-change-this-password-please",
           "role": "owner",
           "username": "admin"
         }

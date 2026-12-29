@@ -6,6 +6,7 @@ import (
 	"log"
 	"os"
 	"path/filepath"
+	"sort"
 	"strings"
 	"time"
 
@@ -75,6 +76,9 @@ func SyncAppConfigStorage() error {
 }
 
 func ImportStartupConfigStorage() error {
+	if err := checkStartupSeedBundleNotRedacted(); err != nil {
+		return err
+	}
 	if err := importAdminUsersSeedStorage(); err != nil {
 		return err
 	}
@@ -828,8 +832,77 @@ func BuildRuntimeConfigBundleExport() ([]byte, error) {
 	return configbundle.Marshal(bundle)
 }
 
+// configBundleRedactionDomains names the redaction policy of the bundle
+// domains that can hold a secret.
+var configBundleRedactionDomains = map[string]string{
+	configbundle.DomainProxy:          proxyConfigDomain,
+	configbundle.DomainRuntimeApps:    vhostConfigDomain,
+	configbundle.DomainScheduledTasks: scheduledTaskConfigDomain,
+	configbundle.DomainBotDefense:     botDefenseConfigBlobKey,
+	configbundle.DomainNotifications:  notificationConfigBlobKey,
+	configbundle.DomainIPReputation:   ipReputationConfigBlobKey,
+}
+
+// checkStartupSeedBundleNotRedacted refuses a config export whose secrets were
+// not filled in again, before the import writes any domain.
+func checkStartupSeedBundleNotRedacted() error {
+	path, _ := startupSeedBundlePath()
+	if path == "" {
+		return nil
+	}
+	raw, hadFile, err := readFileMaybe(path)
+	if err != nil || !hadFile || strings.TrimSpace(string(raw)) == "" {
+		// Missing and unreadable files are reported by the domain imports.
+		return nil
+	}
+	bundle, err := configbundle.Decode(raw)
+	if err != nil {
+		return err
+	}
+	var paths []string
+	for domain, domainRaw := range bundle.Domains {
+		var value any
+		if err := json.Unmarshal(domainRaw, &value); err != nil {
+			return fmt.Errorf("config bundle domain %s: %w", domain, err)
+		}
+		paths = append(paths, redactedValuePaths(value, domain)...)
+	}
+	if len(paths) == 0 {
+		return nil
+	}
+	sort.Strings(paths)
+	return fmt.Errorf("the config bundle contains redacted values; enter the actual values or remove them at: %s", strings.Join(paths, ", "))
+}
+
+func redactedValuePaths(value any, path string) []string {
+	var paths []string
+	switch v := value.(type) {
+	case map[string]any:
+		for key, member := range v {
+			paths = append(paths, redactedValuePaths(member, path+"."+key)...)
+		}
+	case []any:
+		for i, item := range v {
+			paths = append(paths, redactedValuePaths(item, fmt.Sprintf("%s[%d]", path, i))...)
+		}
+	case string:
+		// A redacted URL holds the marker in place of a part.
+		if strings.Contains(v, edgeconfigsnapshot.RedactedValue) {
+			paths = append(paths, path)
+		}
+	}
+	return paths
+}
+
 func addRuntimeConfigBundleDomain(bundle *configbundle.Bundle, domain string, raw []byte) error {
 	raw = redactRuntimeConfigBundleDomain(domain, raw)
+	if policy, ok := configBundleRedactionDomains[domain]; ok {
+		redacted, err := edgeconfigsnapshot.RedactDomainForExport(policy, raw)
+		if err != nil {
+			return fmt.Errorf("redact config bundle domain %s: %w", domain, err)
+		}
+		raw = redacted
+	}
 	if err := configbundle.SetDomainRaw(bundle, domain, raw); err != nil {
 		return fmt.Errorf("add config bundle domain %s: %w", domain, err)
 	}
@@ -862,7 +935,7 @@ func redactNamedJSONFields(v any, names map[string]struct{}) {
 		for key, value := range obj {
 			if _, ok := names[key]; ok {
 				if text, ok := value.(string); ok && strings.TrimSpace(text) != "" {
-					obj[key] = "[redacted]"
+					obj[key] = edgeconfigsnapshot.RedactedValue
 					continue
 				}
 			}

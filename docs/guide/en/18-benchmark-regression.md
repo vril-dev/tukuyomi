@@ -262,10 +262,11 @@ The key stays in the configuration so that existing files still load.
 Where benchmarks are about performance, the `make smoke` family is
 about **behavioral correctness**.
 
-`make smoke` and `make ci-local` sign in to the admin API as the administrator.
-The initial administrator must change the password first. Before the first run,
-start the stack with `make compose-up`, change the password in the admin UI, and
-set `WAF_ADMIN_PASSWORD` to the new password.
+`make smoke` and `make ci-local` sign in to the admin API as `admin` with
+`WAF_ADMIN_PASSWORD`. In an empty DB they create that administrator with this
+password. If `make setup` already created it with a random one, start the stack
+with `make compose-up`, change the password in the admin UI, and set
+`WAF_ADMIN_PASSWORD` to the new password.
 
 | Command | Purpose | When to use |
 |---|---|---|

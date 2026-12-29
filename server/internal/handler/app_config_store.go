@@ -248,6 +248,10 @@ func (s *wafEventStore) loadAppConfigVersion(versionID int64, bootstrap config.A
 	if err := applyAppConfigTypedRows(&cfg, scalars, lists); err != nil {
 		return config.AppConfigFile{}, err
 	}
+	// The DB may have been prepared before the operator set the secret.
+	if strings.TrimSpace(cfg.Admin.SessionSecret) == "" {
+		cfg.Admin.SessionSecret = bootstrap.Admin.SessionSecret
+	}
 	preserveBootstrapDBConnection(&cfg, bootstrap)
 	normalized, err := config.NormalizeAndValidateAppConfigFile(cfg)
 	if err != nil {

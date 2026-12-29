@@ -29,12 +29,14 @@ type ListenerAdminConfig = {
     read_timeout_sec: number;
     read_header_timeout_sec: number;
     write_timeout_sec: number;
+    send_timeout_sec: number;
     idle_timeout_sec: number;
     graceful_shutdown_timeout_sec: number;
     max_header_bytes: number;
     max_header_count: number;
     max_cookie_bytes: number;
     max_cookie_pairs: number;
+    forward_request_trailers: boolean;
     max_concurrent_requests: number;
     max_queued_requests: number;
     queued_request_timeout_ms: number;
@@ -192,6 +194,10 @@ type ListenerAdminConfig = {
     audit_file: string;
   };
   observability: {
+    request_log: {
+      query_values: boolean;
+      matched_values: boolean;
+    };
     tracing: {
       enabled: boolean;
       service_name: string;
@@ -319,12 +325,14 @@ function createEmptyListenerAdminConfig(): ListenerAdminConfig {
       read_timeout_sec: 30,
       read_header_timeout_sec: 5,
       write_timeout_sec: 0,
+      send_timeout_sec: 60,
       idle_timeout_sec: 120,
       graceful_shutdown_timeout_sec: 30,
-      max_header_bytes: 1048576,
+      max_header_bytes: 65536,
       max_header_count: 100,
       max_cookie_bytes: 16384,
       max_cookie_pairs: 200,
+      forward_request_trailers: false,
       max_concurrent_requests: 0,
       max_queued_requests: 0,
       queued_request_timeout_ms: 0,
@@ -482,6 +490,10 @@ function createEmptyListenerAdminConfig(): ListenerAdminConfig {
       audit_file: "audit/fp-tuner-audit.ndjson",
     },
     observability: {
+      request_log: {
+        query_values: false,
+        matched_values: true,
+      },
       tracing: {
         enabled: false,
         service_name: "tukuyomi",
@@ -659,6 +671,10 @@ function normalizeListenerAdminConfig(
     observability: {
       ...base.observability,
       ...value.observability,
+      request_log: {
+        ...base.observability.request_log,
+        ...value.observability?.request_log,
+      },
       tracing: {
         ...base.observability.tracing,
         ...value.observability?.tracing,
@@ -1356,6 +1372,19 @@ export default function SettingsPanel() {
                     }
                   />
                   <NumberField
+                    label={tx("Send Timeout Seconds")}
+                    value={listenerAdminConfig.server.send_timeout_sec}
+                    onChange={(value) =>
+                      setListenerAdminConfig((current) => ({
+                        ...current,
+                        server: { ...current.server, send_timeout_sec: value },
+                      }))
+                    }
+                    hint={tx(
+                      "Closes the connection when the client accepts no response data for this long. Each write that makes progress starts it again, so long downloads and event streams keep working. 0 uses the default (60).",
+                    )}
+                  />
+                  <NumberField
                     label={tx("Idle Timeout Seconds")}
                     value={listenerAdminConfig.server.idle_timeout_sec}
                     onChange={(value) =>
@@ -1392,6 +1421,9 @@ export default function SettingsPanel() {
                         server: { ...current.server, max_header_bytes: value },
                       }))
                     }
+                    hint={tx(
+                      "Maximum size of the request line and headers together. The WAF inspects all of it, so a large value lets one request use much CPU time. The default is 65536.",
+                    )}
                   />
                   <NumberField
                     label={tx("Max Header Count")}
@@ -1433,6 +1465,23 @@ export default function SettingsPanel() {
                     )}
                   />
                 </div>
+
+                <label className="flex items-center gap-2 text-xs text-neutral-700">
+                  <input
+                    type="checkbox"
+                    checked={listenerAdminConfig.server.forward_request_trailers}
+                    onChange={(e) =>
+                      setListenerAdminConfig((current) => ({
+                        ...current,
+                        server: {
+                          ...current.server,
+                          forward_request_trailers: e.target.checked,
+                        },
+                      }))
+                    }
+                  />
+                  {tx("Forward HTTP/2 and HTTP/3 request trailers to upstreams (the WAF does not inspect them)")}
+                </label>
 
                 <label className="flex items-center gap-2 text-xs text-neutral-700">
                   <input
@@ -2457,6 +2506,50 @@ export default function SettingsPanel() {
                   )}
                 </p>
               </div>
+
+              <label className="flex items-center gap-2 text-xs text-neutral-700">
+                <input
+                  type="checkbox"
+                  checked={listenerAdminConfig.observability.request_log.query_values}
+                  onChange={(e) =>
+                    setListenerAdminConfig((current) => ({
+                      ...current,
+                      observability: {
+                        ...current.observability,
+                        request_log: {
+                          ...current.observability.request_log,
+                          query_values: e.target.checked,
+                        },
+                      },
+                    }))
+                  }
+                />
+                {tx("Keep the values of query parameters in logs and events")}
+              </label>
+              <label className="flex items-center gap-2 text-xs text-neutral-700">
+                <input
+                  type="checkbox"
+                  checked={listenerAdminConfig.observability.request_log.matched_values}
+                  onChange={(e) =>
+                    setListenerAdminConfig((current) => ({
+                      ...current,
+                      observability: {
+                        ...current.observability,
+                        request_log: {
+                          ...current.observability.request_log,
+                          matched_values: e.target.checked,
+                        },
+                      },
+                    }))
+                  }
+                />
+                {tx("Keep the text that a WAF rule matched in logs and events")}
+              </label>
+              <p className="text-xs text-neutral-500">
+                {tx(
+                  "Query values and matched text can hold passwords, tokens and personal data. Without query values the logs still show the parameter names. The false positive tuning uses the matched text.",
+                )}
+              </p>
 
               <label className="flex items-center gap-2 text-xs text-neutral-700">
                 <input

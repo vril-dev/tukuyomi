@@ -92,7 +92,8 @@ else:
 
 admin["session_secret"] = session_secret
 admin["api_auth_disable"] = False
-admin["allow_insecure_defaults"] = os.environ.get("CENTER_PROTECTED_PREVIEW", "").strip() == "1"
+# The previews reach Center over plain HTTP in the Docker network or on the host.
+admin["allow_insecure_defaults"] = True
 
 runtime = payload.get("runtime")
 if not isinstance(runtime, dict):

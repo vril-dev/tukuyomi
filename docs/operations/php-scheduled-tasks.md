@@ -92,6 +92,7 @@ Typical flow:
 Notes:
 
 - use absolute paths for predictable execution
+- a task does not inherit the `TUKUYOMI_*` and `WAF_SECURITY_AUDIT_*` variables of the runner. It does get `WAF_CONFIG_FILE`, `WAF_STORAGE_*` and `AWS_*`, which commands such as `tukuyomi archive-waf-logs` need; `WAF_STORAGE_DB_DSN` can hold the DB password
 - status is updated when the external scheduler runs the one-shot runner
 - the task log path shown in the UI comes from `data/scheduled-tasks/logs/`
 - when a task reaches `timeout_sec`, tukuyomi stops the shell and every process it started (one process group) and records `timeout`; a command that detaches itself into a new session (for example with `setsid`) keeps running

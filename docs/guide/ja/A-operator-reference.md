@@ -59,13 +59,19 @@ container 起動で通常必要になる env:
 - `server.read_timeout_sec`: request line + header + body 全体の inbound
   read budget。1.7.3 から、HTTP/3 では header を受け取った後、request
   ごとに body の読み取りにこの上限を適用する
-- `server.write_timeout_sec`: response write の上限。既定は 0（上限なし）で、
-  設定したときだけ、slow client の接続を close する
+- `server.write_timeout_sec`: response 全体にかかる時間の上限。既定は 0（上限なし）。
+  設定すると、時間のかかる download や event stream も打ち切られる
+- `server.send_timeout_sec`: client がデータをまったく受け取らない時間の上限
+  （既定 60 秒、最大 3600 秒。`0` は既定値）。超えると response を打ち切る。書き込みが
+  少しでも進むたびに数え直すので、長い download や event stream は制限しない。対象は
+  HTTP/1.1、WebSocket、HTTP/2 と HTTP/3 の stream、管理 listener、Center
 - `server.idle_timeout_sec`: keep-alive の request 間 idle 時間の上限
 - `server.graceful_shutdown_timeout_sec`: deploy / reload 時に live
   connection を drain する上限。**超過後は force close**
 - `server.max_header_bytes`: request line と header を合わせた上限（既定
-  1 MiB、1 KiB〜16 MiB の範囲に収める）。HTTP/1 では、request line だけで
+  64 KiB、1 KiB〜16 MiB の範囲に収める）。WAF はこの全体を検査するので、大きくすると
+  1 件の request が秒単位の CPU 時間を使える。1.8.0 より前の既定は 1 MiB で、前の版で
+  保存した設定にはその値が残るため、設定画面で下げる。HTTP/1 では、request line だけで
   上限を超えると `414`、header まで含めて超えると `431` を返し、connection を
   閉じる。HTTP/2・HTTP/3 では header list の上限として使う
 - `server.max_header_count`: public request 1 件の header field 数の上限
@@ -259,16 +265,30 @@ MinIO integration test は通常回帰では skip されます。実行する場
 - CLI / automation は user ごとの **personal access token** を使う
 - Gateway と Center の管理 UI は username / password login と
   DB-backed session cookie を使う
-- seed ファイル（`make setup`）から作った管理者は、Gateway と Center の
+- 同梱の seed に password は無い。`make setup` は `admin` をランダムな password で
+  作り、1 回だけ表示する。seed ファイルから作った管理者は、Gateway と Center の
   どちらでも、初回の sign-in で password を変更し、新しい password で
   sign-in し直す。`TUKUYOMI_ADMIN_BOOTSTRAP_*` で作った管理者は、指定した
   password をそのまま使える。ただし、1.7.2 以前に作ってから password を一度も
   変えていない場合は、更新後に 1 回だけ変更が必要になる
 - `must_change_password` が有効な間にできるのは、session の確認、password
   の変更、sign-in に必要な MFA、sign-out だけ。それ以外の管理 API は、
-  その user の personal access token を使っても `403` を返す。変更後はその
-  token がまた使えるので、覚えの無いものは失効させる。Gateway と Center は
+  その user の personal access token を使っても `403` を返す。Gateway と Center は
   `admin.read_only=true` でも、この初回の password 変更はできる
+- user の役割は `owner`・`operator`・`viewer` の 3 つで、seed の `role` で決める。
+  `viewer` にできるのは、参照、自分の password の変更、自分の 2段階認証の設定、
+  自分の API token の失効だけ。それ以外の変更は、token を使っても `403` になる。
+  `operator` の権限は `owner` と同じ
+- password を変更すると、その user のほかの session が終わり、personal access
+  token もすべて失効する。有効な token は 1 人 20 個まで。失効または期限切れから
+  30 日たった token は、その user が次に token を作るときに一覧から消える
+- 同じ接続元の address（IPv6 は /64 単位）から、同じ user 名で password を連続
+  10 回間違えると、その address からはその user 名を 15 分間受け付けず、`429` と
+  `Retry-After` を返す。sign-in と、sign-in 済みの user による password の確認を
+  合わせて数え、正しい password が通ると 0 に戻る。回数はメモリーに持つ。HTTP
+  proxy の後ろで使う場合は `admin.trust_forwarded_for=true` を設定する。設定しないと
+  全員が proxy の address として数えられ、sign-in 画面に届く人なら誰でも、全員に
+  対して user 名をロックできてしまう
 - Center は `admin.read_only=true` のとき、参照以外の管理 API の request を
   すべて `403`（`read_only: true`）で拒否する。enrollment の承認、device の
   失効、rule・runtime・アプリ配布の割り当て、Remote SSH の session などが
@@ -362,8 +382,8 @@ sudo sysctl --system
 ### A.2.1　起動
 
 先に `data/conf/config.json` の `admin.session_secret` に 16 文字以上の乱数を
-設定する。リポジトリにはこの値が無く、無いままだと `make db-migrate` などの
-コマンドは止まる（`make install` はこの値を自動で生成する）。
+設定する。リポジトリにはこの値が無く、無いままだと server は
+起動しない（`make install` はこの値を自動で生成する）。
 
 ```bash
 make env-init
@@ -373,7 +393,7 @@ make db-import
 make compose-up
 ```
 
-管理 UI は `http://localhost:${CORAZA_PORT:-9090}/tukuyomi-ui` で開きます。
+管理 UI は `http://localhost:${CORAZA_PORT:-9090}/tukuyomi-ui` で開きます。空の DB では、`make db-import` が管理者 `admin` をランダムな password で作り、1 回だけ表示します。自分で決める場合は `WAF_ADMIN_PASSWORD=<password> make db-import` のように実行します。
 
 `make crs-install` は、既定のバージョンの OWASP CRS を stage し、DB `waf_rule_assets` へ import します。import のたびに、UI で編集した rule を含め、すべての WAF rule asset が置き換わります。別のバージョンの選び方と、すでに使っている環境の更新は第13章 13.8 節を参照してください。
 
@@ -800,6 +820,15 @@ bot behavior の判定では、1 つの IP address について、集計期間�
   このとき `admin.trusted_cidrs` を信頼する proxy として、A.5.13 と同じく
   `X-Forwarded-For` を右から読む。`X-Real-IP` は使わないので、proxy は
   `X-Forwarded-For` に書き足すか上書きする
+- 既定では loopback と **すべての private address** を信頼するため、同じ private
+  network のほかの host や container から管理 UI を開ける。絞るには、運用者が使う
+  address だけを並べ、loopback は残す（例:
+  `["127.0.0.1/32", "::1/128", "192.168.10.5/32"]`）
+- private address を持つ HTTP proxy や load balancer の後ろに置くと、どの request も
+  その信頼された address から届き、**internet 上の client からも管理 UI を開ける**。
+  `admin.trust_forwarded_for=true` を設定し、外部から管理 UI を開くと `403` になる
+  ことを確かめる。または、proxy で管理用の path を転送しないか、
+  `admin.listen_addr` で管理 UI の port を分けて公開しない
 - `admin.rate_limit` で管理面専用 throttle を追加。bucket は接続元の
   アドレスだけで分ける（PROXY protocol 有効時は client のアドレス）。
   同じ HTTP proxy の後ろの client や、同じアドレスから使う API token は
@@ -813,6 +842,13 @@ bot behavior の判定では、1 つの IP address について、集計期間�
 - WAF / access event は **DB-backed**。security audit は別の file /
   evidence stream として残り、file rotation 設定は file-backed audit /
   legacy log stream に適用される
+- log と event には、query の parameter 名だけを残し、値は `[redacted]` にする
+  （`original_query`、`rewritten_query`、`[WAF] Blocked` の行）。
+  `observability.request_log.query_values=true` で値も残す。WAF の rule が一致した
+  文字列（`matched_value`）は、誤検知の調整に使うため既定で残す。client が送った
+  password や token が入ることがある。`observability.request_log.matched_values=false`
+  で、これも `[redacted]` にする。どちらも **Settings > Observability** で設定し、
+  再起動の後の新しい記録に効く。security audit には別の設定がある
 - optional OTLP tracing は `observability.tracing`
 
 ### A.5.8　Notifications
@@ -825,12 +861,18 @@ bot behavior の判定では、1 つの IP address について、集計期間�
   host、port がすべて同じ場合だけ。それ以外への redirect では通知に失敗する
 - メールの件名の接頭辞（`subject_prefix`）は 1 行で指定する。改行があると、
   設定の検証もメールの送信も失敗する
+- `GET /notifications` と管理 UI は、Webhook の URL、header の値、SMTP の user 名と
+  password を `[redacted]` と表示する。`[redacted]` のまま保存すると、同じ `name` の
+  sink に保存済みの値を残す。保存済みの値が無ければ保存に失敗し、その項目を示す
 - `/notifications/test` で test 通知
 - `/notifications/status` で sink / runtime 状態確認
 
 ### A.5.9　Bot Defense
 
 `paths.bot_defense_file` の既定は `conf/bot-defense.json`。
+
+API と管理 UI は `challenge_secret` を `[redacted]` と表示する。`[redacted]` のまま
+保存すると、保存済みの値を残す。
 
 主な機能:
 

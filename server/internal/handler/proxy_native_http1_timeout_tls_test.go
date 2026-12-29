@@ -14,6 +14,7 @@ import (
 	"math/big"
 	"net"
 	"net/http"
+	"net/http/httptest"
 	"strconv"
 	"strings"
 	"sync"
@@ -24,6 +25,8 @@ import (
 	"github.com/quic-go/quic-go/http3"
 	"golang.org/x/net/http2"
 	"golang.org/x/net/http2/hpack"
+
+	"tukuyomi/internal/sendtimeout"
 )
 
 func TestNativeHTTP1ReadHeaderTimeout(t *testing.T) {
@@ -965,4 +968,96 @@ func nativeHTTP1SendUpload(t *testing.T, req *http.Request) *http.Response {
 		t.Fatal(err)
 	}
 	return resp
+}
+
+// A client that stops reading ends its request, so that the connection to the
+// upstream is free again. A client that reads slowly gets the whole response,
+// although that takes longer than the timeout.
+func TestSendTimeoutFreesUpstreamOfStalledClient(t *testing.T) {
+	const sendTimeout = 300 * time.Millisecond
+	const slowParts, slowPart = 8, 1 << 20
+	released := make(chan struct{}, 8)
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		buf := make([]byte, 64<<10)
+		if r.URL.Path == "/slow" {
+			w.Header().Set("Content-Length", strconv.Itoa(slowParts*slowPart))
+			for i := 0; i < slowParts*slowPart/len(buf); i++ {
+				_, _ = w.Write(buf)
+			}
+			return
+		}
+		for {
+			if _, err := w.Write(buf); err != nil {
+				released <- struct{}{}
+				return
+			}
+		}
+	}))
+	defer upstream.Close()
+	initProxyRuntimeForShortBodyTest(t, shortBodyProxyConfig(upstream.URL, `"buffer_request_body": false`))
+	handler := http.HandlerFunc(ServeProxyHTTP)
+	srv, addr := nativeHTTP1StartConfiguredTestServer(t, &nativeHTTP1Server{Handler: handler, SendTimeout: sendTimeout})
+	defer srv.Close()
+	tlsConfig := &tls.Config{Certificates: []tls.Certificate{nativeHTTP1TestCertificate(t)}}
+	tlsSrv, tlsAddr := nativeHTTP1StartConfiguredTLSHTTP2Server(t, &nativeHTTP1Server{Handler: handler, SendTimeout: sendTimeout}, tlsConfig)
+	defer tlsSrv.Close()
+	pc, err := net.ListenPacket("udp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer pc.Close()
+	h3Srv := &http3.Server{TLSConfig: tlsConfig.Clone(), Handler: sendtimeout.Handler(WithProxyResponseAbort(handler), sendTimeout, 0)}
+	go func() { _ = h3Srv.Serve(pc) }()
+	defer h3Srv.Close()
+
+	insecure := &tls.Config{InsecureSkipVerify: true}
+	h1 := &http.Transport{TLSClientConfig: insecure.Clone()}
+	defer h1.CloseIdleConnections()
+	h2 := &http2.Transport{TLSClientConfig: insecure.Clone()}
+	defer h2.CloseIdleConnections()
+	h3 := &http3.Transport{TLSClientConfig: insecure.Clone()}
+	defer h3.Close()
+	for _, client := range []struct {
+		name, url string
+		major     int
+		transport http.RoundTripper
+	}{
+		{"http1", "http://" + addr, 1, h1},
+		{"https1", "https://" + tlsAddr, 1, h1},
+		{"http2", "https://" + tlsAddr, 2, h2},
+		{"http3", "https://" + pc.LocalAddr().String(), 3, h3},
+	} {
+		t.Run(client.name, func(t *testing.T) {
+			c := &http.Client{Transport: client.transport}
+			stalled, err := c.Get(client.url + "/endless")
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer stalled.Body.Close()
+			if stalled.ProtoMajor != client.major {
+				t.Fatalf("got %s", stalled.Proto)
+			}
+			select {
+			case <-released:
+			case <-time.After(20 * time.Second):
+				t.Fatal("the stalled client still holds the upstream")
+			}
+
+			slow, err := c.Get(client.url + "/slow")
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer slow.Body.Close()
+			start := time.Now()
+			for i := 0; i < slowParts; i++ {
+				time.Sleep(sendTimeout / 3)
+				if n, err := io.CopyN(io.Discard, slow.Body, slowPart); err != nil {
+					t.Fatalf("part %d: n=%d err=%v", i, n, err)
+				}
+			}
+			if took := time.Since(start); took < 2*sendTimeout {
+				t.Fatalf("the slow response took %v, too short to show anything", took)
+			}
+		})
+	}
 }

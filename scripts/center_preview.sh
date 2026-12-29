@@ -171,6 +171,12 @@ reset_center_preview_database() {
   rm -f "${db_paths[@]}"
 }
 
+center_preview_database_exists() {
+  local db_paths=()
+  mapfile -t db_paths < <(center_preview_db_host_paths)
+  [[ "${#db_paths[@]}" -gt 0 && -f "${db_paths[0]}" ]]
+}
+
 center_protected_preview_enabled() {
   [[ "$CENTER_PROTECTED_PREVIEW_VALUE" == "1" ]]
 }
@@ -286,6 +292,22 @@ run_center_preview_compose() {
     docker compose -f "$ROOT_DIR/docker-compose.yml" -f "$PREVIEW_OVERRIDE" "$action" "$@"
 }
 
+# The container creates the first owner from these variables. Without a
+# password, a new preview DB gets a random one.
+prepare_center_preview_admin() {
+  CENTER_PREVIEW_ADMIN_PASSWORD_GENERATED=""
+  if [[ -n "${TUKUYOMI_ADMIN_BOOTSTRAP_PASSWORD:-}" ]]; then
+    export TUKUYOMI_ADMIN_BOOTSTRAP_USERNAME="${TUKUYOMI_ADMIN_BOOTSTRAP_USERNAME:-admin}"
+    return
+  fi
+  if center_preview_database_exists; then
+    return
+  fi
+  CENTER_PREVIEW_ADMIN_PASSWORD_GENERATED="$(python3 -c 'import secrets; print(secrets.token_urlsafe(24))')"
+  export TUKUYOMI_ADMIN_BOOTSTRAP_USERNAME="${TUKUYOMI_ADMIN_BOOTSTRAP_USERNAME:-admin}"
+  export TUKUYOMI_ADMIN_BOOTSTRAP_PASSWORD="$CENTER_PREVIEW_ADMIN_PASSWORD_GENERATED"
+}
+
 cd "$ROOT_DIR"
 
 case "${1:-}" in
@@ -297,11 +319,16 @@ case "${1:-}" in
       run_center_preview_compose down --remove-orphans >/dev/null 2>&1 || true
       reset_center_preview_database
     fi
+    prepare_center_preview_admin
     run_center_preview_command db-migrate
     run_center_preview_compose up -d --build coraza
     center_preview_base_url="$(center_preview_host_url)"
     echo "[center-preview] center ui: ${center_preview_base_url}${CENTER_PREVIEW_UI_BASE_PATH_VALUE}"
     echo "[center-preview] center api: ${center_preview_base_url}${CENTER_PREVIEW_API_BASE_PATH_VALUE}"
+    if [[ -n "$CENTER_PREVIEW_ADMIN_PASSWORD_GENERATED" ]]; then
+      echo "[center-preview] initial admin username: ${TUKUYOMI_ADMIN_BOOTSTRAP_USERNAME}"
+      echo "[center-preview] initial admin password: ${CENTER_PREVIEW_ADMIN_PASSWORD_GENERATED}"
+    fi
     if center_protected_preview_enabled; then
       echo "[center-preview] protected network alias: ${CENTER_PREVIEW_NETWORK_ALIAS_VALUE}:${CENTER_PREVIEW_CONTAINER_PORT_VALUE}"
     fi

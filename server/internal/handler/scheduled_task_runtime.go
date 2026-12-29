@@ -19,6 +19,7 @@ import (
 
 	"github.com/gin-gonic/gin"
 	"tukuyomi/internal/bypassconf"
+	"tukuyomi/internal/childenv"
 )
 
 const (
@@ -708,7 +709,7 @@ func executeScheduledTask(parent context.Context, task ScheduledTaskRecord, conf
 		}
 		return err
 	}
-	cmd.Env = append(os.Environ(), scheduledTaskEnvList(task.Env)...)
+	cmd.Env = append(childenv.ForTask(), scheduledTaskEnvList(task.Env)...)
 	cmd.Stdout = logFile
 	cmd.Stderr = logFile
 

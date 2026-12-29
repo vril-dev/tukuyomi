@@ -17,6 +17,7 @@ import (
 	"syscall"
 	"time"
 
+	"tukuyomi/internal/childenv"
 	"tukuyomi/internal/procgroup"
 )
 
@@ -794,7 +795,7 @@ func (s *Supervisor) workingDir(spec Spec) string {
 }
 
 func (s *Supervisor) launchEnv(spec Spec) []string {
-	env := os.Environ()
+	env := childenv.ForApp()
 	keys := make([]string, 0, len(spec.Env))
 	for key := range spec.Env {
 		keys = append(keys, key)

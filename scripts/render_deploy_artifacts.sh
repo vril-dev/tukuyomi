@@ -45,6 +45,7 @@ replacements = {
     "<LOCATION>": os.environ.get("AZURE_LOCATION", ""),
     "<SUBSCRIPTION_ID>": os.environ.get("AZURE_SUBSCRIPTION_ID", ""),
     "<RESOURCE_GROUP_NAME>": os.environ.get("AZURE_RESOURCE_GROUP", ""),
+    "<DB_DSN_SECRET>": os.environ.get("DB_DSN_SECRET", ""),
     "<ENVIRONMENT_NAME>": os.environ.get("AZURE_CONTAINER_APPS_ENVIRONMENT", ""),
 }
 
@@ -129,8 +130,9 @@ render_ecs() {
 
 Rendered image: ${IMAGE_URI}
 
-Review unresolved placeholders, create the EFS roots, register the task
-definition, then update the ECS service. This command does not call AWS APIs."
+Review unresolved placeholders, create the EFS roots with owner 10001:10001,
+prepare the PostgreSQL or MySQL database, register the task definition, then
+update the ECS service. This command does not call AWS APIs."
   validate_json_outputs
   warn_unresolved_placeholders
 }
@@ -145,7 +147,8 @@ render_kubernetes() {
 
 Rendered image: ${IMAGE_URI}
 
-Create the referenced PVCs first, then apply single-instance.yaml. The
+Create the referenced PVCs first, tukuyomi-db on block storage, then apply
+single-instance.yaml. The
 replicated scheduler artifact is for the future immutable frontend split and is
 not a distributed mutable runtime model."
   warn_unresolved_placeholders
@@ -161,9 +164,9 @@ render_azure_container_apps() {
 
 Rendered image: ${IMAGE_URI}
 
-Review unresolved Azure placeholders and ensure the referenced Azure Files
-storage definitions exist before applying. This command does not call Azure
-APIs."
+Review unresolved Azure placeholders, prepare the PostgreSQL or MySQL database,
+and ensure the referenced Azure Files storage definitions exist before applying.
+This command does not call Azure APIs."
   warn_unresolved_placeholders
 }
 

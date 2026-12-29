@@ -26,6 +26,7 @@ import (
 	"tukuyomi/internal/bypassconf"
 	"tukuyomi/internal/cacheconf"
 	"tukuyomi/internal/config"
+	"tukuyomi/internal/logredact"
 	"tukuyomi/internal/observability"
 	"tukuyomi/internal/proxyaccesslog"
 	"tukuyomi/internal/proxycompression"
@@ -1472,6 +1473,7 @@ func serveProxyRequest(c *proxyServeContext) {
 			writeProxyRequestBodyReadError(c.Writer, c.Request, err)
 			return
 		}
+		defer closeSpooledRequestBody(c.Request)
 		if err := maybeBufferProxyRequestBody(c.Request); err != nil {
 			c.JSON(bufferedProxyRequestBodyErrorStatus(err), map[string]any{"error": err.Error()})
 			return
@@ -1509,7 +1511,7 @@ func serveProxyRequest(c *proxyServeContext) {
 				securityEvt.Attributes["matched_variable"] = primaryMatch.Variable
 			}
 			if primaryMatch.Value != "" {
-				securityEvt.Attributes["matched_value"] = primaryMatch.Value
+				securityEvt.Attributes["matched_value"] = logredact.MatchedValue(primaryMatch.Value)
 			}
 		}
 		requestSecurityCtx.publishSecurityEvent(securityEvt)
@@ -1540,7 +1542,7 @@ func serveProxyRequest(c *proxyServeContext) {
 				evt["matched_variable"] = primaryMatch.Variable
 			}
 			if primaryMatch.Value != "" {
-				evt["matched_value"] = primaryMatch.Value
+				evt["matched_value"] = logredact.MatchedValue(primaryMatch.Value)
 			}
 		}
 		appendProxyRouteLogFields(evt, c.Request)
@@ -1564,7 +1566,7 @@ func serveProxyRequest(c *proxyServeContext) {
 				securityEvt.Attributes["matched_variable"] = primaryMatch.Variable
 			}
 			if primaryMatch.Value != "" {
-				securityEvt.Attributes["matched_value"] = primaryMatch.Value
+				securityEvt.Attributes["matched_value"] = logredact.MatchedValue(primaryMatch.Value)
 			}
 		}
 		requestSecurityCtx.publishSecurityEvent(securityEvt)
@@ -1589,7 +1591,7 @@ func serveProxyRequest(c *proxyServeContext) {
 				evt["matched_variable"] = primaryMatch.Variable
 			}
 			if primaryMatch.Value != "" {
-				evt["matched_value"] = primaryMatch.Value
+				evt["matched_value"] = logredact.MatchedValue(primaryMatch.Value)
 			}
 		}
 		appendProxyRouteLogFields(evt, c.Request)
@@ -1599,6 +1601,7 @@ func serveProxyRequest(c *proxyServeContext) {
 		return
 	}
 
+	defer closeSpooledRequestBody(c.Request)
 	if err := maybeBufferProxyRequestBody(c.Request); err != nil {
 		c.JSON(bufferedProxyRequestBodyErrorStatus(err), map[string]any{"error": err.Error()})
 		return

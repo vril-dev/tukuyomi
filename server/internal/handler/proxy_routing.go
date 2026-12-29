@@ -14,6 +14,7 @@ import (
 	"strings"
 	"time"
 
+	"tukuyomi/internal/logredact"
 	"tukuyomi/internal/proxystickysession"
 	"tukuyomi/internal/requestpath"
 )
@@ -1385,7 +1386,7 @@ func appendProxyRouteLogFields(evt map[string]any, req *http.Request) {
 		evt["original_path"] = classification.OriginalPath
 	}
 	if classification.OriginalQuery != "" {
-		evt["original_query"] = classification.OriginalQuery
+		evt["original_query"] = logredact.Query(classification.OriginalQuery)
 	}
 	evt["route_source"] = string(classification.Source)
 	if classification.RouteName != "" {
@@ -1429,7 +1430,7 @@ func appendProxyRouteLogFields(evt map[string]any, req *http.Request) {
 		evt["rewritten_path"] = classification.RewrittenPath
 	}
 	if classification.RewrittenQuery != "" {
-		evt["rewritten_query"] = classification.RewrittenQuery
+		evt["rewritten_query"] = logredact.Query(classification.RewrittenQuery)
 	}
 }
 

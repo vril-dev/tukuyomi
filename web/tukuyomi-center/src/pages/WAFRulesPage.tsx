@@ -246,6 +246,26 @@ export default function WAFRulesPage() {
     }
   };
 
+  const deleteBundle = async (bundle: WAFRuleBundle) => {
+    if (!deviceID || !window.confirm(tx("Delete rule bundle {revision}?", { revision: compactRevision(bundle.bundle_revision) }))) {
+      return;
+    }
+    setBusy(`delete:${bundle.bundle_revision}`);
+    setBundleMessage(null);
+    try {
+      await apiPostJson(
+        `/devices/${encodeURIComponent(deviceID)}/waf-rules/bundles/${encodeURIComponent(bundle.bundle_revision)}/delete`,
+        {},
+      );
+      await loadRules();
+      setBundleMessage({ kind: "success", text: tx("Rule bundle deleted.") });
+    } catch (err) {
+      setBundleMessage({ kind: "error", text: err instanceof Error ? err.message : tx("Failed to delete rule bundle") });
+    } finally {
+      setBusy("");
+    }
+  };
+
   const cancelAssignment = async () => {
     if (!deviceID || assignmentDispatchActive) {
       return;
@@ -501,6 +521,16 @@ export default function WAFRulesPage() {
                               onClick={() => void assignBundle(bundle)}
                             >
                               {tx("Assign")}
+                            </button>
+                          ) : null}
+                          {!isCurrent && assignment?.bundle_revision !== bundle.bundle_revision ? (
+                            <button
+                              type="button"
+                              className="danger"
+                              disabled={busy === `delete:${bundle.bundle_revision}`}
+                              onClick={() => void deleteBundle(bundle)}
+                            >
+                              {tx("Delete")}
                             </button>
                           ) : null}
                         </div>

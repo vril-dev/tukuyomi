@@ -6,7 +6,7 @@
 ファイルストレージへのランタイムでのフォールバックはありません。
 
 配備済みのランタイムを起動する前に、スキーママイグレーションを明示的に実行します。
-リポジトリの `data/conf/config.json` には `admin.session_secret` が含まれていないため、先に 16 文字以上のランダムな文字列を設定してください。設定しないと、`make db-migrate` などのコマンドは停止します（`make install` はこの値を自動で生成します）。
+リポジトリの `data/conf/config.json` には `admin.session_secret` が含まれていません。`make db-migrate` と `make db-import` はこの値が無くても動きますが、サーバーは 16 文字以上のランダムな文字列を設定するまで起動しません（`make install` はこの値を自動で生成します）。
 
 ```bash
 make db-migrate
@@ -45,6 +45,8 @@ make db-import
 
 Gateway Status の `Download config` は、この seed／restore 用 bundle format を出力します。この export は、署名付きステータスポーリングで Center へ送る config snapshot とは意図的に分けています。Center snapshot は fleet status payload であり、import seed ではありません。
 
+このファイルでは、秘密の値は `[redacted]` になります。対象は、[通知](operator-reference.ja.md#通知)に挙げた値、ボット防御の `challenge_secret`、プロキシの URL・ヘッダー・クエリ書き換えに含まれる認証情報、IP レピュテーションのフィード URL に含まれる認証情報、Runtime App とスケジュールタスクの `env` の値、アプリ設定の秘密の値です。コマンド、引数、PHP の値、Basic 認証のハッシュは、復元に要るため残ります。ファイルは機密として扱ってください。インポートする前に、`[redacted]` をすべて実際の値に置き換えます。残っていると `make db-import` は取り込まず、残っている場所を一覧で示します。
+
 ## ドライバの選択
 
 DB 接続のブートストラップは、`data/conf/config.json` の `storage` で設定します。
@@ -72,6 +74,8 @@ SQLite のパス既定値:
 `db_path` にはファイルのパスを指定します。`?` の後にドライバーのオプションを続けられます（例: `db/tukuyomi.db?_pragma=busy_timeout(10000)`。ビジータイムアウトの既定は 5000 ミリ秒）。`:memory:`、`file:` で始まる URI、ファイル部分が空のパス、`vfs` オプションは起動時に拒否します。
 
 SQLite の DB ファイルと、その `-wal` ／ `-shm` ／ `-journal` ファイルは、所有者だけが読み書きできる `0600` です。tukuyomi は DB ファイルをこのモードで作成し、既存のファイルも起動のたびに `0600` にします。他のユーザーが所有している、ファイルシステムが `chmod` を受け付けないなどの理由で変更できない場合は、起動に失敗します。バックアップや監視など DB を読む作業は、ランタイムユーザーとして実行してください。
+
+DB とそのバックアップは、MySQL や PostgreSQL の場合も含めて機密として扱ってください。DB には、Gateway のデバイス秘密鍵、Center の Remote SSH 署名鍵、TOTP のシークレット、設定に含まれる秘密の値（`admin.session_secret`、SMTP のパスワード、Runtime App の `env` など）が、元の値に戻せる形で入っています。tukuyomi はこれらを暗号化しません。暗号化しても、その鍵を同じホストに置くことになるためです。ディスクやボリュームの暗号化と、暗号化したバックアップを使ってください。パスワード、セッション、API トークン、リカバリーコードは、ハッシュだけを保存します。
 
 DSN の要件:
 

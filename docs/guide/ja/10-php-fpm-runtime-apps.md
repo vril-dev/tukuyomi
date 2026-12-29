@@ -342,7 +342,11 @@ route の優先順は `Proxy Rules` が管理します（第5章を参照）。
 
 補足:
 
-- `hostname` と `listen_port` は **PHP-FPM の FastCGI listen target** です。
+- `hostname` と `listen_port` は、**proxy rule で PHP-FPM の app を指す address** です。
+  PHP-FPM 自体は、runtime の user と group だけが開ける Unix socket で待ち受けるので、
+  同じ host のほかの user からは呼び出せません。socket の path が 107 byte を超える
+  場合と、file system が Unix socket に対応していない場合（SMB 共有など）は、
+  `hostname` と `listen_port` で待ち受け、log に警告を出します。
 - `http://<hostname>:<listen_port>` のような HTTP upstream としては扱われ
   ません。
 - `generated_target` は server-owned の generated backend alias / pool 名で、
@@ -365,6 +369,13 @@ PHP runtime の詳細は `/runtime-apps` に置き、公開 traffic の選択は
   起こり得ます。
 - **最後の参照 Runtime App を削除する** と、その runtime は停止します。
 - runtime の状態は `/options` で確認できます。
+- runtime のファイルを書けないときは、その runtime だけが止まります。Gateway は
+  起動し、`[RUNTIME_APPS][WARN]` の行を log に出し、状態は `materialize_failed` に
+  なります。
+- request の body は最後まで読んでから app に渡し、PHP-FPM の response は 256 MiB
+  まで先に読み取ってから client に返します。遅い client が worker を占有しないように
+  するためです。256 KiB を超える分は `data/tmp` の一時ファイルに置きます（合計で
+  1 GiB まで）。
 - slow request logging が有効な場合、生成された slowlog path も runtime
   state から確認できます。
 - `php-fpm` master が自分で終了した場合、tukuyomi は 2 秒待ってから起動し直します。

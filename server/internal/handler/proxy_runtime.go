@@ -21,6 +21,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"go.opentelemetry.io/otel"
@@ -38,6 +39,8 @@ import (
 	"tukuyomi/internal/proxydiscovery"
 	"tukuyomi/internal/proxyerror"
 	"tukuyomi/internal/proxytransportmetrics"
+	"tukuyomi/internal/runtimefiles"
+	"tukuyomi/internal/spool"
 )
 
 const (
@@ -3145,30 +3148,86 @@ func maybeBufferProxyRequestBody(req *http.Request) error {
 	if !cfg.BufferRequestBody || req == nil || req.Body == nil {
 		return nil
 	}
-	if req.ContentLength > maxBufferedProxyRequestBodyBytes {
-		return fmt.Errorf("%w: content_length=%d limit=%d", errBufferedProxyRequestBodyTooLarge, req.ContentLength, maxBufferedProxyRequestBodyBytes)
-	}
-	body, err := io.ReadAll(io.LimitReader(req.Body, maxBufferedProxyRequestBodyBytes+1))
-	if err != nil {
-		return err
-	}
-	if int64(len(body)) > maxBufferedProxyRequestBodyBytes {
-		return fmt.Errorf("%w: limit=%d", errBufferedProxyRequestBodyTooLarge, maxBufferedProxyRequestBodyBytes)
-	}
-	_ = req.Body.Close()
-	req.Body = io.NopCloser(bytes.NewReader(body))
-	req.GetBody = func() (io.ReadCloser, error) {
-		return io.NopCloser(bytes.NewReader(body)), nil
-	}
-	req.ContentLength = int64(len(body))
-	return nil
+	_, err := spoolRequestBody(req, maxBufferedProxyRequestBodyBytes, errBufferedProxyRequestBodyTooLarge)
+	return err
 }
 
 func bufferedProxyRequestBodyErrorStatus(err error) int {
-	if errors.Is(err, errBufferedProxyRequestBodyTooLarge) {
+	switch {
+	case errors.Is(err, errBufferedProxyRequestBodyTooLarge):
 		return http.StatusRequestEntityTooLarge
+	case errors.Is(err, spool.ErrFull), errors.Is(err, spool.ErrWrite):
+		return http.StatusServiceUnavailable
+	default:
+		return http.StatusBadRequest
 	}
-	return http.StatusBadRequest
+}
+
+// spooledRequestBody is a request body that was read to its end.
+type spooledRequestBody struct {
+	io.Reader
+	buffer *spool.Buffer
+}
+
+// Close leaves the buffer to closeSpooledRequestBody: a transport closes the
+// body, and a retry reads it again.
+func (*spooledRequestBody) Close() error { return nil }
+
+// closeSpooledRequestBody frees the buffer at the end of the request.
+func closeSpooledRequestBody(req *http.Request) {
+	if req == nil {
+		return
+	}
+	if body, ok := req.Body.(*spooledRequestBody); ok {
+		_ = body.buffer.Close()
+	}
+}
+
+// spoolRequestBody reads the body of req to its end and replaces it with one
+// that can be read again. A body above limit is tooLarge.
+func spoolRequestBody(req *http.Request, limit int64, tooLarge error) (*spool.Buffer, error) {
+	if req == nil || req.Body == nil {
+		return nil, nil
+	}
+	if req.ContentLength > limit {
+		return nil, fmt.Errorf("%w: content_length=%d limit=%d", tooLarge, req.ContentLength, limit)
+	}
+	var buffer *spool.Buffer
+	if body, ok := req.Body.(*spooledRequestBody); ok {
+		buffer = body.buffer
+	} else {
+		var err error
+		buffer, _, err = spool.Read(req.Body, limit+1)
+		if err == nil && buffer.Size() > limit {
+			err = fmt.Errorf("%w: limit=%d", tooLarge, limit)
+		}
+		if err != nil {
+			_ = buffer.Close()
+			logSpoolFull(err)
+			return nil, err
+		}
+		_ = req.Body.Close()
+	}
+	open := func() io.ReadCloser { return &spooledRequestBody{Reader: buffer.Reader(), buffer: buffer} }
+	req.Body = open()
+	req.GetBody = func() (io.ReadCloser, error) { return open(), nil }
+	req.ContentLength = buffer.Size()
+	return buffer, nil
+}
+
+var lastSpoolFullWarning atomic.Int64
+
+// logSpoolFull warns at most once a minute, as logRejectedRequestHeaders does.
+func logSpoolFull(err error) {
+	if !errors.Is(err, spool.ErrFull) && !errors.Is(err, spool.ErrWrite) {
+		return
+	}
+	now := time.Now().UnixNano()
+	prev := lastSpoolFullWarning.Load()
+	if now-prev < int64(time.Minute) || !lastSpoolFullWarning.CompareAndSwap(prev, now) {
+		return
+	}
+	log.Printf("[PROXY][WARN] answered a request with 503: %v (at most %d bytes in %s for all bodies)", err, int64(spool.TotalFileBytes), runtimefiles.TempDir)
 }
 
 func maybeBufferProxyResponseBody(res *http.Response) error {

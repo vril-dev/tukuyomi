@@ -716,7 +716,7 @@ function BotDefenseScopeEditor({
               placeholder="__tukuyomi_bot_ok"
             />
           </Field>
-          <Field label={tx("Challenge secret")} hint={tx("Leave blank only if you intentionally want an ephemeral in-memory secret.")}>
+          <Field label={tx("Challenge secret")} hint={tx("Leave blank only if you intentionally want an ephemeral in-memory secret. Stored secrets are shown as [redacted]. Leave the value to keep the secret, or enter a new one.")}>
             <input
               className={inputClass}
               value={scope.challengeSecret}

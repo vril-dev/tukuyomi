@@ -240,6 +240,10 @@ Optional daemon controls:
 - `env`
 - `persistent_paths`
 
+Runtime Apps of every kind start without the variables that belong to the
+Gateway: `TUKUYOMI_*`, `WAF_*`, and `AWS_*` when `persistent_storage.backend` is
+`s3`. Set a variable that the app needs in `env`.
+
 Daemon mode rejects web runtime fields such as `hostname`, `listen_port`,
 `document_root`, rewrites, access rules, and basic auth. It also keeps
 `runtime_id` empty. Gateway resolves `command` under `app_root`, executes it
@@ -336,7 +340,14 @@ without a route/default route selecting them.
 
 Notes:
 
-- `hostname` plus `listen_port` is the PHP-FPM FastCGI listen target
+- `hostname` plus `listen_port` is the address of the PHP-FPM app in the proxy rules
+- PHP-FPM listens on a Unix socket that only the user and the group of the
+  runtime can open (`sockets/` in the runtime directory), so other users of the
+  host cannot call it. `hostname` and `listen_port` only name the app in the
+  proxy rules: nothing listens on that port. If the path of the socket would be
+  longer than 107 bytes, or the file system has no Unix sockets (an SMB share such
+  as Azure Files, some shared folders of a container host), the pool listens on
+  `hostname` and `listen_port` instead, and the log shows a warning
 - do not treat `http://<hostname>:<listen_port>` as an HTTP upstream
 - the server owns `generated_target` as the generated backend alias and pool name; the admin UI does not expose it as operator input
 - normal operation routes to a direct upstream that the operator defined explicitly
@@ -356,6 +367,12 @@ Saving a Runtime App does not make it reachable. Add an upstream that points at 
 
 Through the API, send `{"raw": "<the JSON as a string>"}` with `PUT /tukuyomi-api/runtime-apps` and `PUT /tukuyomi-api/proxy-rules`, with the etag from the preceding GET in `If-Match`.
 
+Request bodies are read to their end before the app gets the request, and PHP-FPM
+responses up to 256 MiB before the client gets them, so a slow client does not
+hold a worker of the app. A larger response goes on at the speed of the client.
+What exceeds 256 KiB goes to temporary files in `data/tmp`, at most 1 GiB for all
+requests together. When these are full, a request with a larger body gets `503`.
+
 ## Process Lifecycle
 
 For active `php-fpm` Runtime Apps, tukuyomi supervises one `php-fpm` master per active `runtime_id`.
@@ -363,9 +380,10 @@ For active `php-fpm` Runtime Apps, tukuyomi supervises one `php-fpm` master per 
 - adding or changing a `php-fpm` Runtime App can start or restart the owning runtime
 - removing the last referencing `php-fpm` Runtime App stops that runtime
 - runtime status is visible from `/options`
+- if the files of a runtime cannot be written, for example because the user of the runtime put a directory in their place, only that runtime stays down: the Gateway starts, logs a `[RUNTIME_APPS][WARN]` line, and the status shows `materialize_failed`
 - generated slowlog paths are visible in runtime state when slow request logging is enabled
 - if the `php-fpm` master exits on its own, tukuyomi starts it again after a 2-second pause; after 5 restarts within one minute the runtime state shows `restart_limited`, and the next attempt follows when that minute is over. After you fix the cause, `make php-fpm-up` starts the runtime at once; `make php-fpm-reload` does the same for a runtime that waits for its next start, but does not start one that was stopped with `make php-fpm-down`. The master's own output is in `php-fpm-supervisor.log` in the runtime directory
-- each `php-fpm` master runs in its own process group. When the master has exited, tukuyomi kills (`SIGKILL`) the workers that are still running, because a worker that outlives its master keeps the listen port and the runtime could not start again. After `make php-fpm-down` or a reload the master has ended its workers itself, so nothing is left to kill. If the Gateway is process 1 of a container, the killed workers stay in the process table as defunct entries until the container stops, because the Gateway does not reap processes it did not start itself; start the container with an init process (`docker run --init`, or `init: true` in Compose)
+- each `php-fpm` master runs in its own process group. When the master has exited, tukuyomi kills (`SIGKILL`) the workers that are still running, because a worker that outlives its master keeps the socket and the runtime could not start again. After `make php-fpm-down` or a reload the master has ended its workers itself, so nothing is left to kill. If the Gateway is process 1 of a container, the killed workers stay in the process table as defunct entries until the container stops, because the Gateway does not reap processes it did not start itself; start the container with an init process (`docker run --init`, or `init: true` in Compose)
 - if the connection to PHP-FPM closes before PHP-FPM reports the end of a request, for example because the worker died while it was writing the response, the client gets the proxy error response (`502` by default), not the part that had arrived
 
 You can also control a built runtime explicitly:

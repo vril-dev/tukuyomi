@@ -18,7 +18,7 @@ import (
 func newBaseEngine(globalConcurrencyGuard *middleware.ConcurrencyGuard) (*gin.Engine, error) {
 	r := gin.New()
 	if config.RequestLogEnabled {
-		r.Use(gin.Logger())
+		r.Use(gin.LoggerWithConfig(gin.LoggerConfig{SkipQueryString: !config.RequestLogQueryValues}))
 	}
 	r.Use(gin.Recovery())
 	r.Use(observability.GinTracingMiddleware())

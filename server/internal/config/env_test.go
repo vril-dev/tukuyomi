@@ -157,12 +157,12 @@ func TestParseServerMaxHeaderBytes(t *testing.T) {
 		in   string
 		want int
 	}{
-		{in: "", want: 1 << 20},
+		{in: "", want: DefaultServerMaxHeaderBytes},
 		{in: "1", want: 1024},
 		{in: "1024", want: 1024},
 		{in: "2097152", want: 2097152},
 		{in: "999999999", want: 16 << 20},
-		{in: "abc", want: 1 << 20},
+		{in: "abc", want: DefaultServerMaxHeaderBytes},
 	}
 	for _, tc := range cases {
 		tc := tc

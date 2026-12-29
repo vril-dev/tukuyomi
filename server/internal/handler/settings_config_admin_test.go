@@ -160,6 +160,10 @@ func TestPutSettingsListenerAdminSavesSubsetAndPreservesSecrets(t *testing.T) {
 	next.Server.MaxHeaderCount = 250
 	next.Server.MaxCookieBytes = 32768
 	next.Server.MaxCookiePairs = 300
+	next.Server.SendTimeoutSec = 90
+	next.Server.ForwardRequestTrailers = true
+	next.Observability.RequestLog.QueryValues = true
+	next.Observability.RequestLog.MatchedValues = false
 	next.Runtime.GOMAXPROCS = 4
 	next.Runtime.MemoryLimitMB = 512
 	next.RequestMeta.Country.Mode = "mmdb"
@@ -249,6 +253,10 @@ func TestPutSettingsListenerAdminSavesSubsetAndPreservesSecrets(t *testing.T) {
 	}
 	if saved.Server.MaxHeaderCount != 250 {
 		t.Fatalf("saved max_header_count=%d want=250", saved.Server.MaxHeaderCount)
+	}
+	if saved.Server.SendTimeoutSec != 90 || !saved.Server.ForwardRequestTrailers ||
+		!saved.Observability.RequestLog.QueryValues || saved.Observability.RequestLog.MatchedValues {
+		t.Fatalf("saved send_timeout_sec=%d forward_request_trailers=%v request_log=%+v", saved.Server.SendTimeoutSec, saved.Server.ForwardRequestTrailers, saved.Observability.RequestLog)
 	}
 	if saved.Server.MaxCookieBytes != 32768 || saved.Server.MaxCookiePairs != 300 {
 		t.Fatalf("saved max_cookie_bytes=%d max_cookie_pairs=%d want=32768 300", saved.Server.MaxCookieBytes, saved.Server.MaxCookiePairs)

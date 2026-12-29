@@ -14,6 +14,11 @@ spec:
       labels:
         app: tukuyomi-scheduler
     spec:
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 10001
+        runAsGroup: 10001
+        fsGroup: 10001
       containers:
         - name: scheduled-task-runner
           image: <IMAGE_URI>
@@ -22,6 +27,14 @@ spec:
               value: /app/conf/config.json
             - name: PROXY_BIN
               value: /app/tukuyomi
+            # The database that the frontends use: "mysql" or "pgsql".
+            - name: WAF_STORAGE_DB_DRIVER
+              value: pgsql
+            - name: WAF_STORAGE_DB_DSN
+              valueFrom:
+                secretKeyRef:
+                  name: tukuyomi-db
+                  key: dsn
           command:
             - /bin/sh
             - -lc

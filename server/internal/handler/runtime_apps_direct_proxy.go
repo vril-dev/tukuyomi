@@ -20,10 +20,12 @@ import (
 	"sort"
 	"strconv"
 	"strings"
+	"sync"
 	"syscall"
 	"time"
 
 	"tukuyomi/internal/requestpath"
+	"tukuyomi/internal/spool"
 )
 
 type vhostResolvedRequest struct {
@@ -74,6 +76,7 @@ func serveDirectProxyTarget(w http.ResponseWriter, r *http.Request, decision pro
 	if !ok {
 		return fmt.Errorf("no Runtime App metadata found for selected upstream %q (%s)", decision.SelectedUpstream, decision.SelectedUpstreamURL)
 	}
+	defer closeSpooledRequestBody(r)
 	resp, err := buildDirectVhostResponse(r, decision, vhost)
 	// The client may have gone while the app was answering. Writing to it would
 	// log the status of the app, or of the failure, for a request it never got.
@@ -497,8 +500,8 @@ func buildPSGIVhostResponse(r *http.Request, vhost VhostConfig, resolved vhostRe
 		return nil, fmt.Errorf("Runtime App %q listen_port is invalid", vhost.Name)
 	}
 	if _, err := readRuntimeAppRequestBody(r, vhost); err != nil {
-		if errors.Is(err, errVhostRequestBodyTooLarge) {
-			return buildDirectStatusResponse(r, http.StatusRequestEntityTooLarge), nil
+		if status := runtimeAppRequestBodyErrorStatus(err); status != 0 {
+			return buildDirectStatusResponse(r, status), nil
 		}
 		return nil, err
 	}
@@ -870,31 +873,42 @@ func buildFastCGIVhostResponse(r *http.Request, target *url.URL, vhost VhostConf
 	}
 	params, body, err := buildFastCGIRequest(r, vhost, resolved)
 	if err != nil {
-		if errors.Is(err, errVhostRequestBodyTooLarge) {
-			return buildDirectStatusResponse(r, http.StatusRequestEntityTooLarge), nil
+		if status := runtimeAppRequestBodyErrorStatus(err); status != 0 {
+			return buildDirectStatusResponse(r, status), nil
 		}
 		return nil, err
 	}
-	stdout, stderr, err := executeFastCGIRequest(r.Context(), target, params, body)
-	// What the app wrote before a failure says why it failed.
-	if len(stderr) > 0 {
-		log.Printf("[RUNTIME_APP][PHP][ERROR] fastcgi stderr app=%q script=%q err=%s", vhost.Name, resolved.ScriptName, vhostLogMessage(string(stderr)))
+	conn, err := dialFastCGI(r.Context(), target, vhost)
+	if err != nil {
+		return nil, fmt.Errorf("fastcgi execute: %w", err)
+	}
+	// Reading ends when the client leaves, also while the app is silent.
+	stopWatch := context.AfterFunc(r.Context(), func() { _ = conn.Close() })
+	stdout := &fastCGIStdout{r: bufio.NewReaderSize(conn, 32<<10)}
+	finish := func() {
+		stopWatch()
+		_ = conn.Close()
+		// What the app wrote before a failure says why it failed.
+		if len(stdout.stderr) > 0 {
+			log.Printf("[RUNTIME_APP][PHP][ERROR] fastcgi stderr app=%q script=%q err=%s", vhost.Name, resolved.ScriptName, vhostLogMessage(string(stdout.stderr)))
+		}
+	}
+	if err := writeFastCGIRequest(r.Context(), conn, params, body); err != nil {
+		finish()
+		return nil, fmt.Errorf("fastcgi execute: %w", err)
+	}
+	resp, err := readFastCGIResponse(stdout, r, finish)
+	if errors.Is(err, errFastCGIResponseHeader) {
+		log.Printf("[RUNTIME_APP][PHP][ERROR] fastcgi response parse failed app=%q script=%q err=%s", vhost.Name, resolved.ScriptName, vhostLogMessage(err.Error()))
+		return buildDirectStatusResponse(r, http.StatusInternalServerError), nil
 	}
 	if err != nil {
 		return nil, fmt.Errorf("fastcgi execute: %w", err)
 	}
-	if len(stdout) == 0 {
-		return buildDirectStatusResponse(r, http.StatusInternalServerError), nil
-	}
-	resp, err := parseFastCGIHTTPResponse(stdout, r)
-	if err != nil {
-		log.Printf("[RUNTIME_APP][PHP][ERROR] fastcgi response parse failed app=%q script=%q err=%s", vhost.Name, resolved.ScriptName, vhostLogMessage(err.Error()))
-		return buildDirectStatusResponse(r, http.StatusInternalServerError), nil
-	}
 	return resp, nil
 }
 
-func buildFastCGIRequest(r *http.Request, vhost VhostConfig, resolved vhostResolvedRequest) (map[string]string, []byte, error) {
+func buildFastCGIRequest(r *http.Request, vhost VhostConfig, resolved vhostResolvedRequest) (map[string]string, *spool.Buffer, error) {
 	body, err := readRuntimeAppRequestBody(r, vhost)
 	if err != nil {
 		return nil, nil, err
@@ -937,8 +951,8 @@ func buildFastCGIRequest(r *http.Request, vhost VhostConfig, resolved vhostResol
 		params["PATH_INFO"] = resolved.PathInfo
 		params["PATH_TRANSLATED"] = filepath.Join(strings.TrimSpace(vhost.DocumentRoot), filepath.FromSlash(strings.TrimPrefix(resolved.PathInfo, "/")))
 	}
-	if len(body) > 0 {
-		params["CONTENT_LENGTH"] = strconv.Itoa(len(body))
+	if body.Size() > 0 {
+		params["CONTENT_LENGTH"] = strconv.FormatInt(body.Size(), 10)
 	}
 	if r != nil {
 		if host := strings.TrimSpace(r.Host); host != "" {
@@ -965,31 +979,27 @@ func effectiveVhostMaxRequestBodyBytes(vhost VhostConfig) int64 {
 	return defaultVhostMaxRequestBodyBytes
 }
 
-func readRuntimeAppRequestBody(r *http.Request, vhost VhostConfig) ([]byte, error) {
-	if r == nil || r.Body == nil {
-		return nil, nil
-	}
+// readRuntimeAppRequestBody reads the whole body before the app gets the
+// request, so that a slow client does not hold a worker of the app.
+func readRuntimeAppRequestBody(r *http.Request, vhost VhostConfig) (*spool.Buffer, error) {
 	limit := effectiveVhostMaxRequestBodyBytes(vhost)
 	if limit < 0 || limit > maxVhostMaxRequestBodyBytes {
 		return nil, fmt.Errorf("invalid max_request_body_bytes %d", limit)
 	}
-	if r.ContentLength > limit {
-		return nil, fmt.Errorf("%w: content_length=%d limit=%d", errVhostRequestBodyTooLarge, r.ContentLength, limit)
+	return spoolRequestBody(r, limit, errVhostRequestBodyTooLarge)
+}
+
+// runtimeAppRequestBodyErrorStatus returns the status for a body that the
+// Gateway refuses, or 0 for another error.
+func runtimeAppRequestBodyErrorStatus(err error) int {
+	switch {
+	case errors.Is(err, errVhostRequestBodyTooLarge):
+		return http.StatusRequestEntityTooLarge
+	case errors.Is(err, spool.ErrFull), errors.Is(err, spool.ErrWrite):
+		return http.StatusServiceUnavailable
+	default:
+		return 0
 	}
-	body, err := io.ReadAll(io.LimitReader(r.Body, limit+1))
-	if err != nil {
-		return nil, err
-	}
-	if int64(len(body)) > limit {
-		return nil, fmt.Errorf("%w: limit=%d", errVhostRequestBodyTooLarge, limit)
-	}
-	_ = r.Body.Close()
-	r.Body = io.NopCloser(bytes.NewReader(body))
-	r.GetBody = func() (io.ReadCloser, error) {
-		return io.NopCloser(bytes.NewReader(body)), nil
-	}
-	r.ContentLength = int64(len(body))
-	return body, nil
 }
 
 func fastCGIHTTPHeaderParamName(name string) (string, bool) {
@@ -1144,22 +1154,32 @@ const (
 	fcgiRequestID    = 1
 )
 
-func executeFastCGIRequest(ctx context.Context, target *url.URL, params map[string]string, body []byte) ([]byte, []byte, error) {
+// dialFastCGI connects to the pool of a Runtime App. A pool that tukuyomi
+// manages listens on a Unix socket; hostname and listen_port only name it in the
+// proxy rules.
+func dialFastCGI(ctx context.Context, target *url.URL, vhost VhostConfig) (net.Conn, error) {
 	network, address, err := fastCGIEndpoint(target)
 	if err != nil {
-		return nil, nil, err
+		return nil, err
 	}
 	dialer := &net.Dialer{Timeout: 5 * time.Second}
-	conn, err := dialer.DialContext(ctx, network, address)
-	if err != nil {
-		return nil, nil, err
+	if pool, ok := managedPHPFPMPool(vhost, target); ok {
+		conn, err := dialer.DialContext(ctx, "unix", pool.socket)
+		if err == nil || !pool.listensOnTCP() {
+			return conn, err
+		}
+		// The file system has no Unix sockets, or a release is being activated
+		// and the supervisor of an earlier version still runs the pool.
 	}
-	defer conn.Close()
+	return dialer.DialContext(ctx, network, address)
+}
+
+func writeFastCGIRequest(ctx context.Context, conn net.Conn, params map[string]string, body *spool.Buffer) error {
 	if deadline, ok := ctx.Deadline(); ok {
 		_ = conn.SetDeadline(deadline)
 	}
 	if err := writeFastCGIRecord(conn, fcgiBeginRequest, fcgiRequestID, []byte{0, fcgiResponder, 0, 0, 0, 0, 0, 0}); err != nil {
-		return nil, nil, err
+		return err
 	}
 	paramPairs := make([]string, 0, len(params))
 	for name := range params {
@@ -1170,19 +1190,10 @@ func executeFastCGIRequest(ctx context.Context, target *url.URL, params map[stri
 	for _, name := range paramPairs {
 		writeFastCGINameValue(paramBuf, name, params[name])
 	}
-	if err := writeFastCGIStream(conn, fcgiParams, fcgiRequestID, paramBuf.Bytes()); err != nil {
-		return nil, nil, err
+	if err := writeFastCGIStream(conn, fcgiParams, fcgiRequestID, paramBuf); err != nil {
+		return err
 	}
-	if err := writeFastCGIRecord(conn, fcgiParams, fcgiRequestID, nil); err != nil {
-		return nil, nil, err
-	}
-	if err := writeFastCGIStream(conn, fcgiStdin, fcgiRequestID, body); err != nil {
-		return nil, nil, err
-	}
-	if err := writeFastCGIRecord(conn, fcgiStdin, fcgiRequestID, nil); err != nil {
-		return nil, nil, err
-	}
-	return readFastCGIResponse(conn)
+	return writeFastCGIStream(conn, fcgiStdin, fcgiRequestID, body.Reader())
 }
 
 func fastCGIEndpoint(target *url.URL) (string, string, error) {
@@ -1205,18 +1216,24 @@ func fastCGIEndpoint(target *url.URL) (string, string, error) {
 	return "unix", strings.TrimSpace(target.Path), nil
 }
 
-func writeFastCGIStream(w io.Writer, recordType uint8, requestID uint16, payload []byte) error {
-	for len(payload) > 0 {
-		chunk := payload
-		if len(chunk) > 65535 {
-			chunk = payload[:65535]
+// writeFastCGIStream sends src as records and the empty record that ends the
+// stream.
+func writeFastCGIStream(w io.Writer, recordType uint8, requestID uint16, src io.Reader) error {
+	chunk := make([]byte, 32<<10)
+	for {
+		n, err := src.Read(chunk)
+		if n > 0 {
+			if err := writeFastCGIRecord(w, recordType, requestID, chunk[:n]); err != nil {
+				return err
+			}
 		}
-		if err := writeFastCGIRecord(w, recordType, requestID, chunk); err != nil {
+		if err == io.EOF {
+			return writeFastCGIRecord(w, recordType, requestID, nil)
+		}
+		if err != nil {
 			return err
 		}
-		payload = payload[len(chunk):]
 	}
-	return nil
 }
 
 func writeFastCGIRecord(w io.Writer, recordType uint8, requestID uint16, content []byte) error {
@@ -1279,68 +1296,125 @@ func writeFastCGILength(w io.Writer, n int) {
 	})
 }
 
-func readFastCGIResponse(r io.Reader) ([]byte, []byte, error) {
-	var stdout bytes.Buffer
-	var stderr bytes.Buffer
-	header := make([]byte, 8)
-	// Only the end record completes a response. A connection closed before it
-	// has cut the response short, and what PHP wrote to stderr is still kept
-	// for the log.
-	cutShort := func(err error) ([]byte, []byte, error) {
-		if errors.Is(err, io.EOF) {
-			err = io.ErrUnexpectedEOF
-		}
-		return nil, stderr.Bytes(), err
-	}
-	for {
-		if _, err := io.ReadFull(r, header); err != nil {
-			return cutShort(err)
-		}
-		if header[0] != fcgiVersion1 {
-			return nil, stderr.Bytes(), fmt.Errorf("unsupported fastcgi version %d", header[0])
-		}
-		recordType := header[1]
-		contentLength := int(header[4])<<8 | int(header[5])
-		paddingLength := int(header[6])
-		content := make([]byte, contentLength)
-		if _, err := io.ReadFull(r, content); err != nil {
-			return cutShort(err)
-		}
-		if paddingLength > 0 {
-			if _, err := io.CopyN(io.Discard, r, int64(paddingLength)); err != nil {
-				return cutShort(err)
-			}
-		}
-		switch recordType {
-		case fcgiStdout:
-			stdout.Write(content)
-		case fcgiStderr:
-			stderr.Write(content)
-		case fcgiEndRequest:
-			return stdout.Bytes(), stderr.Bytes(), nil
-		}
-	}
+const (
+	// maxFastCGIHeaderBytes is the limit for the header of an HTTP/1 upstream.
+	maxFastCGIHeaderBytes = nativeHTTP1MaxResponseHeaderBytes
+	// maxFastCGISpoolBytes is how much of a response is read ahead of the
+	// client. Then the worker of the app is free, whatever the client does. A
+	// larger response goes on at the speed of the client.
+	maxFastCGISpoolBytes = 256 << 20
+	// maxFastCGIStderrBytes is kept for the log, which shows less.
+	maxFastCGIStderrBytes = 8 << 10
+)
+
+// errFastCGIResponseHeader is an answer without a usable header.
+var errFastCGIResponseHeader = errors.New("fastcgi response did not include headers")
+
+// fastCGIStdout reads the stdout stream of a FastCGI response and collects the
+// start of the stderr stream. Only the end record completes a response: a
+// connection closed before it has cut the response short.
+type fastCGIStdout struct {
+	r       *bufio.Reader
+	stderr  []byte
+	content int // left of the current stdout record
+	padding int // after it
+	err     error
 }
 
-func parseFastCGIHTTPResponse(stdout []byte, req *http.Request) (*http.Response, error) {
-	headerBodySep := []byte("\r\n\r\n")
-	idx := bytes.Index(stdout, headerBodySep)
-	sepLen := len(headerBodySep)
-	if idx < 0 {
-		headerBodySep = []byte("\n\n")
-		idx = bytes.Index(stdout, headerBodySep)
-		sepLen = len(headerBodySep)
+func (f *fastCGIStdout) Read(p []byte) (int, error) {
+	if len(p) == 0 {
+		return 0, nil
 	}
-	if idx < 0 {
-		return nil, fmt.Errorf("fastcgi response did not include headers")
+	for f.err == nil && f.content == 0 {
+		f.err = f.nextRecord()
 	}
-	headerBlock := string(stdout[:idx])
-	body := stdout[idx+sepLen:]
-	tp := textproto.NewReader(bufio.NewReader(strings.NewReader(headerBlock + "\r\n\r\n")))
-	mimeHeader, err := tp.ReadMIMEHeader()
+	if f.err != nil {
+		return 0, f.err
+	}
+	n, err := f.r.Read(p[:min(len(p), f.content)])
+	f.content -= n
 	if err != nil {
+		f.err = fastCGICutShort(err)
+		if n == 0 {
+			return 0, f.err
+		}
+	}
+	return n, nil
+}
+
+func (f *fastCGIStdout) nextRecord() error {
+	if _, err := f.r.Discard(f.padding); err != nil {
+		return fastCGICutShort(err)
+	}
+	f.padding = 0
+	var header [8]byte
+	if _, err := io.ReadFull(f.r, header[:]); err != nil {
+		return fastCGICutShort(err)
+	}
+	if header[0] != fcgiVersion1 {
+		return fmt.Errorf("unsupported fastcgi version %d", header[0])
+	}
+	length, padding := int(header[4])<<8|int(header[5]), int(header[6])
+	switch header[1] {
+	case fcgiStdout:
+		f.content, f.padding = length, padding
+		return nil
+	case fcgiStderr:
+		keep := min(length, maxFastCGIStderrBytes-len(f.stderr))
+		start := len(f.stderr)
+		f.stderr = append(f.stderr, make([]byte, keep)...)
+		n, err := io.ReadFull(f.r, f.stderr[start:])
+		f.stderr = f.stderr[:start+n]
+		if err != nil {
+			return fastCGICutShort(err)
+		}
+		length -= keep
+	}
+	if _, err := f.r.Discard(length + padding); err != nil {
+		return fastCGICutShort(err)
+	}
+	if header[1] == fcgiEndRequest {
+		return io.EOF
+	}
+	return nil
+}
+
+func fastCGICutShort(err error) error {
+	if errors.Is(err, io.EOF) {
+		return io.ErrUnexpectedEOF
+	}
+	return err
+}
+
+// readFastCGIResponse reads the header and as much of the body as may be read
+// ahead. It calls finish when the app is no longer needed: before it returns,
+// or for a body that goes on, when that is closed.
+func readFastCGIResponse(stdout *fastCGIStdout, req *http.Request, finish func()) (resp *http.Response, err error) {
+	finished := false
+	defer func() {
+		if !finished {
+			finish()
+		}
+	}()
+	limited := &io.LimitedReader{R: stdout, N: maxFastCGIHeaderBytes}
+	br := bufio.NewReader(limited)
+	mimeHeader, err := textproto.NewReader(br).ReadMIMEHeader()
+	if err != nil {
+		if stdout.err != nil && stdout.err != io.EOF {
+			return nil, stdout.err
+		}
+		if limited.N <= 0 {
+			return nil, fmt.Errorf("%w: the header is larger than %d bytes", errFastCGIResponseHeader, maxFastCGIHeaderBytes)
+		}
+		return nil, fmt.Errorf("%w: %v", errFastCGIResponseHeader, err)
+	}
+	limited.N = math.MaxInt64
+	body, more, err := spool.Read(br, maxFastCGISpoolBytes)
+	if err != nil && !errors.Is(err, spool.ErrFull) {
+		_ = body.Close()
 		return nil, err
 	}
+
 	statusCode := http.StatusOK
 	statusText := http.StatusText(statusCode)
 	if rawStatus := strings.TrimSpace(mimeHeader.Get("Status")); rawStatus != "" {
@@ -1357,20 +1431,44 @@ func parseFastCGIHTTPResponse(stdout []byte, req *http.Request) (*http.Response,
 		}
 		mimeHeader.Del("Status")
 	}
-	respBody := io.NopCloser(bytes.NewReader(body))
-	contentLength := int64(len(body))
-	if req != nil && req.Method == http.MethodHead {
-		respBody = io.NopCloser(bytes.NewReader(nil))
-	}
-	return &http.Response{
+	resp = &http.Response{
 		StatusCode:    statusCode,
 		Status:        fmt.Sprintf("%d %s", statusCode, strings.TrimSpace(statusText)),
 		Proto:         "HTTP/1.1",
 		ProtoMajor:    1,
 		ProtoMinor:    1,
 		Header:        http.Header(mimeHeader),
-		Body:          respBody,
-		ContentLength: contentLength,
+		ContentLength: body.Size(),
 		Request:       req,
-	}, nil
+	}
+	if req != nil && req.Method == http.MethodHead {
+		if more {
+			resp.ContentLength = -1
+		}
+		_ = body.Close()
+		resp.Body = http.NoBody
+		return resp, nil
+	}
+	if !more {
+		resp.Body = &fastCGIBody{Reader: body.Reader(), close: func() { _ = body.Close() }}
+		return resp, nil
+	}
+	finished = true
+	resp.ContentLength = -1
+	resp.Body = &fastCGIBody{Reader: io.MultiReader(body.Reader(), br), close: func() {
+		_ = body.Close()
+		finish()
+	}}
+	return resp, nil
+}
+
+type fastCGIBody struct {
+	io.Reader
+	close func()
+	once  sync.Once
+}
+
+func (b *fastCGIBody) Close() error {
+	b.once.Do(b.close)
+	return nil
 }

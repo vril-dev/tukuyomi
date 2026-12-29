@@ -607,7 +607,7 @@ function WebhookSinkEditor({
   return (
     <div className="space-y-4">
       <div className="notification-webhook-grid">
-        <Field label={tx("Webhook URL")} hint={tx("Use http or https. The runtime sends aggregate alert state changes to this endpoint.")}>
+        <Field label={tx("Webhook URL")} hint={tx("Use http or https. The runtime sends aggregate alert state changes to this endpoint. Stored secrets are shown as [redacted]. Leave the value to keep the secret, or enter a new one.")}>
           <input
             className={inputClass}
             value={sink.webhookURL}
@@ -698,7 +698,7 @@ function EmailSinkEditor({
           placeholder="alerts@example.invalid"
         />
       </Field>
-      <Field label={tx("SMTP password")}>
+      <Field label={tx("SMTP password")} hint={tx("Stored secrets are shown as [redacted]. Leave the value to keep the secret, or enter a new one.")}>
         <input
           className={inputClass}
           type="password"

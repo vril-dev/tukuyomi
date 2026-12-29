@@ -68,7 +68,7 @@ proxy_api_init() {
   WAF_API_BASEPATH="${env_api_basepath:-${cfg_api_basepath:-/tukuyomi-api}}"
   WAF_UI_BASEPATH="${env_ui_basepath:-${cfg_ui_basepath:-/tukuyomi-ui}}"
   WAF_ADMIN_USERNAME="${WAF_ADMIN_USERNAME:-${TUKUYOMI_ADMIN_BOOTSTRAP_USERNAME:-admin}}"
-  WAF_ADMIN_PASSWORD="${WAF_ADMIN_PASSWORD:-${TUKUYOMI_ADMIN_BOOTSTRAP_PASSWORD:-dev-only-change-this-password-please}}"
+  WAF_ADMIN_PASSWORD="${WAF_ADMIN_PASSWORD:-${TUKUYOMI_ADMIN_BOOTSTRAP_PASSWORD:-}}"
   WAF_ADMIN_TOKEN="${WAF_ADMIN_TOKEN:-}"
   if [[ "${WAF_API_BASEPATH}" != /* ]]; then
     WAF_API_BASEPATH="/${WAF_API_BASEPATH}"

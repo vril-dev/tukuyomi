@@ -130,7 +130,6 @@ type RemoteSSHPolicyUpdate struct {
 	DeviceID          string
 	Enabled           bool
 	MaxTTLSec         int64
-	AllowedRunAsUser  string
 	RequireReason     bool
 	UpdatedByUserID   int64
 	UpdatedByUsername string
@@ -141,7 +140,6 @@ type RemoteSSHPolicyRecord struct {
 	DeviceID          string `json:"device_id"`
 	Enabled           bool   `json:"enabled"`
 	MaxTTLSec         int64  `json:"max_ttl_sec"`
-	AllowedRunAsUser  string `json:"allowed_run_as_user"`
 	RequireReason     bool   `json:"require_reason"`
 	UpdatedByUserID   int64  `json:"updated_by_user_id,omitempty"`
 	UpdatedByUsername string `json:"updated_by_username"`
@@ -956,7 +954,6 @@ func remoteSSHPublicKeyFingerprintHex(key ssh.PublicKey) string {
 func normalizeRemoteSSHPolicyUpdate(in RemoteSSHPolicyUpdate) (RemoteSSHPolicyUpdate, error) {
 	out := in
 	out.DeviceID = strings.TrimSpace(out.DeviceID)
-	out.AllowedRunAsUser = strings.TrimSpace(out.AllowedRunAsUser)
 	out.UpdatedByUsername = truncateRemoteSSHField(strings.TrimSpace(out.UpdatedByUsername), MaxRemoteSSHUsernameBytes)
 	if !deviceIDPattern.MatchString(out.DeviceID) {
 		return RemoteSSHPolicyUpdate{}, ErrRemoteSSHInvalid
@@ -967,35 +964,7 @@ func normalizeRemoteSSHPolicyUpdate(in RemoteSSHPolicyUpdate) (RemoteSSHPolicyUp
 	if out.MaxTTLSec < config.MinRemoteSSHMaxTTLSec || out.MaxTTLSec > config.MaxRemoteSSHMaxTTLSec {
 		return RemoteSSHPolicyUpdate{}, ErrRemoteSSHInvalid
 	}
-	if err := validateRemoteSSHRunAsUser(out.AllowedRunAsUser); err != nil {
-		return RemoteSSHPolicyUpdate{}, err
-	}
 	return out, nil
-}
-
-func validateRemoteSSHRunAsUser(value string) error {
-	if value == "" {
-		return nil
-	}
-	if len(value) > 64 {
-		return ErrRemoteSSHInvalid
-	}
-	for i, r := range value {
-		if r >= 128 {
-			return ErrRemoteSSHInvalid
-		}
-		if i == 0 && !(r >= 'a' && r <= 'z' || r >= 'A' && r <= 'Z' || r >= '0' && r <= '9' || r == '_') {
-			return ErrRemoteSSHInvalid
-		}
-		if r >= 'a' && r <= 'z' || r >= 'A' && r <= 'Z' || r >= '0' && r <= '9' || r == '_' || r == '-' {
-			continue
-		}
-		if r == '$' && i == len(value)-1 {
-			continue
-		}
-		return ErrRemoteSSHInvalid
-	}
-	return nil
 }
 
 func defaultRemoteSSHPolicy(deviceID string) RemoteSSHPolicyRecord {
@@ -1013,14 +982,14 @@ func defaultRemoteSSHPolicy(deviceID string) RemoteSSHPolicyRecord {
 
 func loadRemoteSSHPolicyTx(ctx context.Context, q queryer, driver string, deviceID string) (RemoteSSHPolicyRecord, bool, error) {
 	row := q.QueryRowContext(ctx, `
-SELECT device_id, enabled, max_ttl_sec, allowed_run_as_user, require_reason, updated_by_user_id, updated_by_username, updated_at_unix
+SELECT device_id, enabled, max_ttl_sec, require_reason, updated_by_user_id, updated_by_username, updated_at_unix
   FROM center_device_remote_ssh_policy
  WHERE device_id = `+placeholder(driver, 1), deviceID)
 	var rec RemoteSSHPolicyRecord
 	var enabled anyBool
 	var requireReason anyBool
 	var updatedBy sql.NullInt64
-	if err := row.Scan(&rec.DeviceID, &enabled, &rec.MaxTTLSec, &rec.AllowedRunAsUser, &requireReason, &updatedBy, &rec.UpdatedByUsername, &rec.UpdatedAtUnix); err != nil {
+	if err := row.Scan(&rec.DeviceID, &enabled, &rec.MaxTTLSec, &requireReason, &updatedBy, &rec.UpdatedByUsername, &rec.UpdatedAtUnix); err != nil {
 		if errors.Is(err, sql.ErrNoRows) {
 			return RemoteSSHPolicyRecord{}, false, nil
 		}
@@ -1039,7 +1008,6 @@ func upsertRemoteSSHPolicyTx(ctx context.Context, tx *sql.Tx, driver string, in 
 		in.DeviceID,
 		dbBool(driver, in.Enabled),
 		in.MaxTTLSec,
-		in.AllowedRunAsUser,
 		dbBool(driver, in.RequireReason),
 		nullInt64(in.UpdatedByUserID),
 		in.UpdatedByUsername,
@@ -1049,13 +1017,12 @@ func upsertRemoteSSHPolicyTx(ctx context.Context, tx *sql.Tx, driver string, in 
 	case "mysql":
 		_, err := tx.ExecContext(ctx, `
 INSERT INTO center_device_remote_ssh_policy
-    (device_id, enabled, max_ttl_sec, allowed_run_as_user, require_reason, updated_by_user_id, updated_by_username, updated_at_unix)
+    (device_id, enabled, max_ttl_sec, require_reason, updated_by_user_id, updated_by_username, updated_at_unix)
 VALUES
-    (`+placeholders(driver, 8, 1)+`)
+    (`+placeholders(driver, 7, 1)+`)
 ON DUPLICATE KEY UPDATE
     enabled = VALUES(enabled),
     max_ttl_sec = VALUES(max_ttl_sec),
-    allowed_run_as_user = VALUES(allowed_run_as_user),
     require_reason = VALUES(require_reason),
     updated_by_user_id = VALUES(updated_by_user_id),
     updated_by_username = VALUES(updated_by_username),
@@ -1064,13 +1031,12 @@ ON DUPLICATE KEY UPDATE
 	default:
 		_, err := tx.ExecContext(ctx, `
 INSERT INTO center_device_remote_ssh_policy
-    (device_id, enabled, max_ttl_sec, allowed_run_as_user, require_reason, updated_by_user_id, updated_by_username, updated_at_unix)
+    (device_id, enabled, max_ttl_sec, require_reason, updated_by_user_id, updated_by_username, updated_at_unix)
 VALUES
-    (`+placeholders(driver, 8, 1)+`)
+    (`+placeholders(driver, 7, 1)+`)
 ON CONFLICT(device_id) DO UPDATE SET
     enabled = excluded.enabled,
     max_ttl_sec = excluded.max_ttl_sec,
-    allowed_run_as_user = excluded.allowed_run_as_user,
     require_reason = excluded.require_reason,
     updated_by_user_id = excluded.updated_by_user_id,
     updated_by_username = excluded.updated_by_username,

@@ -37,8 +37,6 @@ curl: (56) Recv failure: Connection reset by peer
 ```bash
 HOST_CORAZA_PORT=19090 \
 WAF_LISTEN_PORT=9090 \
-WAF_ADMIN_USERNAME=admin \
-WAF_ADMIN_PASSWORD=dev-only-change-this-password-please \
 BENCH_REQUESTS=120 \
 WARMUP_REQUESTS=20 \
 BENCH_CONCURRENCY=1,20 \

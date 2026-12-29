@@ -617,6 +617,7 @@ func TestProxyRejectedHTTP1HostDoesNotAffectUpstreamHealth(t *testing.T) {
 // 400 without a retry; the rest stays 502. An upstream that fails a request is
 // still counted.
 func TestProxyUnsendableRequestIsNotChargedToUpstream(t *testing.T) {
+	forwardRequestTrailersForTest(t)
 	gin.SetMode(gin.TestMode)
 	initConfigDBStoreForTest(t)
 	var failUpstream atomic.Bool

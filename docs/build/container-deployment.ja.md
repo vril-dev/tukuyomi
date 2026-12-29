@@ -25,6 +25,7 @@
   - `/app/audit`
   - ローカルの `persistent_storage` を使う場合は `/app/data/persistent`
   - 同梱ランタイムを使う場合は `/app/data/php-fpm`
+  - DB が SQLite の場合は `/app/db`
 - 管理 UI からのライブな変更を許可する
 
 以下の ECS ／ AKS ／ GKE ／ Azure Container Apps の説明は、この Tier 1 を前提にしています。
@@ -118,6 +119,8 @@
   - ローカルの `persistent_storage` を使う場合は `/app/data/persistent`
   - 同梱ランタイムを使う場合は `/app/data/php-fpm`
 
+フロントエンドとスケジューラは別のホストで動くため、同じ MySQL または PostgreSQL の DB を使います。
+
 これは分散型のミュータブルランタイムをサポートする意図ではありません。フロントエンドを複製する際に、スケジューラ所有権を明示的に切り出すための構成です。
 
 ## ビルドの選択肢
@@ -141,7 +144,7 @@ docker build -f server/Dockerfile -t tukuyomi:local server
 
 - [Dockerfile.example](Dockerfile.example)
 
-このビルドは途中で DB を作るので、先に `data/conf/config.json` の `admin.session_secret` に 16 文字以上の乱数を設定してください。リポジトリにはこの値が無く、無いままだとビルドが止まります。設定した値はイメージに入るので、本番では配備時に生成した `config.json` で置き換えます。
+先に `data/conf/config.json` の `admin.session_secret` に 16 文字以上の乱数を設定してください。リポジトリにはこの値が無く、無いままだとサーバーは起動しません。設定した値はイメージに入るので、本番では配備時に生成した `config.json` で置き換えます。
 
 ビルド:
 
@@ -180,7 +183,39 @@ make deploy-render TARGET=azure-container-apps IMAGE_URI=registry.example.com/tu
 - `/app/data/persistent`（`persistent_storage.backend=local` の場合）
 - `/app/db`（`storage.db_driver=sqlite` の場合。既定）
 
-`/app/db/tukuyomi.db` はイメージの中に作られます。`/app/db` をマウントせず、MySQL／PostgreSQL も使わないと、タスクや Pod を置き換えるたびに、管理ユーザー、プロキシ設定、WAF ルールの変更がイメージを作ったときの状態に戻ります。サンプルは `/app/db` をマウントしていません。
+### DB の置き場所
+
+`/app/db/tukuyomi.db` はイメージの中に作られます。`/app/db` をマウントせず、MySQL／PostgreSQL も使わないと、タスクや Pod を置き換えるたびに、管理ユーザー、プロキシ設定、WAF ルールの変更がイメージを作ったときの状態に戻ります。`scheduled-task-runner` も、`coraza` とは別の DB を読むことになります。
+
+- **SQLite** は、ローカルディスクかブロックボリュームに置きます。EFS や Azure Files などのネットワークファイルシステムでは、正しく動作しないことがあります。Docker の新しいボリューム（`-v tukuyomi-db:/app/db`）は、イメージの中の DB が入った状態で始まります。Kubernetes のボリュームとホストのディレクトリは空で始まります。Kubernetes のサンプルでは、init コンテナの `prepare-db` がイメージの中の DB をコピーします。
+- **MySQL／PostgreSQL** は、ECS と Azure Container Apps のサンプルで使っています。両方のコンテナに `WAF_STORAGE_DB_DRIVER`（`mysql` か `pgsql`）と `WAF_STORAGE_DB_DSN` を設定します。空の DB は、最初の起動の前に一度だけ次のように準備します。
+
+```bash
+docker run --rm \
+  -v "$PWD/conf/config.json:/app/conf/config.json:ro" \
+  -e WAF_STORAGE_DB_DRIVER=pgsql \
+  -e WAF_STORAGE_DB_DSN='postgres://user:password@db.example.internal:5432/tukuyomi' \
+  tukuyomi:deploy sh -c '
+    /app/scripts/stage_waf_rule_assets.sh /app/data/tmp/waf-import &&
+    /app/tukuyomi db-migrate &&
+    WAF_RULE_ASSET_FS_ROOT=/app/data/tmp/waf-import /app/tukuyomi db-import-waf-rule-assets &&
+    /app/tukuyomi db-import'
+```
+
+  `db-import` は DB の設定を置き換えるので、更新のときには実行しません。スキーマは、サーバーが起動時に更新します。
+
+### コンテナのユーザー
+
+イメージは root ではなく、ユーザーとグループ `10001` で動作します。マウントするディレクトリの所有者を合わせてください。
+
+- ホストのディレクトリ: `chown -R 10001:10001 <ディレクトリ>` を実行するか、所有者の `--user <uid>:<gid>` を付けてコンテナを起動します。リポジトリの Compose ファイルは `PUID` と `GUID` を使います
+- Kubernetes: サンプルと同じく `securityContext.fsGroup: 10001` を設定します
+- ECS と EFS: 所有者が `10001:10001` のディレクトリを作るか、その POSIX ユーザーのアクセスポイントを使います
+- Azure Files: サンプルと同じく `mountOptions` に `uid=10001,gid=10001` を指定します
+
+1.8.0 より前のイメージは root で動作していました。その配備を更新するときは、先に既存のファイルの所有者を変更してください。変更しないと、サーバーは DB に書き込めずに停止します。
+
+1024 より小さいポートで待ち受けるには、コンテナの外側で割り当てる（例: `-p 443:9443`）か、コンテナに許可します（`net.ipv4.ip_unprivileged_port_start=0`。Docker では既定）。
 
 一時的なローカル状態を許容しない場合は、これらをプラットフォーム側でマウントしてください。
 
@@ -245,6 +280,7 @@ WAF log archive は、同じ `persistent_storage` バックエンド内の
 - イミュータブルな複製ロールアウトを意図的に試す場合は、フロントエンドレプリカで `admin.read_only=true` を設定し、スケジュールタスクの実行は専用シングルトンロールに切り出してください
 - `tukuyomi` の既定方針は `admin.external_mode=api_only_external` です。リモート管理 API が不要であれば `deny_external` を使用してください
 - 非ループバックリスナー上で `full_external` に上書きする場合は、フロント側の許可リスト／認証を必須として扱ってください
+- 既定の `admin.trusted_cidrs` はプライベートアドレスをすべて信頼するため、同じネットワークのほかのホストやコンテナから管理 UI を開けます。特にロードバランサの後ろでは、[オペレーターリファレンス](../operations/operator-reference.ja.md#管理面のハードニング) の「管理面のハードニング」に従って絞ってください
 - `admin.trusted_cidrs` を公開／包括的なネットワークまで広げた場合、埋め込みの管理 UI／API はその信頼ソースに対しても再公開され、起動時には警告が出るのみです
 - ベース WAF と CRS のアセットは、インポート後は DB `waf_rule_assets` を正として保持します。イメージにベイクされたファイルはシード素材であり、ランタイムの参照元ではありません
 - マネージドなバイパスのオーバーライドルールは、DB `waf_rule_assets` の種別 `bypass_extra_rule` として保存され、WAF ルールアセットを再インポートすると置き換わります。`extra_rule` の値は、論理的な互換参照として残ります
@@ -274,7 +310,7 @@ ECS サービス側もシングルインスタンスに固定します。
 - [ecs-single-instance.task-definition.example.json](ecs-single-instance.task-definition.example.json)
 - [ecs-single-instance.service.example.json](ecs-single-instance.service.example.json)
 
-サンプルでは、次を別々の EFS マウントとして分けています。
+サンプルでは、PostgreSQL の DB（`WAF_STORAGE_DB_DSN` はシークレットから渡す。[DB の置き場所](#db-の置き場所) を参照）を使い、次を別々の EFS マウントとして分けています。
 
 - `/app/conf`
 - `/app/data/scheduled-tasks`
@@ -313,6 +349,7 @@ Deployment は次のとおり固定します。
 サンプルでは、次を別々の PVC として分けています。
 
 - `tukuyomi-conf`
+- `tukuyomi-db`（ブロックストレージ、`ReadWriteOnce`）
 - `tukuyomi-scheduled-tasks`
 - `tukuyomi-audit`
 - `tukuyomi-persistent`
@@ -348,7 +385,7 @@ Deployment は次のとおり固定します。
 
 - [azure-container-apps-single-instance.example.yaml](azure-container-apps-single-instance.example.yaml)
 
-サンプルは、Container Apps 環境側に次の Azure Files ストレージ定義が既に存在することを前提にしています。
+サンプルは、DSN を Key Vault のシークレットに入れた PostgreSQL の DB（[DB の置き場所](#db-の置き場所) を参照）と、Container Apps 環境側に次の Azure Files ストレージ定義が既に存在することを前提にしています。
 
 - `proxyconf`
 - `proxyscheduledtasks`

@@ -119,7 +119,7 @@ HTTP を許可します。リモートまたは LAN 上の Center URL には HTT
 
 この画面には、運用者向けに 3 つの領域があります。
 
-- **Policy**: この Gateway の Remote SSH 許可、最大 TTL、実行ユーザー、接続理由必須の設定を管理します。
+- **Policy**: この Gateway の Remote SSH 許可、最大 TTL、接続理由必須の設定を管理します。
 - **Web terminal**: Remote SSH の中継経路を通して、ブラウザー上の対話型ターミナルを開きます。
 - **CLI handoff**: 手元の SSH クライアントを使う運用者向けに、`tukuyomi remote-ssh` コマンドを表示します。
 

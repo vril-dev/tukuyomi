@@ -60,8 +60,8 @@ This repository intentionally does **not** bundle the full OWASP CRS files.
 It ships a minimal bootstrappable base rule seed under `seeds/waf/rules/`.
 
 Set `admin.session_secret` in `data/conf/config.json` to a random string of 16
-or more characters; the repository does not ship one, and the commands below
-stop without it. `make install` and `make gateway-preview-up` generate it for
+or more characters; the repository does not ship one, and the server does
+not start without it. `make install` and `make gateway-preview-up` generate it for
 you.
 
 Prepare the DB first, then install CRS seed files and import WAF rule assets:
@@ -379,8 +379,8 @@ Local verification:
 make ci-local
 ```
 
-`make ci-local` signs in to the local Compose stack. Change the initial password
-first, as described in the
+`make ci-local` signs in to the local Compose stack with `WAF_ADMIN_PASSWORD`.
+Set it first, as described in the
 [regression matrix](docs/operations/regression-matrix.md#command-intent).
 
 Extended local regression, including deployment-guide replay:

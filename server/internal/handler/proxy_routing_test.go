@@ -2325,3 +2325,24 @@ func TestProxyRefusesAmbiguousPathsAfterTheWAF(t *testing.T) {
 		t.Errorf("waf_block events=%d want %d", got, wantBlocks)
 	}
 }
+
+// Events show the names of the query parameters, and the values only when
+// observability.request_log.query_values is set.
+func TestProxyRouteLogFieldsRedactQueryValues(t *testing.T) {
+	prev := config.RequestLogQueryValues
+	t.Cleanup(func() { config.RequestLogQueryValues = prev })
+	classification := proxyRouteClassification{OriginalQuery: "id=7&token=s3cret", RewrittenQuery: "token=s3cret&v=2"}
+	req := httptest.NewRequest(http.MethodGet, "http://proxy.local/p?id=7&token=s3cret", nil)
+	req = req.WithContext(withProxyRouteClassification(req.Context(), classification))
+	for keep, want := range map[bool]string{
+		false: "id=[redacted]&token=[redacted] token=[redacted]&v=[redacted]",
+		true:  "id=7&token=s3cret token=s3cret&v=2",
+	} {
+		config.RequestLogQueryValues = keep
+		evt := map[string]any{}
+		appendProxyRouteLogFields(evt, req)
+		if got := fmt.Sprint(evt["original_query"], " ", evt["rewritten_query"]); got != want {
+			t.Errorf("query_values=%v: %s want %s", keep, got, want)
+		}
+	}
+}

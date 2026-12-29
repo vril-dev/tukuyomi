@@ -45,6 +45,8 @@ Center runtime build は、Center host 側の builder support を前提にしま
 
 Center は、artifact のアーカイブを DB のレコードとは別のファイルとして保持します（既定では `data/persistent/center/runtime-artifacts/` の下）。このファイルが無い artifact はインストールできないので、DB と一緒にバックアップしてください。ファイルが失われても、保存したときと同じアーカイブが手元にあれば、`POST /center-api/runtime-artifacts/import`（JSON の `artifact_b64` にアーカイブを入れる）でもう一度 import すると、Center がファイルを書き直します。レコードは残っているため、応答の status は `duplicate` になります。ビルドし直したアーカイブはハッシュが異なるため、代わりには使えません。Center UI には import がなく、Center 自身がビルドした artifact をダウンロードする機能もないため、その artifact を元に戻す方法はバックアップだけです。
 
+使わなくなった artifact は、`POST /center-api/runtime-artifacts/<artifact の revision>/delete` で削除して容量を空けられます。Center UI には、このボタンはありません。デバイスに割り当て中の artifact には `409` を返します。その artifact をインストール済みの Gateway では、runtime がそのまま残ります。
+
 runtime request は配信キューです。Gateway が取得する前であれば取り消せます。dispatch 後は、Gateway 側の apply status と runtime inventory を正とします。runtime 削除は Center と Gateway の両側で安全確認を行います。Center は最新の usage state から削除可能な場合だけ操作を有効化し、Gateway も local runtime file を削除する直前に Runtime App 参照と実行中プロセスを再確認します。
 
 runtime が稼働中のとき、Gateway はインストールのために一度停止し、完了後に起動し直します。停止後にインストールが失敗した場合も runtime を起動し直し、失敗は apply status として報告します。
@@ -115,18 +117,27 @@ Gateway がプレビューコンテナ内で動作している場合、Center UR
 http://host.docker.internal:9092
 ```
 
-Docker ランタイムが `host.docker.internal` を提供しない場合は、プレビュー／コンテナ側に host-gateway マッピングを設定するか、到達可能な Center のアドレスを指定してください。
+Docker ランタイムが `host.docker.internal` を提供しない場合は、プレビュー／コンテナ側に host-gateway マッピングを設定するか、到達可能な Center のアドレスを指定してください。Gateway のプレビューは `admin.allow_insecure_defaults` を `true` にして起動するので、この `http://` のアドレスを受け付けます。
 
 ## Center URL のルール
 
-Gateway が受け付ける Center URL は HTTP または HTTPS です。userinfo のクレデンシャルは指定できません。パスは、空、`/`、`/v1/enroll` のほか、Center の Gateway 向け API の基底パス（既定は `/center-api`）や、手前のリバースプロキシで付けた基底パスも指定できます。末尾が `/v1/enroll` なら取り除いて扱います。クエリとフラグメントは指定できません。
+Gateway が受け付ける Center URL は HTTPS です。`http://` は、`localhost` とループバックアドレスだけで使えます。ほかのアドレスでローカルの試験をするときは、`conf/config.json` の `admin.allow_insecure_defaults` を `true` にして Gateway を再起動してください。HTTP では、通信経路の途中で Center の応答を書き換えられます。Center の応答は、Gateway に設定やプログラムを入れるために使われます。
+
+userinfo のクレデンシャルは指定できません。パスは、空、`/`、`/v1/enroll` のほか、Center の Gateway 向け API の基底パス（既定は `/center-api`）や、手前のリバースプロキシで付けた基底パスも指定できます。末尾が `/v1/enroll` なら取り除いて扱います。クエリとフラグメントは指定できません。
 Gateway は登録申請の送信先を、Center の `/v1/enroll` へ正規化します。
 
 Gateway がたどるリダイレクトは、Center URL とスキーム、ホスト、ポートが同じものだけです。それ以外のリダイレクトでは登録に失敗します。`http://` のアドレスが `https://` へリダイレクトする場合は、最初から `https://` の URL を指定してください。
 
 登録後、Gateway はステータス、アップロード、ダウンロードを同じ Center URL へ送ります。これらのリクエストでは、スキーム、ホスト、ポートが同じリダイレクトと、同じホスト名で `http://` から `https://` へのリダイレクトだけをたどります。それ以外のリダイレクトは、リダイレクトを示すエラーでリクエストが失敗します。リクエストには署名があり、本文を持つものも多いため、別のホストへ送ってはならないからです。POST リクエストへの `301`、`302`、`303` のリダイレクトも失敗します。リクエストが本文のない GET として届いてしまうためです。`307` と `308` はメソッドと本文を保ちます。Center URL には、Center のリダイレクト先のアドレスを指定してください。
 
-ローカルプレビューや信頼済みテストネットワーク以外では、HTTPS を使用してください。
+### 更新後に http の Center URL を変更する
+
+1.8.0 より前の Gateway は、どの `http://` の Center URL も受け付けていました。そのような Gateway は、更新すると Center に接続しなくなり、割り当ての受け取りもステータスの送信も止まります。プロキシと WAF は動き続けます。`Options > Center Enrollment` に理由が表示され、同じ Center の `https://` の URL を入力できます。
+
+1. Center に HTTPS で接続できるようにします。証明書がプライベート CA のものなら、その CA を Gateway の `remote_ssh.gateway.center_tls_ca_bundle_file` に設定し、Gateway を再起動します。
+2. `Options > Center Enrollment` を開き、`https://` の URL を入力して `Center URL を変更` を押します。Gateway は新しいアドレスの Center にデバイスのステータスを問い合わせ、応答があったときだけアドレスを保存します。
+
+デバイスの識別子と承認はそのまま残り、登録トークンは不要です。管理 API では、`center_url` だけを本文に入れて `POST /edge/device-auth/enroll` を送ります。
 
 ## 識別子とフィンガープリント
 
@@ -202,7 +213,7 @@ Gateway は、スナップショットを送る前に、シークレットを `[
 
 URL のスキーム、ホスト、パスは残します。設定の名前は大文字小文字を区別せずに照合します。Gateway が設定のドメインを読めなかったときは、スナップショットにエラーの内容ではなく短い定型の文を入れます。設定のエラーには設定値が含まれることがあるためです。
 
-これらのフィールドをマスクするバージョンへ Gateway を更新すると、スナップショットの内容が変わるため、その Gateway は新しいスナップショットを 1 回送信します。Center は過去のスナップショットを保持し、削除する機能はありません。以前のバージョンの Gateway が送ったスナップショットには、シークレットが平文で残っている可能性があります。Center に登録した Gateway に設定していた SMTP のパスワード、Webhook の URL とトークン、bot defense の challenge secret、環境変数のシークレットは、更新後に変更してください。
+これらのフィールドをマスクするバージョンへ Gateway を更新すると、スナップショットの内容が変わるため、その Gateway は新しいスナップショットを 1 回送信します。以前のバージョンの Gateway が送ったスナップショットには、シークレットが平文で残っている可能性があります。`Config snapshots` の表から削除してください。Center に登録した Gateway に設定していた SMTP のパスワード、Webhook の URL とトークン、bot defense の challenge secret、環境変数のシークレットは、更新後に変更してください。
 
 `Proxy Rules > Import current` では、シークレットを除いた箇所が `[redacted]` と表示されます。`[redacted]` を含んだままのプロキシルールを、Center はバンドルとして作成も割り当てもしません。検証でフィールドが示されるので、`[redacted]` を実際の値に置き換えてください。Gateway も同様のバンドルを拒否するため、Gateway が保持するシークレットが `[redacted]` で上書きされることはありません。
 
@@ -215,8 +226,24 @@ Center は、本文を読む前にヘッダー、デバイスの承認、署名�
 ヘッダーは `X-Tukuyomi-Device-ID`、`X-Tukuyomi-Key-ID`、`X-Tukuyomi-Public-Key-Fingerprint-SHA256`、`X-Tukuyomi-Timestamp`、`X-Tukuyomi-Nonce`、`X-Tukuyomi-Content-SHA256`、`X-Tukuyomi-Body-Hash`、`X-Tukuyomi-Signature` です。
 Gateway と Center の間にリバースプロキシを置く場合は、これらのヘッダーを変更せずに通してください。同梱の `center-protected` の Gateway のルートは、そのまま通します。
 
-1.6.7 より前の Gateway は、JSON の本文だけに署名します。Center は既定でこのアップロードも受け付け、1 分に 1 回まで警告をログに出します。
-すべての Gateway を 1.6.7 以降にした後で、Center に `TUKUYOMI_CENTER_REQUIRE_SIGNED_DEVICE_UPLOAD_HEADERS=true` を設定すると、ヘッダーの無いアップロードを本文を読む前に拒否します。
+1.6.7 より前の Gateway は、JSON の本文だけに署名します。Center はこのアップロードを、本文を読む前に `401` で拒否します。先にその Gateway を更新するか、更新が済むまで Center に `TUKUYOMI_CENTER_REQUIRE_SIGNED_DEVICE_UPLOAD_HEADERS=false` を設定してください。設定している間、Center はこのアップロードを受け付け、1 分に 1 回まで警告をログに出します。
+
+Center は、Gateway の署名付きリクエストをそれぞれ 1 回だけ受け付けます。署名は、そのリクエストの有効期間が終わるまで保存し、同じリクエストがもう一度届くと `409` を返します。Gateway は、送るたびに署名し直します。
+
+## Center に保存されるデータ
+
+Center は、デバイスごとに、新しい設定スナップショット 50 件と、Gateway が報告した新しい WAF のルールバンドル 10 件、それに使用中のものを残します。それより古いものは、新しいものを受け取ったときと、Center の起動時に削除します。
+
+次のものは、それぞれの表から削除できます。使用中のものには `削除` ボタンが無いか、リクエストに `409` を返します。
+
+| 対象 | 画面 | 削除できない間 |
+| --- | --- | --- |
+| 設定スナップショット | `Device Status` | 現在のスナップショットである |
+| プロキシのルールバンドル | `Proxy Rules` | 割り当て中、またはデバイスに最後に適用を依頼したもの |
+| WAF のルールバンドル | `WAF Rules` | 割り当て中、デバイスで動作中、または OpenAPI ルールの配布に使われている |
+| アプリのパッケージ | `Runtime App Deploy` | デバイスに配布を依頼中、またはデバイスで動作中 |
+
+API のパスは、それぞれのパスの末尾に `/delete` を付けたもので、`POST` で送ります。削除したものは、ロールバックには使えません。
 
 Center が同時に読むアップロードは、設定スナップショットとルールの artifact を合わせて 4 件まで、daemon のログアーカイブは 1 件までです。
 それを超えたこれらのアップロードには `Retry-After` 付きの `503` を返します。Gateway はそのアップロードを未送信のまま残し、後のステータス更新で送り直します。
@@ -227,6 +254,8 @@ Center が同時に読むアップロードは、設定スナップショット�
 - `localhost:9092` で `connect: connection refused`: Gateway がコンテナ内で自分自身へ接続しようとしています。`host.docker.internal:9092` または到達可能な Center のアドレスを使用してください
 - `edge device authentication is not enabled in the running process`: `IoT / Edge Mode` を保存後に、Gateway を再起動してください
 - `enrollment token is required`: Center で作成したトークンを、Gateway の `Center Enrollment` に貼り付けてください
+- `center URL must use https`: 「Center URL のルール」を確認してください
+- `device request replay rejected`（`409`）: 同じ署名付きリクエストが Center に 2 回届きました。Gateway と Center の間のプロキシが、リクエストを送り直していないか確認してください
 - `invalid enrollment token`: トークンが誤っている、revoke 済み、期限切れ、利用回数の上限に到達済み、または別の Center DB のトークンです
 - `local device identity already exists with a different device_id`（`key_id` が違う場合は末尾が `different key_id`）: 既存のローカル識別子の値を使うか、意図的にローカル Gateway の識別子状態をリセットしてください
 - `center status response exceeds the size limit`: Gateway が読むステータス応答は最大 2 MiB です。全体を読めなかった応答の割り当ては適用しません。Center が送る応答はこれよりずっと小さく、アプリ配布の切り替え前後のスクリプトは各 64 KiB までです。Gateway と Center の間にある機器と、Gateway が Runtime App について報告するルートの大きさを確認してください

@@ -69,9 +69,10 @@ var (
 		"192.168.0.0/16",
 	}
 
-	guardMu       sync.RWMutex
-	currentAccess *accessControl
-	currentRate   *rateLimiter
+	guardMu         sync.RWMutex
+	currentAccess   *accessControl
+	currentRate     *rateLimiter
+	currentAttempts = newPasswordAttemptTable()
 )
 
 func Init() error {
@@ -83,6 +84,7 @@ func Init() error {
 	guardMu.Lock()
 	currentAccess = access
 	currentRate = rate
+	currentAttempts = newPasswordAttemptTable()
 	guardMu.Unlock()
 	return nil
 }

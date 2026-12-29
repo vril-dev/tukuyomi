@@ -27,6 +27,16 @@
         {
           "name": "WAF_CONFIG_FILE",
           "value": "/app/conf/config.json"
+        },
+        {
+          "name": "WAF_STORAGE_DB_DRIVER",
+          "value": "pgsql"
+        }
+      ],
+      "secrets": [
+        {
+          "name": "WAF_STORAGE_DB_DSN",
+          "valueFrom": "<DB_DSN_SECRET>"
         }
       ],
       "mountPoints": [
@@ -87,6 +97,16 @@
         {
           "name": "PROXY_BIN",
           "value": "/app/tukuyomi"
+        },
+        {
+          "name": "WAF_STORAGE_DB_DRIVER",
+          "value": "pgsql"
+        }
+      ],
+      "secrets": [
+        {
+          "name": "WAF_STORAGE_DB_DSN",
+          "valueFrom": "<DB_DSN_SECRET>"
         }
       ],
       "command": [

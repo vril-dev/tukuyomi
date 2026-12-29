@@ -6,6 +6,7 @@ import (
 	"context"
 	"crypto/tls"
 	"errors"
+	"fmt"
 	"io"
 	"net"
 	"net/http"
@@ -20,6 +21,7 @@ import (
 	"golang.org/x/net/http2"
 	"golang.org/x/net/http2/h2c"
 
+	"tukuyomi/internal/config"
 	"tukuyomi/internal/waf"
 )
 
@@ -303,7 +305,53 @@ func TestPrepareTukuyomiProxyRequestKeepsProxyHeadersListedInConnection(t *testi
 	}
 }
 
+func forwardRequestTrailersForTest(t *testing.T) {
+	t.Helper()
+	prev := config.ServerForwardRequestTrailers
+	config.ServerForwardRequestTrailers = true
+	t.Cleanup(func() { config.ServerForwardRequestTrailers = prev })
+}
+
+// By default the upstream gets the body without the trailers, which the WAF
+// has not seen.
+func TestProxyDropsRequestTrailersByDefault(t *testing.T) {
+	for _, client := range startProxyTrailerTestClients(t) {
+		for _, up := range proxyTrailerTestUpstreams() {
+			for _, size := range []int{0, 10, 70000} {
+				t.Run(client.name+"/"+up.name+"/size="+strconv.Itoa(size), func(t *testing.T) {
+					got := make(chan string, 1)
+					url := up.start(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+						n, err := io.Copy(io.Discard, r.Body)
+						got <- fmt.Sprint("bytes=", n, " err=", err, " trailers=", len(r.Trailer), " announced=", r.Header.Get("Trailer"))
+					}))
+					initProxyRuntimeForShortBodyTest(t, up.proxyConfig(url, 1, `"buffer_request_body": false`))
+					req, _ := http.NewRequest(http.MethodPost, client.url+"/upload", nil)
+					req.Trailer = http.Header{"X-End": nil}
+					data := strings.NewReader(strings.Repeat("a", size))
+					req.Body = io.NopCloser(readerFunc(func(p []byte) (int, error) {
+						n, err := data.Read(p)
+						if err == io.EOF {
+							req.Trailer.Set("X-End", "<script>")
+						}
+						return n, err
+					}))
+					req.ContentLength = -1
+					res, err := client.transport.RoundTrip(req)
+					if err != nil {
+						t.Fatal(err)
+					}
+					_ = res.Body.Close()
+					if want := fmt.Sprint("bytes=", size, " err=<nil> trailers=0 announced="); res.StatusCode != http.StatusOK || <-got != want {
+						t.Fatalf("status=%d, want 200 and %q", res.StatusCode, want)
+					}
+				})
+			}
+		}
+	}
+}
+
 func TestProxyRequestWithEmptyBodyKeepsTrailers(t *testing.T) {
+	forwardRequestTrailersForTest(t)
 	for _, tc := range []struct {
 		major  int
 		length int64
@@ -355,6 +403,7 @@ func TestProxyRequestWithEmptyBodyKeepsTrailers(t *testing.T) {
 // the map made before the body is read has none of them, so the transports
 // ask the client request when they reach the end of the body.
 func TestProxyRequestWithBodyKeepsTrailers(t *testing.T) {
+	forwardRequestTrailersForTest(t)
 	for _, tc := range []struct {
 		name     string
 		major    int
@@ -523,6 +572,7 @@ func (u proxyTrailerTestUpstream) proxyConfig(url string, members int, extra str
 // retries, reaches an HTTP/1, an h2c and a TLS HTTP/2 upstream with the body
 // and the trailers.
 func TestProxyRequestTrailersReachUpstream(t *testing.T) {
+	forwardRequestTrailersForTest(t)
 	type seen struct {
 		proto   int
 		length  string
@@ -579,6 +629,7 @@ func TestProxyRequestTrailersReachUpstream(t *testing.T) {
 // A route that retries sends a request whose body was buffered to the next
 // target, and the trailers go with it: the first target does not answer.
 func TestProxyRequestTrailersReachTargetOfRetry(t *testing.T) {
+	forwardRequestTrailersForTest(t)
 	clients := startProxyTrailerTestClients(t)
 	closed, err := net.Listen("tcp", "127.0.0.1:0")
 	if err != nil {
@@ -683,6 +734,7 @@ func TestProxyRequestWithoutTrailersKeepsItsFraming(t *testing.T) {
 // client ends its messages with trailers and the upstream ends its answer with
 // trailers. Neither side may wait for the other to finish first.
 func TestProxyStreamingRequestAndResponseTrailers(t *testing.T) {
+	forwardRequestTrailersForTest(t)
 	clients := startProxyTrailerTestClients(t)
 	for _, client := range clients {
 		for _, up := range proxyTrailerTestUpstreams()[1:] {
@@ -773,6 +825,7 @@ func TestProxyStreamingRequestAndResponseTrailers(t *testing.T) {
 // Trailers that the client sent can be larger than the upstream accepts. They
 // are written after the body, but the upstream did not fail.
 func TestProxyHTTP2RequestTrailersOverUpstreamLimitAreNotChargedToUpstream(t *testing.T) {
+	forwardRequestTrailersForTest(t)
 	gin.SetMode(gin.TestMode)
 	initConfigDBStoreForTest(t)
 	cert := nativeHTTP1TestCertificate(t)

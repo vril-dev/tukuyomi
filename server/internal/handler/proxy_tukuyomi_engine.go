@@ -20,6 +20,7 @@ import (
 
 	"tukuyomi/internal/config"
 	"tukuyomi/internal/proxybuffer"
+	"tukuyomi/internal/sendtimeout"
 )
 
 type proxyEngineFlushIntervalSetter interface {
@@ -147,6 +148,14 @@ func prepareTukuyomiProxyRequest(r *http.Request) (*http.Request, string, error)
 		state.ClientRequest = r
 	}
 	outReq := cloneTukuyomiProxyOutboundRequest(r)
+	if !config.ServerForwardRequestTrailers {
+		// They arrive after the body, when the WAF has decided and the
+		// request is already at the upstream.
+		outReq.Trailer = nil
+		if state, ok := proxyRequestContextStateFromContext(r.Context()); ok {
+			state.RequestTrailer = nil
+		}
+	}
 	outReq.RequestURI = ""
 	outReq.Close = false
 	if outReq.Body == nil || proxyRequestKnownBodyless(outReq) {
@@ -671,7 +680,7 @@ func isExpectedTukuyomiProxyCopyAbort(r *http.Request, err error) bool {
 	if err == nil {
 		return false
 	}
-	if errors.Is(err, context.Canceled) || errors.Is(err, http.ErrAbortHandler) {
+	if errors.Is(err, context.Canceled) || errors.Is(err, http.ErrAbortHandler) || errors.Is(err, sendtimeout.ErrStalled) {
 		return true
 	}
 	if r != nil && errors.Is(r.Context().Err(), context.Canceled) {

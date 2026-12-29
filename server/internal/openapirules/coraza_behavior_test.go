@@ -13,7 +13,8 @@ import (
 // These tests pin the Coraza behaviour that the generated rules rely on.
 // If a Coraza upgrade changes any of it, the generator must change too. The
 // rules must also keep working on Gateways that run tukuyomi 1.7.0 (Coraza
-// 3.8.1); the comments say where that version differs.
+// 3.8.1) and 1.7.1 to 1.7.5 (Coraza 3.8.2); the comments say where those
+// versions differ.
 
 const jsonBodyDirectives = `
 SecRuleEngine On
@@ -95,14 +96,16 @@ SecRule ARGS_PATH:id "@rx ." "id:12,phase:2,pass,log"
 
 // TestCorazaRestpathReadsTheRawPathWhenItHoldsAnEscape pins why a path with an
 // encoded slash or backslash is refused before the path rules. REQUEST_FILENAME
-// is the decoded path, so @rx sees "/a/v1/users/5"; Coraza 3.8.2 takes the
+// is the decoded path, so @rx sees "/a/v1/users/5"; Coraza from 3.8.2 takes the
 // segments for @restpath from the raw path when it holds a "%", so the template
-// does not match and ARGS_PATH stays empty.
+// does not match and ARGS_PATH stays empty. Only REQUEST_URI_RAW shows the escape
+// on every version: 3.9.0 decodes REQUEST_URI.
 func TestCorazaRestpathReadsTheRawPathWhenItHoldsAnEscape(t *testing.T) {
 	rules := `
 SecRule REQUEST_FILENAME "@rx \A/a/v1/users/[^?/]+\z" "id:20,phase:2,pass,log"
 SecRule REQUEST_FILENAME "@restpath /a/v1/users/{id}" "id:21,phase:2,pass,log"
-SecRule REQUEST_URI "@rx (?i)\A[^?]*%(?:2f|5c)" "id:22,phase:2,pass,log"
+SecRule REQUEST_URI_RAW "@rx (?i)\A[^?]*%(?:2f|5c)" "id:22,phase:2,pass,log"
+SecRule REQUEST_URI "@streq /a/v1/users/5" "id:23,phase:2,pass,log"
 `
 	got := probe(t, rules, nil, probeRequest{uri: "/a%2fv1/users/5"})
 	if _, ok := got[20]; !ok {
@@ -113,6 +116,9 @@ SecRule REQUEST_URI "@rx (?i)\A[^?]*%(?:2f|5c)" "id:22,phase:2,pass,log"
 	}
 	if _, ok := got[22]; !ok {
 		t.Fatalf("the raw path no longer holds the escape: %v", got)
+	}
+	if _, ok := got[23]; !ok {
+		t.Fatalf("REQUEST_URI is no longer decoded: %v", got)
 	}
 	if _, ok := probe(t, rules, nil, probeRequest{uri: "/a/v1/users/5"})[21]; !ok {
 		t.Fatal("@restpath must still match a path without an escape")
@@ -129,17 +135,18 @@ func TestCorazaRestpathRejectsDashedGroupNames(t *testing.T) {
 	}
 }
 
-// TestCorazaRxIsMultiline pins why value checks use \A and \z. Coraza 3.8.2
-// gives ^ and $ their whole-value meaning in a negated @rx only; 3.8.1 kept
-// (?sm) there too.
-func TestCorazaRxIsMultiline(t *testing.T) {
+// TestCorazaRxAnchorsTheWholeValue pins what ^ and $ mean in @rx. From 3.9.0
+// they match at the start and end of the value only. Coraza 3.8.2 gives them
+// that meaning in a negated @rx only, and 3.8.1 in neither, so value checks for
+// those Gateways use \A and \z.
+func TestCorazaRxAnchorsTheWholeValue(t *testing.T) {
 	rules := `
 SecRule ARGS_GET:v "@rx ^[0-9]+$" "id:20,phase:2,pass,log"
 SecRule ARGS_GET:v "!@rx \A[0-9]+\z" "id:21,phase:2,pass,log"
 `
 	got := probe(t, rules, nil, probeRequest{uri: "/?v=1%0Aselect"})
-	if _, ok := got[20]; !ok {
-		t.Fatal("^...$ no longer matches per line; \\A...\\z may be unnecessary")
+	if _, ok := got[20]; ok {
+		t.Fatal("^...$ matches per line again; base rules that use ^ and $ change their meaning")
 	}
 	if _, ok := got[21]; !ok {
 		t.Fatal(`\A...\z let a line break through`)
@@ -147,7 +154,7 @@ SecRule ARGS_GET:v "!@rx \A[0-9]+\z" "id:21,phase:2,pass,log"
 }
 
 // TestCorazaRxExpandsMacros pins why "%" in a pattern is written as \x{25}:
-// Coraza 3.8.2 expands %{...} in an @rx argument, 3.8.1 did not.
+// Coraza from 3.8.2 expands %{...} in an @rx argument, 3.8.1 did not.
 func TestCorazaRxExpandsMacros(t *testing.T) {
 	rules := `
 SecAction "id:25,phase:1,pass,nolog,setvar:'tx.n=zz'"

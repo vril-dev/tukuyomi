@@ -325,7 +325,8 @@ func TestCorazaEngineInspectsRequestURIWithoutSchemeAndHost(t *testing.T) {
 	mustWrite(t, rulePath, `
 SecRuleEngine On
 SecRule REQUEST_URI "@beginsWith /admin" "id:100001,phase:1,deny,status:403,log,msg:'admin prefix'"
-SecRule REQUEST_URI "@streq /exact/a%2Fb?q=1" "id:100002,phase:1,deny,status:403,log,msg:'exact uri'"
+SecRule REQUEST_URI_RAW "@streq /exact/a%2Fb?q=1" "id:100002,phase:1,deny,status:403,log,msg:'exact uri'"
+SecRule REQUEST_URI "@streq /decoded/a/b?q=x y" "id:100007,phase:1,deny,status:403,log,msg:'decoded uri'"
 SecRule REQUEST_URI "@streq *" "id:100003,phase:1,deny,status:403,log,msg:'asterisk form'"
 SecRule REQUEST_METHOD "@streq CONNECT" "id:100004,phase:1,deny,status:403,log,msg:'connect uri',chain"
 SecRule REQUEST_URI "@streq /"
@@ -352,7 +353,8 @@ SecRule ARGS "@contains attack" "id:100006,phase:2,deny,status:403,log,msg:'atta
 		{name: "http absolute-form", req: httptest.NewRequest(http.MethodGet, "http://example.local/admin/users?a=1", nil), ruleID: 100001},
 		{name: "https absolute-form", req: httptest.NewRequest(http.MethodGet, "https://example.local/admin/users?a=1", nil), ruleID: 100001},
 		{name: "http3 request URL", req: http3Request, ruleID: 100001},
-		{name: "encoded slash and query kept", req: httptest.NewRequest(http.MethodGet, "https://example.local/exact/a%2Fb?q=1", nil), ruleID: 100002},
+		{name: "encoded slash and query kept in the raw URI", req: httptest.NewRequest(http.MethodGet, "https://example.local/exact/a%2Fb?q=1", nil), ruleID: 100002},
+		{name: "path and query decoded once in the URI", req: httptest.NewRequest(http.MethodGet, "https://example.local/decoded/a%2Fb?q=x%20y", nil), ruleID: 100007},
 		{name: "asterisk-form", req: httptest.NewRequest(http.MethodOptions, "*", nil), ruleID: 100003},
 		{name: "connect authority-form", req: httptest.NewRequest(http.MethodConnect, "example.local:443", nil), ruleID: 100004},
 		{name: "prefix exclusion on absolute-form", req: httptest.NewRequest(http.MethodGet, "https://example.local/api/legacy/run?x=attack", nil), ruleID: 0},
@@ -418,6 +420,7 @@ func TestSeedBaseRules(t *testing.T) {
 		{"GET", "/a?onload=cb", 0},
 		{"GET", "/a?autoonload=1", 0},
 		{"GET", "/a?q=1+union+select+1", 100004},
+		{"GET", "/a%27%20or%201%3D1--%20x", 100004},
 		{"GET", "/a?q=%3Cscript%3Ealert(1)%3C/script%3E", 100005},
 		{"GET", "/a?q=javascript:x", 100006},
 		{"GET", "/a?q=onload+=", 0},
@@ -492,7 +495,7 @@ func TestBlockedLogLineIsReadableAndStaysOnOneLine(t *testing.T) {
 
 			got := buf.String()
 			for _, want := range []string{
-				"URI=/search?q=attack%0asecond",
+				`URI="/search?q=attack\nsecond"`,
 				`MSG="test attack"`,
 				`"ARGS" "q" "attack\nsecond"`,
 			} {

@@ -51,7 +51,7 @@ export default function BackendsPanel() {
       setData(next);
       const drafts: Record<string, string> = {};
       for (const backend of Array.isArray(next.backends) ? next.backends : []) {
-        drafts[backend.key] = backend.weight_override && backend.weight_override > 0 ? String(backend.weight_override) : "";
+        drafts[backendRowKey(backend)] = backend.weight_override && backend.weight_override > 0 ? String(backend.weight_override) : "";
       }
       setWeightDrafts(drafts);
     } catch (err: unknown) {
@@ -69,7 +69,7 @@ export default function BackendsPanel() {
 
   async function updateOverride(backend: BackendRecord, payload: Record<string, unknown>, successMessage: string) {
     if (!data?.etag) return;
-    setBusyKey(backend.key);
+    setBusyKey(backendRowKey(backend));
     setError("");
     setNotice("");
     try {
@@ -82,7 +82,7 @@ export default function BackendsPanel() {
       setNotice(successMessage);
       const drafts: Record<string, string> = {};
       for (const entry of Array.isArray(next.backends) ? next.backends : []) {
-        drafts[entry.key] = entry.weight_override && entry.weight_override > 0 ? String(entry.weight_override) : "";
+        drafts[backendRowKey(entry)] = entry.weight_override && entry.weight_override > 0 ? String(entry.weight_override) : "";
       }
       setWeightDrafts(drafts);
     } catch (err: unknown) {
@@ -99,7 +99,7 @@ export default function BackendsPanel() {
 
   async function clearOverride(backend: BackendRecord) {
     if (!data?.etag) return;
-    setBusyKey(backend.key);
+    setBusyKey(backendRowKey(backend));
     setError("");
     setNotice("");
     try {
@@ -111,7 +111,7 @@ export default function BackendsPanel() {
       setNotice(tx("Runtime override cleared."));
       const drafts: Record<string, string> = {};
       for (const entry of Array.isArray(next.backends) ? next.backends : []) {
-        drafts[entry.key] = entry.weight_override && entry.weight_override > 0 ? String(entry.weight_override) : "";
+        drafts[backendRowKey(entry)] = entry.weight_override && entry.weight_override > 0 ? String(entry.weight_override) : "";
       }
       setWeightDrafts(drafts);
     } catch (err: unknown) {
@@ -127,7 +127,7 @@ export default function BackendsPanel() {
   }
 
   async function saveWeightOverride(backend: BackendRecord) {
-    const raw = String(weightDrafts[backend.key] ?? "").trim();
+    const raw = String(weightDrafts[backendRowKey(backend)] ?? "").trim();
     if (raw === "") {
       setError(tx("Enter a positive weight override or clear the override."));
       return;
@@ -205,10 +205,10 @@ export default function BackendsPanel() {
               </tr>
             ) : (
               backends.map((backend) => {
-                const rowBusy = busyKey === backend.key;
+                const rowBusy = busyKey === backendRowKey(backend);
                 const runtimeOpsSupported = backendRuntimeOpsSupported(backend);
                 return (
-                  <tr key={backend.key}>
+                  <tr key={backendRowKey(backend)}>
                     <td className="px-2 py-1">
                       <div className="space-y-1">
                         <div className="flex flex-wrap items-center gap-2">
@@ -245,9 +245,9 @@ export default function BackendsPanel() {
                             <input
                               type="number"
                               min={1}
-                              value={weightDrafts[backend.key] ?? ""}
+                              value={weightDrafts[backendRowKey(backend)] ?? ""}
                               onChange={(event) =>
-                                setWeightDrafts((prev) => ({ ...prev, [backend.key]: event.target.value }))
+                                setWeightDrafts((prev) => ({ ...prev, [backendRowKey(backend)]: event.target.value }))
                               }
                               className="w-24"
                               placeholder={tx("override")}
@@ -322,6 +322,11 @@ export default function BackendsPanel() {
       </div>
     </div>
   );
+}
+
+// The key is empty for a sign-in that may only read.
+function backendRowKey(backend: BackendRecord) {
+  return backend.key || `${backend.name} ${backend.url}`;
 }
 
 function backendRuntimeOpsSupported(backend: BackendRecord) {

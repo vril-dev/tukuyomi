@@ -16,6 +16,7 @@ import (
 	"sync"
 	"testing"
 	"time"
+	"unicode/utf8"
 
 	"github.com/gin-gonic/gin"
 	"tukuyomi/internal/adminauth"
@@ -1602,7 +1603,7 @@ func TestAdminLoginTooLongPasswordIsUnauthorized(t *testing.T) {
 // Ten wrong passwords lock the user name for the client address, for the
 // sign-in and for the password checks of a session, and for no other address.
 func TestAdminPasswordAttemptsAreLimited(t *testing.T) {
-	setupAdminPasswordCheckTest(t)
+	store := setupAdminPasswordCheckTest(t)
 	const password = "correct horse battery staple"
 	r := gin.New()
 	registerAdminAuthManagementRoutesForTest(r)
@@ -1644,8 +1645,18 @@ func TestAdminPasswordAttemptsAreLimited(t *testing.T) {
 	if code := putAccount(password); code != http.StatusOK {
 		t.Fatalf("correct password on the last attempt: status=%d want 200", code)
 	}
-	for i := 0; i < adminguard.PasswordMaxFailedAttempts; i++ {
+	if _, err := store.exec("DELETE FROM admin_auth_audit WHERE event_type = 'password_locked'"); err != nil {
+		t.Fatal(err)
+	}
+	for i := 0; i < adminguard.PasswordMaxFailedAttempts-1; i++ {
 		putAccount("wrong password")
+	}
+	if n := countAdminAuthAuditForTest(t, store, "password_locked"); n != 0 {
+		t.Fatalf("lock records after a correct password and %d wrong ones: %d", adminguard.PasswordMaxFailedAttempts-1, n)
+	}
+	putAccount("wrong password")
+	if n := countAdminAuthAuditForTest(t, store, "password_locked"); n != 1 {
+		t.Fatalf("lock records after session password checks: %d", n)
 	}
 	if code := putAccount(password); code != http.StatusTooManyRequests {
 		t.Fatalf("session after the limit: status=%d want 429", code)
@@ -1755,4 +1766,144 @@ func TestAdminPasswordCheckLimitForSignedInRoutes(t *testing.T) {
 	if res.Code != http.StatusServiceUnavailable || !strings.Contains(res.Body.String(), "admin_password_check") {
 		t.Fatalf("password check slots full: status=%d body=%s want 503", res.Code, res.Body.String())
 	}
+}
+
+func TestAdminAuthAuditSessionAndCredentialChanges(t *testing.T) {
+	store := setupAdminPasswordCheckTest(t)
+	r := gin.New()
+	registerAdminAuthManagementRoutesForTest(r)
+	const password = "correct horse battery staple"
+	session, csrf := loginAdminForTest(t, r, "admin", password)
+	do := func(method, path string, body map[string]any, want int) *httptest.ResponseRecorder {
+		t.Helper()
+		raw, _ := json.Marshal(body)
+		req := httptest.NewRequest(method, config.APIBasePath+path, bytes.NewReader(raw))
+		req.Header.Set("Content-Type", "application/json")
+		req.Header.Set(adminauth.CSRFHeaderName, csrf.Value)
+		req.AddCookie(session)
+		req.AddCookie(csrf)
+		res := httptest.NewRecorder()
+		r.ServeHTTP(res, req)
+		if res.Code != want {
+			t.Fatalf("%s: status=%d want %d", path, res.Code, want)
+		}
+		return res
+	}
+	res := do(http.MethodPost, "/auth/api-tokens", map[string]any{"label": "deploy", "scopes": []string{"admin:read"}, "current_password": password}, http.StatusCreated)
+	var created adminAPITokenCreateResponse
+	if err := json.Unmarshal(res.Body.Bytes(), &created); err != nil {
+		t.Fatal(err)
+	}
+	path := "/auth/api-tokens/" + strconv.FormatInt(created.Record.TokenID, 10) + "/revoke"
+	do(http.MethodPost, path, nil, http.StatusOK)
+	do(http.MethodPost, path, nil, http.StatusNotFound)
+	do(http.MethodPut, "/auth/password", map[string]any{"current_password": password, "new_password": "another secure password"}, http.StatusOK)
+	for _, event := range []string{"signed_in", "api_token_created", "api_token_revoked", "password_changed"} {
+		if n := countAdminAuthAuditForTest(t, store, event); n != 1 {
+			t.Errorf("%s count=%d", event, n)
+			continue
+		}
+		var username, metadata string
+		if err := store.queryRow("SELECT username,metadata_json FROM admin_auth_audit WHERE event_type = ?", event).Scan(&username, &metadata); err != nil {
+			t.Fatal(err)
+		}
+		if username != "admin" || strings.Contains(metadata, created.Token) || strings.Contains(metadata, password) {
+			t.Errorf("unexpected audit data for %s", event)
+		}
+		if strings.HasPrefix(event, "api_token_") {
+			var m struct {
+				TokenID int64 `json:"token_id"`
+			}
+			if err := json.Unmarshal([]byte(metadata), &m); err != nil || m.TokenID != created.Record.TokenID {
+				t.Errorf("missing token ID for %s", event)
+			}
+		}
+	}
+}
+
+func TestAdminPasswordLockAudit(t *testing.T) {
+	store := setupAdminPasswordCheckTest(t)
+	r := gin.New()
+	RegisterAdminAuthRoutes(r)
+	lock := func(name, addr string) {
+		t.Helper()
+		for attempt := 1; attempt <= adminguard.PasswordMaxFailedAttempts+1; attempt++ {
+			want := http.StatusUnauthorized
+			if attempt > adminguard.PasswordMaxFailedAttempts {
+				want = http.StatusTooManyRequests
+			}
+			body, _ := json.Marshal(map[string]string{"identifier": name, "password": "wrong password"})
+			req := httptest.NewRequest(http.MethodPost, config.APIBasePath+"/auth/login", bytes.NewReader(body))
+			req.Header.Set("Content-Type", "application/json")
+			req.RemoteAddr = addr
+			res := httptest.NewRecorder()
+			r.ServeHTTP(res, req)
+			if res.Code != want {
+				t.Fatalf("%s from %s, attempt %d: status=%d want %d", name, addr, attempt, res.Code, want)
+			}
+			if attempt == adminguard.PasswordMaxFailedAttempts-1 && name == "admin" && addr == "192.0.2.1:1" && countAdminAuthAuditForTest(t, store, "password_locked") != 0 {
+				t.Fatal("recorded before the lock")
+			}
+		}
+	}
+	// Whoever has no account cannot fill the table: neither with names that do
+	// not exist nor with more addresses.
+	lock("unknown-account", "192.0.2.1:1")
+	if n := countAdminAuthAuditForTest(t, store, "password_locked"); n != 0 {
+		t.Fatalf("records of an unknown name=%d", n)
+	}
+	lock("admin", "192.0.2.1:1")
+	lock("admin", "192.0.2.2:1")
+	if n := countAdminAuthAuditForTest(t, store, "password_locked"); n != 1 {
+		t.Fatalf("records of one account=%d want 1", n)
+	}
+	var username, ip string
+	if err := store.queryRow("SELECT username, ip FROM admin_auth_audit WHERE event_type = 'password_locked'").Scan(&username, &ip); err != nil || username != "admin" || ip != "192.0.2.1" {
+		t.Fatalf("username=%q ip=%q err=%v", username, ip, err)
+	}
+	// A lock after that time is a new record.
+	if _, err := store.exec("UPDATE admin_auth_audit SET created_at_unix = created_at_unix - ?", int64(adminguard.PasswordLockDuration/time.Second)+1); err != nil {
+		t.Fatal(err)
+	}
+	lock("admin", "192.0.2.3:1")
+	if n := countAdminAuthAuditForTest(t, store, "password_locked"); n != 2 {
+		t.Fatalf("records after the time of a lock=%d want 2", n)
+	}
+}
+
+func TestAdminAuthAuditUserAgent(t *testing.T) {
+	store := setupAdminPasswordCheckTest(t)
+	for _, agent := range []string{"client\xff", strings.Repeat("a", 511) + "あ"} {
+		if err := store.recordAdminAuthAudit("signed_in", adminUserRecord{}, "session", "", true, "", agent, nil, time.Now()); err != nil {
+			t.Fatal(err)
+		}
+		var stored string
+		if err := store.queryRow("SELECT user_agent FROM admin_auth_audit ORDER BY event_id DESC LIMIT 1").Scan(&stored); err != nil {
+			t.Fatal(err)
+		}
+		if !utf8.ValidString(stored) || len(stored) > 512 || stored == "" {
+			t.Errorf("invalid stored User-Agent, bytes=%d", len(stored))
+		}
+	}
+	user, found, err := store.loadAdminUserForLogin("admin")
+	if err != nil || !found {
+		t.Fatalf("load user: %v", err)
+	}
+	if _, _, err := store.createAdminMFAChallenge(user.UserID, "", "client\xff", time.Now()); err != nil {
+		t.Fatal(err)
+	}
+	var stored string
+	if err := store.queryRow("SELECT user_agent FROM admin_mfa_challenges WHERE user_id = ?", user.UserID).Scan(&stored); err != nil || !utf8.ValidString(stored) {
+		t.Fatalf("invalid challenge User-Agent: %v", err)
+	}
+}
+
+func TestAdminLoginSurvivesAuditFailure(t *testing.T) {
+	store := setupAdminPasswordCheckTest(t)
+	if _, err := store.exec("DROP TABLE admin_auth_audit"); err != nil {
+		t.Fatal(err)
+	}
+	r := gin.New()
+	RegisterAdminAuthRoutes(r)
+	loginAdminForTest(t, r, "admin", "correct horse battery staple")
 }

@@ -24,7 +24,11 @@ const (
 	centerPayloadDaemonLogArchiveExt = ".log.gz"
 )
 
-var errCenterPayloadFileNotFound = errors.New("center payload file not found")
+var (
+	errCenterPayloadFileNotFound     = errors.New("center payload file not found")
+	errCenterPayloadFileSizeMismatch = errors.New("payload file size mismatch")
+	errCenterPayloadFileHashMismatch = errors.New("payload file hash mismatch")
+)
 
 func writeCenterPayloadFile(kind, revision, ext string, body []byte, expectedSize int64, expectedHash string) (bool, error) {
 	if err := validateCenterPayloadIdentity(kind, revision, ext); err != nil {
@@ -75,6 +79,32 @@ func writeCenterPayloadFile(kind, revision, ext string, body []byte, expectedSiz
 	}
 	_ = os.Remove(tmp)
 	return false, nil
+}
+
+// Only an archive with the stored hash can replace a damaged file.
+func restoreCenterPayloadFile(kind, revision, ext string, body []byte, expectedSize int64, expectedHash string) (bool, error) {
+	existed, err := writeCenterPayloadFile(kind, revision, ext, body, expectedSize, expectedHash)
+	if !errors.Is(err, errCenterPayloadFileSizeMismatch) && !errors.Is(err, errCenterPayloadFileHashMismatch) {
+		return existed, err
+	}
+	// Keep the file in place until the replacement is complete.
+	target, err := centerPayloadFilePath(kind, revision, ext)
+	if err != nil {
+		return false, err
+	}
+	tmp, err := os.CreateTemp(filepath.Dir(target), "."+filepath.Base(target)+".*.tmp")
+	if err != nil {
+		return false, err
+	}
+	defer os.Remove(tmp.Name())
+	if _, err := tmp.Write(body); err != nil {
+		_ = tmp.Close()
+		return false, err
+	}
+	if err := tmp.Close(); err != nil {
+		return false, err
+	}
+	return true, os.Rename(tmp.Name(), target)
 }
 
 func readCenterPayloadFile(kind, revision, ext string, expectedSize int64, expectedHash string) ([]byte, error) {
@@ -159,10 +189,10 @@ func verifyCenterPayloadFile(path string, expectedSize int64, expectedHash strin
 		return err
 	}
 	if expectedSize <= 0 || int64(len(raw)) != expectedSize {
-		return fmt.Errorf("payload file size mismatch")
+		return errCenterPayloadFileSizeMismatch
 	}
 	if !centerPayloadBytesHashMatches(raw, expectedHash) {
-		return fmt.Errorf("payload file hash mismatch")
+		return errCenterPayloadFileHashMismatch
 	}
 	return nil
 }

@@ -341,6 +341,9 @@ func importVhostConfigStorage() error {
 	if err != nil {
 		return fmt.Errorf("validate Runtime Apps seed file: %w", err)
 	}
+	if err := validateVhostProcessNames(prepared.cfg); err != nil {
+		return fmt.Errorf("validate Runtime Apps seed file: %w", err)
+	}
 	store := getLogsStatsStore()
 	if store == nil {
 		return fmt.Errorf("db store is not initialized")
@@ -836,6 +839,7 @@ func BuildRuntimeConfigBundleExport() ([]byte, error) {
 // domains that can hold a secret.
 var configBundleRedactionDomains = map[string]string{
 	configbundle.DomainProxy:          proxyConfigDomain,
+	configbundle.DomainSites:          siteConfigDomain,
 	configbundle.DomainRuntimeApps:    vhostConfigDomain,
 	configbundle.DomainScheduledTasks: scheduledTaskConfigDomain,
 	configbundle.DomainBotDefense:     botDefenseConfigBlobKey,

@@ -171,10 +171,13 @@ IoT / Edge device authentication and bootstraps the matching Center approval
 locally. The Gateway private key stays in the Gateway DB; Center receives only
 the public key identity. If an existing DB contains conflicting device trust,
 the bootstrap fails instead of replacing it silently.
+Use the exact registered device ID on reinstall. The bootstrap also fails
+if MySQL treats a differently spelled ID as the same device.
 
 `center-protected` keeps the Gateway default of
 `admin.external_mode=api_only_external`: the admin UI opens only from
-`admin.trusted_cidrs` (loopback and private addresses by default). To finish
+`admin.trusted_cidrs` (loopback and private addresses by default). An empty
+`admin.external_mode` also keeps this default. To finish
 TLS / Let's Encrypt, listener port, and Gateway front settings in a browser
 from anywhere else, install with
 `INSTALL_CENTER_PROTECTED_GATEWAY_ADMIN_EXTERNAL_MODE=full_external`. After those
@@ -586,12 +589,12 @@ For the default layout under `/opt/tukuyomi`:
 ```bash
 make php-fpm-build RUNTIME=php85
 sudo make php-fpm-copy RUNTIME=php85
-sudo chown -R tukuyomi:tukuyomi /opt/tukuyomi/data/php-fpm/runtime
 ```
 
-`sudo make php-fpm-copy` creates `data/php-fpm/runtime/` owned by root. The
-service writes there, so hand it to the runtime user (your `INSTALL_USER` if
-you changed it). `php-fpm-copy` needs `rsync`.
+`sudo make php-fpm-copy` gives the directories that it creates the owner of the
+deployment's `data/`, because the service writes there. If you copied with
+1.8.0 or earlier and `data/php-fpm/runtime/` still belongs to root, hand it to
+the runtime user with `chown -R`. `php-fpm-copy` needs `rsync`.
 
 To stage somewhere else:
 
@@ -618,10 +621,9 @@ PHP-FPM bundle notes:
   import into an empty DB, never against a DB in use.
 - After placement, refresh the runtime inventory under Options or
   restart `tukuyomi` if needed.
-- `sudo make php-fpm-prune RUNTIME=php85` removes an unused staged
-  bundle: `binaries/<runtime_id>` and `runtime/<runtime_id>`. It checks only
-  the `vhosts.json` at the destination and running PIDs, so first confirm
-  under `/runtime-apps` that no Runtime App in the DB uses the runtime.
+- `sudo make php-fpm-prune RUNTIME=php85` removes the staged bundle
+  `binaries/<runtime_id>`. It refuses while a saved Runtime App uses the
+  runtime, which it sees by `runtime/<runtime_id>`.
 - `data/php-fpm/runtime/` is not copy material. It is generated from
   Runtime App definitions after `tukuyomi` starts.
 - Docker is required only at `php-fpm-build` time. Once the bundle is
@@ -807,11 +809,28 @@ sockets, so connections that arrive during the restart are not refused;
 they wait until the new process starts. The old process drains accepted
 HTTP requests and exits first, and then the new process starts on the
 same descriptors. `SIGTERM` / `SIGINT` /
-`SIGHUP` all initiate a graceful shutdown. Long-lived connections
+`SIGHUP` all initiate a graceful shutdown. The Gateway sends GOAWAY on
+public HTTP/2 connections and waits for active streams to finish. Long-lived connections
 (Upgrade / WebSocket) are tracked and waited on up to
 `server.graceful_shutdown_timeout_sec`, after which they are force
 closed. HTTP/3 UDP socket handoff is supported, but existing QUIC
 connections do not survive process replacement.
+
+If you send a stop signal while Runtime Apps are starting, the Gateway
+finishes startup before shutting down. Before that, for example while it
+waits for the database, the signal ends it at once. Once shutdown begins, it suspends
+automatic restarts of Runtime Apps while requests drain.
+
+In `supervised` mode, a stop during worker replacement cancels a pending
+activation. If the switch has already taken place, the supervisor also waits
+for the previous worker to finish draining requests. If the supervisor is
+killed, the worker stops accepting new connections, drains requests and exits.
+
+On Linux, if the Gateway process that started the apps is killed, the
+kernel sends `SIGTERM` to the PHP-FPM and Starman masters and daemons
+it started directly. Their children do not receive this signal from the
+kernel. Use `exec` to launch a daemon from a wrapper script or have
+the script forward the signal.
 
 ## 3.12 Notes
 
@@ -825,8 +844,11 @@ connections do not survive process replacement.
   After the worker, the supervisor stops the Runtime Apps one after
   another, so set `TimeoutStopSec` in the service unit to that time plus
   the time your Runtime Apps need to stop (for a daemon app, up to its
-  `graceful_stop_sec`). The Gateway sample unit uses `45`, which leaves
-  10 seconds for them. `tukuyomi release-activate` replaces the worker
+  `graceful_stop_sec`). The Gateway sample unit uses `90`, which leaves
+  55 seconds for them. It also sets `KillMode=mixed`: with the default of
+  systemd, PHP-FPM, Starman and the daemons get the stop signal together with
+  the Gateway, and requests that still need them fail with `502`. Add both
+  lines to a unit of your own. `tukuyomi release-activate` replaces the worker
   and ends after 90 seconds at most, so a longer graceful shutdown time
   is cut to fit. It does not replace the supervisor: after an update from
   1.7.3 or earlier, restart the service once, because the old supervisor

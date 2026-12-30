@@ -442,6 +442,7 @@ make compose-up
 make compose-up
 ```
 
+- 同梱の `docker-compose.yml` では、各コンテナーの標準出力と標準エラー出力を `json-file` で記録し、10 MiB ごとにログを切り替え、最大 3 ファイルまで保持します。DB の WAF イベントは別に管理します。
 - `make compose-up` は、`coraza` と一緒に `scheduled-task-runner` を起動します。起動の前に組み込みの archive task を一度だけ登録する（`bootstrap-scheduled-task-defaults`）ので、初回だけ、先に `make db-import` を実行してください（実行するたびに DB の設定がシードの内容に置き換わります）。生のコマンドもこの順番を守ります。`coraza` は起動時にスケジュールタスクを読むので、タスクの登録はサービスの起動前に行い、動いている間には行いません。
 - 生の compose コマンドは次のとおりです。
 

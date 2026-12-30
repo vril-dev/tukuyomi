@@ -37,6 +37,8 @@ type nativeHTTP1Server struct {
 
 	mu       sync.Mutex
 	listener net.Listener
+	h2Base   *http.Server
+	h2       *http2.Server
 	closing  bool
 	conns    map[*nativeHTTP1ServerConn]struct{}
 	wg       sync.WaitGroup
@@ -71,6 +73,10 @@ var nativeHTTP1ServerReaderPool = sync.Pool{
 }
 
 const nativeHTTP1MaxUnreadRequestBodyDrainBytes int64 = 256 * 1024
+
+// nativeHTTP2ShutdownInterval is how often a shutdown looks for HTTP/2
+// connections that have not got a GOAWAY yet.
+const nativeHTTP2ShutdownInterval = 100 * time.Millisecond
 
 var nativeHTTP1ServerMetricsSource atomic.Pointer[nativeHTTP1Server]
 
@@ -197,6 +203,7 @@ func (s *nativeHTTP1Server) Shutdown(ctx context.Context) error {
 	}
 	s.closing = true
 	ln := s.listener
+	h2Base := s.h2Base
 	var idle []*nativeHTTP1ServerConn
 	for sc := range s.conns {
 		if sc.isIdle() {
@@ -216,11 +223,21 @@ func (s *nativeHTTP1Server) Shutdown(ctx context.Context) error {
 		s.wg.Wait()
 		close(done)
 	}()
-	select {
-	case <-done:
-		return nil
-	case <-ctx.Done():
-		return ctx.Err()
+	for {
+		// A shutdown sends GOAWAY to the HTTP/2 connections that are registered. One
+		// that was just accepted registers a little later.
+		if h2Base != nil {
+			if err := h2Base.Shutdown(ctx); err != nil {
+				return err
+			}
+		}
+		select {
+		case <-done:
+			return nil
+		case <-ctx.Done():
+			return ctx.Err()
+		case <-time.After(nativeHTTP2ShutdownInterval):
+		}
 	}
 }
 
@@ -426,6 +443,28 @@ func (s *nativeHTTP1Server) serveConn(baseCtx context.Context, conn net.Conn, tl
 }
 
 func (s *nativeHTTP1Server) serveHTTP2Conn(ctx context.Context, conn net.Conn) {
+	s.mu.Lock()
+	if s.closing {
+		s.mu.Unlock()
+		return
+	}
+	if s.h2 == nil {
+		if err := s.configureHTTP2Locked(); err != nil {
+			s.mu.Unlock()
+			s.parseErrors.Add(1)
+			return
+		}
+	}
+	h2, base := s.h2, s.h2Base
+	s.mu.Unlock()
+	h2.ServeConn(conn, &http2.ServeConnOpts{
+		Context:    ctx,
+		BaseConfig: base,
+		Handler:    base.Handler,
+	})
+}
+
+func (s *nativeHTTP1Server) configureHTTP2Locked() error {
 	baseHandler := s.Handler
 	if baseHandler == nil {
 		baseHandler = http.DefaultServeMux
@@ -455,11 +494,11 @@ func (s *nativeHTTP1Server) serveHTTP2Conn(ctx context.Context, conn net.Conn) {
 			s.parseErrors.Add(1)
 		},
 	}
-	h2.ServeConn(conn, &http2.ServeConnOpts{
-		Context:    ctx,
-		BaseConfig: baseConfig,
-		Handler:    handler,
-	})
+	if err := http2.ConfigureServer(baseConfig, h2); err != nil {
+		return err
+	}
+	s.h2Base, s.h2 = baseConfig, h2
+	return nil
 }
 
 // The server and the request body read through br. Between the end of

@@ -434,3 +434,24 @@ func TestBuildVerifyManifestFromState_UsesConcretePathForTrailingPrefix(t *testi
 func boolPtr(v bool) *bool {
 	return &v
 }
+
+// The manifest leaves the Gateway, and its hashes cover what it shows.
+func TestVerifyManifestHoldsNoCredentials(t *testing.T) {
+	routing := func(password string) verifyManifestRoutingSummary {
+		return currentVerifyManifestRouting(ProxyRulesConfig{Upstreams: []ProxyUpstream{{Name: "a", URL: "http://svc:" + password + "@127.0.0.1:8080/base?token=" + password}}})
+	}
+	one, two := routing("S3CRET-1"), routing("S3CRET-2")
+	if got := one.Upstreams[0].URL; got != "http://[redacted]@127.0.0.1:8080/base?[redacted]" {
+		t.Errorf("url=%q", got)
+	}
+	if verifyManifestObjectHash(one) != verifyManifestObjectHash(two) {
+		t.Error("the hash of the routing covers the password")
+	}
+	feeds := redactVerifyManifestFeedURLs([]string{"https://feeds.example/v2/S3CRET/recent.csv"})
+	if len(feeds) != 1 || feeds[0] != "https://feeds.example/[redacted]" {
+		t.Errorf("feeds=%q", feeds)
+	}
+	if redactVerifyManifestFeedURLs(nil) != nil {
+		t.Error("an empty list is not omitted")
+	}
+}

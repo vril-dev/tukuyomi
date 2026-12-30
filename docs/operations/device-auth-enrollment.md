@@ -36,6 +36,17 @@ controls.
 12. Return to Center `Device Approvals`.
 13. Approve or reject the pending device.
 
+If approval would replace a registered device's public key, the pending list
+shows a warning with its `Device ID`. Check the fingerprint with the Gateway
+operator before approving the change. On every database,
+`GET /devices/enrollments?status=pending` on the Center management API
+identifies the affected device in `replaces_device_id`.
+
+Use the exact registered ID when enrolling the same device again. If MySQL
+treats two different spellings as equal, for example because it ignores case
+or accents, Center refuses approval with HTTP `409` and leaves the device
+unchanged. Choose a distinct ID for a new device.
+
 After the request is sent, Gateway status moves to `pending` until Center
 approval is completed.
 
@@ -44,6 +55,10 @@ traffic is locked unless the local Center status is `approved`. A pending,
 rejected, revoked, product-changed, failed, unknown, or missing identity returns
 `503` on the proxy request path. Normal Web/VPS deployments keep
 `IoT / Edge Mode` off and are not affected.
+
+The proxy uses approval changes written by this Gateway immediately.
+Changes made by another process to the same local database can take up to
+one second to take effect. The interval for polling Center is separate.
 
 After approving a device in Center, Gateway refreshes the local cached status by
 polling Center. The default interval is 30 seconds and is controlled by
@@ -75,14 +90,16 @@ the runtime locally.
 
 Center keeps the archive of each artifact as a file next to its database
 record, by default under `data/persistent/center/runtime-artifacts/`. Back up
-these files together with the database: without its file, an artifact cannot be
-installed any more. If you still have the archive that was
-stored, import it again with `POST /center-api/runtime-artifacts/import` (JSON
-body with the archive in `artifact_b64`), and Center writes the missing file
-again. The answer has the status `duplicate`, because the record exists. An
-archive that was built again has another hash and cannot replace the file. The
-Center UI has no import, and it offers no download of an artifact that Center
-built itself, so for those the backup is the only way back.
+these files together with the database. The Gateway cannot install an artifact
+whose archive is missing or damaged.
+
+To restore the file, import the original archive again with
+`POST /center-api/runtime-artifacts/import`
+(put the archive in `artifact_b64` in the JSON body). Center checks the size and
+hash and returns `duplicate` because the record already exists. A rebuild with
+the same revision but a different hash cannot restore the file. The Center UI
+has no import and offers no download of artifacts built by Center. Restore
+those files from backup.
 
 To free the space of an artifact that you no longer need, delete it with
 `POST /center-api/runtime-artifacts/<artifact revision>/delete`. The Center UI has
@@ -108,6 +125,10 @@ app deployment request during polling, downloads the signed package, stages a
 full replacement release, switches the app-level `current` symlink, then reloads
 or restarts the runtime when requested.
 
+To restore a missing or damaged app package, upload the original ZIP again
+for the same device and app. Center keeps the package revision. A ZIP with a
+different hash creates a separate revision.
+
 Each profile can contain multiple logical roots. The Gateway still switches only
 one app-level symlink:
 
@@ -120,6 +141,13 @@ can map package `app/` and `static/` to separate runtime fields under the same
 `current` release. Daemon apps map package `app/` to `current/app`. Gateway
 blocks deploy and rollback if the Runtime App no longer points at the expected
 managed paths, so Center cannot replace an arbitrary path.
+
+A separate `run_user` can enter a newly deployed release directory.
+The Gateway sets mode `0755` on that directory and on the top-level
+directory of each PHP-FPM or PSGI bundle it installs from Center.
+This includes a release that an earlier version left closed and that is
+deployed again. The directories above it keep their mode, so check that
+`run_user` can enter them.
 
 After baseline adoption or the first successful Center-managed deploy, Gateway
 rewrites the matching Runtime Apps binding to the managed path. For PHP-FPM,
@@ -139,6 +167,10 @@ are symlinked to stable directories under
 it later does not update the Center-managed Runtime App. Make subsequent changes
 by uploading a new Center package, or intentionally move the Runtime App binding
 back to a local path before returning to local-only management.
+
+For a daemon, set `command` to a regular file inside `app_root`. If a link
+leads outside that directory, including into persistent storage, the Gateway
+stops deployment before switching releases.
 
 Baseline adoption only reads Gateway-local relative paths under
 `data/runtime-sites/`. Move or copy the source tree there before adopting an
@@ -374,6 +406,7 @@ rules cover these fields:
   `pass`, `pwd`, `pw`, `credential`, `cookie`, `session`, `sig`, `bearer`, `jwt`,
   `hmac`, `code`, `otp`, `private`, `sas` or `verify`; a name that only looks
   like one is masked as well and you type the value again.
+- `sites`: the user information and the query of `default_upstream`.
 - `notification_rules`: the webhook URL, the header values, and the SMTP user
   name and password.
 - `bot_defense_rules`: `challenge_secret`.

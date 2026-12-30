@@ -429,3 +429,18 @@ func saveListenerConfigForTest() func() {
 		_ = handler.InitAdminGuards()
 	}
 }
+
+func TestBuildAdminEngineExposesSitesAudit(t *testing.T) {
+	restore := saveListenerConfigForTest()
+	defer restore()
+	adminEngine, err := buildAdminEngine(nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, route := range adminEngine.Routes() {
+		if route.Method == http.MethodGet && route.Path == config.APIBasePath+"/sites/audit" {
+			return
+		}
+	}
+	t.Fatal("missing GET /sites/audit")
+}

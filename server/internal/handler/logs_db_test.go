@@ -7,6 +7,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"io"
+	"log"
 	"net/http"
 	"net/http/httptest"
 	"net/url"
@@ -1926,8 +1927,10 @@ func TestLogsStatsPostgresStoreKeepsBatchWithNUL(t *testing.T) {
 	if _, err := store.db.Exec(`DELETE FROM waf_events WHERE path IN ($1, $2)`, "/pg-nul-ok", "/pg-nul-�"); err != nil {
 		t.Fatalf("cleanup: %v", err)
 	}
-	good := []byte(`{"ts":"2026-11-30T00:00:00Z","event":"proxy_access","path":"/pg-nul-ok","status":200}`)
-	withNUL := []byte(`{"ts":"2026-11-30T00:00:01Z","event":"proxy_access","path":"/pg-nul-\u0000","status":200}`)
+	// Older events are pruned as they are written.
+	ts := time.Now().UTC().Format(time.RFC3339)
+	good := []byte(`{"ts":"` + ts + `","event":"proxy_access","path":"/pg-nul-ok","status":200}`)
+	withNUL := []byte(`{"ts":"` + ts + `","event":"proxy_access","path":"/pg-nul-\u0000","status":200}`)
 	if err := store.AppendWAFEventLines([][]byte{good, withNUL}); err != nil {
 		t.Fatalf("AppendWAFEventLines: %v", err)
 	}
@@ -1937,5 +1940,189 @@ func TestLogsStatsPostgresStoreKeepsBatchWithNUL(t *testing.T) {
 	}
 	if n != 2 {
 		t.Fatalf("stored %d of 2 events", n)
+	}
+}
+
+// Lines that were stored before the log redacted the URL of the upstream still
+// hold it.
+func TestLogReadersRedactStoredUpstreamURL(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+	now := time.Now().UTC()
+	tmp := t.TempDir()
+	logPath := filepath.Join(tmp, "waf-events.ndjson")
+	writeNDJSONFile(t, logPath, []map[string]any{
+		{"ts": now.Add(-2 * time.Minute).Format(time.RFC3339Nano), "event": "waf_block", "req_id": "req-1", "path": "/a", "rule_id": 942100, "status": 403,
+			"selected_upstream_url": "http://svc:S3CRET@127.0.0.1:8080/base?token=S3CRET"},
+		{"ts": now.Add(-time.Minute).Format(time.RFC3339Nano), "event": "waf_block", "req_id": "req-2", "path": "/b", "rule_id": 942100, "status": 403,
+			"selected_upstream_url": "http://[redacted]@127.0.0.1:8080/base?[redacted]"},
+	})
+	defer setWAFLogPathForTest(t, logPath)()
+	if err := InitLogsStatsStore(true, filepath.Join(tmp, "tukuyomi.db"), 30); err != nil {
+		t.Fatalf("init sqlite store: %v", err)
+	}
+	t.Cleanup(func() { _ = InitLogsStatsStore(false, "", 0) })
+
+	for _, tc := range []struct {
+		name    string
+		target  string
+		handler gin.HandlerFunc
+		want    int
+	}{
+		{"read", "/logs/read?src=waf&tail=10", LogsRead, 2},
+		{"read by request", "/logs/read?src=waf&req_id=req-1", LogsRead, 1},
+		{"recent blocks", "/fp-tuner/recent-waf-blocks", GetFPTunerRecentWAFBlocks, 2},
+		{"download", "/logs/download?src=waf", LogsDownload, 2},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			w := httptest.NewRecorder()
+			c, _ := gin.CreateTestContext(w)
+			c.Request = httptest.NewRequest(http.MethodGet, tc.target, nil)
+			tc.handler(c)
+			body := w.Body.Bytes()
+			if w.Header().Get("Content-Type") == "application/gzip" {
+				gr, err := gzip.NewReader(bytes.NewReader(body))
+				if err != nil {
+					t.Fatal(err)
+				}
+				if body, err = io.ReadAll(gr); err != nil {
+					t.Fatal(err)
+				}
+			}
+			got := string(body)
+			if strings.Contains(got, "S3CRET") || strings.Count(got, "http://[redacted]@127.0.0.1:8080/base?[redacted]") != tc.want {
+				t.Fatalf("status=%d body=%s", w.Code, got)
+			}
+			if !strings.Contains(got, `"rule_id":942100`) {
+				t.Fatalf("the line lost a field: %s", got)
+			}
+		})
+	}
+}
+
+// A search compares the stored line, so it must not find what the answer hides.
+func TestLogSearchDoesNotFindRedactedURL(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+	now := time.Now().UTC()
+	line := func(id int, url string) map[string]any {
+		return map[string]any{"ts": now.Format(time.RFC3339Nano), "event": "proxy_access", "req_id": fmt.Sprintf("req-%d", id), "path": "/a?b;c", "status": 200, "selected_upstream_url": url}
+	}
+	// More than one batch, with the last row behind it.
+	lines := []map[string]any{line(0, "http://127.0.0.1:8080/base")}
+	for i := 1; i <= 501; i++ {
+		lines = append(lines, line(i, "http://svc:S3CRET@127.0.0.1:8080/base?token=S3CRET"))
+	}
+	tmp := t.TempDir()
+	logPath := filepath.Join(tmp, "waf-events.ndjson")
+	writeNDJSONFile(t, logPath, lines)
+	defer setWAFLogPathForTest(t, logPath)()
+	store := initConfigDBStoreForTest(t)
+	download := func(query string) string {
+		t.Helper()
+		w := httptest.NewRecorder()
+		c, _ := gin.CreateTestContext(w)
+		c.Request = httptest.NewRequest(http.MethodGet, "/logs/download?src=waf&q="+query, nil)
+		LogsDownload(c)
+		gr, err := gzip.NewReader(w.Body)
+		if err != nil {
+			t.Fatal(err)
+		}
+		body, err := io.ReadAll(gr)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return string(body)
+	}
+	for query, want := range map[string]int{"s3cret": 0, "svc:s": 0, "8080/base": 502, "redacted": 501, "req-501": 1} {
+		if got := strings.Count(download(query), "\n"); got != want {
+			t.Errorf("q=%s: %d lines, want %d", query, got, want)
+		}
+	}
+	// A line that an instance of the earlier version stores meanwhile.
+	raw, err := json.Marshal(line(502, "http://svc:S3CRET@127.0.0.1:8080/base"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := store.AppendWAFEventLines([][]byte{raw}); err != nil {
+		t.Fatal(err)
+	}
+	w := httptest.NewRecorder()
+	c, _ := gin.CreateTestContext(w)
+	c.Request = httptest.NewRequest(http.MethodGet, "/logs/read?src=waf&tail=10&q=s3cret", nil)
+	LogsRead(c)
+	if w.Code != http.StatusOK || strings.Contains(w.Body.String(), "req-") {
+		t.Errorf("read: status=%d body=%s", w.Code, w.Body.String())
+	}
+	if n, err := store.queryCount(`SELECT COUNT(*) FROM waf_events WHERE raw_json LIKE '%S3CRET%'`); err != nil || n != 0 {
+		t.Errorf("rows with the secret=%d err=%v", n, err)
+	}
+}
+
+func TestWAFLogArchiveWarnsOnBacklog(t *testing.T) {
+	old := config.LogArchiveEnabled
+	config.LogArchiveEnabled = true
+	defer func() { config.LogArchiveEnabled = old }()
+	store := initConfigDBStoreForTest(t)
+	var buf bytes.Buffer
+	defer log.SetOutput(log.Writer())
+	log.SetOutput(&buf)
+	now := time.Now().UTC()
+	add := func(ts time.Time) {
+		t.Helper()
+		line := []byte(fmt.Sprintf(`{"event":"proxy_access","ts":%q,"status":200,"path":"/"}`, ts.Format(time.RFC3339Nano)))
+		if err := store.AppendWAFEventLines([][]byte{line}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	add(now.AddDate(0, 0, -33))
+	add(now)
+	if n := strings.Count(buf.String(), "tukuyomi-waf-log-archive"); n != 1 {
+		t.Errorf("warnings=%d want 1: %s", n, buf.String())
+	}
+	if n, err := store.queryCount("SELECT COUNT(*) FROM waf_events"); err != nil || n != 2 {
+		t.Fatalf("rows=%d err=%v", n, err)
+	}
+	store.warnIfWAFArchiveBehind(store.lastWAFArchiveCheck.Add(time.Minute - time.Nanosecond))
+	if n := strings.Count(buf.String(), "tukuyomi-waf-log-archive"); n != 1 {
+		t.Fatalf("throttled warnings=%d", n)
+	}
+	store.warnIfWAFArchiveBehind(store.lastWAFArchiveCheck.Add(time.Minute))
+	if n := strings.Count(buf.String(), "tukuyomi-waf-log-archive"); n != 2 {
+		t.Fatalf("repeated warnings=%d", n)
+	}
+	store.lastWAFArchiveCheck = time.Time{}
+	if _, err := store.StatusSnapshot(filepath.Join(t.TempDir(), "missing.ndjson")); err != nil {
+		t.Fatal(err)
+	}
+	if n := strings.Count(buf.String(), "tukuyomi-waf-log-archive"); n != 3 {
+		t.Fatalf("warnings without a log file=%d", n)
+	}
+	config.LogArchiveEnabled = false
+	add(now.Add(time.Minute))
+	if n, err := store.queryCount("SELECT COUNT(*) FROM waf_events"); err != nil || n != 2 {
+		t.Fatalf("direct pruning: rows=%d err=%v", n, err)
+	}
+}
+
+func TestWAFLogArchiveAllowsTimeForScheduledTask(t *testing.T) {
+	old := config.LogArchiveEnabled
+	config.LogArchiveEnabled = true
+	defer func() { config.LogArchiveEnabled = old }()
+	store := initConfigDBStoreForTest(t)
+	var buf bytes.Buffer
+	defer log.SetOutput(log.Writer())
+	log.SetOutput(&buf)
+	ts := time.Now().UTC().AddDate(0, 0, -31)
+	line := []byte(fmt.Sprintf(`{"event":"waf_block","ts":%q,"rule_id":942100,"status":403}`, ts.Format(time.RFC3339Nano)))
+	if err := store.AppendWAFEventLines([][]byte{line}); err != nil {
+		t.Fatal(err)
+	}
+	boundary := ts.AddDate(0, 0, store.retentionDays+2)
+	store.warnIfWAFArchiveBehind(boundary)
+	if strings.Contains(buf.String(), "tukuyomi-waf-log-archive") {
+		t.Fatalf("early warning: %s", buf.String())
+	}
+	store.warnIfWAFArchiveBehind(boundary.Add(time.Minute))
+	if !strings.Contains(buf.String(), "tukuyomi-waf-log-archive") {
+		t.Fatal("missing warning after grace period")
 	}
 }

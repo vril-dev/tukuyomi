@@ -13,7 +13,6 @@ import (
 	"github.com/gin-gonic/gin"
 
 	"tukuyomi/internal/config"
-	"tukuyomi/internal/pgtest"
 )
 
 func TestNormalizedRuntimeConfigStoresVersionedTypedRows(t *testing.T) {
@@ -329,14 +328,8 @@ func TestSaveRejectsRuntimeAppNamesThatDifferOnlyInCase(t *testing.T) {
 		return `{"name":"` + name + `","mode":"daemon","app_root":"data/apps/` + target + `","command":"bin/server","generated_target":"` + target + `"}`
 	}
 	daemons := `{"vhosts":[` + daemon("App", "one") + `,` + daemon("app", "two") + `]}`
-	// The stored configuration has both names, so that loading it below shows
-	// that one saved before still loads. MySQL compares names without regard to
-	// case and never held one.
-	stored := daemons
-	if pgtest.MySQLEnabled() {
-		stored = defaultVhostConfigRaw
-	}
-	importVhostRuntimeDBForTest(t, stored, inventoryCfg)
+	// Loading a stored configuration must still work even when a save would fail.
+	importVhostRuntimeDBForTest(t, daemons, inventoryCfg)
 	if err := InitPHPRuntimeInventoryRuntime(inventoryPath, 2); err != nil {
 		t.Fatalf("InitPHPRuntimeInventoryRuntime: %v", err)
 	}
@@ -471,9 +464,6 @@ func TestVhostConfigKeepsSeveralDaemonApps(t *testing.T) {
 // would refuse the names of a configuration saved by an earlier version, the
 // deploy is refused before anything is switched.
 func TestEdgeAppDeployChecksRuntimeAppNamesBeforeSwitch(t *testing.T) {
-	if pgtest.MySQLEnabled() {
-		t.Skip("MySQL compares names without regard to case and never holds both")
-	}
 	restore := resetPHPProxyFoundationForTest(t)
 	defer restore()
 	t.Chdir(t.TempDir())
@@ -512,5 +502,84 @@ func TestEdgeAppDeployChecksRuntimeAppNamesBeforeSwitch(t *testing.T) {
 				t.Fatal("the check changed the configuration")
 			}
 		})
+	}
+}
+
+const duplicateDaemonNamesRaw = `{"vhosts":[
+	{"name":"Worker","mode":"daemon","app_root":"data/w","command":"run","generated_target":"w1"},
+	{"name":"worker","mode":"daemon","app_root":"data/w","command":"run","generated_target":"w2"}
+]}`
+
+func TestVhostImportRejectsNamesThatDifferOnlyInCase(t *testing.T) {
+	defer resetPHPProxyFoundationForTest(t)()
+	t.Chdir(t.TempDir())
+	store := initConfigDBStoreForTest(t)
+	previous := config.VhostConfigFile
+	t.Cleanup(func() { config.VhostConfigFile = previous })
+	config.VhostConfigFile = filepath.Join(t.TempDir(), "vhosts.json")
+	if err := os.WriteFile(config.VhostConfigFile, []byte(duplicateDaemonNamesRaw), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := importVhostConfigStorage(); err == nil || !strings.Contains(err.Error(), "name differs only in case") {
+		t.Errorf("import: %v", err)
+	}
+	if _, _, found, err := store.loadActiveVhostConfig(); err != nil || found {
+		t.Fatalf("found=%t err=%v", found, err)
+	}
+}
+
+func TestVhostRollbackRejectsNamesThatDifferOnlyInCase(t *testing.T) {
+	defer resetPHPProxyFoundationForTest(t)()
+	t.Chdir(t.TempDir())
+	initConfigDBStoreForTest(t)
+	importVhostRuntimeDBForTest(t, defaultVhostConfigRaw, PHPRuntimeInventoryFile{})
+	if err := InitVhostRuntime("vhosts.json", 2); err != nil {
+		t.Fatal(err)
+	}
+	rt := vhostRuntimeInstance()
+	rt.pushRollbackLocked(proxyRollbackEntry{Raw: duplicateDaemonNamesRaw})
+	_, etag, _, _ := VhostConfigSnapshot()
+	for range 2 {
+		if _, _, _, err := RollbackVhostConfig(); err == nil || !strings.Contains(err.Error(), "name differs only in case") {
+			t.Fatalf("rollback: %v", err)
+		}
+		if _, got, cfg, depth := VhostConfigSnapshot(); got != etag || len(cfg.Vhosts) != 0 || depth != 1 {
+			t.Fatalf("rollback changed state: etag=%q cfg=%+v depth=%d", got, cfg, depth)
+		}
+	}
+}
+
+func TestRuntimeConfigStoresDistinctNamesAndEnvKeys(t *testing.T) {
+	store := initConfigDBStoreForTest(t)
+	env := map[string]string{"PATH": "one", "Path": "two"}
+	cfg := VhostConfigFile{Vhosts: []VhostConfig{
+		{Name: "Cafe", Mode: "php-fpm", Hostname: "localhost", ListenPort: 9001, PHPValues: env, PHPAdminValues: env},
+		{Name: "Café", Mode: "static", Hostname: "localhost", ListenPort: 9002},
+		{Name: "cafe", Mode: "daemon", Env: env, AppRoot: "app", Command: "run"},
+	}}
+	if _, err := store.writeVhostConfigVersion("", cfg, configVersionSourceImport, "", "test", 0); err != nil {
+		t.Fatal(err)
+	}
+	got, _, found, err := store.loadActiveVhostConfig()
+	if err != nil || !found || len(got.Vhosts) != 3 {
+		t.Fatalf("vhosts=%+v err=%v", got, err)
+	}
+	for i, v := range got.Vhosts {
+		if v.Name != cfg.Vhosts[i].Name {
+			t.Errorf("vhost %d name=%q", i, v.Name)
+		}
+	}
+	tasks := ScheduledTaskConfigFile{Tasks: []ScheduledTaskRecord{{Name: "report", Command: "echo done", Env: env}}}
+	if _, err := store.writeScheduledTaskConfigVersion("", tasks, configVersionSourceImport, "", "test", 0); err != nil {
+		t.Fatal(err)
+	}
+	loaded, _, found, err := store.loadActiveScheduledTaskConfig()
+	if err != nil || !found || len(loaded.Tasks) != 1 {
+		t.Fatalf("tasks=%+v err=%v", loaded, err)
+	}
+	for _, values := range []map[string]string{got.Vhosts[0].PHPValues, got.Vhosts[0].PHPAdminValues, got.Vhosts[2].Env, loaded.Tasks[0].Env} {
+		if values["PATH"] != "one" || values["Path"] != "two" {
+			t.Errorf("values=%v", values)
+		}
 	}
 }

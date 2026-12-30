@@ -1,6 +1,7 @@
 package handler
 
 import (
+	"errors"
 	"fmt"
 	"os"
 	"os/user"
@@ -20,6 +21,14 @@ type phpRuntimeResolvedIdentity struct {
 	EffectiveGroup  string
 	UID             uint32
 	GID             uint32
+}
+
+// fileOwner returns the ids for package os. Its int has 32 bits on some
+// platforms, and Atoi refuses an id that does not fit.
+func (identity phpRuntimeResolvedIdentity) fileOwner() (uid, gid int, err error) {
+	uid, uidErr := strconv.Atoi(strconv.FormatUint(uint64(identity.UID), 10))
+	gid, gidErr := strconv.Atoi(strconv.FormatUint(uint64(identity.GID), 10))
+	return uid, gid, errors.Join(uidErr, gidErr)
 }
 
 func resolvePHPRuntimeIdentity(mat PHPRuntimeMaterializedStatus) (phpRuntimeResolvedIdentity, error) {

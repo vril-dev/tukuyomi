@@ -873,7 +873,10 @@ func AssignWAFRuleBundleToDevice(ctx context.Context, in WAFRuleAssignmentUpdate
 		if err := upsertWAFRuleAssignmentTx(ctx, tx, driver, in, bundle, baseRevision); err != nil {
 			return err
 		}
-		assignment, found, err := loadWAFRuleAssignmentTx(ctx, tx, driver, in.DeviceID)
+		if err := tx.Commit(); err != nil {
+			return err
+		}
+		assignment, found, err := loadWAFRuleAssignmentTx(ctx, db, driver, in.DeviceID)
 		if err != nil {
 			return err
 		}
@@ -881,7 +884,7 @@ func AssignWAFRuleBundleToDevice(ctx context.Context, in WAFRuleAssignmentUpdate
 			return ErrWAFRuleBundleNotFound
 		}
 		out = assignment
-		return tx.Commit()
+		return nil
 	})
 	return out, err
 }

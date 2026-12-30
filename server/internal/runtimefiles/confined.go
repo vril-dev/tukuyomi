@@ -1,6 +1,7 @@
 package runtimefiles
 
 import (
+	"errors"
 	"fmt"
 	"io"
 	"io/fs"
@@ -50,7 +51,7 @@ func MkdirAll(dir, path string, perm os.FileMode) error {
 // WriteFile writes path, which must be inside dir, through a new file that
 // then replaces the old one, so a link left at path is replaced and not
 // followed.
-func WriteFile(dir, path string, data []byte, perm os.FileMode) error {
+func WriteFile(dir, path string, data []byte, perm os.FileMode, uid, gid int) error {
 	rel, err := relativeTo(dir, path)
 	if err != nil {
 		return err
@@ -69,6 +70,14 @@ func WriteFile(dir, path string, data []byte, perm os.FileMode) error {
 		_ = file.Close()
 		_ = root.Remove(tmp)
 		return err
+	}
+	// Publish only after the runtime user can read the replacement.
+	if os.Geteuid() == 0 && (uid != 0 || gid != 0) {
+		if err := file.Chown(uid, gid); err != nil {
+			_ = file.Close()
+			_ = root.Remove(tmp)
+			return err
+		}
 	}
 	if err := file.Close(); err != nil {
 		_ = root.Remove(tmp)
@@ -101,6 +110,13 @@ func OpenAppend(dir, path string, perm os.FileMode) (*os.File, error) {
 	info, err := file.Stat()
 	if err == nil && !info.Mode().IsRegular() {
 		err = fmt.Errorf("%q is not a regular file", path)
+	}
+	// Tighten an existing log without undoing a more restrictive umask. Only its
+	// owner may do so, and a log that somebody else prepared is still usable.
+	if err == nil && info.Mode().Perm()&^perm != 0 {
+		if err = file.Chmod(info.Mode().Perm() & perm); errors.Is(err, os.ErrPermission) {
+			err = nil
+		}
 	}
 	if err != nil {
 		_ = file.Close()

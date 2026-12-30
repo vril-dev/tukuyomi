@@ -154,7 +154,8 @@ type RemoteSSHDeviceView struct {
 }
 
 func CreateRemoteSSHSession(ctx context.Context, in RemoteSSHSessionCreate) (RemoteSSHSessionRecord, error) {
-	if !config.RemoteSSHCenterEnabled {
+	settings := config.CurrentCenterSessionSettings()
+	if !settings.RemoteSSHCenterEnabled {
 		return RemoteSSHSessionRecord{}, ErrRemoteSSHDisabled
 	}
 	normalized, fp, err := normalizeRemoteSSHSessionCreate(in)
@@ -190,12 +191,12 @@ func CreateRemoteSSHSession(ctx context.Context, in RemoteSSHSessionCreate) (Rem
 		}
 		ttlSec := normalized.TTLSec
 		if ttlSec <= 0 {
-			ttlSec = int64(config.RemoteSSHMaxTTL / time.Second)
+			ttlSec = int64(settings.RemoteSSHMaxTTL / time.Second)
 		}
 		if policy.MaxTTLSec > 0 && ttlSec > policy.MaxTTLSec {
 			ttlSec = policy.MaxTTLSec
 		}
-		maxTTLSec := int64(config.RemoteSSHMaxTTL / time.Second)
+		maxTTLSec := int64(settings.RemoteSSHMaxTTL / time.Second)
 		if maxTTLSec <= 0 {
 			maxTTLSec = config.DefaultRemoteSSHMaxTTLSec
 		}
@@ -212,11 +213,11 @@ func CreateRemoteSSHSession(ctx context.Context, in RemoteSSHSessionCreate) (Rem
 		if err != nil {
 			return err
 		}
-		maxSessionsTotal := config.RemoteSSHMaxSessionsTotal
+		maxSessionsTotal := settings.RemoteSSHMaxSessionsTotal
 		if maxSessionsTotal <= 0 {
 			maxSessionsTotal = config.DefaultRemoteSSHMaxSessionsTotal
 		}
-		maxSessionsPerDevice := config.RemoteSSHMaxSessionsPerDevice
+		maxSessionsPerDevice := settings.RemoteSSHMaxSessionsPerDevice
 		if maxSessionsPerDevice <= 0 {
 			maxSessionsPerDevice = config.DefaultRemoteSSHMaxSessionsPerDevice
 		}
@@ -275,7 +276,7 @@ func RemoteSSHViewForDevice(ctx context.Context, deviceID string, limit int) (Re
 		limit = 20
 	}
 	var out RemoteSSHDeviceView
-	out.CenterEnabled = config.RemoteSSHCenterEnabled
+	out.CenterEnabled = config.CurrentCenterSessionSettings().RemoteSSHCenterEnabled
 	err := withCenterDB(ctx, func(db *sql.DB, driver string) error {
 		var device DeviceRecord
 		if err := loadDeviceByIDTx(ctx, db, driver, deviceID, &device); err != nil {
@@ -348,15 +349,15 @@ func UpsertRemoteSSHPolicy(ctx context.Context, in RemoteSSHPolicyUpdate) (Remot
 		if err := upsertRemoteSSHPolicyTx(ctx, tx, driver, normalized); err != nil {
 			return err
 		}
-		policy, found, err := loadRemoteSSHPolicyTx(ctx, tx, driver, normalized.DeviceID)
+		if err := tx.Commit(); err != nil {
+			return err
+		}
+		policy, found, err := loadRemoteSSHPolicyTx(ctx, db, driver, normalized.DeviceID)
 		if err != nil {
 			return err
 		}
 		if !found {
 			return ErrRemoteSSHInvalid
-		}
-		if err := tx.Commit(); err != nil {
-			return err
 		}
 		out = policy
 		return nil
@@ -365,7 +366,7 @@ func UpsertRemoteSSHPolicy(ctx context.Context, in RemoteSSHPolicyUpdate) (Remot
 }
 
 func PendingRemoteSSHSessionForDevice(ctx context.Context, deviceID string, nowUnix int64) (*RemoteSSHDeviceSession, error) {
-	if !config.RemoteSSHCenterEnabled {
+	if !config.CurrentCenterSessionSettings().RemoteSSHCenterEnabled {
 		return nil, nil
 	}
 	deviceID = strings.TrimSpace(deviceID)
@@ -968,7 +969,7 @@ func normalizeRemoteSSHPolicyUpdate(in RemoteSSHPolicyUpdate) (RemoteSSHPolicyUp
 }
 
 func defaultRemoteSSHPolicy(deviceID string) RemoteSSHPolicyRecord {
-	maxTTL := int64(config.RemoteSSHMaxTTL / time.Second)
+	maxTTL := int64(config.CurrentCenterSessionSettings().RemoteSSHMaxTTL / time.Second)
 	if maxTTL <= 0 {
 		maxTTL = config.DefaultRemoteSSHMaxTTLSec
 	}

@@ -78,10 +78,11 @@ that includes WAF inspection has not regressed"**.
 
 Check this before you run it:
 
-- A compose stack already running from the same checkout is recreated, and
-  removed at the end. `make smoke` also removes the stack at the end. With `BENCH_RUNNER=local`,
-  `make bench-proxy` starts the built `tukuyomi` directly and does not use
-  Docker.
+- The benchmarks start a compose stack of their own and remove it at the end. A
+  stack of the checkout keeps running, but it takes CPU time from the
+  measurement, and the host port `HOST_CORAZA_PORT` (default `19090`) must be
+  free. With `BENCH_RUNNER=local`, `make bench-proxy` starts the built
+  `tukuyomi` directly and does not use Docker.
 
 The temporary DB is SQLite even when `storage.db_driver` in the config is
 `mysql` or `pgsql`, so the run leaves that DB as it is. With
@@ -262,11 +263,11 @@ The key stays in the configuration so that existing files still load.
 Where benchmarks are about performance, the `make smoke` family is
 about **behavioral correctness**.
 
-`make smoke` and `make ci-local` sign in to the admin API as `admin` with
-`WAF_ADMIN_PASSWORD`. In an empty DB they create that administrator with this
-password. If `make setup` already created it with a random one, start the stack
-with `make compose-up`, change the password in the admin UI, and set
-`WAF_ADMIN_PASSWORD` to the new password.
+`make smoke` and `make gotestwaf` run in a temporary copy of the checkout, with
+a DB and a Compose project of their own, so a stack of the checkout, its DB and
+its settings stay as they are. `make smoke` and `make ci-local` create the
+administrator `admin` with `WAF_ADMIN_PASSWORD` in that DB. Set the variable to
+any password of 12 characters or more.
 
 | Command | Purpose | When to use |
 |---|---|---|
@@ -336,9 +337,9 @@ Brief notes on the major commands:
   config validation) + `make smoke`. The minimum bar before a PR.
 - **`make ci-local-extended`**: everything in `ci-local` + `smoke-extended`.
   Use before tagging, packaging, or deployment-doc changes.
-- **`make gotestwaf`**: confirms the current WAF setting **blocks
-  at least the threshold share of attacks** and, when they are set, meets
-  the **false-positive / bypass thresholds**. The report goes
+- **`make gotestwaf`**: confirms that the seed configuration with the default
+  CRS **blocks at least 42% of the attacks** and refuses **at most 12% of the
+  legitimate requests**, as the CI does. The report goes
   under `data/tmp/gotestwaf/`.
 - **`make bench` / `make bench-proxy` / `make bench-waf` /
   `make bench-full`**: see §18.1.

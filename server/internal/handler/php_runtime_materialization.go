@@ -301,11 +301,23 @@ func writePHPRuntimeMaterialization(mat phpRuntimeMaterialization) error {
 			return err
 		}
 	}
-	if err := runtimefiles.WriteFile(mat.RuntimeDir, mat.ConfigFile, []byte(mat.ConfigBody), 0o644); err != nil {
+	var identity phpRuntimeResolvedIdentity
+	if os.Geteuid() == 0 {
+		var err error
+		identity, err = resolvePHPRuntimeIdentity(PHPRuntimeMaterializedStatus{RuntimeID: mat.RuntimeID, RunUser: mat.RunUser, RunGroup: mat.RunGroup})
+		if err != nil {
+			return err
+		}
+	}
+	uid, gid, err := identity.fileOwner()
+	if err != nil {
+		return err
+	}
+	if err := runtimefiles.WriteFile(mat.RuntimeDir, mat.ConfigFile, []byte(mat.ConfigBody), 0o600, uid, gid); err != nil {
 		return err
 	}
 	for poolFile, body := range mat.Pools {
-		if err := runtimefiles.WriteFile(mat.RuntimeDir, poolFile, []byte(body), 0o644); err != nil {
+		if err := runtimefiles.WriteFile(mat.RuntimeDir, poolFile, []byte(body), 0o600, uid, gid); err != nil {
 			return err
 		}
 	}
@@ -682,7 +694,19 @@ func buildPSGIRuntimeMaterializations(inventory PSGIRuntimeInventoryFile, vhosts
 }
 
 func writePSGIRuntimeMaterialization(mat PSGIRuntimeMaterializedStatus) error {
-	return runtimefiles.WriteFile(mat.RuntimeDir, mat.ManifestFile, []byte(mustJSON(mat)), 0o644)
+	var identity phpRuntimeResolvedIdentity
+	if os.Geteuid() == 0 {
+		var err error
+		identity, err = resolvePSGIRuntimeIdentity(mat)
+		if err != nil {
+			return err
+		}
+	}
+	uid, gid, err := identity.fileOwner()
+	if err != nil {
+		return err
+	}
+	return runtimefiles.WriteFile(mat.RuntimeDir, mat.ManifestFile, []byte(mustJSON(mat)), 0o600, uid, gid)
 }
 
 func currentMaterializedPSGIProcess(vhostName string) (PSGIRuntimeMaterializedStatus, bool) {

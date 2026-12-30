@@ -885,3 +885,34 @@ func TestProxyHTTP2RequestTrailersOverUpstreamLimitAreNotChargedToUpstream(t *te
 		}
 	}
 }
+
+func TestProxyHTTP2ForbiddenTrailerIsClientBuildError(t *testing.T) {
+	forwardRequestTrailersForTest(t)
+	engine := &tukuyomiProxyEngine{transport: testRoundTripperFunc(func(req *http.Request) (*http.Response, error) {
+		if _, err := nativeHTTP2RequestHeaderFields(req); err != nil {
+			return nil, nativeRequestBuildError{Err: err}
+		}
+		return &http.Response{StatusCode: http.StatusOK, Header: make(http.Header), Request: req, Body: http.NoBody}, nil
+	})}
+	for _, name := range []string{"Te", "Keep-Alive", "X-Digest"} {
+		t.Run(name, func(t *testing.T) {
+			req := httptest.NewRequest(http.MethodPost, "http://example.test/upload", strings.NewReader("body"))
+			req = req.WithContext(withProxyRouteDecision(req.Context(), proxyRouteDecision{OriginalHost: req.Host, Target: mustURL("http://app.test")}))
+			req.Trailer = http.Header{name: nil}
+			rec := httptest.NewRecorder()
+			engine.ServeHTTP(rec, req)
+			if name == "X-Digest" {
+				if rec.Code != http.StatusOK || proxyClientRequestBuildError(req, nativeRequestBuildError{Err: errors.New("invalid transport profile")}) != nil {
+					t.Fatal("valid trailer blamed for upstream error")
+				}
+				return
+			}
+			if rec.Code != http.StatusBadRequest {
+				t.Fatalf("trailer %q: status=%d want 400", name, rec.Code)
+			}
+			if proxyClientRequestBuildError(req, io.ErrUnexpectedEOF) != nil {
+				t.Fatal("transport failure blamed on client")
+			}
+		})
+	}
+}

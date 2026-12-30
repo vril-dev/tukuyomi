@@ -51,6 +51,15 @@ func GetSites(c *gin.Context) {
 	})
 }
 
+func GetSitesAudit(c *gin.Context) {
+	entries, err := getLogsStatsStore().readConfigAudit(siteConfigDomain, parseAdminAuditLimit(c.Query("limit")))
+	if err != nil {
+		c.JSON(http.StatusUnprocessableEntity, gin.H{"ok": false, "messages": []string{err.Error()}})
+		return
+	}
+	c.JSON(http.StatusOK, gin.H{"entries": entries})
+}
+
 func ValidateSites(c *gin.Context) {
 	var in siteConfigPutBody
 	if err := c.ShouldBindJSON(&in); err != nil {

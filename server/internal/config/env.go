@@ -7,10 +7,56 @@ import (
 	"os"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/joho/godotenv"
 )
+
+var centerSessionSettingsMu sync.RWMutex
+
+type RemoteSSHCenterSettings struct {
+	RemoteSSHCenterEnabled        bool
+	RemoteSSHMaxTTL               time.Duration
+	RemoteSSHIdleTimeout          time.Duration
+	RemoteSSHMaxSessionsTotal     int
+	RemoteSSHMaxSessionsPerDevice int
+}
+
+type CenterSessionSettings struct {
+	AdminSessionTTL time.Duration
+	RemoteSSHCenterSettings
+}
+
+func CurrentCenterSessionSettings() CenterSessionSettings {
+	centerSessionSettingsMu.RLock()
+	defer centerSessionSettingsMu.RUnlock()
+	return CenterSessionSettings{
+		AdminSessionTTL: AdminSessionTTL,
+		RemoteSSHCenterSettings: RemoteSSHCenterSettings{
+			RemoteSSHCenterEnabled:        RemoteSSHCenterEnabled,
+			RemoteSSHMaxTTL:               RemoteSSHMaxTTL,
+			RemoteSSHIdleTimeout:          RemoteSSHIdleTimeout,
+			RemoteSSHMaxSessionsTotal:     RemoteSSHMaxSessionsTotal,
+			RemoteSSHMaxSessionsPerDevice: RemoteSSHMaxSessionsPerDevice,
+		},
+	}
+}
+
+func SetCenterSessionSettings(ttl time.Duration, ssh *RemoteSSHCenterSettings) {
+	centerSessionSettingsMu.Lock()
+	defer centerSessionSettingsMu.Unlock()
+	if ttl != 0 {
+		AdminSessionTTL = ttl
+	}
+	if ssh != nil {
+		RemoteSSHCenterEnabled = ssh.RemoteSSHCenterEnabled
+		RemoteSSHMaxTTL = ssh.RemoteSSHMaxTTL
+		RemoteSSHIdleTimeout = ssh.RemoteSSHIdleTimeout
+		RemoteSSHMaxSessionsTotal = ssh.RemoteSSHMaxSessionsTotal
+		RemoteSSHMaxSessionsPerDevice = ssh.RemoteSSHMaxSessionsPerDevice
+	}
+}
 
 var (
 	ConfigFile                             string
@@ -295,7 +341,6 @@ func applyAppConfig(cfg appConfigFile) {
 	} else {
 		EdgeDeviceStatusRefreshInterval = 0
 	}
-	RemoteSSHCenterEnabled = cfg.RemoteSSH.Center.Enabled
 	RemoteSSHGatewayEnabled = cfg.RemoteSSH.Gateway.Enabled
 	RemoteSSHGatewayEmbeddedEnabled = cfg.RemoteSSH.Gateway.Enabled && cfg.RemoteSSH.Gateway.EmbeddedServer.Enabled
 	RemoteSSHGatewayCenterSigningPublicKey = strings.TrimSpace(cfg.RemoteSSH.Gateway.CenterSigningPublicKey)
@@ -310,10 +355,6 @@ func applyAppConfig(cfg appConfigFile) {
 		RemoteSSHGatewayWorkingDir = "/"
 	}
 	RemoteSSHGatewayRunAsUser = strings.TrimSpace(cfg.RemoteSSH.Gateway.EmbeddedServer.RunAsUser)
-	RemoteSSHMaxTTL = time.Duration(cfg.RemoteSSH.Center.MaxTTLSec) * time.Second
-	RemoteSSHIdleTimeout = time.Duration(cfg.RemoteSSH.Center.IdleTimeoutSec) * time.Second
-	RemoteSSHMaxSessionsTotal = cfg.RemoteSSH.Center.MaxSessionsTotal
-	RemoteSSHMaxSessionsPerDevice = cfg.RemoteSSH.Center.MaxSessionsPerDevice
 	if override := strings.TrimSpace(os.Getenv("WAF_PROXY_AUDIT_FILE")); override != "" {
 		ProxyAuditFile = override
 	}
@@ -495,7 +536,13 @@ func applyAppConfig(cfg appConfigFile) {
 	if adminSessionTTLSec < 300 || adminSessionTTLSec > 604800 {
 		adminSessionTTLSec = 28800
 	}
-	AdminSessionTTL = time.Duration(adminSessionTTLSec) * time.Second
+	SetCenterSessionSettings(time.Duration(adminSessionTTLSec)*time.Second, &RemoteSSHCenterSettings{
+		RemoteSSHCenterEnabled:        cfg.RemoteSSH.Center.Enabled,
+		RemoteSSHMaxTTL:               time.Duration(cfg.RemoteSSH.Center.MaxTTLSec) * time.Second,
+		RemoteSSHIdleTimeout:          time.Duration(cfg.RemoteSSH.Center.IdleTimeoutSec) * time.Second,
+		RemoteSSHMaxSessionsTotal:     cfg.RemoteSSH.Center.MaxSessionsTotal,
+		RemoteSSHMaxSessionsPerDevice: cfg.RemoteSSH.Center.MaxSessionsPerDevice,
+	})
 	APIAuthDisable = cfg.Admin.APIAuthDisable
 	AdminReadOnly = cfg.Admin.ReadOnly
 	AdminRateLimitEnabled = cfg.Admin.RateLimit.Enabled

@@ -270,6 +270,13 @@ override が無い backend は、DB `proxy_rules` の設定どおりに動きま
 connection はそのまま流れ、新規だけが他 backend に振り分けられます。
 例外は、次に説明する試行の 1 request だけです。
 
+アップストリームから応答の本文が途中までしか届かなかった場合、Gateway は
+その失敗をヘッダー受信までの失敗とは別に数えます。
+連続して `passive_failure_threshold` 回に達すると、有効な設定に従って
+バックエンドを `unhealthy` にするか、サーキットブレーカーを開きます。
+本文を最後まで受け取ると連続回数は 0 に戻ります。クライアントの切断、
+キャンセル、試行ごとのタイムアウトは本文の失敗に数えません。
+
 passive health（`passive_health_enabled`）が `unhealthy` にした backend は、
 次のように戻ります。
 
@@ -470,10 +477,10 @@ rewrite と header 制御を組み合わせると、たとえば次のような 
 proxy rule に手を入れる前後で、**特定の host / path がどの route に
 classify されるか** を試すには、`/tukuyomi-api/proxy-rules/dry-run` を使います。
 
-管理 UI の `User` 画面で、権限を `Read and write` にした personal access token
-を作り、環境変数 `WAF_ADMIN_TOKEN` に入れておきます（`POST` を送るため、既定の
-`Read only` では 403 になります）。次の例は、既定の `:9090` で待ち受けている
-Gateway に送ります。
+管理 UI の `User` 画面で personal access token を作り、環境変数
+`WAF_ADMIN_TOKEN` に入れておきます。権限は既定の `Read only` で足ります。保存する
+前の設定を `raw` に入れて試すときは、`Read and write` の token を使います。次の例は、
+既定の `:9090` で待ち受けている Gateway に送ります。
 
 ```bash
 curl -sS \

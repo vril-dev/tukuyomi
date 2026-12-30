@@ -1,5 +1,12 @@
-services:    
+x-logging: &logging
+  driver: json-file
+  options:
+    max-size: "10m"
+    max-file: "3"
+
+services:
   mysql:
+    logging: *logging
     image: mysql:8.4
     profiles: ["mysql"]
     environment:
@@ -20,6 +27,7 @@ services:
       start_period: 20s
     restart: unless-stopped
   coraza:
+    logging: *logging
     user: "${PUID}:${GUID}"
     build:
       context: ./server
@@ -58,6 +66,7 @@ services:
       start_period: 5s
     restart: unless-stopped
   scheduled-task-runner:
+    logging: *logging
     user: "${PUID}:${GUID}"
     profiles: ["scheduled-tasks"]
     build:
@@ -103,6 +112,7 @@ services:
         done
     restart: unless-stopped
   gotestwaf:
+    logging: *logging
     image: wallarm/gotestwaf:0.5.8@sha256:ff7184da90029a98c87bfdbadcee544c979b999593175d17b2d38f642ee29977
     user: "${PUID}:${GUID}"
     profiles: ["waf-test"]

@@ -660,6 +660,10 @@ func rollbackVhostConfig(actor string) (string, VhostConfigFile, proxyRollbackEn
 		rt.pushRollbackLocked(entry)
 		return "", VhostConfigFile{}, proxyRollbackEntry{}, err
 	}
+	if err := validateVhostProcessNames(prepared.cfg); err != nil {
+		rt.pushRollbackLocked(entry)
+		return "", VhostConfigFile{}, proxyRollbackEntry{}, err
+	}
 	restoredVersionID := int64(0)
 	if store := getLogsStatsStore(); store != nil {
 		if foundID, found, err := store.findConfigVersionIDByETag(vhostConfigDomain, entry.ETag); err == nil && found {
@@ -842,6 +846,9 @@ func parseVhostConfigRaw(raw string) (VhostConfigFile, error) {
 func validateVhostRawModeFieldSeparation(in VhostConfigFile) error {
 	for i, vhost := range in.Vhosts {
 		field := fmt.Sprintf("vhosts[%d]", i)
+		if strings.TrimSpace(vhost.Mode) == "" && strings.TrimSpace(vhost.RuntimeID) != "" {
+			return fmt.Errorf("%s.runtime_id requires mode", field)
+		}
 		mode := normalizeVhostMode(vhost.Mode)
 		if err := validateVhostRawPHPPoolSettings(vhost.PHPPoolSettings, mode, field+".php_fpm_pool_settings"); err != nil {
 			return err

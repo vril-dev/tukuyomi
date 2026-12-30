@@ -35,6 +35,8 @@ session.
 | Operator | A reason and TTL are required. Web Terminal and CLI sessions use one-time operator keys. |
 | Session | TTL, idle timeout, per-device session limit, audit fields, and explicit termination bound the session lifetime. |
 
+The idle timeout measures elapsed time since the last transfer, even if the system clock changes.
+
 Gateway connects **outbound** to Center. The Gateway does not expose an inbound
 SSH listener for Center or the operator.
 
@@ -186,6 +188,7 @@ assuming scrollback is evidence.
 |---|---|
 | `Open terminal` waits for a while before connecting | Normal until the Gateway's next Center status poll. Confirm the polling interval and `Last seen` time. |
 | Terminal never connects | Check Center service, device approval, device policy, Gateway Remote SSH local config, and Center signing key trust. |
+| HTTP upgrade fails | Center also closes the waiting peer. Check that intermediaries allow HTTP Upgrade and start a new session. |
 | Session closes unexpectedly | Check TTL, idle timeout, explicit termination, revocation of the device (including revoking its enrollment token), and Gateway logs. A session closed by revocation shows the reason `device revoked`. |
 | CLI refuses HTTP Center URL | HTTPS is required by default. Use HTTP only for local tests with the explicit insecure flag. |
 | Gateway refuses to start shell as root | Set `remote_ssh.gateway.embedded_server.run_as_user`. |

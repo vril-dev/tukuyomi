@@ -87,7 +87,7 @@ If a runtime bundle is removed from `data/php-fpm/binaries/<runtime_id>/`, it di
 Notes:
 
 - `php-fpm-copy` defaults to `/opt/tukuyomi`; override with `DEST=/srv/tukuyomi` when needed
-- `php-fpm-prune` uses the same default destination and checks only the Runtime App references in the `vhosts.json` at the destination plus the runtime pid before deleting the staged bundle; it does not check the DB, so open `/runtime-apps` first and confirm that no Runtime App uses that runtime
+- `php-fpm-prune` uses the same default destination. It refuses while a saved Runtime App uses the runtime: the Gateway keeps `data/php-fpm/runtime/<runtime_id>/` for as long as one does. If you removed the last Runtime App while the Gateway was stopped, start it once before you prune
 - Docker is required only while building the runtime bundle; runtime execution does not depend on Docker once the bundle is staged. Each build pulls the current official PHP base image (`docker build --pull`), so the build host needs access to the container registry (Docker Hub by default)
 - PHP, base image library, and PECL extension security updates are operator-managed, so rebuild and restage the bundle when those updates are needed, then confirm the PHP version in `detected_version` of `data/php-fpm/binaries/<runtime_id>/runtime.json`
 - the bundled runtime includes the major DB extensions needed for SQLite, MySQL/MariaDB, and PostgreSQL
@@ -110,7 +110,12 @@ Each PHP-FPM runtime app requires:
 - `listen_port`
 - `document_root`
 - `runtime_id`
-- `mode` (`php-fpm` for PHP-FPM; if omitted it is `static`, PHP files are not executed and `runtime_id` is ignored)
+- `mode` (`php-fpm` for PHP-FPM)
+
+Set `mode` whenever you specify `runtime_id`. Without it, validation, save
+and import fail, and the Gateway rejects the file at startup. Omitting
+both fields selects `static`. A PHP file in the document root can then
+be served as source code.
 
 Optional controls:
 
@@ -172,7 +177,9 @@ the files that PHP-FPM and PSGI apps serve from their document root through
 `try_files`. An answer with the file (200 or 206) carries `ETag`,
 `Last-Modified` and `Accept-Ranges: bytes`:
 
-- `If-None-Match` and `If-Modified-Since` are answered with 304.
+- A matching `If-None-Match` returns 304. Without that header, the Gateway
+  returns 304 if the file's modification time is at or before
+  `If-Modified-Since`. A file even one second newer counts as modified.
 - An `If-Match`, or without it an `If-Unmodified-Since`, that no longer
   describes the file is answered with 412, also for a range request. The `ETag`
   of a static file is a strong tag of its size and modification time, so
@@ -260,7 +267,7 @@ Gateway host:
   command, or to a directory above them. Who can replace the command runs a
   program as the user of the daemon.
 
-Two daemon apps, and likewise two PSGI apps, cannot have names that differ only in case, because their process is named after the app in lower case. Validate and save refuse such names. A stored configuration that already has them still loads, but cannot be saved until one of them is renamed.
+Two daemon apps, and likewise two PSGI apps, cannot have names that differ only in case, because their process is named after the app in lower case. Validation, save, rollback and `make db-import` reject such names. A stored configuration that already has them still loads, but you must rename one app before saving it.
 
 Daemon Runtime Apps do not create generated proxy targets or routes. Publish
 only explicit HTTP control endpoints through Proxy Rules. Keep MQTT or other
@@ -292,8 +299,14 @@ only an example setting value.
 Daemon supervisor output is written to:
 
 ```text
-data/daemon-apps/<app-id>/daemon-supervisor.log
+data/daemon-apps/<log-directory>/daemon-supervisor.log
 ```
+
+Check the log path in `/runtime-apps`. For example, `my app` and `my_app`
+use separate directories. For names such as `.`, `..` or names containing
+spaces or Japanese characters, the directory name includes a hash.
+Existing logs stay in their original locations, so check the paths in
+your log collector as well.
 
 Gateway rotates this log before it can grow without bound. Closed archives are
 kept locally as compressed `*.log.gz` files; standalone Gateways only keep the
@@ -406,6 +419,22 @@ The runtime is launched under a dedicated non-root user/group when configured. W
 
 In that case the Gateway also hands the generated runtime directory (`data/.../runtime/<id>`) to that user when it starts the runtime, and reads and writes inside it only through paths that cannot leave it. A symbolic link that the runtime user leaves there is replaced when a generated file is rewritten, and the runtime does not start if its `php-fpm-supervisor.log` or `starman-supervisor.log` links to a file outside the directory. Nothing outside the directory is changed.
 
+The Gateway writes `php-fpm.conf` and each pool file with mode `0600`.
+Pool files can contain values from `php_value` and `php_admin_value`.
+When the Gateway runs as root and the runtime uses a separate `run_user`,
+the Gateway assigns ownership to that user before replacing each file.
+
+If you collect logs under another account, check the group that owns each
+log and give the collector read access through that group. The Gateway
+creates `php-fpm-supervisor.log`, `starman-supervisor.log` and
+`daemon-supervisor.log` with mode `0640`. It also sets existing `0644`
+logs to `0640` the next time it opens them for writing. Logs with stricter
+permissions, such as `0600` due to the `umask`, retain those permissions.
+
+An automatic restart affects only the PHP-FPM master, PSGI app or daemon
+that exited. It leaves other stopped processes alone and preserves their
+retry schedules.
+
 Daemon Runtime Apps are supervised per `name`. `Start`, `Restart`, and `Stop`
 controls are available from `/runtime-apps`, and App Deploy restart behavior
 can reload or restart the daemon after a package switch.
@@ -417,6 +446,13 @@ that group. A stop sends `SIGTERM` to the started process only, so a wrapper
 script should start the program with `exec` or pass the signal on; otherwise the
 program ends without a graceful stop. Once a stop has been requested, the app
 counts as stopped whatever exit status or signal the process ends with.
+
+If a daemon fails, the default `restart_policy=on-failure` restarts it
+after 2 seconds. `always` also restarts it after a clean exit.
+`none` disables automatic restarts. If the daemon exits again after 5
+restarts in one minute, its state shows `restart_limited`. The Gateway
+tries again when that minute is over. You do not need to save the
+configuration again.
 
 ## Tests and Smoke
 

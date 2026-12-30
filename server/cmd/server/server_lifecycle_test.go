@@ -2,15 +2,23 @@ package main
 
 import (
 	"bufio"
+	"bytes"
 	"context"
+	"errors"
 	"io"
+	"log"
 	"net"
 	"net/http"
 	"os"
+	"os/exec"
+	"path/filepath"
+	"strconv"
 	"strings"
 	"syscall"
 	"testing"
 	"time"
+
+	"tukuyomi/internal/config"
 )
 
 func TestServerLifecycleSignalWaitsForAcceptedRequest(t *testing.T) {
@@ -189,5 +197,107 @@ func TestServerLifecycleReturnsUnexpectedNilServeExit(t *testing.T) {
 	case <-shutdownCalled:
 	case <-time.After(time.Second):
 		t.Fatal("shutdown was not called")
+	}
+}
+
+// Before the Runtime Apps start, a signal ends the process at once: it may be
+// waiting for the database.
+func TestTerminationEndsStartupBeforeRuntimeApps(t *testing.T) {
+	const roleEnv = "TUKUYOMI_TEST_STARTUP_ROLE"
+	if role := os.Getenv(roleEnv); role != "" {
+		config.DBDriver, config.DBPath = "sqlite", "store.db"
+		config.ConfigFile = "/dev/stdin"
+		if role == "supervisor" {
+			if err := runSupervisorServer(); err != nil {
+				log.Fatal(err)
+			}
+		} else {
+			runServerWithConfig(nil, true)
+		}
+		t.Fatal("invalid configuration was accepted")
+	}
+
+	for _, role := range []string{"supervisor", "single"} {
+		t.Run(role, func(t *testing.T) {
+			ctx, cancel := context.WithTimeout(t.Context(), 15*time.Second)
+			defer cancel()
+			cmd := exec.CommandContext(ctx, os.Args[0], "-test.run=^TestTerminationEndsStartupBeforeRuntimeApps$")
+			cmd.Dir = t.TempDir()
+			cmd.Env = append(workerProcessEnv(os.Environ()), roleEnv+"="+role)
+			// The bootstrap read waits on stdin for as long as it is open.
+			in, err := cmd.StdinPipe()
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer in.Close()
+			out, err := cmd.StderrPipe()
+			if err != nil {
+				t.Fatal(err)
+			}
+			if err := cmd.Start(); err != nil {
+				t.Fatal(err)
+			}
+			logLines := bufio.NewScanner(out)
+			for logLines.Scan() {
+				if strings.Contains(logLines.Text(), "db store enabled") {
+					if err := cmd.Process.Signal(syscall.SIGTERM); err != nil {
+						t.Error(err)
+					}
+				}
+			}
+			err = cmd.Wait()
+			if status, ok := cmd.ProcessState.Sys().(syscall.WaitStatus); !ok || !status.Signaled() || status.Signal() != syscall.SIGTERM {
+				t.Fatalf("the startup ended with %v, want SIGTERM", err)
+			}
+		})
+	}
+}
+
+// A signal that comes while the Runtime Apps start stops them too.
+func TestTerminationWhileRuntimeAppsStart(t *testing.T) {
+	work := t.TempDir()
+	writeSecretGateway(t, work, freeLoopbackPort(t), "127.0.0.1:1")
+	if err := os.WriteFile(filepath.Join(work, "apps/daemon/run.sh"), []byte("#!/bin/sh\necho $$ > started.tmp && mv started.tmp started\nexec sleep 60\n"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	command := func(args string) *exec.Cmd {
+		cmd := exec.Command(os.Args[0], "-test.run=^TestRunMainInSubprocess$")
+		cmd.Dir = work
+		cmd.Env = append(os.Environ(), secretGatewayEnv(work, "test-owner-password-7731")...)
+		cmd.Env = append(cmd.Env, runMainArgsEnv+"="+args)
+		return cmd
+	}
+	for _, args := range []string{"db-migrate", "db-import-waf-rule-assets", "db-import"} {
+		if out, err := command(args).CombinedOutput(); err != nil {
+			t.Fatalf("%s: %v\n%s", args, err, out)
+		}
+	}
+	gateway := command("")
+	var log bytes.Buffer
+	gateway.Stdout, gateway.Stderr = &log, &log
+	if err := gateway.Start(); err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = gateway.Process.Kill() }()
+	var daemon int
+	for deadline := time.Now().Add(30 * time.Second); daemon == 0; time.Sleep(time.Millisecond) {
+		raw, err := os.ReadFile(filepath.Join(work, "apps/daemon/started"))
+		if err == nil {
+			daemon, err = strconv.Atoi(strings.TrimSpace(string(raw)))
+			if err != nil {
+				t.Fatal(err)
+			}
+		} else if time.Now().After(deadline) {
+			t.Fatal("the daemon did not start")
+		}
+	}
+	if err := gateway.Process.Signal(syscall.SIGTERM); err != nil {
+		t.Fatal(err)
+	}
+	if err := gateway.Wait(); err != nil {
+		t.Fatalf("the Gateway ended with %v\n%s", err, log.String())
+	}
+	if err := syscall.Kill(daemon, 0); !errors.Is(err, syscall.ESRCH) {
+		t.Fatalf("the daemon is still there: %v", err)
 	}
 }

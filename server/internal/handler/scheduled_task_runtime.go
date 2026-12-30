@@ -20,6 +20,7 @@ import (
 	"github.com/gin-gonic/gin"
 	"tukuyomi/internal/bypassconf"
 	"tukuyomi/internal/childenv"
+	"tukuyomi/internal/runtimefiles"
 )
 
 const (
@@ -689,7 +690,7 @@ func executeScheduledTask(parent context.Context, task ScheduledTaskRecord, conf
 	if err := os.MkdirAll(filepath.Dir(logPath), 0o755); err != nil {
 		return err
 	}
-	logFile, err := os.OpenFile(logPath, os.O_CREATE|os.O_WRONLY|os.O_APPEND, 0o644)
+	logFile, err := runtimefiles.OpenAppend(filepath.Dir(logPath), logPath, 0o640)
 	if err != nil {
 		return err
 	}

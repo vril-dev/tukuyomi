@@ -486,13 +486,55 @@ func TestRemoteSSHStreamClosesSessionWhenUpgradeFails(t *testing.T) {
 		for name, value := range tc.headers(session) {
 			req.Header.Set(name, value)
 		}
+		peer := "gateway"
+		if tc.name == "gateway" {
+			peer = "operator"
+		}
+		client, server := net.Pipe()
+		defer client.Close()
+		defer server.Close()
+		pair, err := remoteSSHRelayHub.add(session.SessionID, peer, server)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer remoteSSHRelayHub.terminate(session.SessionID, "test")
 		c, _ := gin.CreateTestContext(failingHijacker{httptest.NewRecorder()})
 		c.Request = req
 		tc.handler(c)
 
+		select {
+		case <-pair.done:
+			if err := pair.closeErr(); err == nil || err.Error() != "hijack failed" {
+				t.Errorf("%s: peer error=%v", tc.name, err)
+			}
+		default:
+			t.Errorf("%s: waiting peer still attached", tc.name)
+		}
 		record, _, found, err := loadRemoteSSHSessionForTest(ctx, session.SessionID)
 		if err != nil || !found || record.Status != RemoteSSHSessionStatusClosed || record.CloseReason != "hijack failed" {
 			t.Fatalf("%s: session after a failed upgrade: status=%q reason=%q found=%v err=%v", tc.name, record.Status, record.CloseReason, found, err)
 		}
 	}
+}
+
+func TestRemoteSSHRelayActivityUsesElapsedTime(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		hub := newRemoteSSHRelayHub()
+		client, server := net.Pipe()
+		defer client.Close()
+		defer server.Close()
+		pair, err := hub.add("activity", "gateway", server)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer hub.terminate("activity", "test")
+		if last := pair.lastActivity.Load(); last != 0 {
+			t.Errorf("initial activity=%d want zero", last)
+		}
+		<-time.After(3 * time.Second)
+		pair.markActivity()
+		if last := pair.lastActivity.Load(); time.Duration(last) != 3*time.Second {
+			t.Errorf("activity=%d want 3s", last)
+		}
+	})
 }

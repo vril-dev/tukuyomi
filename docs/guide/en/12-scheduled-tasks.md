@@ -87,6 +87,11 @@ stdout / stderr are **automatically saved under
 rotates nor deletes it, so manage its size yourself, for example with
 logrotate.
 
+The runner creates task logs with mode `0640` and sets existing `0644`
+logs to `0640` when it opens them on the next run. It leaves `0600` logs
+unchanged. If a separate account collects logs, check group ownership and
+read permissions.
+
 Restricting the task to this shape keeps the model small on purpose:
 
 - No bundled-runtime selector.

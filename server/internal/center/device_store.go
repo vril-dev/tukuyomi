@@ -28,6 +28,7 @@ const (
 )
 
 var (
+	ErrDeviceIDConflict        = errors.New("device ID conflicts with a registered device ID")
 	ErrEnrollmentReplay        = errors.New("device enrollment nonce was already used")
 	ErrEnrollmentNotFound      = errors.New("device enrollment not found")
 	ErrEnrollmentAlreadyClosed = errors.New("device enrollment is already closed")
@@ -73,6 +74,7 @@ type DeviceRecord struct {
 }
 
 type EnrollmentRecord struct {
+	ReplacesDeviceID           string `json:"replaces_device_id,omitempty"`
 	EnrollmentID               int64  `json:"enrollment_id"`
 	DeviceID                   string `json:"device_id"`
 	KeyID                      string `json:"key_id"`
@@ -477,8 +479,9 @@ func ListEnrollments(ctx context.Context, status string, limit int) ([]Enrollmen
 		query := `
 SELECT e.enrollment_id, e.device_id, e.key_id, e.public_key_fingerprint_sha256, e.status,
        COALESCE(t.token_id, 0), COALESCE(t.token_prefix, ''), COALESCE(t.label, ''), COALESCE(t.status, ''),
-       e.requested_at_unix, e.decided_at_unix, e.decided_by, e.decision_reason, e.remote_addr, e.user_agent
+       e.requested_at_unix, e.decided_at_unix, e.decided_by, e.decision_reason, e.remote_addr, e.user_agent, COALESCE(d.device_id, '')
   FROM center_device_enrollments e
+  LEFT JOIN center_devices d ON d.device_id = e.device_id
   LEFT JOIN center_enrollment_tokens t ON t.token_hash = e.license_key_hash`
 		args := []any{}
 		if status != "" && status != "all" {
@@ -515,8 +518,12 @@ SELECT e.enrollment_id, e.device_id, e.key_id, e.public_key_fingerprint_sha256, 
 				&rec.DecisionReason,
 				&rec.RemoteAddr,
 				&rec.UserAgent,
+				&rec.ReplacesDeviceID,
 			); err != nil {
 				return err
+			}
+			if rec.Status != EnrollmentStatusPending || rec.ReplacesDeviceID != rec.DeviceID {
+				rec.ReplacesDeviceID = ""
 			}
 			out = append(out, rec)
 		}
@@ -1440,12 +1447,14 @@ SELECT enrollment_id, device_id, key_id, public_key_pem, public_key_fingerprint_
 
 func loadBootstrapDeviceTrustTx(ctx context.Context, q queryer, driver string, deviceID string) (bootstrapDeviceTrustRecord, bool, error) {
 	var rec bootstrapDeviceTrustRecord
+	var storedID string
 	err := q.QueryRowContext(ctx, `
-SELECT key_id, public_key_pem, public_key_fingerprint_sha256, status
+SELECT device_id, key_id, public_key_pem, public_key_fingerprint_sha256, status
   FROM center_devices
  WHERE device_id = `+placeholder(driver, 1),
 		deviceID,
 	).Scan(
+		&storedID,
 		&rec.KeyID,
 		&rec.PublicKeyPEM,
 		&rec.PublicKeyFingerprintSHA256,
@@ -1456,6 +1465,9 @@ SELECT key_id, public_key_pem, public_key_fingerprint_sha256, status
 	}
 	if err != nil {
 		return bootstrapDeviceTrustRecord{}, false, err
+	}
+	if storedID != deviceID {
+		return bootstrapDeviceTrustRecord{}, false, ErrDeviceIDConflict
 	}
 	return rec, true, nil
 }
@@ -1501,9 +1513,10 @@ SELECT e.enrollment_id, e.device_id, e.key_id, e.public_key_fingerprint_sha256, 
 }
 
 func upsertApprovedDeviceTx(ctx context.Context, tx *sql.Tx, driver string, enrollment privateEnrollmentRecord, actor string, now int64) error {
+	var err error
 	switch driver {
 	case "pgsql":
-		_, err := tx.ExecContext(ctx, `
+		_, err = tx.ExecContext(ctx, `
 INSERT INTO center_devices
     (device_id, key_id, public_key_pem, public_key_fingerprint_sha256, status,
      approved_enrollment_id, approved_at_unix, approved_by, created_at_unix, updated_at_unix)
@@ -1533,9 +1546,8 @@ ON CONFLICT (device_id) DO UPDATE SET
 			now,
 			now,
 		)
-		return err
 	case "mysql":
-		_, err := tx.ExecContext(ctx, `
+		_, err = tx.ExecContext(ctx, `
 INSERT INTO center_devices
     (device_id, key_id, public_key_pem, public_key_fingerprint_sha256, status,
      approved_enrollment_id, approved_at_unix, approved_by, created_at_unix, updated_at_unix)
@@ -1565,9 +1577,8 @@ ON DUPLICATE KEY UPDATE
 			now,
 			now,
 		)
-		return err
 	default:
-		_, err := tx.ExecContext(ctx, `
+		_, err = tx.ExecContext(ctx, `
 INSERT INTO center_devices
     (device_id, key_id, public_key_pem, public_key_fingerprint_sha256, status,
      approved_enrollment_id, approved_at_unix, approved_by, created_at_unix, updated_at_unix)
@@ -1597,8 +1608,24 @@ ON CONFLICT(device_id) DO UPDATE SET
 			now,
 			now,
 		)
+	}
+
+	if err != nil {
 		return err
 	}
+	// Check the locked row after the upsert so a concurrent insert cannot bypass the comparison.
+	query := "SELECT device_id FROM center_devices WHERE device_id = " + placeholder(driver, 1)
+	if driver == "mysql" {
+		query += " FOR UPDATE"
+	}
+	var storedID string
+	if err := tx.QueryRowContext(ctx, query, enrollment.DeviceID).Scan(&storedID); err != nil {
+		return err
+	}
+	if storedID != enrollment.DeviceID {
+		return ErrDeviceIDConflict
+	}
+	return nil
 }
 
 func centerProtectedBootstrapHash(parts ...string) string {

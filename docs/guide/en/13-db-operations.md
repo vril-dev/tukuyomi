@@ -33,6 +33,15 @@ The current schema version and a dirty flag are recorded in
 `schema_migrations`. The listener and the runtime sync loop **do not
 start** at this point.
 
+MySQL distinguishes case and accents in the names below. For example,
+you can save `PATH` and `Path` as separate environment variables.
+At startup and during `make db-migrate`, tukuyomi checks the columns for
+site, Runtime App and scheduled task names, PHP setting names and environment
+variable names. It sets their collation to `utf8mb4_bin` where needed.
+The change requires permission to run `ALTER TABLE`. The schema version
+stays at 47. The Gateway converts task names to lower case. Two PSGI
+apps or two daemons cannot have names differing only in case.
+
 After migration, install / refresh CRS and import WAF rule assets into
 the DB:
 
@@ -92,6 +101,11 @@ make db-import
   feature tables.
 - After import, **the DB rows are authoritative**.
 
+Check `vhosts` before importing. Set `mode` wherever you set `runtime_id`.
+If two PSGI apps or two daemons have names differing only in case, rename
+one of them. If validation of `vhosts` fails, settings already imported
+remain in the DB.
+
 To run the import command from outside the bundle root, point
 `WAF_DB_IMPORT_SEED_BUNDLE_FILE` at the config bundle path.
 
@@ -101,8 +115,8 @@ the Center config snapshot sent during signed status polling; the Center
 snapshot is a fleet status payload, not an import seed.
 
 In that file, secrets are `[redacted]`: the values listed under notifications in
-Appendix A, the bot defense `challenge_secret`, credentials in proxy URLs,
-headers and query rewrites, credentials in IP reputation feed URLs, the `env`
+Appendix A, the bot defense `challenge_secret`, credentials in proxy and site
+URLs, headers and query rewrites, credentials in IP reputation feed URLs, the `env`
 values of Runtime Apps and scheduled tasks, and the secrets of the app config.
 Commands, arguments, PHP values and Basic authentication hashes stay, because a
 restore needs them, so treat the file as confidential. Before you import it,
@@ -341,6 +355,11 @@ later installs leave that choice alone.
 While the archive is enabled, only the `tukuyomi-waf-log-archive` task
 deletes expired rows. If you do not run Scheduled Tasks, expired rows are
 not deleted.
+
+If a `[WAF_EVENT][WARN]` message names `tukuyomi-waf-log-archive`, check the
+task's last run and the space available at the archive destination. During
+log ingestion or sync, events more than two days past retention trigger a
+warning at most once per minute. They stay in the DB until archived.
 
 With `storage.log_archive.enabled=false`, retention falls back to
 direct DB pruning.

@@ -169,16 +169,21 @@ func TestAdminAuthTokenScopeRestrictsMutations(t *testing.T) {
 
 	r := gin.New()
 	r.Use(AdminAuth())
-	r.POST("/protected", func(c *gin.Context) {
-		c.Status(http.StatusOK)
-	})
-
-	req := httptest.NewRequest(http.MethodPost, "/protected", nil)
-	w := httptest.NewRecorder()
-	r.ServeHTTP(w, req)
-
-	if w.Code != http.StatusForbidden {
-		t.Fatalf("status=%d want=%d body=%s", w.Code, http.StatusForbidden, w.Body.String())
+	routes := map[string]int{
+		"/protected":             http.StatusForbidden,
+		"/proxy-rules/dry-run":   http.StatusOK,
+		"/proxy-rules/probe":     http.StatusForbidden,
+		"/runtime-apps/validate": http.StatusForbidden,
+	}
+	for path, want := range routes {
+		r.POST(path, func(c *gin.Context) {
+			c.Status(http.StatusOK)
+		})
+		w := httptest.NewRecorder()
+		r.ServeHTTP(w, httptest.NewRequest(http.MethodPost, path, nil))
+		if w.Code != want {
+			t.Errorf("POST %s: status=%d want=%d body=%s", path, w.Code, want, w.Body.String())
+		}
 	}
 }
 
@@ -263,6 +268,10 @@ func TestAdminAuthViewerMayOnlyReadAndProtectTheOwnSignIn(t *testing.T) {
 	api.POST("/auth/api-tokens", ok)
 	api.POST("/auth/api-tokens/:token_id/revoke", ok)
 	api.POST("/auth/mfa/enable", ok)
+	api.POST("/proxy-rules/dry-run", ok)
+	api.POST("/proxy-rules/probe", ok)
+	api.POST("/proxy-rules/validate", ok)
+	api.PUT("/proxy-rules/dry-run", ok)
 
 	for _, tc := range []struct {
 		role   adminauth.AdminRole
@@ -285,6 +294,12 @@ func TestAdminAuthViewerMayOnlyReadAndProtectTheOwnSignIn(t *testing.T) {
 		{adminauth.AdminRoleViewer, adminauth.AuthKindToken, http.MethodPut, "/api/rules", http.StatusForbidden},
 		{adminauth.AdminRoleOperator, adminauth.AuthKindSession, http.MethodPut, "/api/rules", http.StatusOK},
 		{adminauth.AdminRoleOwner, adminauth.AuthKindSession, http.MethodPut, "/api/rules", http.StatusOK},
+		// A dry-run changes nothing. A probe connects to an address of the caller.
+		{adminauth.AdminRoleViewer, adminauth.AuthKindSession, http.MethodPost, "/api/proxy-rules/dry-run", http.StatusOK},
+		{adminauth.AdminRoleViewer, adminauth.AuthKindToken, http.MethodPost, "/api/proxy-rules/dry-run", http.StatusOK},
+		{adminauth.AdminRoleViewer, adminauth.AuthKindSession, http.MethodPut, "/api/proxy-rules/dry-run", http.StatusForbidden},
+		{adminauth.AdminRoleViewer, adminauth.AuthKindSession, http.MethodPost, "/api/proxy-rules/probe", http.StatusForbidden},
+		{adminauth.AdminRoleViewer, adminauth.AuthKindSession, http.MethodPost, "/api/proxy-rules/validate", http.StatusForbidden},
 	} {
 		principal.Role, principal.AuthKind = tc.role, tc.kind
 		principal.Scopes = []string{"admin:write"}

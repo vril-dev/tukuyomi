@@ -257,7 +257,7 @@ func (s *wafEventStore) writeWAFLogArchiveDayParts(ctx context.Context, opts waf
 		if err := ctx.Err(); err != nil {
 			return nil, err
 		}
-		if err := writer.writeRow(ctx, id, rawJSON); err != nil {
+		if err := writer.writeRow(ctx, id, string(redactRawLogLine([]byte(rawJSON)))); err != nil {
 			return nil, err
 		}
 	}

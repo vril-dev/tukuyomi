@@ -1,8 +1,13 @@
 package observability
 
 import (
+	"bufio"
 	"context"
+	"go.opentelemetry.io/otel"
+	sdktrace "go.opentelemetry.io/otel/sdk/trace"
+	"go.opentelemetry.io/otel/sdk/trace/tracetest"
 	"io"
+	"net"
 	"net/http"
 	"net/http/httptest"
 	"net/http/httptrace"
@@ -100,5 +105,53 @@ func TestHTTPTracingHandlerKeepsFinalStatusAfterInformationalResponse(t *testing
 	}
 	if got := <-tracedStatus; got != http.StatusNotFound {
 		t.Fatalf("traced status=%d want %d", got, http.StatusNotFound)
+	}
+}
+
+type tracingHijackWriter struct{ *httptest.ResponseRecorder }
+
+func (w tracingHijackWriter) Hijack() (net.Conn, *bufio.ReadWriter, error) {
+	conn, peer := net.Pipe()
+	_ = peer.Close()
+	return conn, nil, nil
+}
+
+func TestHTTPTracingHandlerHijackWithoutResponse(t *testing.T) {
+	spans := tracetest.NewSpanRecorder()
+	prev := otel.GetTracerProvider()
+	otel.SetTracerProvider(sdktrace.NewTracerProvider(sdktrace.WithSpanProcessor(spans)))
+	defer otel.SetTracerProvider(prev)
+	defer tracingEnabled.Store(tracingEnabled.Swap(true))
+	for _, success := range []bool{true, false} {
+		var writer http.ResponseWriter = httptest.NewRecorder()
+		if success {
+			writer = tracingHijackWriter{httptest.NewRecorder()}
+		}
+		HTTPTracingHandler(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			conn, _, err := http.NewResponseController(w).Hijack()
+			if (err == nil) != success {
+				t.Fatalf("hijack=%v err=%v", success, err)
+			}
+			if conn != nil {
+				_ = conn.Close()
+			}
+			if status := w.(*httpTracingStatusWriter).Status(); (status == 0) != success {
+				t.Errorf("hijack=%v status=%d", success, status)
+			}
+		})).ServeHTTP(writer, httptest.NewRequest(http.MethodGet, "/ws", nil))
+	}
+	if len(spans.Ended()) != 2 {
+		t.Fatal("missing spans")
+	}
+	for i, span := range spans.Ended() {
+		status := int64(0)
+		for _, a := range span.Attributes() {
+			if a.Key == "http.response.status_code" {
+				status = a.Value.AsInt64()
+			}
+		}
+		if status != []int64{0, 200}[i] {
+			t.Fatalf("span %d: status=%d", i, status)
+		}
 	}
 }

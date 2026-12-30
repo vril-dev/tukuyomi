@@ -87,6 +87,13 @@ func TestRedactDomainRawRedactsSecretsOfEveryDomain(t *testing.T) {
 		paths  []string
 	}{
 		{
+			domain: "sites",
+			raw:    `{"sites":[{"name":"shop","hosts":["shop.example"],"default_upstream":"http://svc:SITE-PASS@10.0.0.1:8080"}]}`,
+			secret: []string{"SITE-PASS", "svc"},
+			keep:   []string{"shop.example", "http://[redacted]@10.0.0.1:8080"},
+			paths:  []string{"sites.sites.*.default_upstream"},
+		},
+		{
 			domain: "proxy",
 			raw: `{
 				"hash_key":"X-User","tls_client_key":"/keys/client.pem",

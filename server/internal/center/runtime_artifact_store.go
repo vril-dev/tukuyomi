@@ -9,11 +9,11 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
-	"os"
 	"path"
 	"regexp"
 	"sort"
 	"strings"
+	"sync"
 	"time"
 
 	"tukuyomi/internal/runtimeartifactbundle"
@@ -43,6 +43,7 @@ var (
 	ErrRuntimeArtifactIncompatible = errors.New("runtime artifact is incompatible with device")
 	ErrRuntimeAssignmentDispatched = errors.New("runtime assignment already dispatched")
 
+	runtimeArtifactStoreMu         sync.Mutex
 	runtimeArtifactFileKindPattern = regexp.MustCompile(`^[A-Za-z0-9._:-]{1,64}$`)
 )
 
@@ -181,6 +182,10 @@ func StoreRuntimeArtifact(ctx context.Context, in RuntimeArtifactInsert) (Runtim
 	createdAt := time.Unix(normalized.CreatedAtUnix, 0).UTC().Format(time.RFC3339)
 	out := runtimeArtifactRecordFromInsert(normalized, storageState, createdAt)
 
+	// A concurrent delete could let a rebuild replace the hash during repair.
+	runtimeArtifactStoreMu.Lock()
+	defer runtimeArtifactStoreMu.Unlock()
+
 	var existingFound bool
 	if err := withCenterDB(ctx, func(db *sql.DB, driver string) error {
 		existing, found, err := loadRuntimeArtifactByRevisionTx(ctx, db, driver, normalized.ArtifactRevision)
@@ -201,12 +206,17 @@ func StoreRuntimeArtifact(ctx context.Context, in RuntimeArtifactInsert) (Runtim
 		return RuntimeArtifactRecord{}, err
 	}
 	if existingFound {
-		// The archive of the stored hash writes a payload file that has gone
-		// missing again, as an app package import does. A damaged file stays
-		// as it is, and another hash is another archive.
+		// A rebuild can have the same revision and a different archive hash.
 		if storageState == RuntimeArtifactStorageStored && out.ArtifactHash == normalized.ArtifactHash {
-			if err := restoreMissingRuntimeArtifactPayload(normalized); err != nil {
-				return RuntimeArtifactRecord{}, err
+			if _, err := restoreCenterPayloadFile(
+				centerPayloadRuntimeArtifacts,
+				out.ArtifactRevision,
+				centerPayloadRuntimeArtifactExt,
+				normalized.ArtifactBytes,
+				out.CompressedSize,
+				out.ArtifactHash,
+			); err != nil {
+				return RuntimeArtifactRecord{}, fmt.Errorf("%w: %v", ErrRuntimeArtifactInvalid, err)
 			}
 		}
 		return out, nil
@@ -276,27 +286,6 @@ func StoreRuntimeArtifact(ctx context.Context, in RuntimeArtifactInsert) (Runtim
 		removeCenterPayloadFile(centerPayloadRuntimeArtifacts, normalized.ArtifactRevision, centerPayloadRuntimeArtifactExt)
 	}
 	return out, err
-}
-
-func restoreMissingRuntimeArtifactPayload(in RuntimeArtifactInsert) error {
-	target, err := centerPayloadFilePath(centerPayloadRuntimeArtifacts, in.ArtifactRevision, centerPayloadRuntimeArtifactExt)
-	if err != nil {
-		return fmt.Errorf("%w: %v", ErrRuntimeArtifactInvalid, err)
-	}
-	if _, err := os.Stat(target); !errors.Is(err, os.ErrNotExist) {
-		return nil
-	}
-	if _, err := writeCenterPayloadFile(
-		centerPayloadRuntimeArtifacts,
-		in.ArtifactRevision,
-		centerPayloadRuntimeArtifactExt,
-		in.ArtifactBytes,
-		in.CompressedSize,
-		in.ArtifactHash,
-	); err != nil {
-		return fmt.Errorf("%w: %v", ErrRuntimeArtifactInvalid, err)
-	}
-	return nil
 }
 
 func StoreRuntimeArtifactBundle(ctx context.Context, compressed []byte, actor string) (RuntimeArtifactRecord, error) {
@@ -441,12 +430,15 @@ func AssignRuntimeArtifactToDevice(ctx context.Context, in RuntimeAssignmentUpda
 		if err := upsertRuntimeAssignmentTx(ctx, tx, driver, in); err != nil {
 			return err
 		}
-		rec, err := loadRuntimeAssignmentTx(ctx, tx, driver, in.DeviceID, in.RuntimeFamily, in.RuntimeID)
+		if err := tx.Commit(); err != nil {
+			return err
+		}
+		rec, err := loadRuntimeAssignmentTx(ctx, db, driver, in.DeviceID, in.RuntimeFamily, in.RuntimeID)
 		if err != nil {
 			return err
 		}
 		out = rec
-		return tx.Commit()
+		return nil
 	})
 	return out, err
 }
@@ -499,12 +491,15 @@ func RequestRuntimeRemovalForDevice(ctx context.Context, in RuntimeAssignmentUpd
 		if err := upsertRuntimeRemovalAssignmentTx(ctx, tx, driver, in); err != nil {
 			return err
 		}
-		rec, err := loadRuntimeAssignmentTx(ctx, tx, driver, in.DeviceID, in.RuntimeFamily, in.RuntimeID)
+		if err := tx.Commit(); err != nil {
+			return err
+		}
+		rec, err := loadRuntimeAssignmentTx(ctx, db, driver, in.DeviceID, in.RuntimeFamily, in.RuntimeID)
 		if err != nil {
 			return err
 		}
 		out = rec
-		return tx.Commit()
+		return nil
 	})
 	return out, err
 }

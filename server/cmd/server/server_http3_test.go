@@ -485,6 +485,11 @@ func TestRequestPathsReadTheSameOverEveryProtocol(t *testing.T) {
 	defer serverruntime.ResetHTTP3Status()
 	config.ServerTLSEnabled = true
 	config.ServerHTTP3Enabled = true
+	// Not the rules that an earlier test left. The proxy rules come from a file.
+	newHTTP3RequestBodyTestEngine(t, "SecRuleEngine Off\n")
+	if err := handler.InitLogsStatsStore(false, "", 0); err != nil {
+		t.Fatal(err)
+	}
 
 	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("X-Upstream-Target", r.RequestURI)

@@ -66,6 +66,7 @@ Container startup usually needs only:
   hold its upstream connection without limit.
 - `server.idle_timeout_sec` bounds keep-alive idle time between requests.
 - `server.graceful_shutdown_timeout_sec` bounds deploy/reload drain time before force-closing live connections.
+- During shutdown, the Gateway sends GOAWAY on public HTTP/2 connections and waits for active streams up to the shutdown timeout.
 - `server.max_header_bytes` bounds the request line and headers together
   (default 64 KiB, kept between 1 KiB and 16 MiB). The WAF inspects all of it: a
   query of 1 MiB took it about 5 seconds of CPU time in a test, one of 64 KiB about
@@ -287,9 +288,26 @@ routing runs.
   API, change the own password, manage the own two-step verification and revoke
   the own API tokens; every other change returns `403`, also with a token. An
   `operator` has the same rights as an `owner`.
+- Settings show their secrets only to whoever may change them. A `viewer` and a
+  token with the `Read only` scope see `[redacted]` in place of environment
+  values, commands and arguments of Runtime Apps and scheduled tasks, PHP values,
+  password hashes, the values of headers and query parameters that a setting adds,
+  the user information and query of URLs, and the path of feed URLs. ETags of
+  these settings are empty for them, and a configuration export made this way has
+  to be filled in before a restore. On Center the same applies to proxy rules, to
+  the configuration that a device sent, and to the scripts and the script output
+  of a deployment. The content of a deployed file needs a sign-in with write
+  access. The path of an upstream URL is shown, so keep tokens out of it.
 - Changing the password ends the user's other sessions and revokes all of the
   user's personal access tokens. A user can have 20 active tokens. Revoked and
   expired ones leave the list 30 days later, when the user creates another one.
+- Check `admin_auth_audit` for sign-ins (`signed_in` for password only or
+  `mfa_verified` for MFA), password changes (`password_changed`) and API token
+  creation and revocation (`api_token_created`, `api_token_revoked`). Only a
+  lock after ten consecutive wrong passwords adds a `password_locked` row, at
+  most one in 15 minutes for each account. The log names every address that
+  caused a lock. Unknown account names are not recorded. Sign-in still works if the audit write fails.
+  Rows stay until you delete them from the DB.
 - After 10 consecutive wrong passwords for one user name from one client
   address (one /64 for IPv6), that name is refused from that address for
   15 minutes with `429` and `Retry-After`. The sign-in and the password checks
@@ -364,6 +382,7 @@ Main screens:
 | `/proxy-rules` | Structured direct upstream/backend-pool/route editor for traffic not owned by Runtime Apps, with validate/probe/dry-run/apply/rollback |
 | `/backends` | Direct upstream backend inventory. Direct named upstreams support runtime enable/drain/disable and weight override; Runtime App-generated targets stay on the Runtime Apps surface |
 | `/sites` | Hostname ownership and generated fallback routing with a required default upstream |
+| `GET /sites/audit` | Read site changes and rollbacks, newest first. Each entry shows the actor, settings (excluding TLS) and ETags before and after the change, and the version restored on rollback. Set `limit` to 1–100 entries (default 20). API only. |
 | `/tls` | Host/SNI TLS bindings, ACME certificate mode, and certificate files independent of routing |
 | `/options` | Runtime inventory, optional artifacts, GeoIP/Country DB management |
 | `/runtime-apps` | Static / `php-fpm` / `psgi` application listener, docroot, runtime, and generated-backend ownership |
@@ -431,6 +450,7 @@ Upstream failure response behavior:
 Clients using HTTP/1, HTTP/2 or HTTP/3 receive the HTTP/1 upstream's response, such as `413`, even when it rejects an upload before reading the whole body. `response_header_timeout` starts when tukuyomi finishes sending the request.
 
 Once tukuyomi has read the request body, or immediately for a request without one, an HTTP/1 client can cancel the upstream request or leave the connection queue by disconnecting. Closing just the sending side also cancels the request. tukuyomi does not retry a cancelled request or count the cancellation against the upstream for passive health or the circuit breaker.
+If an HTTP/1 client disconnects while a request with a body is queued, the request keeps its queue slot until processing starts or the queue timeout expires.
 
 From 1.7.3, a `HEAD` response sent to an HTTP/1 client keeps the upstream's `Content-Length`. With response buffering enabled, this also holds when the reported size exceeds `max_response_buffer_bytes`.
 
@@ -575,6 +595,7 @@ DB `app_config` controls how request bodies reach the WAF under `waf.request_bod
 - Runtime App-generated targets stay on the `Runtime Apps` surface and are not listed in `Backends`.
 - Runtime App-generated targets are not runtime operation targets.
 - `draining`, `disabled`, and `unhealthy` backends are excluded from new target selection.
+- The Gateway counts interrupted upstream response bodies separately from failures before or at the headers. At `passive_failure_threshold` consecutive interruptions, passive health checks mark the backend `unhealthy` and the circuit breaker opens, each if enabled. A complete body resets the count. Client disconnects, cancellations and per-attempt timeouts do not count as body failures.
 - Without `health_check_path`, a backend that passive health checks marked `unhealthy` is tried again. After `circuit_breaker_open_sec` (30 seconds when unset, 3600 at most; used with the circuit breaker off too), one client request at a time is sent to it. Success brings the backend back, and failure starts another wait. While the backend is still down, that request gets an error unless retries send it to another backend.
 - `proxy_access` logs now expose the selected backend runtime state via:
   - `selected_upstream_admin_state`
@@ -747,7 +768,7 @@ refreshes the load-balancer cookie itself.
 
 ### Dry-Run Example
 
-In the admin UI, open the `User` screen and create a personal access token with the `Read and write` scope. Keep it in the environment variable `WAF_ADMIN_TOKEN`. The default `Read only` scope is rejected with `403` because this request is a `POST`. The example sends the request to tukuyomi listening on the default `:9090`.
+In the admin UI, open the `User` screen and create a personal access token with the default `Read only` scope. Keep it in the environment variable `WAF_ADMIN_TOKEN`. To check a draft that is not saved yet, send it as `raw` with a token that has the `Read and write` scope. The example sends the request to tukuyomi listening on the default `:9090`.
 
 ```bash
 curl -sS \
@@ -765,7 +786,7 @@ Route-related logs include:
 - `rewritten_host`, `rewritten_path`, `rewritten_query`
 - `selected_route`
 - `proxy_route` is emitted after route classification but before WAF / final target selection, so it does not disclose `selected_upstream` or `selected_upstream_url`
-- `proxy_access` and post-selection transport logs disclose `selected_upstream` and `selected_upstream_url` only after a final target has been chosen
+- `proxy_access` and post-selection transport logs disclose `selected_upstream` and `selected_upstream_url` only after a final target has been chosen. The user information and the query of `selected_upstream_url` are `[redacted]`, also in lines stored by earlier versions
 
 Request flow is:
 
@@ -949,6 +970,8 @@ Key ideas:
 `paths.ip_reputation_file` defaults to `conf/ip-reputation.json`.
 
 - supports local files and HTTP/HTTPS feeds
+- keep each feed at or below 8 MiB. The Gateway skips an oversized feed in full and uses the feeds it can read. If all feeds fail, `fail_open` determines how the Gateway handles requests
+- refresh errors identify each feed by its position in `feed_urls`, starting at 1. They omit the URL and the HTTP response body
 - inline allowlist always wins over feed-sourced block entries
 - validating, reading or exporting the configuration does not fetch feeds. tukuyomi fetches them when it applies the configuration (save or startup) and then refreshes them every `refresh_interval_sec`; applying a new configuration stops the refresh of the previous one
 - request-time security order is `ip_reputation -> bot_defense -> semantic`
@@ -961,6 +984,7 @@ Key ideas:
 ### Admin Surface Hardening
 
 - `admin.external_mode`: `deny_external`, `api_only_external`, `full_external`
+  An empty string selects `api_only_external`.
 - `admin.trusted_cidrs` controls trusted peers
 - `admin.trust_forwarded_for=true` is honored only when the direct peer is already trusted. `X-Forwarded-For` is read from the right as for public requests, with `admin.trusted_cidrs` as the trusted proxies; `X-Real-IP` is not used, so the proxy must append to or overwrite `X-Forwarded-For`
 - By default, loopback and all private addresses are trusted, so every host and container of the same private network can open the admin UI and its sign-in. To narrow it, list only the addresses that operators use and keep loopback, for example `["127.0.0.1/32", "::1/128", "192.168.10.5/32"]`
@@ -973,13 +997,15 @@ Key ideas:
 - WAF/access events are DB-backed. Security audit remains a separate file/evidence stream; file rotation settings apply to file-backed audit/legacy log streams.
 - Logs and events show the names of query parameters and `[redacted]` in place of
   their values (`original_query`, `rewritten_query`, the `[WAF] Blocked` line).
-  `observability.request_log.query_values=true` keeps the values. The text that a
+  `observability.request_log.query_values=true` keeps the values, except those that
+  a query rewrite of the route adds. The text that a
   WAF rule matched (`matched_value`) stays by default, because the false positive
   tuning needs it, and can hold a password or a token that a client sent;
   `observability.request_log.matched_values=false` replaces it too. Both are under
   **Settings > Observability** and apply to new entries after a restart. The
   security audit has its own settings.
 - optional OTLP tracing is configured under `observability.tracing`
+- The server span records `101` for a successful Upgrade. If the proxy takes over the connection but cannot send the response, the span omits the status code.
 
 ### Notifications
 
@@ -1104,7 +1130,9 @@ Behavior summary:
 
 - host-specific cache scopes replace, rather than merge with, the default scope
 - matching responses can be stored in the internal file-backed cache
-- optional bounded L1 memory cache can be enabled
+- The Gateway streams cached responses from disk. Clearing the cache lets transfers already in progress finish.
+- Enable `memory_enabled` to also keep responses whose bodies fit within `memory_max_bytes` in the L1 memory cache.
+- A response remains eligible for caching if the client disconnects just after the Gateway sends all `Content-Length` bytes without a transfer error.
 - `POST /tukuyomi-api/cache-store/clear` clears the cache immediately
 - validating the cache store settings does not create `store_dir`. The Gateway creates it when it applies enabled settings, and rejects the settings if it cannot
 - only `GET` and `HEAD` requests without a body can use the response cache

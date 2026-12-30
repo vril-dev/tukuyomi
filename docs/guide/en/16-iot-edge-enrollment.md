@@ -68,6 +68,16 @@ shuffle the order.
 12. Return to `Device Approvals` on the Center.
 13. **Approve or reject** the pending device.
 
+Check the pending list before you approve a request. If approval would
+**replace a registered device's public key**, the warning names that
+device by its `Device ID`. Verify the fingerprint with the Gateway
+operator and approve only if the key change is intentional.
+
+When enrolling the same device again, enter its ID exactly as registered.
+If MySQL treats different spellings as equal, for example `Edge-1` and
+`EDGE-1`, the Center refuses approval with HTTP `409`. Give a new device
+a distinct ID.
+
 After submission, the Gateway's status sits at **`pending`** until the
 Center approves it.
 
@@ -76,6 +86,10 @@ Center approves it.
 When `edge.enabled=true` and device approval is required, **the
 Gateway's public proxy opens only when the local Center status is
 `approved`**.
+
+The proxy uses approval changes written by this Gateway immediately.
+Changes made by another process to the same local database can take up to
+one second to take effect. The interval for polling Center is separate.
 
 Specifically, in any of the following states, the proxy request path
 **returns `503`**:
@@ -152,14 +166,16 @@ default). Existing compatible artifacts can also be assigned directly.
 
 Center keeps the archive of each artifact as a file next to its database
 record, by default under `data/persistent/center/runtime-artifacts/`. Back up
-these files together with the database: without its file, an artifact cannot be
-installed any more. If you still have the archive that was
-stored, import it again with `POST /center-api/runtime-artifacts/import` (JSON
-body with the archive in `artifact_b64`), and Center writes the missing file
-again. The answer has the status `duplicate`, because the record exists. An
-archive that was built again has another hash and cannot replace the file. The
-Center UI has no import, and it offers no download of an artifact that Center
-built itself, so for those the backup is the only way back.
+these files together with the database. The Gateway cannot install an artifact
+whose archive is missing or damaged.
+
+To restore the file, import the original archive again with
+`POST /center-api/runtime-artifacts/import`
+(put the archive in `artifact_b64` in the JSON body). Center checks the size and
+hash and returns `duplicate` because the record already exists. A rebuild with
+the same revision but a different hash cannot restore the file. The Center UI
+has no import and offers no download of artifacts built by Center. Restore
+those files from backup.
 
 Runtime changes are not applied by the Center HTTP request itself.
 They become **pending runtime requests**. The Gateway receives those
@@ -189,6 +205,10 @@ script ends, the Gateway reads its output for 5 more seconds at most, so a
 child that a script leaves running does not hold up the status refresh; do not
 use a script to start a long-running service.
 
+To restore a missing or damaged app package, upload the original ZIP again
+for the same device and app. Center keeps the package revision. A ZIP with a
+different hash creates a separate revision.
+
 This page is intentionally Center-owned: package history, deployment
 profiles, diff previews, and manual rollback choices live in Center,
 while the Gateway only executes the validated request. Baseline
@@ -214,6 +234,13 @@ cannot replace an arbitrary document root or app root. Rollback is
 manual: choose an older saved package, review the diff, and confirm the
 rollback request.
 
+A separate `run_user` can enter a newly deployed release directory.
+The Gateway sets mode `0755` on that directory and on the top-level
+directory of each PHP-FPM or PSGI bundle it installs from Center.
+This includes a release that an earlier version left closed and that is
+deployed again. The directories above it keep their mode, so check that
+`run_user` can enter them.
+
 Once baseline adoption or the first Center-managed deploy succeeds, the
 Gateway rewrites the matching Runtime Apps binding to the managed path.
 For PHP-FPM, `document_root` typically moves from the original source
@@ -229,6 +256,10 @@ adopted. Operators should upload a new package from Center for future
 changes, or deliberately point Runtime Apps back at a local path before
 leaving Center-managed deployment.
 
+For a daemon, set `command` to a regular file inside `app_root`. If a link
+leads outside that directory, including into persistent storage, the Gateway
+stops deployment before switching releases.
+
 Baseline adoption reads only Gateway-local relative paths under
 `data/runtime-sites/`. Place the source tree under
 `data/runtime-sites/<app-id>/` before adopting an app into Center
@@ -236,7 +267,9 @@ management.
 
 For `daemon` Runtime Apps, Gateway also owns the supervisor log lifecycle.
 The active log remains local at
-`data/daemon-apps/<app-id>/daemon-supervisor.log`. Gateway rotates it into
+`data/daemon-apps/<log-directory>/daemon-supervisor.log`. The directory name
+includes a hash for app names containing spaces, for example. Check the
+path on the Gateway's `/runtime-apps` page. Gateway rotates the log into
 compressed archives before it can grow without bound. Standalone Gateways keep
 those archives locally. Center-approved Gateways upload closed archives during
 the signed status polling flow, and Center exposes them from the device's
@@ -261,6 +294,10 @@ and deploy the rules again, then upgrade the Gateways ("Upgrading from 1.7.0"
 in the same document). Follow the same order for rules generated by 1.7.3 to
 1.7.5: on Gateways from 1.7.6 they no longer reject an encoded slash or
 backslash in the path ("Upgrading to 1.7.6").
+
+Wait for an OpenAPI deployment to finish before sending another one to
+the same device. While a request is pending, Center returns HTTP `409` for
+a second deployment. Remove the rule set from every device before deleting it.
 
 Rules generated from 1.7.3 onward check for bodies sent to operations
 without a `requestBody`. The default `policy.undeclared_body: deny` returns

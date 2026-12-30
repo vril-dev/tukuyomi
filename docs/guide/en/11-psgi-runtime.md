@@ -36,9 +36,13 @@ to use significant memory and worker tuning is best done at the vhost
 level.
 
 Because the process is named after the app in lower case, two PSGI apps
-cannot have names that differ only in case. Validate and save refuse such
-names. A stored configuration that already has them still loads, but cannot
-be saved until one of them is renamed.
+cannot have names that differ only in case. Validation, save, rollback and
+`make db-import` reject such names. A stored configuration that already
+has them still loads, but you must rename one app before saving it.
+
+Set `mode` to `psgi` when specifying the PSGI `runtime_id` in a configuration
+file. The Gateway writes `process.json`, which includes the app's environment
+variables, in the runtime directory with mode `0600`.
 
 ## 11.2 The Movable Type shape
 
@@ -74,6 +78,10 @@ generate them. tukuyomi only:
 
 A Movable Type misconfiguration in `mt-config.cgi` shows up in the
 Starman startup log.
+
+In startup errors, the Gateway shortens paths that start with `/app/`.
+An `app` directory within a path such as `sites/app/site.psgi` stays
+visible.
 
 The public traffic flow is the same as for PHP-FPM. **To publish the
 app, add an upstream `psgi://<hostname>:<listen_port>` in
@@ -122,6 +130,10 @@ process at once. `make psgi-reload` does the same for a process that waits
 for its next start, but it does not start a process that you stopped with
 `make psgi-down`. Starman's output is in `starman-supervisor.log` in the
 runtime directory.
+
+The Gateway creates this log with mode `0640`. When it opens a log for
+writing, it tightens `0644` to `0640` and leaves `0600` alone. If a separate
+account collects logs, check group ownership and read permissions.
 
 ## 11.4 Build
 

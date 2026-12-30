@@ -47,5 +47,13 @@ if [[ -f "${pid_file}" ]]; then
   fi
 fi
 
-rm -rf "${runtime_dir}" "${materialized_dir}"
+# The Gateway writes this directory for each runtime that a saved Runtime App
+# uses, and removes it when none is left. vhosts.json does not follow the saves.
+if [[ -d "${materialized_dir}" ]]; then
+  echo "[php-fpm-remove][ERROR] runtime ${runtime_id} is used by a Runtime App: ${materialized_dir} exists" >&2
+  echo "[php-fpm-remove][ERROR] remove or change the Runtime App; if that was done while the Gateway was stopped, start it once" >&2
+  exit 1
+fi
+
+rm -rf "${runtime_dir}"
 echo "[php-fpm-remove] removed ${runtime_id}"

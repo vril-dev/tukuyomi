@@ -134,7 +134,8 @@ Behavior:
   enables Gateway IoT / Edge device authentication and locally bootstraps the
   matching Center approval. The embedded Gateway admin UI keeps the default
   `admin.external_mode=api_only_external` and opens only from
-  `admin.trusted_cidrs` (loopback and private addresses by default). To finish
+  `admin.trusted_cidrs` (loopback and private addresses by default). An empty
+  `admin.external_mode` also keeps this default. To finish
   TLS / Let's Encrypt, listener port, and Gateway front settings in a browser
   from anywhere else, install with
   `INSTALL_CENTER_PROTECTED_GATEWAY_ADMIN_EXTERNAL_MODE=full_external`. After
@@ -142,6 +143,9 @@ Behavior:
   to `api_only_external` or `deny_external`.
   Because this role includes a local Gateway, it also installs the Gateway
   scheduled-task timer by default.
+- When reinstalling `center-protected`, use the exact registered device ID.
+  If MySQL treats a different spelling as the same ID, Center refuses the
+  bootstrap and keeps the registered device unchanged.
 - `INSTALL_CENTER_API_BASE_PATH` controls the Center UI management API path.
   It defaults to `/center-manage-api`. `INSTALL_CENTER_GATEWAY_API_BASE_PATH`
   controls the public Gateway/device API path and defaults to `/center-api`.
@@ -457,12 +461,12 @@ For the standard `/opt/tukuyomi` layout:
 ```bash
 make php-fpm-build RUNTIME=php85
 sudo make php-fpm-copy RUNTIME=php85
-sudo chown -R tukuyomi:tukuyomi /opt/tukuyomi/data/php-fpm/runtime
 ```
 
-`sudo make php-fpm-copy` creates `data/php-fpm/runtime/` owned by root. The
-service writes there, so hand it to the runtime user (your `INSTALL_USER` if you
-changed it). `php-fpm-copy` needs `rsync`.
+`sudo make php-fpm-copy` gives the directories that it creates the owner of the
+deployment's `data/`, because the service writes there. If you copied with 1.8.0
+or earlier and `data/php-fpm/runtime/` still belongs to root, hand it to the
+runtime user with `chown -R`. `php-fpm-copy` needs `rsync`.
 
 To stage into a different deployment root:
 
@@ -485,7 +489,7 @@ Notes:
 - `php-fpm-copy` syncs `data/php-fpm/binaries/<runtime_id>/` into the binary deployment tree
 - `make db-import` replaces the DB settings (proxy, `sites`, the policies, and so on) with the seed contents every time it runs; use it only for the first import into an empty DB, never against a DB in use
 - after staging, refresh Options Runtime Inventory or restart `tukuyomi` when needed
-- remove an unneeded staged runtime bundle with `sudo make php-fpm-prune RUNTIME=php85`, which deletes `binaries/<runtime_id>` and `runtime/<runtime_id>`; it checks only the `vhosts.json` at the destination and the runtime pid, so first confirm under `/runtime-apps` that no Runtime App in the DB uses the runtime
+- remove an unneeded staged runtime bundle with `sudo make php-fpm-prune RUNTIME=php85`, which deletes `binaries/<runtime_id>`. It refuses while a saved Runtime App uses the runtime, which it sees by `runtime/<runtime_id>`
 - `data/php-fpm/runtime/` is not copied; `tukuyomi` generates it later from Runtime App definitions
 - Docker is needed only for `php-fpm-build`; runtime execution does not depend on Docker after the bundle is staged. Each build pulls the current official PHP base image (`docker build --pull`), so the build host needs access to the container registry (Docker Hub by default)
 - PHP, base image libraries, and PECL extension security updates remain operator-managed: rebuild and restage the bundle when you need those updates, then confirm the PHP version in `detected_version` of `data/php-fpm/binaries/<runtime_id>/runtime.json`
@@ -639,6 +643,22 @@ to `server.graceful_shutdown_timeout_sec` before force close. HTTP/3 UDP socket
 handoff is supported, but existing QUIC connections do not survive process
 replacement.
 
+If you send a stop signal while Runtime Apps are starting, the Gateway
+finishes startup before shutting down. Before that, for example while it
+waits for the database, the signal ends it at once. Once shutdown begins, it suspends
+automatic restarts of Runtime Apps while requests drain.
+
+In `supervised` mode, a stop during worker replacement cancels a pending
+activation. If the switch has already taken place, the supervisor also waits
+for the previous worker to finish draining requests. If the supervisor is
+killed, the worker stops accepting new connections, drains requests and exits.
+
+On Linux, if the Gateway process that started the apps is killed, the
+kernel sends `SIGTERM` to the PHP-FPM and Starman masters and daemons
+it started directly. Their children do not receive this signal from the
+kernel. Use `exec` to launch a daemon from a wrapper script or have
+the script forward the signal.
+
 ## Updating the OWASP CRS
 
 OWASP CRS is not part of the binary. The staging script downloads it, and the
@@ -646,13 +666,32 @@ running service reads it from DB `waf_rule_assets`. To move an existing
 installation to another CRS version, or to re-import the same version, import
 the WAF rule assets into that installation's DB again.
 
-- the default version is `v4.23.0`
+- the default version is `v4.25.3`, of the long-term support line of CRS
 - `make install` takes the version from `CRS_VERSION=<tag>`;
   `scripts/stage_waf_rule_assets.sh <stage-root> [crs-version]` and
   `scripts/install_crs.sh [crs-version]` take it as an argument
 - `make crs-install` and `make crs-ensure` always stage the default version
 - staging downloads the CRS archive from GitHub, so the host that runs it needs
   `curl`, `tar`, and outbound HTTPS
+
+### What changes with CRS v4.25.3
+
+tukuyomi 1.8.0 and earlier installed CRS `v4.23.0`. The rules of `v4.25.3` also
+stop upload names such as `shell.php::$DATA` in the `X-Filename` headers, and more
+template and encoding attacks. At the default paranoia level 1, check two things
+before you update a site:
+
+- A JSON key that is exactly the name of a command, such as `whoami`, `mysqldump`
+  or `python3`, is refused by rule 932260. Names in common use, such as `date`,
+  `set` or `env`, are not affected.
+- A path that holds `[` and `]`, also as `%5B` and `%5D`, is refused by rule
+  932130. The files of Next.js below `/_next/static/` are excluded when the
+  rules are staged.
+
+Exclude a field or a path that your application needs with the
+[FP Tuner](../guide/en/08-fp-tuner-api.md) or a rule of your own, or stay on another
+version with `CRS_VERSION=<tag>`. The versions before `v4.25.3` lack the security
+fixes that CRS published on 2026-12-22.
 
 ### What an import replaces and keeps
 
@@ -868,7 +907,7 @@ edits in the same way.
 ## Notes
 
 - the sample unit uses `WorkingDirectory=/opt/tukuyomi`; relative `conf/`, `audit/`, and `data/tmp/` paths stay inside the deployment root
-- `server.graceful_shutdown_timeout_sec` defaults to `30`; set it higher if you intentionally keep long-lived WebSocket sessions during deploys. With `runtime.process_model` `supervised`, the supervisor waits for the worker to drain for that time plus 5 seconds (10 seconds at least) and then kills the worker. After the worker, the supervisor stops the Runtime Apps one after another, so set `TimeoutStopSec` in the service unit to that time plus the time your Runtime Apps need to stop (for a daemon app, up to its `graceful_stop_sec`); the Gateway sample unit uses `45`, which leaves 10 seconds for them. `tukuyomi release-activate` replaces the worker and ends after 90 seconds at most, so a longer graceful shutdown time is cut to fit. It does not replace the supervisor: after an update from 1.7.3 or earlier, restart the service once, because the old supervisor waits 10 seconds whatever the setting says
+- `server.graceful_shutdown_timeout_sec` defaults to `30`; set it higher if you intentionally keep long-lived WebSocket sessions during deploys. With `runtime.process_model` `supervised`, the supervisor waits for the worker to drain for that time plus 5 seconds (10 seconds at least) and then kills the worker. After the worker, the supervisor stops the Runtime Apps one after another, so set `TimeoutStopSec` in the service unit to that time plus the time your Runtime Apps need to stop (for a daemon app, up to its `graceful_stop_sec`); the Gateway sample unit uses `90`, which leaves 55 seconds for them. It also sets `KillMode=mixed`: with the default of systemd, PHP-FPM, Starman and the daemons get the stop signal together with the Gateway, and requests that still need them fail with `502`. Add both lines to a unit of your own. `tukuyomi release-activate` replaces the worker and ends after 90 seconds at most, so a longer graceful shutdown time is cut to fit. It does not replace the supervisor: after an update from 1.7.3 or earlier, restart the service once, because the old supervisor waits 10 seconds whatever the setting says
 - the scheduled-task service uses the same working directory and env file, so `run-scheduled-tasks` sees the same `conf/` and `data/scheduled-tasks/` tree as the main service
 - the sample unit includes `CAP_NET_BIND_SERVICE`, so direct binds such as `server.listen_addr=:443` and `server.tls.http_redirect_addr=:80` work under `User=tukuyomi`
 - split-listener deployments normally keep `admin.listen_addr` on a high port

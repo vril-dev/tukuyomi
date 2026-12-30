@@ -338,15 +338,39 @@ func proxyBackendPoolByName(cfg ProxyRulesConfig, name string) (ProxyBackendPool
 	return ProxyBackendPool{}, false
 }
 
+func prepareProxyUpstreamCandidates(cfg ProxyRulesConfig) map[string]proxyRouteTargetCandidate {
+	if len(cfg.Upstreams) == 0 {
+		return nil
+	}
+	out := make(map[string]proxyRouteTargetCandidate, len(cfg.Upstreams))
+	for i := range cfg.Upstreams {
+		upstream := &cfg.Upstreams[i]
+		// Discovery follows the live monitor. Invalid targets still use the normal validation path.
+		if proxyUpstreamDiscoveryEnabled(*upstream) {
+			continue
+		}
+		candidates, err := proxyRouteTargetCandidatesFromUpstream(cfg, *upstream, i, upstream.Weight, upstream.HTTP2Mode, nil)
+		if err == nil && len(candidates) == 1 {
+			out[upstream.Name] = candidates[0]
+		}
+	}
+	return out
+}
+
 func proxyRouteTargetCandidatesFromPoolMember(cfg ProxyRulesConfig, member string, index int, health *upstreamHealthMonitor) ([]proxyRouteTargetCandidate, error) {
 	member = strings.TrimSpace(member)
 	if member == "" {
 		return nil, fmt.Errorf("backend_pools members[%d] is empty", index)
 	}
-	for i, upstream := range cfg.Upstreams {
-		if upstream.Name != member {
+	if candidate, ok := cfg.upstreamCandidates[member]; ok {
+		candidate.Target = cloneURL(candidate.Target)
+		return []proxyRouteTargetCandidate{candidate}, nil
+	}
+	for i := range cfg.Upstreams {
+		if cfg.Upstreams[i].Name != member {
 			continue
 		}
+		upstream := cfg.Upstreams[i]
 		return proxyRouteTargetCandidatesFromUpstream(cfg, upstream, i, proxyPositiveWeight(upstream.Weight), upstream.HTTP2Mode, health)
 	}
 	return nil, fmt.Errorf("unknown backend pool member %q", member)
@@ -376,12 +400,19 @@ func proxyRouteTargetCandidateFromRefWithMode(cfg ProxyRulesConfig, ref string, 
 
 func proxyRouteTargetCandidatesFromRefWithMode(cfg ProxyRulesConfig, ref string, http2Mode string, weight int, health *upstreamHealthMonitor) ([]proxyRouteTargetCandidate, error) {
 	ref = strings.TrimSpace(ref)
-	for _, upstream := range cfg.Upstreams {
-		if upstream.Name != ref {
+	for i := range cfg.Upstreams {
+		if cfg.Upstreams[i].Name != ref {
 			continue
 		}
+		upstream := cfg.Upstreams[i]
 		if !proxyUpstreamAllowedAsRouteTarget(upstream) {
 			return nil, fmt.Errorf("route target %q must reference a configured direct upstream name", ref)
+		}
+		mode := normalizeProxyHTTP2Mode(http2Mode)
+		if candidate, ok := cfg.upstreamCandidates[ref]; ok && (mode == proxyHTTP2ModeDefault || candidate.HTTP2Mode == mode) {
+			candidate.Target = cloneURL(candidate.Target)
+			candidate.Weight = proxyPositiveWeight(weight)
+			return []proxyRouteTargetCandidate{candidate}, nil
 		}
 		return proxyRouteTargetCandidatesFromUpstream(cfg, upstream, -1, weight, http2Mode, health)
 	}

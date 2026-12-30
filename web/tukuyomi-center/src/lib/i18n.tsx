@@ -470,6 +470,7 @@ const JA_STRINGS: Record<string, string> = {
 	"Archiving...": "アーカイブ中...",
 	Approve: "承認",
   Reject: "却下",
+  "Approving this request replaces the public key for {device}.": "承認すると、登録済みのデバイス {device} の公開鍵が置き換わります。",
   "No pending enrollments.": "承認待ちの登録はありません。",
   "No approved devices.": "承認済みデバイスはありません。",
   "No registered devices.": "登録済みデバイスはありません。",

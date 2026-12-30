@@ -11,6 +11,7 @@ import (
 	"path"
 	"sort"
 	"strings"
+	"sync"
 	"time"
 
 	"tukuyomi/internal/appdeploybundle"
@@ -36,6 +37,8 @@ var (
 	ErrAppDeployNotFound     = errors.New("app deploy package not found")
 	ErrAppDeployInvalid      = errors.New("invalid app deploy payload")
 	ErrAppDeployIncompatible = errors.New("app deploy package is incompatible with device")
+
+	appDeployPackageStoreMu sync.Mutex
 )
 
 type AppDeployRootRecord struct {
@@ -442,7 +445,11 @@ func StoreAppDeployPackage(ctx context.Context, in AppDeployPackageImport) (AppD
 		UploadedAtUnix:   normalized.UploadedAtUnix,
 		UploadedAt:       uploadedAt,
 	}
-	payloadExisted, err := writeCenterPayloadFile(
+	appDeployPackageStoreMu.Lock()
+	defer appDeployPackageStoreMu.Unlock()
+
+	// The package revision includes the archive hash.
+	payloadExisted, err := restoreCenterPayloadFile(
 		centerPayloadAppDeploy,
 		packageRevision,
 		centerPayloadAppDeployExt,

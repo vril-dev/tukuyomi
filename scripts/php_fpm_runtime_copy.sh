@@ -46,14 +46,33 @@ if [[ ! -d "${dest_dir}/bin" ]] || [[ ! -d "${dest_dir}/conf" ]]; then
   exit 1
 fi
 
-mkdir -p "${dest_php_dir}/binaries" "${dest_php_dir}/runtime"
+# The service writes below data/. Run with sudo, what is created here gets the
+# owner that the installer gave to the deployment.
+owner_ref="${dest_dir}"
+for dir in "${dest_dir}/data" "${dest_php_dir}"; do
+  if [[ -d "${dir}" ]]; then
+    owner_ref="${dir}"
+  fi
+done
+created=()
+for dir in "${dest_dir}/data" "${dest_php_dir}" "${dest_php_dir}/binaries" "${dest_php_dir}/runtime"; do
+  if [[ ! -d "${dir}" ]]; then
+    mkdir "${dir}"
+    created+=("${dir}")
+  fi
+done
 rsync -a --delete "${src_dir}/" "${dest_runtime_dir}/"
 
 if [[ ! -f "${inventory_file}" ]]; then
   printf '{}\n' >"${inventory_file}"
+  created+=("${inventory_file}")
 fi
 if [[ ! -f "${vhosts_file}" ]]; then
   printf '{\n  "vhosts": []\n}\n' >"${vhosts_file}"
+  created+=("${vhosts_file}")
+fi
+if [[ "$(id -u)" == "0" && ${#created[@]} -gt 0 ]]; then
+  chown --reference="${owner_ref}" "${created[@]}"
 fi
 
 echo "[php-fpm-copy] staged ${runtime_id} -> ${dest_runtime_dir}"

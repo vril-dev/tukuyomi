@@ -544,6 +544,12 @@ type edgeRuleArtifactBundleResponse struct {
 	ReceivedAtUnix int64  `json:"received_at_unix"`
 }
 
+type edgeProxyIdentityStatus struct {
+	found            bool
+	enrollmentStatus string
+	expiresAt        time.Time
+}
+
 type edgeProxyGateState struct {
 	Locked bool
 	Reason string
@@ -1175,9 +1181,6 @@ func bootstrapCenterProtectedGatewayAppConfig(statusRefreshIntervalSec int, cent
 	}
 	if gatewayAdminExternalMode != "" && cfg.Admin.ExternalMode != gatewayAdminExternalMode {
 		cfg.Admin.ExternalMode = gatewayAdminExternalMode
-		changed = true
-	} else if gatewayAdminExternalMode == "" && strings.TrimSpace(cfg.Admin.ExternalMode) == "" {
-		cfg.Admin.ExternalMode = "full_external"
 		changed = true
 	}
 	if !changed {
@@ -2015,6 +2018,7 @@ func upsertEdgeDeviceIdentityUnlocked(store *wafEventStore, rec edgeDeviceIdenti
 	if store == nil {
 		return errEdgeDeviceIdentityNotFound
 	}
+	defer store.edgeProxyIdentity.Store(nil)
 	if rec.CreatedAtUnix <= 0 {
 		rec.CreatedAtUnix = time.Now().UTC().Unix()
 	}
@@ -2932,14 +2936,14 @@ func applyEdgeProxyRuleAssignment(ctx context.Context, identity edgeDeviceIdenti
 	if err != nil {
 		status.ApplyState = "failed"
 		status.LocalProxyETag = currentETag
-		status.ApplyError = err.Error()
+		status.ApplyError = edgeconfigsnapshot.RedactURLsInText(err.Error())
 		setEdgeProxyRuleApplyStatus(status)
 		return
 	}
 	if err := checkProxyRulesNotRedacted(raw); err != nil {
 		status.ApplyState = "failed"
 		status.LocalProxyETag = currentETag
-		status.ApplyError = err.Error()
+		status.ApplyError = edgeconfigsnapshot.RedactURLsInText(err.Error())
 		setEdgeProxyRuleApplyStatus(status)
 		return
 	}
@@ -2955,7 +2959,7 @@ func applyEdgeProxyRuleAssignment(ctx context.Context, identity edgeDeviceIdenti
 		}
 		status.ApplyState = "failed"
 		status.LocalProxyETag = currentETag
-		status.ApplyError = err.Error()
+		status.ApplyError = edgeconfigsnapshot.RedactURLsInText(err.Error())
 		setEdgeProxyRuleApplyStatus(status)
 		return
 	}
@@ -4023,6 +4027,12 @@ func installEdgeAppDeployPackage(ctx context.Context, binding edgeAppDeployBindi
 		if !st.IsDir() {
 			return "", "", fmt.Errorf("app deploy release path is not a directory")
 		}
+		// An earlier version left it closed to the runtime user.
+		if st.Mode().Perm()&0o055 != 0o055 {
+			if err := chmodEdgeStageDirectory(releaseAbs); err != nil {
+				return "", "", err
+			}
+		}
 		return releaseAbs, "", nil
 	} else if !os.IsNotExist(err) {
 		return "", "", err
@@ -4052,11 +4062,25 @@ func installEdgeAppDeployPackage(ctx context.Context, binding edgeAppDeployBindi
 	if err := prepareEdgeAppDeployPackageBeforeSwitch(stageAbs, binding); err != nil {
 		return "", output, err
 	}
+	if err := chmodEdgeStageDirectory(stageAbs); err != nil {
+		return "", output, err
+	}
 	if err := os.Rename(stageAbs, releaseAbs); err != nil {
 		return "", output, err
 	}
 	stageMoved = true
 	return releaseAbs, output, nil
+}
+
+// The runtime user needs to enter the published directory. A deploy script
+// may have replaced the stage with a link.
+func chmodEdgeStageDirectory(stageDir string) error {
+	dir, err := os.OpenFile(stageDir, os.O_RDONLY|syscall.O_DIRECTORY|syscall.O_NOFOLLOW, 0)
+	if err != nil {
+		return err
+	}
+	defer dir.Close()
+	return dir.Chmod(0o755)
 }
 
 func extractEdgeAppDeployPackageToStage(parsed appdeploybundle.Parsed, stageDir string, roots []edgeAppDeployBoundRoot) error {
@@ -4150,33 +4174,65 @@ func prepareEdgeAppDeployDaemonCommand(stageDir string, binding edgeAppDeployBin
 	if !edgePathWithin(appRootAbs, commandPath) {
 		return fmt.Errorf("daemon command escapes app_root")
 	}
-	info, err := os.Stat(commandPath)
+	stageReal, err := filepath.EvalSymlinks(stageAbs)
+	if err != nil {
+		return err
+	}
+	rootReal, err := filepath.EvalSymlinks(appRootAbs)
+	if err != nil {
+		return fmt.Errorf("daemon app_root: %w", err)
+	}
+	if !edgePathWithin(stageReal, rootReal) {
+		return fmt.Errorf("daemon app_root escapes stage directory")
+	}
+	cmdReal, err := filepath.EvalSymlinks(commandPath)
 	if err != nil {
 		return fmt.Errorf("daemon command %q: %w", binding.Command, err)
 	}
-	if info.IsDir() {
-		return fmt.Errorf("daemon command %q points to a directory", binding.Command)
+	if !edgePathWithin(rootReal, cmdReal) {
+		return fmt.Errorf("daemon command escapes app_root")
+	}
+	info, err := os.Stat(cmdReal)
+	if err != nil {
+		return fmt.Errorf("daemon command %q: %w", binding.Command, err)
+	}
+	if !info.Mode().IsRegular() {
+		return fmt.Errorf("daemon command %q is not a regular file", binding.Command)
 	}
 	mode := info.Mode().Perm()
 	if mode&0o111 != 0 {
 		return nil
 	}
-	if !edgeFileHasShebang(commandPath) {
+	// Check and change the same file even if a link changes during deployment.
+	root, err := os.OpenRoot(rootReal)
+	if err != nil {
+		return err
+	}
+	defer root.Close()
+	rel, err := filepath.Rel(rootReal, cmdReal)
+	if err != nil {
+		return err
+	}
+	file, err := root.OpenFile(rel, os.O_RDONLY|syscall.O_NONBLOCK, 0)
+	if err != nil {
+		return fmt.Errorf("daemon command %q: %w", binding.Command, err)
+	}
+	defer file.Close()
+	opened, err := file.Stat()
+	if err != nil {
+		return err
+	}
+	if !os.SameFile(info, opened) || !edgeFileHasShebang(file) {
 		return fmt.Errorf("daemon command %q is not executable", binding.Command)
 	}
 	nextMode := (mode &^ 0o022) | 0o111
-	if err := os.Chmod(commandPath, nextMode); err != nil {
+	if err := file.Chmod(nextMode); err != nil {
 		return fmt.Errorf("chmod daemon command %q: %w", binding.Command, err)
 	}
 	return nil
 }
 
-func edgeFileHasShebang(path string) bool {
-	file, err := os.Open(path)
-	if err != nil {
-		return false
-	}
-	defer file.Close()
+func edgeFileHasShebang(file *os.File) bool {
 	var prefix [2]byte
 	n, err := io.ReadFull(file, prefix[:])
 	return err == nil && n == len(prefix) && prefix[0] == '#' && prefix[1] == '!'
@@ -5137,6 +5193,9 @@ func replaceEdgeManagedRuntimeDir(baseAbs string, runtimeFamily string, runtimeI
 	}
 	if !edgePathWithin(baseAbs, stageAbs) {
 		return fmt.Errorf("runtime stage path escapes managed directory")
+	}
+	if err := chmodEdgeStageDirectory(stageAbs); err != nil {
+		return err
 	}
 	backupAbs := filepath.Join(baseAbs, "."+id+".backup-"+strconv.FormatInt(time.Now().UTC().UnixNano(), 36))
 	backupMoved := false
@@ -6868,11 +6927,27 @@ func currentEdgeProxyGateState() edgeProxyGateState {
 	if !config.EdgeEnabled || !config.EdgeRequireDeviceApproval {
 		return edgeProxyGateState{}
 	}
-	status, err := currentEdgeDeviceAuthStatus()
-	if err != nil {
-		return edgeProxyGateState{Locked: true, Reason: edgeProxyLockReasonStoreError}
+	store := getLogsStatsStore()
+	if store == nil {
+		return edgeProxyGateFromStatus(edgeDeviceAuthStatusResponse{})
 	}
-	return edgeProxyGateFromStatus(status)
+	cached := store.edgeProxyIdentity.Load()
+	if cached == nil || !time.Now().Before(cached.expiresAt) {
+		// Publish under the write lock so a refresh cannot undo an invalidation.
+		store.mu.Lock()
+		defer store.mu.Unlock()
+		cached = store.edgeProxyIdentity.Load()
+		if cached == nil || !time.Now().Before(cached.expiresAt) {
+			expiresAt := time.Now().Add(time.Second)
+			rec, found, err := loadEdgeDeviceIdentityUnlocked(store)
+			if err != nil {
+				return edgeProxyGateState{Locked: true, Reason: edgeProxyLockReasonStoreError}
+			}
+			cached = &edgeProxyIdentityStatus{found: found, enrollmentStatus: rec.EnrollmentStatus, expiresAt: expiresAt}
+			store.edgeProxyIdentity.Store(cached)
+		}
+	}
+	return edgeProxyGateFromStatus(edgeDeviceAuthStatusResponse{StoreAvailable: true, IdentityConfigured: cached.found, EnrollmentStatus: cached.enrollmentStatus})
 }
 
 func edgeProxyGateFromStatus(status edgeDeviceAuthStatusResponse) edgeProxyGateState {

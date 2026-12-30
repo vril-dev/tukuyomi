@@ -39,7 +39,7 @@ func TestWriteFileReplacesLinkAndKeepsItsTarget(t *testing.T) {
 	if err := os.Symlink(outside, target); err != nil {
 		t.Fatal(err)
 	}
-	if err := WriteFile(dir, target, []byte("new"), 0o644); err != nil {
+	if err := WriteFile(dir, target, []byte("new"), 0o644, 0, 0); err != nil {
 		t.Fatalf("WriteFile: %v", err)
 	}
 	if info, err := os.Lstat(target); err != nil || !info.Mode().IsRegular() {
@@ -59,14 +59,14 @@ func TestWriteFileReplacesLinkAndKeepsItsTarget(t *testing.T) {
 
 func TestWriteFileCreatesMissingFileAndRefusesPathsOutsideDirectory(t *testing.T) {
 	dir := filepath.Join(t.TempDir(), "runtime")
-	if err := WriteFile(dir, filepath.Join(dir, "process.json"), []byte("{}"), 0o644); err != nil {
+	if err := WriteFile(dir, filepath.Join(dir, "process.json"), []byte("{}"), 0o644, 0, 0); err != nil {
 		t.Fatalf("WriteFile: %v", err)
 	}
 	if got := readTestFile(t, filepath.Join(dir, "process.json")); got != "{}" {
 		t.Fatalf("content=%q", got)
 	}
 	for _, path := range []string{filepath.Join(dir, "..", "escape"), filepath.Join(filepath.Dir(dir), "other")} {
-		if err := WriteFile(dir, path, []byte("x"), 0o644); err == nil {
+		if err := WriteFile(dir, path, []byte("x"), 0o644, 0, 0); err == nil {
 			t.Errorf("WriteFile accepted %q", path)
 		}
 	}
@@ -83,7 +83,7 @@ func TestFileOperationsRefuseLinkedDirectory(t *testing.T) {
 		t.Fatal(err)
 	}
 	pool := filepath.Join(dir, "pools", "app.conf")
-	if err := WriteFile(dir, pool, []byte("x"), 0o644); err == nil {
+	if err := WriteFile(dir, pool, []byte("x"), 0o644, 0, 0); err == nil {
 		t.Error("WriteFile followed a linked directory")
 	}
 	if err := MkdirAll(dir, filepath.Join(dir, "pools", "sub"), 0o755); err == nil {

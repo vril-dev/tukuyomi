@@ -2,6 +2,7 @@ package proxytransportmetrics
 
 import (
 	"net/url"
+	"strings"
 	"testing"
 	"time"
 )
@@ -62,6 +63,13 @@ func TestUpstreamLabel(t *testing.T) {
 	managed := UpstreamLabel("Primary Backend", target, true)
 	if managed != "primary-backend--ae269abef70f1f63" {
 		t.Fatalf("managed label=%q", managed)
+	}
+	for _, managed := range []bool{true, false} {
+		one := UpstreamLabel("a", mustURL(t, "http://svc:S3CRET-1@backend.internal/v1?token=1"), managed)
+		two := UpstreamLabel("a", mustURL(t, "http://svc:S3CRET-2@backend.internal/v1?token=2"), managed)
+		if one != two || strings.Contains(one, "S3CRET") {
+			t.Errorf("the label covers credentials: %q and %q", one, two)
+		}
 	}
 	if direct := UpstreamLabel("ignored", target, false); direct != "http://backend.internal/v1" {
 		t.Fatalf("direct label=%q", direct)

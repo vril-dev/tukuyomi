@@ -351,6 +351,7 @@ func registerCenterAPI(r *gin.Engine, runtimeCfg RuntimeConfig) {
 		middleware.AdminAuthRequiredWithResolver(handler.DBAdminAuthResolverWithCookieNames(centerAdminAuthCookieNames)),
 	)
 	api.Use(centerReadOnlyGuard(apiBase))
+	api.Use(centerReadRedactions.Middleware(apiBase))
 	passwordChecks := handler.AdminPasswordCheckLimit(handler.NewAdminPasswordCheckGuard())
 	api.GET("/", func(c *gin.Context) {
 		c.JSON(http.StatusOK, gin.H{

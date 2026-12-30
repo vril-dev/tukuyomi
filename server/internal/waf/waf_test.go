@@ -16,6 +16,7 @@ import (
 	"testing/iotest"
 
 	"github.com/corazawaf/coraza/v3"
+	"github.com/corazawaf/coraza/v3/debuglog"
 
 	"tukuyomi/internal/config"
 )
@@ -392,6 +393,19 @@ func TestSeedBaseRules(t *testing.T) {
 		{"GET", "/app/.env?x=1", 100002},
 		{"GET", "/%2eenv", 100002},
 		{"GET", "/.git/config", 100002},
+		{"GET", "/.env.local", 100002},
+		{"GET", "/app/.ENV.production.local", 100002},
+		{"GET", "/.env~", 100002},
+		{"GET", "/.env-old", 100002},
+		{"GET", "/.env;x=1", 100002},
+		{"GET", "/.env.local%3Bx/y", 100002},
+		{"GET", "/.git;x/config", 100002},
+		{"GET", "/.environment", 0},
+		{"GET", "/.github/workflows", 0},
+		{"GET", "/docs/my.env.local", 0},
+		{"GET", "/static/..;/admin", 100003},
+		{"GET", "/static/..%3Bx=1/admin", 100003},
+		{"GET", "/static/a..;v=1", 0},
 		{"GET", "/a/../../etc/passwd", 100003},
 		{"GET", "/static/%2e%2e/%2e%2e/etc/passwd", 100003},
 		{"GET", "/static/.%2e/.%2e/etc/passwd", 100003},
@@ -526,5 +540,39 @@ func mustWrite(t *testing.T, path string, content string) {
 	t.Helper()
 	if err := os.WriteFile(path, []byte(content), 0o644); err != nil {
 		t.Fatalf("WriteFile(%s) error = %v", path, err)
+	}
+}
+
+// Everyone can send a request that phase 1 refuses, so it must not fill the log
+// with an error of its own.
+func TestInspectRequestLogsNoErrorAfterARefusalInTheHeaderPhase(t *testing.T) {
+	var out bytes.Buffer
+	w, err := coraza.NewWAF(coraza.NewWAFConfig().
+		WithDebugLogger(debuglog.Default().WithLevel(debuglog.LevelInfo).WithOutput(&out)).
+		WithDirectives(`SecRuleEngine On
+SecRequestBodyAccess On
+SecRule REQUEST_FILENAME "@streq /refused" "id:100002,phase:1,deny,status:403,log"
+SecRule ARGS "@streq evil" "id:100003,phase:2,deny,status:403,log"`))
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, tc := range []struct {
+		target string
+		body   string
+		ruleID int
+	}{
+		{"/refused", "", 100002},
+		{"/refused", "a=evil", 100002},
+		{"/a", "a=evil", 100003},
+	} {
+		req := httptest.NewRequest(http.MethodPost, tc.target, strings.NewReader(tc.body))
+		req.Header.Set("Content-Type", "application/x-www-form-urlencoded")
+		decision, err := corazaEngine{w: w}.InspectRequest(req)
+		if err != nil || decision.Interruption == nil || decision.Interruption.RuleID != tc.ruleID {
+			t.Fatalf("%s %q: interruption=%+v err=%v want rule %d", tc.target, tc.body, decision.Interruption, err, tc.ruleID)
+		}
+	}
+	if out.Len() > 0 {
+		t.Fatalf("log = %s", out.String())
 	}
 }

@@ -150,8 +150,12 @@ sudo make php-fpm-prune RUNTIME=php83
 - `listen_port`
 - `document_root`
 - `runtime_id`
-- `mode`（PHP-FPM は `php-fpm`。省くと `static` になり、PHP は実行されず、
-  `runtime_id` は無視されます）
+- `mode`（PHP-FPM は `php-fpm`）
+
+`runtime_id` を指定するときは、必ず `mode` も指定してください。省くと検証、
+保存、インポートに失敗し、起動時に `vhosts.json` からも読み込めません。
+両方を省くと `static` になります。公開ディレクトリに PHP ファイルを置くと、
+ソースコードがそのまま配信されます。
 
 任意項目:
 
@@ -219,7 +223,9 @@ PHP-FPM app / PSGI app が `try_files` で document root から返すファイ�
 対象です。ファイルを返す応答（200 と 206）には、`ETag`、`Last-Modified`、
 `Accept-Ranges: bytes` を付けます。
 
-- `If-None-Match` と `If-Modified-Since` には 304 を返す
+- `If-None-Match` が一致すれば 304 を返す。このヘッダーが無い場合は、
+  ファイルの更新時刻が `If-Modified-Since` と同じか、それより前なら 304 を
+  返す。1 秒でも新しければ変更ありとして扱う
 - `If-Match`（無ければ `If-Unmodified-Since`）がファイルに合わないときは、範囲指定の
   リクエストでも 412 を返す。再開したダウンロードで新旧の内容が混ざらないようにするため。
   静的ファイルの `ETag` は、大きさと更新時刻から作る強いタグなので、`If-Match` には
@@ -434,6 +440,21 @@ PSGI と daemon の Runtime App でも同じです。
 リンクになっている場合、その runtime は起動しません。ディレクトリの外は何も
 変更されません。
 
+Gateway が生成する `php-fpm.conf` と各プールの設定ファイルの権限は
+`0600` です。プールの設定には `php_value` や `php_admin_value` の値が
+含まれます。Gateway が root でランタイムの `run_user` が別の場合は、
+ファイルの差し替え前に所有者をそのユーザーにします。
+
+ログを別のユーザーで収集する場合は、各ログファイルの所有グループを確認し、
+そのグループで読み取れるようにしてください。Gateway は `php-fpm-supervisor.log`、
+`starman-supervisor.log`、`daemon-supervisor.log` を権限 `0640` で作ります。
+既存の `0644` のログも次に書き込み用に開いたときに `0640` になります。
+`umask` などで `0600` になっているログの権限は変わりません。
+
+PHP-FPM、PSGI、daemon の自動再起動は、終了したプロセスだけが対象です。
+ほかのプロセスが起動し直しても、停止中のものは停止したままで、再試行を
+待っているものは予定の時刻まで待ちます。
+
 ## 10.8　Daemon Runtime Apps
 
 `daemon` mode は、Runtime Apps / Center の配備フローで管理したいが、HTTP の
@@ -482,7 +503,8 @@ daemon の必須項目は次のとおりです。
   user としてプログラムを動かせる
 
 process の名前には app の名前を小文字にしたものを使うため、大文字と小文字の
-違いだけの名前を持つ daemon app は 2 つ登録できません。検証と保存で拒否します。
+違いだけの名前を持つ daemon app は 2 つ登録できません。検証、保存、ロールバック、
+`make db-import` で拒否します。
 保存済みの設定にすでにある場合、読み込みはできますが、どちらかの名前を変える
 まで保存できません。
 
@@ -494,6 +516,17 @@ daemon はフォアグラウンドで動き続ける必要があります。起�
 signal をプログラムに渡してください。そうしないと、プログラムは graceful stop
 なしで終了します。停止を要求した後は、process がどの終了コードや signal で
 終わっても、停止したものとして扱います。
+
+daemon が異常終了すると、既定の `restart_policy=on-failure` では、2 秒後に
+起動し直します。`always` は正常終了でも起動し直し、
+`none` は自動で起動し直しません。1 分間に 5 回起動し直しても終了が続くと、
+状態が `restart_limited` になります。その 1 分が過ぎたら自動で再試行するため、
+設定を保存し直す必要はありません。
+
+実際のログのパスは `/runtime-apps` で確認できます。たとえば `my app` と
+`my_app` は別のディレクトリを使います。名前に空白や日本語が含まれる場合や
+名前が `.`、`..` の場合は、ディレクトリ名にハッシュが付きます。既存のログは
+元の場所に残るので、ログ収集の設定も確認してください。
 
 Center Runtime App Deploy では、daemon の app root は次の配備先に切り替わり
 ます。

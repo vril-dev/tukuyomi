@@ -51,6 +51,11 @@ to deploy it again. **Remove from device** sends the device's current bundle
 without the rule set's files. A rule set can be deleted once no device
 carries it.
 
+If two OpenAPI requests reach Center together for the same device, the
+second returns HTTP `409` while the first is pending. Wait for the device to
+apply it or cancel it on **WAF Rules**. If deployment wins a race with
+deletion, Center also returns `409` for the deletion.
+
 Deployment needs the device's current WAF rule bundle in Center. A freshly
 approved device uploads it on its next status refresh; until then Center
 answers that the device's rules have not arrived yet.

@@ -111,7 +111,8 @@ make install TARGET=linux-systemd INSTALL_ROLE=center-protected
 - `INSTALL_ROLE=gateway` は `tukuyomi.service`、`tukuyomi.env`、`conf/config.json`、WAF／CRS アセットのインポート、Gateway 用初回 DB シード、スケジュールタスク用タイマーを対象にします
 - Gateway インストールは `runtime.process_model=supervised` を書き込みます。スーパーバイザーが TCP リスナーを所有し、レディネス確認後に初期ワーカーをアクティブ化します。既存 Gateway 設定に対しては、インストール時に `runtime.process_model` のみをピンポイントで更新します。レガシーなシングルプロセス Gateway からの初回移行は、リスナーの所有者が変わるため通常のサービス再起動が必要です。HTTP/3 UDP ソケットのハンドオフには対応しますが、既存の QUIC 接続はプロセス入れ替えをまたいで維持されません
 - `INSTALL_ROLE=center` は `tukuyomi-center.service`、`tukuyomi-center.env`、`conf/config.center.json` を対象とし、DB マイグレーションのみを実行します。WAF／CRS インポート、Gateway シード、スケジュールタスクは実行しません
-- `INSTALL_ROLE=center-protected` は `tukuyomi.service` と `tukuyomi-center.service` の両方を導入します。Center は loopback で待ち受け、Gateway seed は `/center-ui`、operator 向けの `/center-manage-api`、Gateway/device 向けの `/center-api` path を `http://127.0.0.1:9092` へ転送します。remote Gateway は `/center-api/v1` 配下をポーリングします。Gateway の IoT / Edge device authentication を有効化し、対応する Center 承認もローカルで bootstrap します。Gateway 管理 UI は既定の `admin.external_mode=api_only_external` のままで、開けるのは `admin.trusted_cidrs`（既定はループバックとプライベートアドレス）からだけです。それ以外の場所のブラウザーで TLS / Let's Encrypt、リスナーポート、Gateway front の初回設定をする場合は、`INSTALL_CENTER_PROTECTED_GATEWAY_ADMIN_EXTERNAL_MODE=full_external` を付けてインストールします。設定後は Gateway Settings で `admin.external_mode` を `api_only_external` または `deny_external` に戻してください。この role は同一ホスト上の Gateway も含むため、スケジュールタスク用タイマーも既定で導入します
+- `INSTALL_ROLE=center-protected` は `tukuyomi.service` と `tukuyomi-center.service` の両方を導入します。Center は loopback で待ち受け、Gateway seed は `/center-ui`、operator 向けの `/center-manage-api`、Gateway/device 向けの `/center-api` path を `http://127.0.0.1:9092` へ転送します。remote Gateway は `/center-api/v1` 配下をポーリングします。Gateway の IoT / Edge device authentication を有効化し、対応する Center 承認もローカルで bootstrap します。Gateway 管理 UI は既定の `admin.external_mode=api_only_external` のままで、開けるのは `admin.trusted_cidrs`（既定はループバックとプライベートアドレス）からだけです。`admin.external_mode` が空文字でも、初期設定ではこの既定の動作を保ちます。それ以外の場所のブラウザーで TLS / Let's Encrypt、リスナーポート、Gateway front の初回設定をする場合は、`INSTALL_CENTER_PROTECTED_GATEWAY_ADMIN_EXTERNAL_MODE=full_external` を付けてインストールします。設定後は Gateway Settings で `admin.external_mode` を `api_only_external` または `deny_external` に戻してください。この role は同一ホスト上の Gateway も含むため、スケジュールタスク用タイマーも既定で導入します
+- `center-protected` を再インストールするときは、デバイス ID の表記を登録済みのものとそろえてください。表記が異なる ID を MySQL が同じとみなす場合、Center は初期登録を拒否します。登録済みのデバイスに変更はありません
 - `INSTALL_CENTER_API_BASE_PATH` は Center UI が使う管理 API path です。既定値は `/center-manage-api` です。`INSTALL_CENTER_GATEWAY_API_BASE_PATH` は Gateway/device 向けに公開する API path で、既定値は `/center-api` です
 - `center-protected` では、`/center-ui` と `/center-manage-api` の管理用 route を Proxy Rules の `access.allow_cidrs` で制限します。remote Gateway がポーリングする `/center-api/v1` の Gateway/device API route は開けたままにします
 - Center を直接公開する場合の送信元 IP allowlist は 3 種類あります。`TUKUYOMI_CENTER_CLIENT_ALLOW_CIDRS` は Center UI client、`TUKUYOMI_CENTER_MANAGE_API_ALLOW_CIDRS` は管理 API、`TUKUYOMI_CENTER_API_ALLOW_CIDRS` は Gateway/device API に適用します。client と Gateway/device は空欄なら任意の送信元を許可し、管理 API は既定で loopback と private/local CIDR を許可します
@@ -355,10 +356,9 @@ VPS や bare metal で初期設定ポートから `:80` / `:443` へ移行する
 ```bash
 make php-fpm-build RUNTIME=php85
 sudo make php-fpm-copy RUNTIME=php85
-sudo chown -R tukuyomi:tukuyomi /opt/tukuyomi/data/php-fpm/runtime
 ```
 
-`sudo make php-fpm-copy` が作る `data/php-fpm/runtime/` は root の所有になります。サービスはこのディレクトリに書き込むので、所有者を実行ユーザーに変えます（`INSTALL_USER` を変えた場合はその名前）。`php-fpm-copy` には `rsync` が必要です。
+サービスが書き込むため、`sudo make php-fpm-copy` は、新しく作るディレクトリを配備先の `data/` と同じ所有者にします。1.8.0 以前の版でコピーして `data/php-fpm/runtime/` が root の所有のまま残っている場合は、`chown -R` で実行ユーザーに変えてください。`php-fpm-copy` には `rsync` が必要です。
 
 別の配備先にステージングする場合:
 
@@ -379,7 +379,7 @@ make php-fpm-copy RUNTIME=php85 DEST="$HOME/tukuyomi"
 - `php-fpm-copy` は `data/php-fpm/binaries/<runtime_id>/` をバイナリ配備ツリーへ同期します
 - `make db-import` は、実行するたびに proxy、`sites`、各ポリシーなど DB の設定をシードの内容で置き換えます。空の DB への初回のインポートにだけ使い、稼働中の DB には実行しないでください
 - 配置後は、Options の Runtime Inventory で Refresh するか、必要に応じて `tukuyomi` を再起動してください
-- 不要になったステージング済みランタイムバンドルは、`sudo make php-fpm-prune RUNTIME=php85` で削除できます。`binaries/<runtime_id>` と `runtime/<runtime_id>` を削除します。確認するのは配備先の `vhosts.json` と実行中の pid だけなので、そのランタイムを使う Runtime App が DB に無いことを、先に `/runtime-apps` で確かめてください
+- 不要になったステージング済みランタイムバンドルは、`sudo make php-fpm-prune RUNTIME=php85` で削除できます。`binaries/<runtime_id>` を削除します。そのランタイムを使う Runtime App が保存されている間は、`runtime/<runtime_id>` があるため、削除を断ります
 - `data/php-fpm/runtime/` はコピー対象ではなく、`tukuyomi` 起動後に Runtime App 定義から生成されます
 - Docker が必要なのは `php-fpm-build` のビルド時のみです。バンドル配置後の `tukuyomi` 実行時には Docker は不要です。ビルドのたびに公式 PHP ベースイメージの最新版を取得する（`docker build --pull`）ため、ビルドするホストからコンテナーレジストリ（既定では Docker Hub）へ接続できる必要があります
 - PHP ／ベースイメージライブラリ ／ PECL 拡張のセキュリティ更新は、バンドルを再ビルドしたうえで再配置する必要があります。再ビルド後は `data/php-fpm/binaries/<runtime_id>/runtime.json` の `detected_version` で PHP のバージョンを確認してください
@@ -519,14 +519,38 @@ sudo systemctl restart tukuyomi.service
 Upgrade ／ WebSocket のような長期接続もトラッキングし、`server.graceful_shutdown_timeout_sec` まで待機したうえで、タイムアウト後に強制クローズします。
 HTTP/3 UDP ソケットのハンドオフには対応しますが、既存の QUIC 接続はプロセス入れ替えをまたいで維持されません。
 
+Runtime App の起動中に停止シグナルを送ると、Gateway は起動処理を終えてから
+停止します。それより前（データベースの応答を待っている間など）は、すぐに終了します。停止処理に入ると、リクエストの完了を待っている間も Runtime App を
+自動で起動し直しません。
+
+`supervised` でワーカーの入れ替え中に停止すると、切り替え前なら
+スーパーバイザーは新しいワーカーの起動を取り消します。切り替え後なら、
+処理中のリクエストが残る旧ワーカーの終了も待ちます。
+スーパーバイザーが強制終了すると、ワーカーは新しい接続の受け付けをやめ、
+処理中のリクエストの完了を待って終了します。
+
+Linux では、Runtime App を起動した Gateway プロセスが強制終了すると、
+カーネルは、Gateway が直接起動した PHP-FPM と Starman のマスター、daemon に
+`SIGTERM` を送ります。その先の子プロセスには届きません。ラッパースクリプトで
+daemon を起動するときは `exec` を使うか、シグナルを転送してください。
+
 ## OWASP CRS の更新
 
 OWASP CRS はバイナリには含まれません。ステージング用スクリプトがダウンロードし、稼働中のサービスは DB `waf_rule_assets` から読み込みます。導入済みの環境で別の CRS バージョンへ移る場合や、同じバージョンを入れ直す場合は、その環境の DB へ WAF ルールアセットをもう一度インポートします。
 
-- 既定のバージョンは `v4.23.0` です
+- 既定のバージョンは `v4.25.3` です。CRS の長期サポート版の系列です
 - `make install` は `CRS_VERSION=<tag>` でバージョンを指定します。`scripts/stage_waf_rule_assets.sh <stage-root> [crs-version]` と `scripts/install_crs.sh [crs-version]` は引数で指定します
 - `make crs-install` と `make crs-ensure` は、常に既定のバージョンをステージングします
 - ステージングは GitHub から CRS のアーカイブをダウンロードします。実行するホストには `curl`、`tar`、外向きの HTTPS が必要です
+
+### CRS v4.25.3 で変わること
+
+tukuyomi 1.8.0 以前は、CRS `v4.23.0` を入れていました。`v4.25.3` のルールは、`X-Filename` などのヘッダーに書かれた `shell.php::$DATA` のようなファイル名や、テンプレートと文字コードを使った攻撃も止めます。サイトを更新する前に、既定のパラノイアレベル 1 で変わる次の 2 点を確かめてください。
+
+- JSON のキーが `whoami`、`mysqldump`、`python3` のようなコマンドの名前とまったく同じ場合、ルール 932260 が拒否します。`date`、`set`、`env` のように普段使う名前には影響しません
+- `[` と `]` を含むパス（`%5B` と `%5D` も同じ）は、ルール 932130 が拒否します。`/_next/static/` の下にある Next.js のファイルは、ステージングのときに対象から外しています
+
+アプリケーションに要る項目やパスは、[FP Tuner](../guide/ja/08-fp-tuner-api.md) か独自のルールで除外してください。`CRS_VERSION=<tag>` で別のバージョンを使い続けることもできます。`v4.25.3` より前のバージョンには、CRS が 2026-12-22 に公開したセキュリティ修正が入っていません。
 
 ### インポートで置き換わるものと残るもの
 
@@ -664,7 +688,7 @@ Gateway 上でインポートせず、Center でルールバンドルを更新�
 ## 補足
 
 - サンプルユニットは `WorkingDirectory=/opt/tukuyomi` を使用するため、相対パスの `conf/`、`audit/`、`data/tmp/` は配備ルート内に収まります
-- `server.graceful_shutdown_timeout_sec` の既定値は `30` です。デプロイ中も WebSocket を長く維持する運用であれば、値を引き上げてください。`runtime.process_model` が `supervised` のとき、supervisor は worker のドレインを、この時間に 5 秒を足した時間（最短 10 秒）だけ待ち、過ぎると worker を kill します。supervisor は、worker が終わった後に Runtime App を 1 つずつ止めます。サービスユニットの `TimeoutStopSec` には、この時間に Runtime App の停止にかかる時間（daemon では最長で `graceful_stop_sec`）を足した値を設定してください。Gateway のサンプルユニットは `45` で、Runtime App の停止に 10 秒を見込んでいます。`tukuyomi release-activate` は worker を入れ替えるコマンドで、最長 90 秒で終わるため、graceful shutdown の時間がそれより長いときは、収まるように短くします。supervisor は入れ替わりません。1.7.3 以前から更新したときは、サービスを一度再起動してください。古い supervisor は、設定にかかわらず 10 秒しか待たないためです
+- `server.graceful_shutdown_timeout_sec` の既定値は `30` です。デプロイ中も WebSocket を長く維持する運用であれば、値を引き上げてください。`runtime.process_model` が `supervised` のとき、supervisor は worker のドレインを、この時間に 5 秒を足した時間（最短 10 秒）だけ待ち、過ぎると worker を kill します。supervisor は、worker が終わった後に Runtime App を 1 つずつ止めます。サービスユニットの `TimeoutStopSec` には、この時間に Runtime App の停止にかかる時間（daemon では最長で `graceful_stop_sec`）を足した値を設定してください。Gateway のサンプルユニットは `90` で、Runtime App の停止に 55 秒を見込んでいます。サンプルユニットには `KillMode=mixed` も入れてあります。systemd の既定のままだと、PHP-FPM、Starman、daemon にも Gateway と同時に停止シグナルが届き、処理中のリクエストが `502` で失敗します。自分で用意したユニットにも、この 2 行を足してください。`tukuyomi release-activate` は worker を入れ替えるコマンドで、最長 90 秒で終わるため、graceful shutdown の時間がそれより長いときは、収まるように短くします。supervisor は入れ替わりません。1.7.3 以前から更新したときは、サービスを一度再起動してください。古い supervisor は、設定にかかわらず 10 秒しか待たないためです
 - スケジュールタスク用サービスも同じ作業ディレクトリと env ファイルを使用するため、`run-scheduled-tasks` から本体サービスと同じ `conf/` ／ `data/scheduled-tasks/` を参照できます
 - サンプルユニットは `CAP_NET_BIND_SERVICE` を付与しているため、`server.listen_addr=:443` や `server.tls.http_redirect_addr=:80` の直接バインドに対応します
 - リスナー分離配備では `admin.listen_addr=:9091` のような高位ポートを使うのが一般的なため、管理リスナー用に追加のケーパビリティは不要です

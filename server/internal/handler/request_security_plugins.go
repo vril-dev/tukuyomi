@@ -15,10 +15,7 @@ import (
 
 type requestSecurityPluginPhase string
 
-const (
-	requestSecurityPluginPhasePreWAF  requestSecurityPluginPhase = "pre_waf"
-	requestSecurityPluginPhasePostWAF requestSecurityPluginPhase = "post_waf"
-)
+const requestSecurityPluginPhasePreWAF requestSecurityPluginPhase = "pre_waf"
 
 const (
 	requestSecurityEventSourceFeedbackLoop = requestsecurityevents.SourceFeedbackLoop

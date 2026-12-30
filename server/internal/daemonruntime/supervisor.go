@@ -14,11 +14,13 @@ import (
 	"sort"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"syscall"
 	"time"
 
 	"tukuyomi/internal/childenv"
 	"tukuyomi/internal/procgroup"
+	"tukuyomi/internal/runtimefiles"
 )
 
 const (
@@ -127,7 +129,7 @@ type Options struct {
 	ResolveIdentity  func(Spec) (Identity, error)
 	ValidateIdentity func(Identity) error
 	TrimError        func(string) string
-	OnRestart        func()
+	CurrentSpecs     func() []Spec
 }
 
 type Supervisor struct {
@@ -140,9 +142,8 @@ type Supervisor struct {
 	statuses  map[string]ProcessStatus
 	restarts  map[string]restartState
 	manual    map[string]bool
-	// closed is set by Shutdown and guarded by opMu. A start that waited for
-	// the shutdown to finish must not leave a process behind.
-	closed bool
+	// Stop starting children while existing requests drain.
+	closed atomic.Bool
 }
 
 func New(options Options) *Supervisor {
@@ -222,13 +223,19 @@ func (s *Supervisor) Reconcile(desired []Spec) error {
 	return errors.Join(failed...)
 }
 
+func (s *Supervisor) BeginShutdown() {
+	if s != nil {
+		s.closed.Store(true)
+	}
+}
+
 func (s *Supervisor) Shutdown() error {
 	if s == nil {
 		return nil
 	}
 	s.opMu.Lock()
 	defer s.opMu.Unlock()
-	s.closed = true
+	s.closed.Store(true)
 	s.mu.Lock()
 	appIDs := make([]string, 0, len(s.processes))
 	for appID := range s.processes {
@@ -351,7 +358,7 @@ func daemonRuntimeSpecByAppID(appID string, desired []Spec) (Spec, bool) {
 }
 
 func (s *Supervisor) start(spec Spec, signature string, identity Identity) error {
-	if s.closed {
+	if s.closed.Load() {
 		return fmt.Errorf("daemon runtime supervisor is closed")
 	}
 	cmdPath, workingDir, err := s.launchPaths(spec)
@@ -382,8 +389,7 @@ func (s *Supervisor) start(spec Spec, signature string, identity Identity) error
 	}
 	// Its own process group, so that children cannot outlive a daemon that was
 	// killed. They hold its output open, and the exit would never be noticed.
-	procgroup.Own(cmd)
-	if err := cmd.Start(); err != nil {
+	if err := procgroup.Start(cmd); err != nil {
 		_ = logFile.Close()
 		return err
 	}
@@ -500,7 +506,7 @@ func (s *Supervisor) handleExit(proc *managedProcess, err error) {
 		status.LastError = s.trimError(err.Error())
 		s.statuses[spec.AppID] = status
 	}
-	if proc.desired && !proc.stopping {
+	if proc.desired && !proc.stopping && !s.closed.Load() {
 		switch strings.TrimSpace(spec.RestartPolicy) {
 		case "always":
 			restart = true
@@ -508,35 +514,52 @@ func (s *Supervisor) handleExit(proc *managedProcess, err error) {
 			restart = err != nil
 		}
 	}
-	if restart && !s.allowRestartLocked(spec.AppID) {
-		status = s.statuses[spec.AppID]
-		status.LastAction = "restart_limited"
-		status.LastError = "daemon app restart limit reached"
-		s.statuses[spec.AppID] = status
-		restart = false
+	var delay time.Duration
+	if restart {
+		var limited bool
+		if delay, limited = s.restartDelayLocked(spec.AppID); limited {
+			status = s.statuses[spec.AppID]
+			status.LastAction = "restart_limited"
+			status.LastError = fmt.Sprintf("daemon app restart limit reached, next start in %s", delay.Round(time.Second))
+			s.statuses[spec.AppID] = status
+		}
 	}
+	state := s.restarts[spec.AppID]
 	s.mu.Unlock()
 
-	if restart {
+	if restart && s.options.CurrentSpecs != nil {
 		go func() {
-			time.Sleep(daemonRuntimeRestartDelay)
-			if s.options.OnRestart != nil {
-				s.options.OnRestart()
+			time.Sleep(delay)
+			s.opMu.Lock()
+			defer s.opMu.Unlock()
+			s.mu.Lock()
+			pending := s.restarts[spec.AppID] == state && s.processes[spec.AppID] == nil && !s.manual[spec.AppID]
+			s.mu.Unlock()
+			if !pending || s.closed.Load() {
+				return
+			}
+			for _, current := range s.options.CurrentSpecs() {
+				if current.AppID == spec.AppID && current.ProcessID == spec.ProcessID && current.Enabled && daemonRuntimeSpecSignature(current) == proc.signature {
+					_ = s.ensureProcess(current, false)
+					return
+				}
 			}
 		}()
 	}
 }
 
-func (s *Supervisor) allowRestartLocked(appID string) bool {
+func (s *Supervisor) restartDelayLocked(appID string) (time.Duration, bool) {
 	now := time.Now()
 	state := s.restarts[appID]
-	if state.windowStart.IsZero() || now.Sub(state.windowStart) > daemonRuntimeRestartWindow {
-		state.windowStart = now
-		state.count = 0
+	if now.Sub(state.windowStart) >= daemonRuntimeRestartWindow {
+		state = restartState{windowStart: now}
 	}
 	state.count++
 	s.restarts[appID] = state
-	return state.count <= daemonRuntimeMaxRestart
+	if state.count <= daemonRuntimeMaxRestart {
+		return daemonRuntimeRestartDelay, false
+	}
+	return max(daemonRuntimeRestartWindow-now.Sub(state.windowStart), daemonRuntimeRestartDelay), true
 }
 
 func (s *Supervisor) updateStatus(spec Spec, identity *Identity, running bool, pid int, action string, lastError string) {
@@ -647,7 +670,7 @@ func (s *Supervisor) PendingLogArchives(limit int) ([]LogArchive, error) {
 	s.mu.Lock()
 	statuses := make(map[string]ProcessStatus, len(s.statuses))
 	for appID, status := range s.statuses {
-		statuses[appID] = status
+		statuses[daemonRuntimeLogDirectory(appID)] = status
 	}
 	s.mu.Unlock()
 	return pendingDaemonLogArchives(statuses, limit)
@@ -813,7 +836,7 @@ func (s *Supervisor) launchEnv(spec Spec) []string {
 }
 
 func (s *Supervisor) logPath(appID string) string {
-	appID = daemonRuntimeSafePathToken(appID)
+	appID = daemonRuntimeLogDirectory(appID)
 	if appID == "" {
 		appID = "unknown"
 	}
@@ -839,6 +862,17 @@ func daemonRuntimePathUnder(root string, target string) bool {
 	return rel == "." || (rel != ".." && !strings.HasPrefix(rel, ".."+string(filepath.Separator)))
 }
 
+func daemonRuntimeLogDirectory(appID string) string {
+	token := daemonRuntimeSafePathToken(appID)
+	// Reserve the separator so a literal app name cannot match a hashed one.
+	// Center accepts archive IDs of at most 64 characters.
+	if token != appID || token == "." || token == ".." || strings.Contains(token, ":") || len(token) > 64 {
+		sum := sha256.Sum256([]byte(appID))
+		return fmt.Sprintf("%.47s:%x", token, sum[:8])
+	}
+	return token
+}
+
 func daemonRuntimeSafePathToken(value string) string {
 	value = strings.TrimSpace(value)
 	if value == "" {
@@ -853,7 +887,7 @@ func daemonRuntimeSafePathToken(value string) string {
 			b.WriteRune(r)
 		case r >= '0' && r <= '9':
 			b.WriteRune(r)
-		case r == '.', r == '-', r == '_':
+		case r == '.', r == '-', r == '_', r == ':':
 			b.WriteRune(r)
 		default:
 			b.WriteByte('_')
@@ -965,7 +999,7 @@ func (w *rotatingDaemonLogWriter) Close() error {
 }
 
 func (w *rotatingDaemonLogWriter) openLocked() error {
-	file, err := os.OpenFile(w.path, os.O_CREATE|os.O_WRONLY|os.O_APPEND, 0o644)
+	file, err := runtimefiles.OpenAppend(filepath.Dir(w.path), w.path, 0o640)
 	if err != nil {
 		return err
 	}
@@ -1113,6 +1147,8 @@ func pendingDaemonLogArchives(statuses map[string]ProcessStatus, limit int) ([]L
 		if err != nil {
 			return nil, err
 		}
+		// Center takes the name of the directory as the id: a name that needs a
+		// hash is none that it accepts.
 		status := statuses[appID]
 		for _, file := range files {
 			if file.IsDir() || !strings.HasSuffix(file.Name(), daemonRuntimeArchiveSuffix) {

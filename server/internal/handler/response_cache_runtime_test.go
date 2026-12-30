@@ -2,6 +2,9 @@ package handler
 
 import (
 	"bufio"
+	"bytes"
+	"compress/gzip"
+	"context"
 	"crypto/sha256"
 	"errors"
 	"io"
@@ -17,7 +20,9 @@ import (
 	"strconv"
 	"strings"
 	"sync/atomic"
+	"syscall"
 	"testing"
+	"testing/iotest"
 	"time"
 
 	"github.com/gin-gonic/gin"
@@ -1107,6 +1112,9 @@ func TestWriteProxyCachedResponseKeepsEmptyBody(t *testing.T) {
 		req.Header.Set("Accept-Language", "ja")
 		storeProxyResponseForTest(t, store, req, "")
 		cached, ok := store.Load(proxyResponseCacheKey(req, nil), req)
+		if ok {
+			defer cached.Body.Close()
+		}
 		if !ok || cached.MemoryHit != memory {
 			t.Fatalf("hit=%t memory hit=%t, want true and %t", ok, cached.MemoryHit, memory)
 		}
@@ -1338,7 +1346,15 @@ func TestProxyResponseCacheRequiresBodylessRequest(t *testing.T) {
 }
 
 func TestProxyResponseCacheConcurrentReplacement(t *testing.T) {
-	store, err := newProxyResponseCacheStore(responseCacheConfig{Enabled: true, StoreDir: t.TempDir()})
+	for _, memory := range []bool{false, true} {
+		t.Run("memory="+strconv.FormatBool(memory), func(t *testing.T) {
+			testProxyResponseCacheConcurrentReplacement(t, memory)
+		})
+	}
+}
+
+func testProxyResponseCacheConcurrentReplacement(t *testing.T, memory bool) {
+	store, err := newProxyResponseCacheStore(responseCacheConfig{Enabled: true, StoreDir: t.TempDir(), MemoryEnabled: memory, MemoryMaxBytes: 2})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -1366,9 +1382,13 @@ func TestProxyResponseCacheConcurrentReplacement(t *testing.T) {
 					return
 				default:
 				}
-				if cached, ok := store.Load(key, req); ok && string(cached.Body) != req.Header.Get("Accept-Language") {
-					t.Errorf("unexpected body %q", cached.Body)
-					return
+				if cached, ok := store.Load(key, req); ok {
+					body, err := io.ReadAll(cached.Body)
+					_ = cached.Body.Close()
+					if err != nil || string(body) != req.Header.Get("Accept-Language") {
+						t.Errorf("unexpected body %q err=%v", body, err)
+						return
+					}
 				}
 			}
 		}()
@@ -1736,7 +1756,11 @@ func TestProxyResponseCacheLoadKeepsForeignFiles(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if _, ok := reloaded.Load(proxyResponseCacheKey(req, nil), req); !ok || reloaded.Snapshot().EntryCount != 1 {
+	cached, ok := reloaded.Load(proxyResponseCacheKey(req, nil), req)
+	if ok {
+		_ = cached.Body.Close()
+	}
+	if !ok || reloaded.Snapshot().EntryCount != 1 {
 		t.Fatalf("entries=%d, want the stored page", reloaded.Snapshot().EntryCount)
 	}
 	for name, content := range foreign {
@@ -1811,7 +1835,11 @@ func TestProxyResponseCacheRejectsEntryOverLimitWithoutEvicting(t *testing.T) {
 	if stats := store.Snapshot(); stats.EntryCount != 1 || stats.SizeBytes > limit {
 		t.Fatalf("entries=%d size=%d, want the small entry only", stats.EntryCount, stats.SizeBytes)
 	}
-	if _, ok := store.Load(proxyResponseCacheKey(small, nil), small); !ok {
+	cached, ok := store.Load(proxyResponseCacheKey(small, nil), small)
+	if ok {
+		_ = cached.Body.Close()
+	}
+	if !ok {
 		t.Fatal("the small entry was evicted by an entry that does not fit")
 	}
 	requireNoCacheTempBodies(t, store.dir)
@@ -1880,5 +1908,376 @@ func TestProxyResponseCacheExpiresEntriesGradually(t *testing.T) {
 	}
 	if files := cacheFilesForTest(t, store.dir); files != 2 {
 		t.Fatalf("files=%d, want the live entry's two", files)
+	}
+}
+
+type cacheReplayWriter struct {
+	*httptest.ResponseRecorder
+	afterWrite func()
+}
+
+func (w *cacheReplayWriter) Write(p []byte) (int, error) {
+	n, err := w.ResponseRecorder.Write(p)
+	if w.afterWrite != nil {
+		w.afterWrite()
+		w.afterWrite = nil
+	}
+	return n, err
+}
+
+func TestProxyResponseCacheStreamsOpenFile(t *testing.T) {
+	const size = 96 << 10
+	for _, op := range []string{"expire", "clear", "evict", "replace", "truncate", "disconnect", "head"} {
+		t.Run(op, func(t *testing.T) {
+			cfg := responseCacheConfig{Enabled: true, StoreDir: t.TempDir(), MaxBytes: size + 8192, MemoryEnabled: true, MemoryMaxBytes: size - 1}
+			s, err := newProxyResponseCacheStore(cfg)
+			if err != nil {
+				t.Fatal(err)
+			}
+			req := httptest.NewRequest(http.MethodGet, "/static/page", nil)
+			ctx, state := withNewProxyRequestContextState(req.Context())
+			req = req.WithContext(ctx)
+			key := proxyResponseCacheKey(req, nil)
+			body := strings.Repeat("abc", size/3)
+			storeProxyResponseForTest(t, s, req, body)
+			s.entries[key].Header.Set("Content-Length", strconv.Itoa(size))
+			s.entries[key].Header.Set("Content-Encoding", "gzip")
+			if op == "head" {
+				req.Method = http.MethodHead
+			}
+			hit, ok := s.Load(key, req)
+			if !ok || hit.MemoryHit || len(openFilesIn(t, s.dir)) != 1 || s.Snapshot().MemoryEntryCount != 0 {
+				t.Fatalf("disk hit=%t, open files=%v", ok, openFilesIn(t, s.dir))
+			}
+			rec := &cacheReplayWriter{ResponseRecorder: httptest.NewRecorder()}
+			rec.afterWrite = func() {
+				if rec.Body.Len() >= size {
+					t.Fatal("body was not streamed")
+				}
+				switch op {
+				case "expire":
+					s.entries[key].ExpiresAt = time.Time{}
+					if _, ok := s.Load(key, req); ok {
+						t.Fatal("expired hit")
+					}
+				case "clear":
+					if _, err := s.Clear(); err != nil {
+						t.Fatal(err)
+					}
+				case "evict":
+					storeProxyResponseForTest(t, s, httptest.NewRequest(http.MethodGet, "/other", nil), body)
+					if s.entries[key] != nil {
+						t.Fatal("entry not evicted")
+					}
+				case "replace":
+					storeProxyResponseForTest(t, s, req, "new")
+				case "truncate":
+					if err := os.Truncate(hit.Entry.BodyPath, 1); err != nil {
+						t.Fatal(err)
+					}
+				}
+			}
+			if op == "disconnect" {
+				serveProxyCachedResponse(&failingResponseWriter{}, req, hit)
+			} else {
+				serveProxyCachedResponse(rec, req, hit)
+				if rec.Header().Get("Content-Length") != strconv.Itoa(size) || rec.Header().Get("Content-Encoding") != "gzip" {
+					t.Fatalf("headers=%v", rec.Header())
+				}
+				if op == "head" {
+					body = ""
+				}
+				if op != "truncate" && rec.Body.String() != body {
+					t.Fatalf("body length=%d", rec.Body.Len())
+				}
+			}
+			if state.ResponseAborted != (op == "truncate" || op == "disconnect") || len(openFilesIn(t, s.dir)) != 0 {
+				t.Fatalf("aborted=%v open=%v", state.ResponseAborted, openFilesIn(t, s.dir))
+			}
+		})
+	}
+}
+
+// A burst of slow clients can use up the file descriptors of the process.
+func TestProxyResponseCacheKeepsEntryWithoutFileDescriptors(t *testing.T) {
+	s, err := newProxyResponseCacheStore(responseCacheConfig{Enabled: true, StoreDir: t.TempDir(), MaxBytes: 1 << 20})
+	if err != nil {
+		t.Fatal(err)
+	}
+	req := httptest.NewRequest(http.MethodGet, "/static/page", nil)
+	storeProxyResponseForTest(t, s, req, "body")
+	key := proxyResponseCacheKey(req, nil)
+	var limit syscall.Rlimit
+	if err := syscall.Getrlimit(syscall.RLIMIT_NOFILE, &limit); err != nil {
+		t.Fatal(err)
+	}
+	if err := syscall.Setrlimit(syscall.RLIMIT_NOFILE, &syscall.Rlimit{Cur: 0, Max: limit.Max}); err != nil {
+		t.Fatal(err)
+	}
+	_, hit := s.Load(key, req)
+	if err := syscall.Setrlimit(syscall.RLIMIT_NOFILE, &limit); err != nil {
+		t.Fatal(err)
+	}
+	if hit {
+		t.Fatal("hit without a file descriptor")
+	}
+	cached, ok := s.Load(key, req)
+	if !ok {
+		t.Fatal("the entry was deleted")
+	}
+	defer cached.Body.Close()
+	if body, err := io.ReadAll(cached.Body); err != nil || string(body) != "body" {
+		t.Fatalf("body=%q err=%v", body, err)
+	}
+}
+
+func TestProxyResponseCacheInvalidFileMiss(t *testing.T) {
+	for _, op := range []string{"missing", "short", "long", "directory"} {
+		t.Run(op, func(t *testing.T) {
+			s, err := newProxyResponseCacheStore(responseCacheConfig{Enabled: true, StoreDir: t.TempDir()})
+			if err != nil {
+				t.Fatal(err)
+			}
+			req := httptest.NewRequest(http.MethodGet, "/page", nil)
+			key := proxyResponseCacheKey(req, nil)
+			storeProxyResponseForTest(t, s, req, "data")
+			path := s.entries[key].BodyPath
+			switch op {
+			case "short":
+				err = os.Truncate(path, 3)
+			case "long":
+				err = os.Truncate(path, 5)
+			default:
+				err = os.Remove(path)
+				if err == nil && op == "directory" {
+					err = os.Mkdir(path, 0700)
+				}
+			}
+			if err != nil {
+				t.Fatal(err)
+			}
+			if _, ok := s.Load(key, req); ok || s.Snapshot().EntryCount != 0 || len(openFilesIn(t, s.dir)) != 0 {
+				t.Fatal("invalid file left in cache or open")
+			}
+		})
+	}
+}
+
+func TestProxyResponseCacheDiskReplayPopulatesMemory(t *testing.T) {
+	for _, op := range []string{"complete", "disconnect", "replace", "head"} {
+		t.Run(op, func(t *testing.T) {
+			cfg := responseCacheConfig{Enabled: true, StoreDir: t.TempDir(), MemoryEnabled: true, MemoryMaxBytes: 4}
+			s, err := newProxyResponseCacheStore(cfg)
+			if err != nil {
+				t.Fatal(err)
+			}
+			req := httptest.NewRequest(http.MethodGet, "/static/page", nil)
+			key := proxyResponseCacheKey(req, nil)
+			storeProxyResponseForTest(t, s, req, "disk")
+			if err := s.Reconfigure(cfg); err != nil {
+				t.Fatal(err)
+			}
+			if op == "head" {
+				req.Method = http.MethodHead
+			}
+			hit, ok := s.Load(key, req)
+			if !ok || hit.MemoryHit {
+				t.Fatal("expected disk hit")
+			}
+			if op == "replace" {
+				storeProxyResponseForTest(t, s, req, "next")
+			}
+			var w http.ResponseWriter = httptest.NewRecorder()
+			if op == "disconnect" {
+				w = &failingResponseWriter{}
+			}
+			serveProxyCachedResponse(w, req, hit)
+			if len(openFilesIn(t, s.dir)) != 0 {
+				t.Fatal("cache file left open")
+			}
+			req.Method = http.MethodGet
+			next, ok := s.Load(key, req)
+			if !ok {
+				t.Fatal("cache miss")
+			}
+			defer next.Body.Close()
+			want := "disk"
+			if op == "replace" {
+				want = "next"
+			}
+			if data, err := io.ReadAll(next.Body); err != nil || string(data) != want || next.MemoryHit != (op == "complete" || op == "replace") {
+				t.Fatalf("memory=%t data=%q err=%v", next.MemoryHit, data, err)
+			}
+		})
+	}
+}
+
+func TestServeProxyWithCacheDiskRangeAndGzip(t *testing.T) {
+	var compressed bytes.Buffer
+	gz := gzip.NewWriter(&compressed)
+	if _, err := io.WriteString(gz, "cached content"); err != nil {
+		t.Fatal(err)
+	}
+	if err := gz.Close(); err != nil {
+		t.Fatal(err)
+	}
+	dir := initProxyResponseCacheTransportForTest(t, testRoundTripperFunc(func(r *http.Request) (*http.Response, error) {
+		status, body := http.StatusOK, compressed.String()
+		if r.Header.Get("Range") != "" {
+			status, body = http.StatusPartialContent, body[:3]
+		}
+		return &http.Response{Request: r, StatusCode: status, Body: io.NopCloser(strings.NewReader(body)), ContentLength: int64(len(body)), Header: http.Header{"Content-Encoding": {"gzip"}, "Content-Length": {strconv.Itoa(len(body))}}}, nil
+	}))
+	for _, step := range []struct{ method, byteRange, cache string }{{"GET", "", "MISS"}, {"HEAD", "", "HIT"}, {"GET", "bytes=0-2", ""}, {"GET", "", "HIT"}} {
+		req := httptest.NewRequest(step.method, "/static/page", nil)
+		req.Header.Set("Accept-Encoding", "gzip")
+		if step.byteRange != "" {
+			req.Header.Set("Range", step.byteRange)
+		}
+		rec := httptest.NewRecorder()
+		ServeProxyWithCacheHTTP(rec, req)
+		body, code := compressed.String(), http.StatusOK
+		if step.byteRange != "" {
+			body, code = body[:3], http.StatusPartialContent
+		}
+		length := len(body)
+		if step.method == "HEAD" {
+			body = ""
+		}
+		if rec.Code != code || rec.Header().Get(proxyResponseCacheHeader) != step.cache || rec.Body.String() != body || rec.Header().Get("Content-Length") != strconv.Itoa(length) || rec.Header().Get("Content-Encoding") != "gzip" || len(openFilesIn(t, dir)) != 0 {
+			t.Fatalf("%+v: status=%d headers=%v length=%d", step, rec.Code, rec.Header(), rec.Body.Len())
+		}
+	}
+}
+
+func TestProxyResponseCacheMemorySharesImmutableBody(t *testing.T) {
+	s, err := newProxyResponseCacheStore(responseCacheConfig{Enabled: true, StoreDir: t.TempDir(), MemoryEnabled: true})
+	if err != nil {
+		t.Fatal(err)
+	}
+	req := httptest.NewRequest(http.MethodGet, "/static/page", nil)
+	key := proxyResponseCacheKey(req, nil)
+	storeProxyResponseForTest(t, s, req, "entry")
+	data := []byte("entry")
+	s.mu.Lock()
+	s.storeMemoryLocked(key, data, time.Now())
+	s.mu.Unlock()
+	if &s.memEntries[key].Body[0] != &data[0] {
+		t.Fatal("memory insertion copied the body")
+	}
+	hit, ok := s.Load(key, req)
+	if !ok || !hit.MemoryHit {
+		t.Fatal("memory miss")
+	}
+	defer hit.Body.Close()
+	storeProxyResponseForTest(t, s, req, "second")
+	if got, err := io.ReadAll(hit.Body); err != nil || string(got) != "entry" {
+		t.Fatalf("body=%q err=%v", got, err)
+	}
+}
+
+func TestProxyResponseCacheStoreChecksFileBeforeMemoryInsert(t *testing.T) {
+	s, err := newProxyResponseCacheStore(responseCacheConfig{Enabled: true, StoreDir: t.TempDir(), MemoryEnabled: true, MemoryMaxBytes: 5})
+	if err != nil {
+		t.Fatal(err)
+	}
+	f, path, err := s.NewTempBodyFile()
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, err = f.WriteString("abc")
+	if closeErr := f.Close(); err != nil || closeErr != nil {
+		t.Fatalf("write=%v close=%v", err, closeErr)
+	}
+	if err := s.Store("entry", "", 60, http.StatusOK, http.Header{}, path, 5); err != nil {
+		t.Fatal(err)
+	}
+	if s.Snapshot().MemoryEntryCount != 0 {
+		t.Fatal("stored a short body in memory")
+	}
+}
+
+func TestServeProxyWithCacheClientClosesAtLastByte(t *testing.T) {
+	for _, tc := range []struct {
+		name, length string
+		readErr      error
+		want         int
+	}{
+		{"complete", "5", nil, 1}, {"padded", "005", nil, 1}, {"short", "6", nil, 0}, {"unknown", "", nil, 0}, {"aborted", "5", io.ErrUnexpectedEOF, 0},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			dir := initProxyResponseCacheTransportForTest(t, testRoundTripperFunc(func(r *http.Request) (*http.Response, error) {
+				h := make(http.Header)
+				if tc.length != "" {
+					h.Set("Content-Length", tc.length)
+				}
+				var body io.Reader = strings.NewReader("hello")
+				if tc.readErr != nil {
+					body = io.MultiReader(body, iotest.ErrReader(tc.readErr))
+				}
+				return &http.Response{Request: r, StatusCode: http.StatusOK, Header: h, ContentLength: -1, Body: io.NopCloser(body)}, nil
+			}))
+			req := httptest.NewRequest(http.MethodGet, "/static/page", nil)
+			ctx, cancel := context.WithCancel(req.Context())
+			defer cancel()
+			w := &cacheReplayWriter{ResponseRecorder: httptest.NewRecorder(), afterWrite: cancel}
+			ServeProxyWithCacheHTTP(w, req.WithContext(ctx))
+			if got := currentResponseCacheRuntime().store.Snapshot().EntryCount; got != tc.want || w.Body.String() != "hello" || ctx.Err() == nil {
+				t.Fatalf("entries=%d body=%q err=%v", got, w.Body.String(), ctx.Err())
+			}
+			requireNoCacheTempBodies(t, dir)
+		})
+	}
+}
+
+func TestProxyResponseCacheConcurrentDiskHitsShareMemoryFill(t *testing.T) {
+	cfg := responseCacheConfig{Enabled: true, StoreDir: t.TempDir(), MemoryEnabled: true, MemoryMaxBytes: 4}
+	store, err := newProxyResponseCacheStore(cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	req := httptest.NewRequest(http.MethodGet, "/static/page", nil)
+	key := proxyResponseCacheKey(req, nil)
+	storeProxyResponseForTest(t, store, req, "disk")
+	if err := store.Reconfigure(cfg); err != nil {
+		t.Fatal(err)
+	}
+	before := store.Snapshot().MemoryStores
+	hits := make([]proxyResponseCacheLoadResult, 2)
+	for i := range hits {
+		hit, ok := store.Load(key, req)
+		if !ok || hit.MemoryHit {
+			t.Fatal("expected disk hit")
+		}
+		hits[i] = hit
+	}
+	for _, hit := range hits {
+		w := httptest.NewRecorder()
+		serveProxyCachedResponse(w, req, hit)
+		if w.Body.String() != "disk" {
+			t.Fatalf("body=%q", w.Body.String())
+		}
+	}
+	if added := store.Snapshot().MemoryStores - before; added != 1 || len(openFilesIn(t, store.dir)) != 0 {
+		t.Fatalf("memory stores=%d open files=%v", added, openFilesIn(t, store.dir))
+	}
+}
+
+func TestProxyResponseCacheReloadDropsShortFile(t *testing.T) {
+	cfg := responseCacheConfig{Enabled: true, StoreDir: t.TempDir()}
+	store, err := newProxyResponseCacheStore(cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	req := httptest.NewRequest(http.MethodGet, "/static/page", nil)
+	storeProxyResponseForTest(t, store, req, "disk")
+	if err := os.Truncate(store.entries[proxyResponseCacheKey(req, nil)].BodyPath, 1); err != nil {
+		t.Fatal(err)
+	}
+	if err := store.Reconfigure(cfg); err != nil {
+		t.Fatal(err)
+	}
+	if store.Snapshot().EntryCount != 0 || cacheFilesForTest(t, store.dir) != 0 {
+		t.Fatal("short file left in cache")
 	}
 }

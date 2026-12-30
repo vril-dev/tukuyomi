@@ -708,6 +708,7 @@ func normalizeFPTunerWAFLogLine(ln logLine) logLine {
 	for k, v := range ln {
 		out[k] = v
 	}
+	redactLoggedUpstreamURL(out)
 	input, ok := fpTunerEventInputFromLogLine(out)
 	if !ok || input.EventType != "waf_block" {
 		return out

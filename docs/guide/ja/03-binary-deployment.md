@@ -164,10 +164,13 @@ Gateway の IoT / Edge device authentication も有効化し、同じホスト�
 承認済みの device として bootstrap します。Gateway の private key は Gateway DB
 にのみ残り、Center には public key identity だけが入ります。既存 DB に異なる
 device trust がある場合は、黙って置き換えず bootstrap を失敗させます。
+再インストールするときは、デバイス ID の表記を登録済みのものとそろえてください。
+表記が異なる ID を MySQL が同じとみなす場合も、初期登録に失敗します。
 
 `center-protected` でも、Gateway の `admin.external_mode` の既定は
 `api_only_external` です。管理 UI を開けるのは、`admin.trusted_cidrs`（既定は
-loopback と private アドレス）からだけです。それ以外の場所のブラウザーで TLS /
+loopback と private アドレス）からだけです。
+`admin.external_mode` が空文字でも、初期設定ではこの既定の動作を保ちます。それ以外の場所のブラウザーで TLS /
 Let's Encrypt、リスナーポート、Gateway front の初回設定をする場合は、
 `INSTALL_CENTER_PROTECTED_GATEWAY_ADMIN_EXTERNAL_MODE=full_external` を付けて
 インストールします。設定が終わったら、Gateway Settings で `admin.external_mode` を
@@ -555,12 +558,12 @@ runtime bundle を build して配置します。
 ```bash
 make php-fpm-build RUNTIME=php85
 sudo make php-fpm-copy RUNTIME=php85
-sudo chown -R tukuyomi:tukuyomi /opt/tukuyomi/data/php-fpm/runtime
 ```
 
-`sudo make php-fpm-copy` が作る `data/php-fpm/runtime/` は root の所有になります。
-service はこの directory に書き込むので、所有者を実行 user に変えます
-（`INSTALL_USER` を変えた場合はその名前）。`php-fpm-copy` には `rsync` が必要です。
+service が書き込むため、`sudo make php-fpm-copy` は、新しく作る directory を配備先の
+`data/` と同じ所有者にします。1.8.0 以前の版でコピーして `data/php-fpm/runtime/` が
+root の所有のまま残っている場合は、`chown -R` で実行 user に変えてください。
+`php-fpm-copy` には `rsync` が必要です。
 
 別の配備先に stage する場合:
 
@@ -587,9 +590,8 @@ PHP-FPM bundle を扱うときの補足は次のとおりです。
 - 配置後は Options の Runtime Inventory で Refresh するか、必要に応じて
   `tukuyomi` を restart してください。
 - 不要になった staged runtime bundle は、`sudo make php-fpm-prune RUNTIME=php85`
-  で削除できます。`binaries/<runtime_id>` と `runtime/<runtime_id>` を消します。この
-  command が確認するのは配備先の `vhosts.json` と実行中の pid だけなので、その runtime
-  を使う Runtime App が DB に無いことを、先に `/runtime-apps` で確かめてください。
+  で削除できます。`binaries/<runtime_id>` を消します。その runtime を使う Runtime App
+  が保存されている間は、`runtime/<runtime_id>` があるため、削除を断ります。
 - `data/php-fpm/runtime/` はコピー対象ではなく、`tukuyomi` 起動後に Runtime
   App 定義から生成されます。
 - Docker が必要なのは `php-fpm-build` の build 時だけです。bundle 配置後の
@@ -768,10 +770,26 @@ socket activation 有効時は、systemd が listening socket を保持するの
 間に届いた接続は拒否されず、新 process が起動するまで待たされます。旧 process は
 受け付け済みの HTTP request を drain して終了し、その後に新 process が同じ descriptor
 で起動します。`SIGTERM` / `SIGINT` / `SIGHUP` はすべて graceful shutdown を起動します。
+Gateway は公開側の HTTP/2 接続に GOAWAY を送り、処理中のストリームが終わるまで待ちます。
 Upgrade / WebSocket のような long-lived connection も tracking して、
 `server.graceful_shutdown_timeout_sec` まで待ち、timeout 後に force close
 します。HTTP/3 UDP socket handoff には対応しますが、既存 QUIC connection は
 process replacement をまたいでは維持されません。
+
+Runtime App の起動中に停止シグナルを送ると、Gateway は起動処理を終えてから
+停止します。それより前（データベースの応答を待っている間など）は、すぐに終了します。停止処理に入ると、リクエストの完了を待っている間も Runtime App を
+自動で起動し直しません。
+
+`supervised` でワーカーの入れ替え中に停止すると、切り替え前なら
+スーパーバイザーは新しいワーカーの起動を取り消します。切り替え後なら、
+処理中のリクエストが残る旧ワーカーの終了も待ちます。
+スーパーバイザーが強制終了すると、ワーカーは新しい接続の受け付けをやめ、
+処理中のリクエストの完了を待って終了します。
+
+Linux では、Runtime App を起動した Gateway プロセスが強制終了すると、
+カーネルは、Gateway が直接起動した PHP-FPM と Starman のマスター、daemon に
+`SIGTERM` を送ります。その先の子プロセスには届きません。ラッパースクリプトで
+daemon を起動するときは `exec` を使うか、シグナルを転送してください。
 
 ## 3.12　補足メモ
 
@@ -784,8 +802,11 @@ process replacement をまたいでは維持されません。
   worker を kill します。supervisor は、worker が終わった後に Runtime App を
   1 つずつ止めます。service ユニットの `TimeoutStopSec` には、この時間に
   Runtime App の停止にかかる時間（daemon では最長で `graceful_stop_sec`）を
-  足した値を設定してください。Gateway の sample ユニットは `45` で、Runtime App
-  の停止に 10 秒を見込んでいます。`tukuyomi release-activate` は worker を入れ替える
+  足した値を設定してください。Gateway の sample ユニットは `90` で、Runtime App
+  の停止に 55 秒を見込んでいます。sample ユニットには `KillMode=mixed` も入れて
+  あります。systemd の既定のままだと、PHP-FPM、Starman、daemon にも Gateway と
+  同時に停止シグナルが届き、処理中の request が `502` で失敗します。自分で用意した
+  ユニットにも、この 2 行を足してください。`tukuyomi release-activate` は worker を入れ替える
   コマンドで、最長 90 秒で終わるため、graceful shutdown の時間がそれより長い
   ときは、収まるように短くします。supervisor は入れ替わりません。1.7.3 以前から
   更新したときは、service を一度再起動してください。古い supervisor は、設定に

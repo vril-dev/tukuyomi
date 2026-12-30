@@ -1387,3 +1387,188 @@ func (w *fakeSupervisorWorker) Wait() <-chan error {
 func (w *fakeSupervisorWorker) ProcessID() int {
 	return w.pid
 }
+
+func TestWorkerDrainsOnRequestOrLostSupervisor(t *testing.T) {
+	for _, token := range []string{"1", "?", ""} {
+		t.Run("token="+token, func(t *testing.T) {
+			r, w, err := os.Pipe()
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer r.Close()
+			if _, err := w.WriteString(token); err != nil {
+				_ = w.Close()
+				t.Fatal(err)
+			}
+			if err := w.Close(); err != nil {
+				t.Fatal(err)
+			}
+			signals := make(chan os.Signal, 1)
+			watchWorkerDrain(r, signals)
+			select {
+			case sig := <-signals:
+				if sig != syscall.SIGTERM {
+					t.Fatalf("signal=%s", sig)
+				}
+			default:
+				t.Fatal("worker did not drain")
+			}
+		})
+	}
+}
+
+func TestWorkerDrainsWhenSupervisorIsKilled(t *testing.T) {
+	r, w, err := os.Pipe()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer r.Close()
+	supervisor := exec.Command("sleep", "60")
+	supervisor.ExtraFiles = []*os.File{w}
+	if err := supervisor.Start(); err != nil {
+		_ = w.Close()
+		t.Fatal(err)
+	}
+	_ = w.Close()
+	signals := make(chan os.Signal, 1)
+	done := make(chan struct{})
+	go func() {
+		watchWorkerDrain(r, signals)
+		close(done)
+	}()
+	if err := supervisor.Process.Kill(); err != nil {
+		t.Error(err)
+	}
+	if err := supervisor.Wait(); err == nil {
+		t.Fatal("supervisor exited without a signal")
+	}
+	select {
+	case <-done:
+	case <-time.After(5 * time.Second):
+		t.Fatal("worker did not notice the supervisor exit")
+	}
+	select {
+	case sig := <-signals:
+		if sig != syscall.SIGTERM {
+			t.Fatalf("signal=%s", sig)
+		}
+	default:
+		t.Fatal("worker ignored the supervisor exit")
+	}
+}
+
+func TestSupervisorShutdownStopsStartingCandidate(t *testing.T) {
+	previous, candidate := newFakeSupervisorWorker(101), newFakeSupervisorWorker(202)
+	starting, release := make(chan struct{}), make(chan struct{})
+	published := make(chan struct{})
+	rt := &supervisorRuntime{
+		stopTimeout: time.Second, enableReplace: true, activeChange: published,
+		startWorker: func(context.Context, string, *supervisorListenerSet, time.Duration) (supervisorWorker, workerReadyMessage, error) {
+			close(starting)
+			<-release
+			return candidate, workerReadyMessage{PID: 202}, nil
+		},
+	}
+	signals := make(chan os.Signal)
+	ran, replaced := make(chan error, 1), make(chan error, 1)
+	go func() { ran <- rt.Run(&supervisorWorkerGeneration{id: 1, worker: previous}, signals) }()
+	<-published
+	go func() {
+		_, err := rt.ReplaceActive(context.Background(), "candidate")
+		replaced <- err
+	}()
+	<-starting
+	signals <- syscall.SIGTERM
+	select {
+	case <-previous.waitCh:
+	case <-time.After(5 * time.Second):
+		close(release)
+		t.Fatal("shutdown did not drain the active worker during startup")
+	}
+	close(release)
+	if err := <-replaced; err == nil || !strings.Contains(err.Error(), "stopping") {
+		t.Fatalf("replacement during shutdown: %v", err)
+	}
+	if err := <-ran; err != nil {
+		t.Fatal(err)
+	}
+	if candidate.activated || !candidate.stopped || !previous.drained {
+		t.Fatalf("activated=%t stopped=%t previous drained=%t", candidate.activated, candidate.stopped, previous.drained)
+	}
+	if _, err := rt.ReplaceActive(context.Background(), "next"); err == nil {
+		t.Fatal("started a replacement during shutdown")
+	}
+}
+
+type blockingDrainWorker struct {
+	*fakeSupervisorWorker
+	entered, release, done chan struct{}
+}
+
+func (w *blockingDrainWorker) Drain(grace time.Duration) error {
+	close(w.entered)
+	defer close(w.done)
+	<-w.release
+	return w.fakeSupervisorWorker.Drain(grace)
+}
+
+func TestSupervisorShutdownWaitsForPreviousDrain(t *testing.T) {
+	previous := &blockingDrainWorker{newFakeSupervisorWorker(101), make(chan struct{}), make(chan struct{}), make(chan struct{})}
+	candidate := newFakeSupervisorWorker(202)
+	published := make(chan struct{})
+	rt := &supervisorRuntime{
+		stopTimeout: time.Second, enableReplace: true, activeChange: published,
+		startWorker: func(context.Context, string, *supervisorListenerSet, time.Duration) (supervisorWorker, workerReadyMessage, error) {
+			return candidate, workerReadyMessage{PID: 202}, nil
+		},
+	}
+	signals := make(chan os.Signal)
+	ran, replaced := make(chan error, 1), make(chan error, 1)
+	go func() {
+		err := rt.Run(&supervisorWorkerGeneration{id: 1, worker: previous}, signals)
+		select {
+		case <-previous.done:
+		default:
+			err = errors.New("supervisor returned before the previous drain finished")
+		}
+		ran <- err
+	}()
+	<-published
+	go func() {
+		_, err := rt.ReplaceActive(context.Background(), "candidate")
+		replaced <- err
+	}()
+	<-previous.entered
+	signals <- syscall.SIGTERM
+	select {
+	case <-candidate.waitCh:
+	case <-time.After(5 * time.Second):
+		close(previous.release)
+		t.Fatal("shutdown did not drain the candidate while the old worker was draining")
+	}
+	close(previous.release)
+	if err := <-replaced; err != nil {
+		t.Fatal(err)
+	}
+	if err := <-ran; err != nil {
+		t.Fatal(err)
+	}
+	if !candidate.drained || !previous.drained {
+		t.Fatalf("candidate drained=%t previous drained=%t", candidate.drained, previous.drained)
+	}
+}
+
+func TestSupervisorShutdownUsesAlreadyPublishedWorker(t *testing.T) {
+	initial, replacement := newFakeSupervisorWorker(101), newFakeSupervisorWorker(202)
+	rt := &supervisorRuntime{stopTimeout: time.Second}
+	// Release control starts accepting requests before Run.
+	rt.setActive(&supervisorWorkerGeneration{id: 2, worker: replacement})
+	signals := make(chan os.Signal, 1)
+	signals <- syscall.SIGTERM
+	if err := rt.Run(&supervisorWorkerGeneration{id: 1, worker: initial}, signals); err != nil {
+		t.Fatal(err)
+	}
+	if initial.drained || !replacement.drained {
+		t.Fatalf("drained initial=%t replacement=%t", initial.drained, replacement.drained)
+	}
+}

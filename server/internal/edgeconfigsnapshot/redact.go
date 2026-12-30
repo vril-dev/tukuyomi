@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"net/url"
+	"slices"
 	"strings"
 )
 
@@ -28,6 +29,9 @@ const (
 	// redactURL keeps scheme, host and path and replaces user information and
 	// query of a URL.
 	redactURL
+	// redactFeedURL is redactURL for a URL whose path can hold a key, as those of
+	// some feed providers do. Only a response to a reader hides the path.
+	redactFeedURL
 	// redactNamedCredentials treats the matching node as a name/value map and
 	// replaces the values whose name looks like a credential.
 	redactNamedCredentials
@@ -90,8 +94,8 @@ var domainRedactions = map[string][]redaction{
 		{path: "hosts.*.challenge_secret"},
 	},
 	"ip_reputation_rules": {
-		{path: "default.feed_urls.*", kind: redactURL},
-		{path: "hosts.*.feed_urls.*", kind: redactURL},
+		{path: "default.feed_urls.*", kind: redactFeedURL},
+		{path: "hosts.*.feed_urls.*", kind: redactFeedURL},
 	},
 	"scheduled_tasks": {
 		{path: "tasks.*.env.*"},
@@ -106,7 +110,9 @@ var domainRedactions = map[string][]redaction{
 		{path: "vhosts.*.basic_auth.users.*.password_hash", keepInExport: true},
 		{path: "vhosts.*.access_rules.*.basic_auth.users.*.password_hash", keepInExport: true},
 	},
-	"sites":                        nil,
+	"sites": {
+		{path: "sites.*.default_upstream", kind: redactURL},
+	},
 	"tls_bindings":                 nil,
 	"php_runtime_inventory":        nil,
 	"psgi_runtime_inventory":       nil,
@@ -122,6 +128,18 @@ var domainRedactions = map[string][]redaction{
 	"waf_rule_assets":              nil,
 	"request_country_geoip_config": nil,
 	"request_country_mmdb_asset":   nil,
+}
+
+// DomainsWithSecrets returns the domains whose configuration may hold a secret.
+func DomainsWithSecrets() []string {
+	var domains []string
+	for domain, rules := range domainRedactions {
+		if len(rules) > 0 {
+			domains = append(domains, domain)
+		}
+	}
+	slices.Sort(domains)
+	return domains
 }
 
 // HasRedactionPolicy reports whether the secrets of the domain are listed.
@@ -238,7 +256,7 @@ func holdsMarker(kind redactKind, value any) bool {
 	if !ok {
 		return false
 	}
-	if kind == redactURL {
+	if kind == redactURL || kind == redactFeedURL {
 		return strings.Contains(text, RedactedValue)
 	}
 	return text == RedactedValue
@@ -329,8 +347,8 @@ func redactNode(kind redactKind, value any) (any, bool) {
 		if v == "" {
 			return nil, false
 		}
-		if kind == redactURL {
-			redacted := redactURLSecrets(v)
+		if kind == redactURL || kind == redactFeedURL {
+			redacted := RedactURL(v)
 			return redacted, redacted != v
 		}
 	}

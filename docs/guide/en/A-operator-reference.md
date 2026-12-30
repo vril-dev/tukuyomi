@@ -76,6 +76,8 @@ Env typically required for container startup:
 - `server.graceful_shutdown_timeout_sec`: upper bound for draining
   live connections on deploy / reload. **Force-close after the
   budget.**
+- During shutdown, the Gateway sends GOAWAY on public HTTP/2 connections
+  and waits for active streams up to the shutdown timeout.
 - `server.max_header_bytes`: upper bound for the request line and
   headers together (default 64 KiB, kept between 1 KiB and 16 MiB). The
   WAF inspects all of it, so a large value lets one request take seconds
@@ -302,9 +304,26 @@ run it, prepare an existing bucket and set
   the own two-step verification and revoke the own API tokens; every other
   change returns `403`, also with a token. An `operator` has the same rights as
   an `owner`.
+- Settings show their secrets only to whoever may change them. A `viewer` and a
+  token with the `Read only` scope see `[redacted]` in place of environment
+  values, commands and arguments of Runtime Apps and scheduled tasks, PHP values,
+  password hashes, the values of headers and query parameters that a setting adds,
+  the user information and query of URLs, and the path of feed URLs. ETags of
+  these settings are empty for them, and a configuration export made this way has
+  to be filled in before a restore. On Center the same applies to proxy rules, to
+  the configuration that a device sent, and to the scripts and the script output
+  of a deployment. The content of a deployed file needs a sign-in with write
+  access. The path of an upstream URL is shown, so keep tokens out of it.
 - Changing the password ends the user's other sessions and revokes all of the
   user's personal access tokens. A user can have 20 active tokens. Revoked and
   expired ones leave the list 30 days later, when the user creates another one.
+- Check `admin_auth_audit` for sign-ins (`signed_in` for password only or
+  `mfa_verified` for MFA), password changes (`password_changed`) and API token
+  creation and revocation (`api_token_created`, `api_token_revoked`). Only a
+  lock after ten consecutive wrong passwords adds a `password_locked` row, at
+  most one in 15 minutes for each account. The log names every address that
+  caused a lock. Unknown account names are not recorded. Sign-in still works if the audit write fails.
+  Rows stay until you delete them from the DB.
 - After 10 consecutive wrong passwords for one user name from one client
   address (one /64 for IPv6), that name is refused from that address for
   15 minutes with `429` and `Retry-After`. The sign-in and the password checks
@@ -404,6 +423,7 @@ main screens:
 | `/proxy-rules` | Direct upstream / backend pool / route editing for what Runtime Apps does not own; validate / probe / dry-run / apply / rollback |
 | `/backends` | List of direct upstream backend objects. Direct named upstreams support runtime enable / drain / disable / weight override; Runtime App generated targets live under Runtime Apps |
 | `/sites` | Site ownership and generated fallback routing with a required default upstream |
+| `GET /sites/audit` | Read site changes and rollbacks, newest first. Each entry shows the actor, settings (excluding TLS) and ETags before and after the change, and the version restored on rollback. Set `limit` to 1–100 entries (default 20). API only. |
 | `/tls` | Host/SNI TLS bindings, ACME mode, and certificate files independent of routing |
 | `/options` | Runtime inventory / optional artifacts / GeoIP / Country DB management |
 | `/runtime-apps` | Runtime listener / docroot / runtime / generated backend management for static / `php-fpm` / `psgi` apps |
@@ -719,10 +739,10 @@ requires `secure=true`.
 ### A.3.7 Dry-run
 
 In the admin UI, open the `User` screen and create a personal access token
-with the `Read and write` scope. Keep it in the environment variable
-`WAF_ADMIN_TOKEN`. The default `Read only` scope is rejected with `403`
-because this request is a `POST`. The example sends the request to a Gateway
-that listens on the default `:9090`.
+with the default `Read only` scope. Keep it in the environment variable
+`WAF_ADMIN_TOKEN`. To check a draft that is not saved yet, send it as `raw`
+with a token that has the `Read and write` scope. The example sends the request
+to a Gateway that listens on the default `:9090`.
 
 ```bash
 curl -sS \
@@ -872,6 +892,11 @@ or `ua_churn_threshold` above that limit cannot be reached.
 `paths.ip_reputation_file` defaults to `conf/ip-reputation.json`.
 
 - Supports local files and HTTP / HTTPS feeds.
+- Keep each feed at or below **8 MiB**. The Gateway skips an oversized
+  feed in full and uses the feeds it can read. If all feeds fail,
+  `fail_open` determines how the Gateway handles requests.
+- Refresh errors identify each feed by its position in `feed_urls`,
+  starting at 1. They omit the URL and the HTTP response body.
 - Inline allowlist takes precedence over feed-based blocks.
 - Validating, reading or exporting the configuration does not fetch
   feeds. The Gateway fetches them when it applies the configuration
@@ -922,13 +947,19 @@ or `ua_churn_threshold` above that limit cannot be reached.
   to file-backed audit / legacy log streams.
 - Logs and events show the names of query parameters and `[redacted]` in place of
   their values (`original_query`, `rewritten_query`, the `[WAF] Blocked` line).
-  `observability.request_log.query_values=true` keeps the values. The text that a
+  `observability.request_log.query_values=true` keeps the values, except those that
+  a query rewrite of the route adds. The text that a
   WAF rule matched (`matched_value`) stays by default, because the false positive
   tuning needs it, and can hold a password or a token that a client sent;
   `observability.request_log.matched_values=false` replaces it too. Both are under
   **Settings > Observability** and apply to new entries after a restart. The
   security audit has its own settings.
+- The user information and the query of `selected_upstream_url` are `[redacted]`,
+  also in lines stored by earlier versions.
 - Optional OTLP tracing under `observability.tracing`.
+- The server span records `101` for a successful Upgrade. If the proxy
+  takes over the connection but cannot send the response, the span omits
+  the status code.
 
 ### A.5.8 Notifications
 
@@ -1167,7 +1198,13 @@ Behavior:
 - A per-host cache scope **does not merge with the default scope**;
   on a match it **replaces** it.
 - A matched response can be stored in the internal file-backed cache.
-- The bounded **L1 memory cache** can be enabled.
+- The Gateway streams cached responses from disk. Transfers in progress
+  continue after you clear the cache.
+- Enable `memory_enabled` to also keep responses whose bodies fit within
+  `memory_max_bytes` in the L1 memory cache.
+- A response remains eligible for caching if the client disconnects just
+  after the Gateway sends all `Content-Length` bytes without a transfer
+  error.
 - `POST /tukuyomi-api/cache-store/clear` clears everything
   immediately.
 - Validating the cache store settings does not create `store_dir`. The

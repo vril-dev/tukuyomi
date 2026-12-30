@@ -14,7 +14,35 @@ const marker = "[redacted]"
 // stay, because they tell which page was asked for and which input a rule
 // matched. A parameter without "=" may be a token, so it counts as a value.
 func Query(raw string) string {
-	if raw == "" || config.RequestLogQueryValues {
+	if config.RequestLogQueryValues {
+		return raw
+	}
+	return QueryNames(raw)
+}
+
+// RewrittenQuery is Query for a query string to which the configuration added
+// parameters. Their values can be secrets of the operator, so only what the
+// client sent itself follows the setting.
+func RewrittenQuery(raw, sent string) string {
+	if !config.RequestLogQueryValues {
+		return QueryNames(raw)
+	}
+	fromClient := map[string]bool{}
+	for part := range strings.SplitSeq(sent, "&") {
+		fromClient[part] = true
+	}
+	parts := strings.Split(raw, "&")
+	for i, part := range parts {
+		if !fromClient[part] {
+			parts[i] = QueryNames(part)
+		}
+	}
+	return strings.Join(parts, "&")
+}
+
+// QueryNames is Query without the setting that keeps the values.
+func QueryNames(raw string) string {
+	if raw == "" {
 		return raw
 	}
 	parts := strings.Split(raw, "&")

@@ -17,6 +17,7 @@ import (
 	"sync"
 	"sync/atomic"
 	"testing"
+	"testing/iotest"
 	"testing/synctest"
 	"time"
 
@@ -1412,7 +1413,24 @@ func TestUpstreamHealthMonitorStatusFollowsRequests(t *testing.T) {
 	}
 
 	tracker.ReleaseTarget(keyA)
+	// The answer to a request that was sent before the failure.
 	tracker.RecordPassiveSuccess(keyA, http.StatusOK)
+	if got := byKey("late success"); got.CircuitState != "open" || got.EffectiveSelectable || got.Healthy {
+		t.Fatalf("after a late success status=%+v", got)
+	}
+
+	tracker.mu.Lock()
+	for _, backend := range tracker.backends {
+		if backend.Key == keyA {
+			backend.CircuitReopenAt, backend.PassiveRetryAt = time.Now().UTC(), time.Now().UTC()
+		}
+	}
+	tracker.mu.Unlock()
+	if _, ok := tracker.AcquireTarget(keyA); !ok {
+		t.Fatal("AcquireTarget refused the trial after the wait")
+	}
+	tracker.RecordPassiveSuccess(keyA, http.StatusOK)
+	tracker.ReleaseTarget(keyA)
 	if got := byKey("recovery"); got.InFlight != 0 || got.CircuitState != "" || !got.EffectiveSelectable {
 		t.Fatalf("after recovery status=%+v", got)
 	}
@@ -2044,5 +2062,158 @@ func TestProxyPassiveHealthRetryLeavesActiveHealthChecks(t *testing.T) {
 	cfg.HealthCheckPath = "/healthz"
 	if proxyBackendSelectableLocked(cfg, backend, now) {
 		t.Fatal("ejected backend with an active health check was selected")
+	}
+}
+
+// A broken body ejects the backend also while other requests to it still wait
+// for their headers.
+func TestProxyPassiveBodyFailureOutlivesEarlierRequests(t *testing.T) {
+	for _, settings := range []string{`"circuit_breaker_enabled":true,`, ``} {
+		synctest.Test(t, func(t *testing.T) {
+			p := newPassiveRetryProxyForTest(t, settings)
+			release := make(chan struct{})
+			p.transport.transports["test"] = testRoundTripperFunc(func(r *http.Request) (*http.Response, error) {
+				if r.Header.Get("Slow") != "" {
+					<-release
+					return &http.Response{Request: r, StatusCode: 200, Body: io.NopCloser(strings.NewReader("ok"))}, nil
+				}
+				return &http.Response{Request: r, StatusCode: 200, Body: io.NopCloser(iotest.ErrReader(io.ErrUnexpectedEOF))}, nil
+			})
+			send := func(slow bool) error {
+				req, err := p.route(context.Background())
+				if err != nil {
+					return err
+				}
+				if slow {
+					req.Header.Set("Slow", "1")
+				}
+				res, err := p.transport.RoundTrip(req)
+				if err != nil {
+					return err
+				}
+				_, err = io.ReadAll(res.Body)
+				_ = res.Body.Close()
+				return err
+			}
+			slow := make(chan error, 1)
+			go func() { slow <- send(true) }()
+			synctest.Wait()
+			if err := send(false); !errors.Is(err, io.ErrUnexpectedEOF) {
+				t.Fatalf("broken body: %v", err)
+			}
+			close(release)
+			if err := <-slow; err != nil {
+				t.Fatalf("slow request: %v", err)
+			}
+			status, _ := p.tracker.BackendStatusByKey(p.key)
+			if status.Healthy || status.PassiveFailures != 0 || (settings != "") != (status.CircuitState == "open") {
+				t.Fatalf("%s after the slow request: status=%+v", settings, status)
+			}
+			time.Sleep(proxyCircuitOpenDuration(p.cfg))
+			release = make(chan struct{})
+			close(release)
+			if err := send(true); err != nil {
+				t.Fatalf("trial: %v", err)
+			}
+			if status, _ := p.tracker.BackendStatusByKey(p.key); !status.Healthy || status.CircuitState != "" {
+				t.Fatalf("%s after the trial: status=%+v", settings, status)
+			}
+		})
+	}
+}
+
+func TestProxyPassiveBodyFailuresSurviveReload(t *testing.T) {
+	for _, fast := range []bool{false, true} {
+		t.Run(fmt.Sprintf("fast=%t", fast), func(t *testing.T) {
+			p := newPassiveRetryProxyForTest(t, `"circuit_breaker_enabled":true,`)
+			p.prepared = fast
+			p.cfg.PassiveFailureThreshold = 2
+			if err := p.tracker.Update(p.cfg); err != nil {
+				t.Fatal(err)
+			}
+			var bodyErr error
+			p.transport.transports["test"] = testRoundTripperFunc(func(r *http.Request) (*http.Response, error) {
+				var body io.Reader = strings.NewReader("ok")
+				if bodyErr != nil {
+					body = io.MultiReader(body, iotest.ErrReader(bodyErr))
+				}
+				return &http.Response{Request: r, StatusCode: 200, Body: io.NopCloser(body)}, nil
+			})
+			for i, outcome := range []error{io.ErrUnexpectedEOF, nil, io.ErrUnexpectedEOF, nativeHTTP2StreamError{StreamID: 1, Code: http2.ErrCodeInternal}} {
+				bodyErr = outcome
+				req, err := p.route(context.Background())
+				if err != nil {
+					t.Fatal(err)
+				}
+				res, err := p.transport.RoundTrip(req)
+				if err != nil {
+					t.Fatal(err)
+				}
+				if _, err = io.ReadAll(res.Body); !errors.Is(err, outcome) {
+					t.Fatalf("read=%v want %v", err, outcome)
+				}
+				_, _ = res.Body.Read(make([]byte, 1))
+				_ = res.Body.Close()
+				if i == 2 {
+					if err := p.tracker.Update(p.cfg); err != nil {
+						t.Fatal(err)
+					}
+				}
+				b := p.tracker.backendsSnapshot()[0]
+				if b.Healthy != (i < 3) || (b.CircuitState == "open") != (i == 3) || b.PassiveFailures != 0 || b.InFlight != 0 {
+					t.Fatalf("step=%d healthy=%t circuit=%q header failures=%d in flight=%d", i, b.Healthy, b.CircuitState, b.PassiveFailures, b.InFlight)
+				}
+			}
+			if got := p.tracker.metrics.Snapshot().Upstreams[0].PassiveFailuresTransportTotal; got != 3 {
+				t.Fatalf("transport failures=%d", got)
+			}
+		})
+	}
+}
+
+func TestProxyPassiveBodyIgnoresCancellation(t *testing.T) {
+	for _, cause := range []string{"client", "attempt deadline", "canceled read", "closed", "upgrade"} {
+		t.Run(cause, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				p := newPassiveRetryProxyForTest(t, `"retry_attempts":1,"retry_per_try_timeout_ms":100,`)
+				p.transport.transports["test"] = testRoundTripperFunc(func(r *http.Request) (*http.Response, error) {
+					code := 200
+					var err error = io.ErrUnexpectedEOF
+					if cause == "canceled read" {
+						err = context.Canceled
+					}
+					if cause == "upgrade" {
+						code = 101
+					}
+					return &http.Response{Request: r, StatusCode: code, Body: io.NopCloser(iotest.ErrReader(err))}, nil
+				})
+				ctx, cancel := context.WithCancel(context.Background())
+				defer cancel()
+				req, err := p.route(ctx)
+				if err != nil {
+					t.Fatal(err)
+				}
+				res, err := p.transport.RoundTrip(req)
+				if err != nil {
+					t.Fatal(err)
+				}
+				switch cause {
+				case "client":
+					cancel()
+				case "closed":
+					_ = res.Body.Close()
+				case "attempt deadline":
+					time.Sleep(101 * time.Millisecond)
+					if !errors.Is(res.Request.Context().Err(), context.DeadlineExceeded) || ctx.Err() != nil {
+						t.Fatal("attempt deadline not reached")
+					}
+				}
+				_, _ = io.ReadAll(res.Body)
+				_ = res.Body.Close()
+				if b := p.tracker.backendsSnapshot()[0]; !b.Healthy || b.InFlight != 0 || b.LastError != "" {
+					t.Fatalf("unexpected backend state %+v", b)
+				}
+			})
+		})
 	}
 }

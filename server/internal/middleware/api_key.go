@@ -68,11 +68,12 @@ func adminAuthWithResolver(resolver AdminAuthResolver, allowDisabled bool) gin.H
 				c.AbortWithStatusJSON(http.StatusForbidden, gin.H{"error": "admin password change required before continuing"})
 				return
 			}
-			if !adminPrincipalAllowsMethod(result.Principal, c.Request.Method) {
+			reads := adminRequestReads(c.Request.Method, c.FullPath())
+			if !adminPrincipalAllowsRequest(result.Principal, reads) {
 				c.AbortWithStatusJSON(http.StatusForbidden, gin.H{"error": "admin token scope does not allow this request"})
 				return
 			}
-			if !adminRoleAllowsRequest(result.Principal, c.Request.Method, c.FullPath()) {
+			if !adminRoleAllowsRequest(result.Principal, reads, c.FullPath()) {
 				c.AbortWithStatusJSON(http.StatusForbidden, gin.H{"error": "admin role does not allow this request"})
 				return
 			}
@@ -85,12 +86,23 @@ func adminAuthWithResolver(resolver AdminAuthResolver, allowDisabled bool) gin.H
 	}
 }
 
-func adminPrincipalAllowsMethod(principal adminauth.Principal, method string) bool {
+// AdminMayWrite reports whether the signed-in user or token may change the
+// configuration. A request that needed no sign-in has no such limit.
+func AdminMayWrite(c *gin.Context) bool {
+	value, ok := c.Get("tukuyomi.admin_principal")
+	if !ok {
+		return true
+	}
+	principal, ok := value.(adminauth.Principal)
+	return ok && adminPrincipalAllowsRequest(principal, false) && adminRoleAllowsRequest(principal, false, "")
+}
+
+func adminPrincipalAllowsRequest(principal adminauth.Principal, reads bool) bool {
 	if principal.AuthKind != adminauth.AuthKindToken {
 		return true
 	}
 	required := "admin:write"
-	if isAdminReadMethod(method) {
+	if reads {
 		required = "admin:read"
 	}
 	for _, scope := range principal.Scopes {
@@ -117,11 +129,33 @@ var viewerOwnAccountRoutes = []string{
 
 // adminRoleAllowsRequest limits a viewer to reads and to
 // viewerOwnAccountRoutes. An operator has the rights of an owner.
-func adminRoleAllowsRequest(principal adminauth.Principal, method string, route string) bool {
-	if principal.Role != adminauth.AdminRoleViewer || isAdminReadMethod(method) {
+func adminRoleAllowsRequest(principal adminauth.Principal, reads bool, route string) bool {
+	if principal.Role != adminauth.AdminRoleViewer || reads {
 		return true
 	}
 	for _, suffix := range viewerOwnAccountRoutes {
+		if strings.HasSuffix(route, suffix) {
+			return true
+		}
+	}
+	return false
+}
+
+// adminReadPostRoutes are the routes that take a request body but only read.
+var adminReadPostRoutes = []string{
+	"/proxy-rules/dry-run",
+}
+
+// adminRequestReads reports whether a request leaves the configuration and the
+// runtime as they are.
+func adminRequestReads(method string, route string) bool {
+	if isAdminReadMethod(method) {
+		return true
+	}
+	if method != http.MethodPost {
+		return false
+	}
+	for _, suffix := range adminReadPostRoutes {
 		if strings.HasSuffix(route, suffix) {
 			return true
 		}

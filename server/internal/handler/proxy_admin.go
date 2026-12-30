@@ -9,6 +9,7 @@ import (
 	"github.com/gin-gonic/gin"
 
 	"tukuyomi/internal/config"
+	"tukuyomi/internal/middleware"
 )
 
 type proxyRulesPutBody struct {
@@ -78,7 +79,7 @@ func appendProxyRulesAudit(c *gin.Context, entry proxyRulesAuditEntry) {
 
 func readProxyRulesAudit(limit int) ([]proxyRulesAuditEntry, error) {
 	if store := getLogsStatsStore(); store != nil {
-		return store.readProxyRulesConfigAudit(limit)
+		return store.readConfigAudit(proxyConfigDomain, limit)
 	}
 
 	path := strings.TrimSpace(config.ProxyAuditFile)
@@ -92,7 +93,7 @@ func parseProxyRulesAuditLimit(raw string) int {
 	return parseAdminAuditLimit(raw)
 }
 
-func (s *wafEventStore) readProxyRulesConfigAudit(limit int) ([]proxyRulesAuditEntry, error) {
+func (s *wafEventStore) readConfigAudit(domain string, limit int) ([]proxyRulesAuditEntry, error) {
 	if s == nil || s.db == nil {
 		return []proxyRulesAuditEntry{}, nil
 	}
@@ -106,7 +107,7 @@ func (s *wafEventStore) readProxyRulesConfigAudit(limit int) ([]proxyRulesAuditE
 		  WHERE domain = ? AND source IN (?, ?)
 		  ORDER BY generation DESC
 		  LIMIT ?`,
-		proxyConfigDomain,
+		domain,
 		configVersionSourceApply,
 		configVersionSourceRollback,
 		clampAdminAuditLimit(limit),
@@ -133,7 +134,7 @@ func (s *wafEventStore) readProxyRulesConfigAudit(limit int) ([]proxyRulesAuditE
 
 	entries := make([]proxyRulesAuditEntry, 0, len(records))
 	for _, rec := range records {
-		entry, err := s.proxyRulesAuditEntryFromConfigVersion(rec)
+		entry, err := s.configAuditEntryFromVersion(rec)
 		if err != nil {
 			return nil, err
 		}
@@ -142,8 +143,22 @@ func (s *wafEventStore) readProxyRulesConfigAudit(limit int) ([]proxyRulesAuditE
 	return entries, nil
 }
 
-func (s *wafEventStore) proxyRulesAuditEntryFromConfigVersion(rec configVersionRecord) (proxyRulesAuditEntry, error) {
-	afterCfg, err := s.loadProxyConfigVersion(rec.VersionID)
+func (s *wafEventStore) configAuditEntryFromVersion(rec configVersionRecord) (proxyRulesAuditEntry, error) {
+	loadRaw := func(versionID int64) (string, error) {
+		if rec.Domain == siteConfigDomain {
+			cfg, err := s.loadSiteConfigVersion(versionID)
+			if err != nil {
+				return "", err
+			}
+			return mustJSON(cfg), nil
+		}
+		cfg, err := s.loadProxyConfigVersion(versionID)
+		if err != nil {
+			return "", err
+		}
+		return mustJSON(cfg), nil
+	}
+	afterRaw, err := loadRaw(rec.VersionID)
 	if err != nil {
 		return proxyRulesAuditEntry{}, err
 	}
@@ -151,33 +166,33 @@ func (s *wafEventStore) proxyRulesAuditEntryFromConfigVersion(rec configVersionR
 	entry := proxyRulesAuditEntry{
 		TS:        configVersionAuditTimestamp(rec),
 		Service:   "coraza",
-		Event:     proxyRulesAuditEventFromSource(rec.Source),
+		Event:     configAuditEventFromSource(rec.Domain, rec.Source),
 		Actor:     proxyRulesAuditActorFromVersion(rec.Actor),
 		PrevETag:  "",
 		NextETag:  rec.ETag,
 		BeforeRaw: "{}\n",
-		AfterRaw:  mustJSON(afterCfg),
+		AfterRaw:  afterRaw,
 	}
 
 	if rec.ParentVersionID > 0 {
-		parent, found, err := s.loadConfigVersionRecord(proxyConfigDomain, rec.ParentVersionID)
+		parent, found, err := s.loadConfigVersionRecord(rec.Domain, rec.ParentVersionID)
 		if err != nil {
 			return proxyRulesAuditEntry{}, err
 		}
 		if found {
 			entry.PrevETag = parent.ETag
 		}
-		beforeCfg, err := s.loadProxyConfigVersion(rec.ParentVersionID)
+		beforeRaw, err := loadRaw(rec.ParentVersionID)
 		if err != nil {
 			return proxyRulesAuditEntry{}, err
 		}
-		entry.BeforeRaw = mustJSON(beforeCfg)
+		entry.BeforeRaw = beforeRaw
 	}
 
 	if rec.Source == configVersionSourceRollback {
 		restored := rec.RestoredFromVersionID
 		if restored > 0 {
-			restoredRec, found, err := s.loadConfigVersionRecord(proxyConfigDomain, restored)
+			restoredRec, found, err := s.loadConfigVersionRecord(rec.Domain, restored)
 			if err != nil {
 				return proxyRulesAuditEntry{}, err
 			}
@@ -217,7 +232,13 @@ func (s *wafEventStore) loadConfigVersionRecord(domain string, versionID int64) 
 	return rec, true, nil
 }
 
-func proxyRulesAuditEventFromSource(source string) string {
+func configAuditEventFromSource(domain, source string) string {
+	if domain == siteConfigDomain {
+		if strings.TrimSpace(source) == configVersionSourceRollback {
+			return "sites_rollback"
+		}
+		return "sites_apply"
+	}
 	if strings.TrimSpace(source) == configVersionSourceRollback {
 		return "proxy_rules_rollback"
 	}
@@ -362,6 +383,12 @@ func DryRunProxyRulesHandler(c *gin.Context) {
 	}
 	if !strings.HasPrefix(path, "/") {
 		path = "/" + path
+	}
+
+	// Checking a draft reads the files that it names.
+	if strings.TrimSpace(in.Raw) != "" && !middleware.AdminMayWrite(c) {
+		c.JSON(http.StatusForbidden, gin.H{"error": "checking a draft needs a sign-in with write access"})
+		return
 	}
 
 	var (

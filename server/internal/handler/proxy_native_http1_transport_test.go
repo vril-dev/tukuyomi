@@ -16,6 +16,7 @@ import (
 	"sync/atomic"
 	"syscall"
 	"testing"
+	"testing/synctest"
 	"time"
 )
 
@@ -1496,4 +1497,130 @@ func BenchmarkNativeHTTP1(b *testing.B) {
 			}
 		})
 	}
+}
+
+// A retry that needs a new connection waits for a slot at the limit. The slot
+// comes back as an idle connection.
+func TestNativeHTTP1TransportRetryTakesSlotOfReturnedConn(t *testing.T) {
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer ln.Close()
+	rt, err := buildProxyNativeHTTP1Transport(ProxyRulesConfig{MaxConnsPerHost: 1}, proxyTransportProfile{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	key := nativeHTTP1ConnKey{scheme: "http", address: ln.Addr().String()}
+	held, err := rt.acquireConn(t.Context(), key, "127.0.0.1", false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+	defer cancel()
+	var retry *nativeHTTP1PooledConn
+	done := make(chan error, 1)
+	go func() {
+		var err error
+		retry, err = rt.acquireConn(ctx, key, "127.0.0.1", true)
+		done <- err
+	}()
+	for waiting := 0; waiting == 0; time.Sleep(time.Millisecond) {
+		rt.mu.Lock()
+		waiting = len(rt.waiters[key])
+		rt.mu.Unlock()
+	}
+	rt.releaseConn(held, true)
+	if err := <-done; err != nil {
+		t.Fatalf("retry: %v", err)
+	}
+	if retry == held || rt.active[key] != 1 || rt.totalIdle != 0 {
+		t.Fatalf("same connection=%t active=%d idle=%d", retry == held, rt.active[key], rt.totalIdle)
+	}
+	rt.releaseConn(retry, false)
+	if len(rt.active) != 0 {
+		t.Fatalf("active=%v after the last release", rt.active)
+	}
+}
+
+func TestNativeHTTP1TransportExpiresIdlePool(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		rt, err := buildProxyNativeHTTP1Transport(ProxyRulesConfig{IdleConnTimeout: 10}, proxyTransportProfile{})
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer rt.CloseIdleConnections()
+		key := nativeHTTP1ConnKey{}
+		rt.active[key] = 3
+		for range 3 {
+			conn, peer := net.Pipe()
+			defer peer.Close()
+			rt.releaseConn(&nativeHTTP1PooledConn{key: key, conn: conn}, true)
+		}
+		time.Sleep(9 * time.Second)
+		pc := rt.takeIdleConn(key)
+		if pc == nil {
+			t.Fatal("no connection before timeout")
+		}
+		rt.releaseConn(pc, true)
+		time.Sleep(2 * time.Second)
+		synctest.Wait()
+		rt.mu.Lock()
+		reused := rt.totalIdle == 1 && rt.active[key] == 1 && rt.idle[key][0] == pc
+		rt.mu.Unlock()
+		if !reused {
+			t.Fatal("only the reused connection should remain idle")
+		}
+		time.Sleep(9 * time.Second)
+		synctest.Wait()
+		rt.mu.Lock()
+		defer rt.mu.Unlock()
+		if rt.totalIdle != 0 || len(rt.active) != 0 || len(rt.idle) != 0 {
+			t.Fatalf("idle=%d active=%v", rt.totalIdle, rt.active)
+		}
+	})
+}
+
+func TestNativeHTTP1TransportRetirementDuringRequest(t *testing.T) {
+	rt, err := buildProxyNativeHTTP1Transport(ProxyRulesConfig{}, proxyTransportProfile{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	conn, peer := net.Pipe()
+	defer peer.Close()
+	defer conn.Close()
+	key := nativeHTTP1ConnKey{}
+	rt.active[key] = 1
+	rt.CloseIdleConnections()
+	rt.releaseConn(&nativeHTTP1PooledConn{key: key, conn: conn}, true)
+	if rt.totalIdle != 0 || len(rt.active) != 0 {
+		t.Fatalf("idle=%d active=%v", rt.totalIdle, rt.active)
+	}
+	if _, err := peer.Read(make([]byte, 1)); err != io.EOF {
+		t.Fatalf("peer read: %v", err)
+	}
+}
+
+func TestNativeHTTP1ConnectionAvailableBeforeWait(t *testing.T) {
+	rt, err := buildProxyNativeHTTP1Transport(ProxyRulesConfig{MaxConnsPerHost: 1}, proxyTransportProfile{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer rt.CloseIdleConnections()
+	key := nativeHTTP1ConnKey{}
+	rt.active[key] = 1
+	if rt.takeIdleConn(key) != nil {
+		t.Fatal("unexpected idle connection")
+	}
+	conn, peer := net.Pipe()
+	defer peer.Close()
+	pc := &nativeHTTP1PooledConn{key: key, conn: conn}
+	rt.releaseConn(pc, true)
+	if waiter, dial, err := rt.reserveConnOrWait(t.Context(), key); err != nil || dial || waiter != nil {
+		t.Fatalf("waiter=%v dial=%t err=%v, want another lookup", waiter, dial, err)
+	}
+	if rt.takeIdleConn(key) != pc {
+		t.Fatal("lost idle connection")
+	}
+	rt.releaseConn(pc, false)
 }

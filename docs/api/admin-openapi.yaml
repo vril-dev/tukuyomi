@@ -1142,8 +1142,8 @@ paths:
     post:
       tags: [proxy-routing]
       summary: Resolve host and path to the selected route without sending traffic
-      description: The dry-run result includes the selected backend reference and resolved final URL. `action.backend_pool` selection is scoped to the current pool members, while `action.upstream` resolves through configured upstream names only.
-      security: *AdminWriteSecurity
+      description: The dry-run result includes the selected backend reference and resolved final URL. `action.backend_pool` selection is scoped to the current pool members, while `action.upstream` resolves through configured upstream names only. A request without `raw` checks the saved rules and needs read access. A draft in `raw` needs write access.
+      security: *AdminReadSecurity
       requestBody:
         required: true
         content:
@@ -1316,6 +1316,27 @@ paths:
           $ref: '#/components/responses/Unprocessable'
         '428':
           $ref: '#/components/responses/PreconditionRequired'
+
+  /tukuyomi-api/sites/audit:
+    get:
+      tags: [sites]
+      summary: Read recent changes and rollbacks of the site configuration, newest first
+      parameters:
+        - name: limit
+          in: query
+          description: Number of entries
+          schema:
+            type: integer
+            minimum: 1
+            maximum: 100
+            default: 20
+      responses:
+        '200':
+          description: Audit entries
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/AdditionalPropertiesObject'
 
   /tukuyomi-api/sites/validate:
     post:

@@ -13,6 +13,7 @@ import (
 	"sort"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 
 	"tukuyomi/internal/bypassconf"
@@ -27,6 +28,9 @@ import (
 // receives the rule file and the body schemas inside its WAF rule bundle.
 
 var (
+	// Assignment and deployment records are written in separate transactions.
+	openAPIRuleSetDeploymentMu sync.Mutex
+
 	ErrOpenAPIRuleSetNotFound       = errors.New("openapi rule set not found")
 	ErrOpenAPIRuleSetExists         = errors.New("openapi rule set already exists")
 	ErrOpenAPIRuleSetInvalid        = errors.New("invalid openapi rule set request")
@@ -405,6 +409,9 @@ func LoadOpenAPIRuleSetRevision(ctx context.Context, ruleSetID, revisionID int64
 
 // DeleteOpenAPIRuleSet removes a rule set that no device carries.
 func DeleteOpenAPIRuleSet(ctx context.Context, ruleSetID int64) error {
+	openAPIRuleSetDeploymentMu.Lock()
+	defer openAPIRuleSetDeploymentMu.Unlock()
+
 	if ruleSetID <= 0 {
 		return ErrOpenAPIRuleSetNotFound
 	}
@@ -450,6 +457,9 @@ func RemoveOpenAPIRuleSetFromDevice(ctx context.Context, in OpenAPIRuleSetDeploy
 }
 
 func changeOpenAPIRuleSetOnDevice(ctx context.Context, in OpenAPIRuleSetDeploy, remove bool) (OpenAPIRuleSetDeployResult, error) {
+	openAPIRuleSetDeploymentMu.Lock()
+	defer openAPIRuleSetDeploymentMu.Unlock()
+
 	in.DeviceID = strings.TrimSpace(in.DeviceID)
 	in.Reason = clampString(in.Reason, 512)
 	in.Actor = clampString(in.Actor, 128)

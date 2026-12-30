@@ -319,7 +319,8 @@ func postAdminPasswordLoginWithCookieNames(c *gin.Context, req adminLoginRequest
 	if !acquireAdminPasswordCheck(c, passwordChecks) {
 		return
 	}
-	if !reserveAdminPasswordAttempt(c, attemptName, now) {
+	last, allowed := reserveAdminPasswordAttempt(c, attemptName, now)
+	if !allowed {
 		passwordChecks.Release()
 		return
 	}
@@ -327,6 +328,10 @@ func postAdminPasswordLoginWithCookieNames(c *gin.Context, req adminLoginRequest
 		defer passwordChecks.Release()
 		return store.authenticateAdminPassword(identifier, req.Password, now)
 	}()
+	if last && !ok && !adminguard.PasswordLockedUntil(c.Request, attemptName, now).IsZero() {
+		user, _, _ := store.loadAdminUserForLogin(attemptName)
+		recordAdminPasswordLocked(c, store, user, string(adminauth.AuthKindSession), "", now)
+	}
 	if err != nil {
 		clearAdminAuthCookiesWithNames(c, cookieNames)
 		if errors.Is(err, errAdminAuthDisabledUser) || errors.Is(err, adminauth.ErrInvalidPassword) || errors.Is(err, adminauth.ErrInvalidPasswordHash) || errors.Is(err, adminauth.ErrUnsupportedPasswordHash) {
@@ -369,28 +374,29 @@ func postAdminPasswordLoginWithCookieNames(c *gin.Context, req adminLoginRequest
 		})
 		return
 	}
-	sessionToken, csrfToken, expiresAt, sessionID, err := store.createAdminSession(principal, config.AdminSessionTTL, now)
+	sessionToken, csrfToken, expiresAt, sessionID, err := store.createAdminSession(principal, config.CurrentCenterSessionSettings().AdminSessionTTL, now)
 	if err != nil {
 		c.JSON(http.StatusInternalServerError, gin.H{"error": "failed to issue admin session"})
 		return
 	}
 	principal.CredentialID = formatAdminCredentialID(sessionID)
 	adminauth.SetCookiesWithNames(c.Writer, cookieNames, sessionToken, csrfToken, expiresAt, requestIsHTTPS(c))
+	recordAdminAuthAuditBestEffort(store, adminAuthAuditEventSignedIn, adminUserRecord{UserID: principal.UserID, Username: principal.Username}, string(adminauth.AuthKindSession), principal.CredentialID, true, c.ClientIP(), c.Request.UserAgent(), nil, now)
 	c.JSON(http.StatusOK, adminLoginSessionResponse(principal, expiresAt, cookieNames, c, nil))
 }
 
 // reserveAdminPasswordAttempt counts a password check for name and the client
 // address, or answers a locked pair.
-func reserveAdminPasswordAttempt(c *gin.Context, name string, now time.Time) bool {
+func reserveAdminPasswordAttempt(c *gin.Context, name string, now time.Time) (last, allowed bool) {
 	lockedUntil, last := adminguard.ReservePasswordAttempt(c.Request, name, now)
 	if !lockedUntil.IsZero() {
 		writeAdminPasswordLocked(c, lockedUntil, now)
-		return false
+		return false, false
 	}
 	if last {
 		log.Printf("[ADMIN][PASSWORD_CHECK][WARN] %d password attempts in a row from %s for one user name: unless the last one is correct, passwords for it are refused from there for %s", adminguard.PasswordMaxFailedAttempts, adminguard.ClientIP(c.Request), adminguard.PasswordLockDuration)
 	}
-	return true
+	return last, true
 }
 
 func writeAdminPasswordLocked(c *gin.Context, until time.Time, now time.Time) {

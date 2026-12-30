@@ -711,7 +711,7 @@ func shouldReturnNotModifiedForStatic(r *http.Request, etag string, modTime time
 	if err != nil {
 		return false
 	}
-	return !modTime.After(ims.Add(time.Second))
+	return !modTime.After(ims)
 }
 
 type staticRangeResult int

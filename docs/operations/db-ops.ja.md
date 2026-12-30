@@ -15,6 +15,14 @@ make db-migrate
 このターゲットはローカルバイナリをビルドし、通常起動と同じ `config.json` を読み込み、設定済みドライバ用の組み込み SQL マイグレーションを golang-migrate で適用します。
 現在のスキーマバージョンと dirty フラグは `schema_migrations` に記録され、リスナーやランタイムの同期ループは起動しません。
 
+MySQL でも名前の大文字と小文字やアクセント記号の有無を区別できます。たとえば
+環境変数の `PATH` と `Path` を別々に保存できます。
+起動時と `make db-migrate` の実行時に、サイト、Runtime App、定期タスクの名前、
+PHP の設定名、環境変数名の列を確認し、必要なら照合順序を `utf8mb4_bin` に
+変更します。この変更には `ALTER TABLE` を実行できる権限が必要です。
+スキーマのバージョンは 47 のままです。定期タスクの名前は小文字に統一します。
+PSGI 同士、daemon 同士では大文字と小文字だけが違う名前は使えません。
+
 マイグレーション後に CRS をインストール／更新し、WAF ルールアセットを DB へインポートします。
 
 ```bash
@@ -41,11 +49,16 @@ make db-import
 
 `make db-import` は先に `db-migrate` を実行し、その後にシード／エクスポート素材をバージョン管理された正規化済み DB テーブルへインポートします。`config.json` は組み込みデフォルト適用後の `app_config` シードとして読み込まれますが、同梱設定は意図的に `storage` のブートストラップブロックのみを保持します。`conf/proxy.json` などの設定済みランタイムファイルがあればそちらが優先され、無い場合は `seeds/conf/config-bundle.json` の同梱本番シードを読み込んだうえで、互換デフォルトへフォールバックします。`sites`、`vhosts`、`scheduled_tasks`、`upstream_runtime`、PHP-FPM/PSGI ランタイムインベントリなどのランタイムドメインは、それぞれの機能テーブルへインポートされます。インポート後は、それらの DB レコードを正として扱います。
 
+取り込む前に `vhosts` を確認してください。`runtime_id` を指定する場合は
+`mode` も必要です。PSGI 同士、daemon 同士で、大文字と小文字だけが違う
+名前があれば、一方の名前を変えてください。`vhosts` の検証で止まっても、
+それまでに取り込んだ設定は DB に残ります。
+
 バンドルルート以外からインポートコマンドを実行する場合は、`WAF_DB_IMPORT_SEED_BUNDLE_FILE` に config bundle のパスを指定してください。
 
 Gateway Status の `Download config` は、この seed／restore 用 bundle format を出力します。この export は、署名付きステータスポーリングで Center へ送る config snapshot とは意図的に分けています。Center snapshot は fleet status payload であり、import seed ではありません。
 
-このファイルでは、秘密の値は `[redacted]` になります。対象は、[通知](operator-reference.ja.md#通知)に挙げた値、ボット防御の `challenge_secret`、プロキシの URL・ヘッダー・クエリ書き換えに含まれる認証情報、IP レピュテーションのフィード URL に含まれる認証情報、Runtime App とスケジュールタスクの `env` の値、アプリ設定の秘密の値です。コマンド、引数、PHP の値、Basic 認証のハッシュは、復元に要るため残ります。ファイルは機密として扱ってください。インポートする前に、`[redacted]` をすべて実際の値に置き換えます。残っていると `make db-import` は取り込まず、残っている場所を一覧で示します。
+このファイルでは、秘密の値は `[redacted]` になります。対象は、[通知](operator-reference.ja.md#通知)に挙げた値、ボット防御の `challenge_secret`、プロキシとサイトの URL・ヘッダー・クエリ書き換えに含まれる認証情報、IP レピュテーションのフィード URL に含まれる認証情報、Runtime App とスケジュールタスクの `env` の値、アプリ設定の秘密の値です。コマンド、引数、PHP の値、Basic 認証のハッシュは、復元に要るため残ります。ファイルは機密として扱ってください。インポートする前に、`[redacted]` をすべて実際の値に置き換えます。残っていると `make db-import` は取り込まず、残っている場所を一覧で示します。
 
 ## ドライバの選択
 
@@ -189,6 +202,11 @@ data/persistent/log-archives/waf/yyyy=<YYYY>/mm=<MM>/dd=<DD>/part-000001.ndjson.
 アーカイブが有効なとき、期限を過ぎた row を DB から削除するのは
 `tukuyomi-waf-log-archive` タスクだけです。Scheduled Tasks を動かしていない
 環境では、期限を過ぎた row は削除されません。
+
+`[WAF_EVENT][WARN]` に `tukuyomi-waf-log-archive` が出たら、タスクの実行状況と
+保存先の空き容量を確認してください。保持期間の終了から 2 日を超えてイベントが
+DB に残っていると、ログの取り込みや同期の際に、警告を 1 分に 1 回まで出します。
+アーカイブが完了するまで、イベントは DB に残ります。
 
 `storage.log_archive.enabled=false` の場合は、従来どおり DB row を直接削除
 します。

@@ -29,6 +29,7 @@ const (
 	defaultIPReputationRefreshInterval = 15 * time.Minute
 	defaultIPReputationRequestTimeout  = 5 * time.Second
 	ipReputationDefaultScope           = "default"
+	maxIPReputationFeedBytes           = 8 * 1024 * 1024
 )
 
 type ipReputationConfig struct {
@@ -88,11 +89,12 @@ type ipReputationStore struct {
 
 	mu             sync.RWMutex
 	configAllow    []netip.Prefix
-	effectiveAllow []netip.Prefix
+	effectiveAllow ipPrefixSet
 	staticBlock    []netip.Prefix
-	feedAllow      []netip.Prefix
-	feedBlock      []netip.Prefix
-	activeBlock    []netip.Prefix
+	feedAllowCount int
+	feedBlockCount int
+	activeBlock    ipPrefixSet
+	fallbackBlock  ipPrefixSet
 	dynamicBlock   map[string]time.Time
 	dynamicIndex   requeststate.Index
 	lastRefreshAt  time.Time
@@ -718,6 +720,7 @@ func newIPReputationStore(cfg ipReputationConfig) (*ipReputationStore, error) {
 		return nil, err
 	}
 	ctx, cancel := context.WithCancel(context.Background())
+	allowed := newIPPrefixSet(allow)
 	store := &ipReputationStore{
 		enabled:         cfg.Enabled,
 		failOpen:        cfg.FailOpen,
@@ -726,13 +729,17 @@ func newIPReputationStore(cfg ipReputationConfig) (*ipReputationStore, error) {
 		requestTimeout:  time.Duration(cfg.RequestTimeoutSec) * time.Second,
 		feedURLs:        append([]string(nil), cfg.FeedURLs...),
 		configAllow:     allow,
-		effectiveAllow:  allow,
+		effectiveAllow:  allowed,
 		staticBlock:     block,
-		activeBlock:     applyIPAllowlist(block, allow),
+		activeBlock:     applyIPAllowlist(block, allowed),
 		dynamicBlock:    map[string]time.Time{},
 		dynamicIndex:    requeststate.Index{Limit: requeststate.MaxCounters},
 		ctx:             ctx,
 		cancel:          cancel,
+	}
+	if cfg.FailOpen && len(cfg.FeedURLs) > 0 {
+		// During an outage only the queried address is exempted by the allowlist.
+		store.fallbackBlock = newIPPrefixSet(block)
 	}
 	return store, nil
 }
@@ -745,9 +752,7 @@ func (s *ipReputationStore) start() {
 	if s == nil || !s.enabled || len(s.feedURLs) == 0 {
 		return
 	}
-	if err := s.refresh(s.ctx); err != nil {
-		s.lastRefreshErr = err.Error()
-	}
+	_ = s.refresh(s.ctx)
 	go s.refreshLoop()
 }
 
@@ -783,29 +788,20 @@ func (s *ipReputationStore) isBlockedAt(ipStr string, now time.Time) bool {
 	if err != nil {
 		return false
 	}
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	if s.feedDecisionUnavailableLocked() {
-		if containsIPPrefix(s.configAllow, ip) {
-			return false
-		}
-		requeststate.Expire(&s.dynamicIndex, s.dynamicBlock, now)
-		if until, ok := s.dynamicBlock[ip.Unmap().String()]; ok && now.Before(until) {
-			return true
-		}
-		if s.failOpen {
-			return containsIPPrefix(s.staticBlock, ip)
-		}
-		return true
-	}
-	if containsIPPrefix(s.effectiveAllow, ip) {
+	ip = ip.Unmap()
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	if s.effectiveAllow.contains(ip) {
 		return false
 	}
-	requeststate.Expire(&s.dynamicIndex, s.dynamicBlock, now)
-	if until, ok := s.dynamicBlock[ip.Unmap().String()]; ok && now.Before(until) {
+	// Store expires penalties on insertion, so lookups only check their deadline.
+	if until, ok := s.dynamicBlock[ip.String()]; ok && now.Before(until) {
 		return true
 	}
-	return containsIPPrefix(s.activeBlock, ip)
+	if s.feedDecisionUnavailableLocked() {
+		return !s.failOpen || s.fallbackBlock.contains(ip)
+	}
+	return s.activeBlock.contains(ip)
 }
 
 func (s *ipReputationStore) Status(raw ipReputationConfig) ipReputationStatusSnapshot {
@@ -826,10 +822,10 @@ func (s *ipReputationStore) Status(raw ipReputationConfig) ipReputationStatusSna
 		FeedURLs:            append([]string(nil), raw.FeedURLs...),
 		LastRefreshAt:       formatIPReputationOptionalTime(s.lastRefreshAt),
 		LastRefreshError:    s.lastRefreshErr,
-		EffectiveAllowCount: len(s.effectiveAllow),
-		EffectiveBlockCount: len(s.activeBlock),
-		FeedAllowCount:      len(s.feedAllow),
-		FeedBlockCount:      len(s.feedBlock),
+		EffectiveAllowCount: s.effectiveAllow.count,
+		EffectiveBlockCount: s.activeBlock.count,
+		FeedAllowCount:      s.feedAllowCount,
+		FeedBlockCount:      s.feedBlockCount,
 		DynamicPenaltyCount: dynamicPenaltyCount,
 		BlockStatusCode:     s.blockStatusCode,
 		FailOpen:            s.failOpen,
@@ -847,11 +843,7 @@ func (s *ipReputationStore) ApplyPenalty(ipStr string, ttl time.Duration, now ti
 	ip = ip.Unmap()
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	if s.feedDecisionUnavailableLocked() {
-		if containsIPPrefix(s.configAllow, ip) {
-			return false
-		}
-	} else if containsIPPrefix(s.effectiveAllow, ip) {
+	if s.effectiveAllow.contains(ip) {
 		return false
 	}
 	key := ip.String()
@@ -884,34 +876,36 @@ func (s *ipReputationStore) refresh(ctx context.Context) error {
 	mergedBlock := append([]netip.Prefix(nil), s.staticBlock...)
 	successFeeds := 0
 	var errs []string
-	for _, feedURL := range s.feedURLs {
+	for i, feedURL := range s.feedURLs {
 		res, err := s.loadFeed(ctx, feedURL)
 		if err != nil {
-			errs = append(errs, fmt.Sprintf("%s: %v", feedURL, err))
+			errs = append(errs, fmt.Sprintf("feed %d: %v", i+1, err))
 			continue
 		}
 		successFeeds++
 		mergedAllow = append(mergedAllow, res.allow...)
 		mergedBlock = append(mergedBlock, res.block...)
 	}
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	if successFeeds == 0 && len(errs) > 0 {
-		s.lastRefreshErr = strings.Join(errs, "; ")
-		s.lastRefreshAt = time.Now().UTC()
-		s.feedAllow = nil
-		s.feedBlock = nil
-		s.recomputeLocked()
-		if s.failOpen {
-			return fmt.Errorf("%s", s.lastRefreshErr)
-		}
-		return nil
+	feedAllowCount := len(dedupeIPPrefixes(mergedAllow[len(s.configAllow):]))
+	feedBlockCount := len(dedupeIPPrefixes(mergedBlock[len(s.staticBlock):]))
+	allow := newIPPrefixSet(dedupeIPPrefixes(mergedAllow))
+	block := applyIPAllowlist(dedupeIPPrefixes(mergedBlock), allow)
+	var refreshErr string
+	if successFeeds == 0 {
+		refreshErr = strings.Join(errs, "; ")
 	}
-	s.feedAllow = dedupeIPPrefixes(mergedAllow[len(s.configAllow):])
-	s.feedBlock = dedupeIPPrefixes(mergedBlock[len(s.staticBlock):])
-	s.recomputeLocked()
+
+	s.mu.Lock()
+	s.feedAllowCount = feedAllowCount
+	s.feedBlockCount = feedBlockCount
+	s.effectiveAllow = allow
+	s.activeBlock = block
 	s.lastRefreshAt = time.Now().UTC()
-	s.lastRefreshErr = ""
+	s.lastRefreshErr = refreshErr
+	s.mu.Unlock()
+	if s.failOpen && refreshErr != "" {
+		return fmt.Errorf("%s", refreshErr)
+	}
 	return nil
 }
 
@@ -929,16 +923,22 @@ func (s *ipReputationStore) loadFeed(ctx context.Context, source string) (ipFeed
 		client := &http.Client{Timeout: s.requestTimeout}
 		req, reqErr := http.NewRequestWithContext(ctx, http.MethodGet, source, nil)
 		if reqErr != nil {
-			return ipFeedResult{}, reqErr
+			return ipFeedResult{}, fmt.Errorf("invalid feed URL")
 		}
 		res, reqErr := client.Do(req)
 		if reqErr != nil {
-			return ipFeedResult{}, reqErr
+			// Transport errors can quote the request URL or a redirect target.
+			if ctx.Err() != nil {
+				return ipFeedResult{}, ctx.Err()
+			}
+			if e, ok := reqErr.(*url.Error); ok && e.Timeout() {
+				return ipFeedResult{}, context.DeadlineExceeded
+			}
+			return ipFeedResult{}, fmt.Errorf("HTTP request failed")
 		}
 		if res.StatusCode < 200 || res.StatusCode >= 300 {
-			body, _ := io.ReadAll(io.LimitReader(res.Body, 1024))
 			_ = res.Body.Close()
-			return ipFeedResult{}, fmt.Errorf("status=%d body=%q", res.StatusCode, strings.TrimSpace(string(body)))
+			return ipFeedResult{}, fmt.Errorf("status=%d", res.StatusCode)
 		}
 		reader = res.Body
 	} else {
@@ -946,20 +946,21 @@ func (s *ipReputationStore) loadFeed(ctx context.Context, source string) (ipFeed
 		if strings.HasPrefix(strings.ToLower(path), "file://") {
 			u, parseErr := url.Parse(path)
 			if parseErr != nil {
-				return ipFeedResult{}, parseErr
+				return ipFeedResult{}, fmt.Errorf("invalid file URL")
 			}
 			path = u.Path
 		}
 		reader, err = os.Open(path)
 		if err != nil {
-			return ipFeedResult{}, err
+			return ipFeedResult{}, fmt.Errorf("cannot open feed file")
 		}
 	}
 	defer reader.Close()
 
 	allow := make([]netip.Prefix, 0, 128)
 	block := make([]netip.Prefix, 0, 1024)
-	scanner := bufio.NewScanner(reader)
+	limited := &io.LimitedReader{R: reader, N: maxIPReputationFeedBytes + 1}
+	scanner := bufio.NewScanner(limited)
 	for scanner.Scan() {
 		line := strings.TrimSpace(scanner.Text())
 		if idx := strings.Index(line, "#"); idx >= 0 {
@@ -993,20 +994,16 @@ func (s *ipReputationStore) loadFeed(ctx context.Context, source string) (ipFeed
 			block = append(block, prefix)
 		}
 	}
+	if limited.N == 0 {
+		return ipFeedResult{}, fmt.Errorf("feed exceeds %d bytes", maxIPReputationFeedBytes)
+	}
 	if err := scanner.Err(); err != nil {
-		return ipFeedResult{}, err
+		return ipFeedResult{}, fmt.Errorf("cannot read feed")
 	}
 	return ipFeedResult{
 		allow: dedupeIPPrefixes(allow),
 		block: dedupeIPPrefixes(block),
 	}, nil
-}
-
-func (s *ipReputationStore) recomputeLocked() {
-	mergedAllow := dedupeIPPrefixes(append(append([]netip.Prefix(nil), s.configAllow...), s.feedAllow...))
-	mergedBlock := dedupeIPPrefixes(append(append([]netip.Prefix(nil), s.staticBlock...), s.feedBlock...))
-	s.effectiveAllow = mergedAllow
-	s.activeBlock = applyIPAllowlist(mergedBlock, mergedAllow)
 }
 
 func (s *ipReputationStore) feedDecisionUnavailableLocked() bool {
@@ -1065,31 +1062,64 @@ func dedupeIPPrefixes(in []netip.Prefix) []netip.Prefix {
 	return out
 }
 
-func containsIPPrefix(prefixes []netip.Prefix, ip netip.Addr) bool {
-	addr := ip.Unmap()
+type ipPrefixSet struct {
+	byBits map[int]map[netip.Prefix]struct{}
+	count  int
+}
+
+func newIPPrefixSet(prefixes []netip.Prefix) ipPrefixSet {
+	set := ipPrefixSet{byBits: make(map[int]map[netip.Prefix]struct{}), count: len(prefixes)}
 	for _, prefix := range prefixes {
-		if prefix.Contains(addr) {
+		if !prefix.IsValid() {
+			continue
+		}
+		bits := prefix.Bits()
+		if set.byBits[bits] == nil {
+			set.byBits[bits] = make(map[netip.Prefix]struct{})
+		}
+		set.byBits[bits][prefix] = struct{}{}
+	}
+	return set
+}
+
+func (set ipPrefixSet) contains(ip netip.Addr) bool {
+	addr := ip.Unmap()
+	return set.covers(addr, addr.BitLen())
+}
+
+// covers reports whether a prefix of the set holds every address that shares the
+// first bits of addr.
+func (set ipPrefixSet) covers(addr netip.Addr, length int) bool {
+	if !addr.IsValid() || addr.Zone() != "" {
+		return false
+	}
+	for bits, prefixes := range set.byBits {
+		if bits > length {
+			continue
+		}
+		prefix, _ := addr.Prefix(bits)
+		if _, ok := prefixes[prefix]; ok {
 			return true
 		}
 	}
 	return false
 }
 
-func applyIPAllowlist(blocklist, allowlist []netip.Prefix) []netip.Prefix {
-	if len(blocklist) == 0 {
-		return nil
-	}
-	if len(allowlist) == 0 {
-		return append([]netip.Prefix(nil), blocklist...)
+// applyIPAllowlist leaves out the blocks that the allowlist covers as a whole.
+// The allowlist is checked first for each address, so a block that it covers in
+// part still applies to the rest.
+func applyIPAllowlist(blocklist []netip.Prefix, allowlist ipPrefixSet) ipPrefixSet {
+	if allowlist.count == 0 {
+		return newIPPrefixSet(blocklist)
 	}
 	out := make([]netip.Prefix, 0, len(blocklist))
 	for _, prefix := range blocklist {
-		if containsIPPrefix(allowlist, prefix.Addr()) {
+		if allowlist.covers(prefix.Addr(), prefix.Bits()) {
 			continue
 		}
 		out = append(out, prefix)
 	}
-	return out
+	return newIPPrefixSet(out)
 }
 
 func isHTTPURL(raw string) bool {

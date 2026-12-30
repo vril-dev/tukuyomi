@@ -18,6 +18,7 @@ import (
 	"tukuyomi/internal/bypassconf"
 	"tukuyomi/internal/cacheconf"
 	"tukuyomi/internal/config"
+	"tukuyomi/internal/edgeconfigsnapshot"
 	"tukuyomi/internal/policyhost"
 )
 
@@ -780,7 +781,7 @@ func buildVerifyManifestIPReputationSummary(file ipReputationFile, defaultStatus
 func buildVerifyManifestIPReputationScopeSummary(cfg ipReputationConfig, status ipReputationStatusSnapshot) verifyManifestIPReputationScopeSummary {
 	return verifyManifestIPReputationScopeSummary{
 		Enabled:             cfg.Enabled,
-		FeedURLs:            append([]string(nil), cfg.FeedURLs...),
+		FeedURLs:            redactVerifyManifestFeedURLs(cfg.FeedURLs),
 		Allowlist:           append([]string(nil), cfg.Allowlist...),
 		Blocklist:           append([]string(nil), cfg.Blocklist...),
 		RefreshIntervalSec:  cfg.RefreshIntervalSec,
@@ -1554,6 +1555,16 @@ func normalizeVerifyManifestPathPrefix(path string) string {
 	return path
 }
 
+// The manifest goes to external test runners, and its hashes would confirm a
+// guess of a secret in it.
+func redactVerifyManifestFeedURLs(urls []string) []string {
+	var out []string
+	for _, feedURL := range urls {
+		out = append(out, edgeconfigsnapshot.RedactFeedURL(feedURL))
+	}
+	return out
+}
+
 func assignVerifyManifestHashes(manifest *verifyManifest) {
 	assignVerifyManifestComponentHashes(manifest)
 	assignVerifyManifestHash(manifest)
@@ -1640,7 +1651,7 @@ func currentVerifyManifestRouting(cfg ProxyRulesConfig) verifyManifestRoutingSum
 	for _, upstream := range cfg.Upstreams {
 		routing.Upstreams = append(routing.Upstreams, verifyManifestUpstreamInfo{
 			Name:      strings.TrimSpace(upstream.Name),
-			URL:       strings.TrimSpace(upstream.URL),
+			URL:       edgeconfigsnapshot.RedactURL(strings.TrimSpace(upstream.URL)),
 			Weight:    upstream.Weight,
 			Enabled:   upstream.Enabled,
 			HTTP2Mode: strings.TrimSpace(upstream.HTTP2Mode),

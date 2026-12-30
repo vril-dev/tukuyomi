@@ -15,7 +15,10 @@ CapabilityBoundingSet=CAP_NET_BIND_SERVICE
 Restart=always
 RestartSec=3
 KillSignal=SIGTERM
-TimeoutStopSec=45
+# Only the Gateway gets the signal. It stops PHP-FPM, Starman and the daemons
+# itself, after the requests that still need them.
+KillMode=mixed
+TimeoutStopSec=90
 NoNewPrivileges=true
 LimitNOFILE=65535
 

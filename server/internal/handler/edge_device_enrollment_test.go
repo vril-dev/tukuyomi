@@ -4518,3 +4518,294 @@ func TestRunEdgeAppDeployScriptDeadlineDuringOutputWait(t *testing.T) {
 		}
 	}
 }
+
+func TestInstallEdgeAppDeployReleasePermissions(t *testing.T) {
+	root := t.TempDir()
+	binding := edgeAppDeployBinding{RuntimeFamily: "daemon", Command: "run", ManagedRoot: root, Roots: []edgeAppDeployBoundRoot{{Root: edgeAppDeployRoot{RuntimeField: "app_root", TargetSubpath: "app"}}}}
+	downloaded := edgeDownloadedAppDeployPackage{PackageRevision: strings.Repeat("a", 64), Parsed: appdeploybundle.Parsed{Files: []appdeploybundle.File{{Path: "run", Body: []byte("#!/bin/sh\nexit 0\n"), Mode: 0o755}}}}
+	release, _, err := installEdgeAppDeployPackage(t.Context(), binding, edgeAppDeployDeviceAssignment{}, downloaded)
+	if err != nil {
+		t.Fatal(err)
+	}
+	info, err := os.Stat(release)
+	if err != nil || info.Mode().Perm() != 0o755 {
+		t.Errorf("release=%v err=%v", info, err)
+	}
+	// A release of an earlier version is closed to the runtime user.
+	if err := os.Chmod(release, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	again, _, err := installEdgeAppDeployPackage(t.Context(), binding, edgeAppDeployDeviceAssignment{}, downloaded)
+	if err != nil || again != release {
+		t.Fatalf("release=%q err=%v", again, err)
+	}
+	if info, err := os.Stat(release); err != nil || info.Mode().Perm() != 0o755 {
+		t.Errorf("reused release=%v err=%v", info, err)
+	}
+	downloaded.PackageRevision = strings.Repeat("b", 64)
+	downloaded.Parsed.Files = nil
+	if _, _, err := installEdgeAppDeployPackage(t.Context(), binding, edgeAppDeployDeviceAssignment{}, downloaded); err == nil {
+		t.Fatal("accepted empty package")
+	}
+	entries, err := os.ReadDir(filepath.Join(root, "releases"))
+	if err != nil || len(entries) != 1 || entries[0].Name() != filepath.Base(release) {
+		t.Fatalf("releases=%v err=%v", entries, err)
+	}
+}
+
+func TestInstallEdgeRuntimeArtifactPermissions(t *testing.T) {
+	defer resetPHPFoundationRuntimesForTest(t)()
+	t.Chdir(t.TempDir())
+	for _, artifact := range []runtimeartifactbundle.Build{buildGatewayRuntimeArtifactForTest(t, "php83"), buildGatewayPSGIRuntimeArtifactForTest(t, "perl538")} {
+		parsed, err := runtimeartifactbundle.Parse(artifact.Compressed)
+		if err != nil {
+			t.Fatal(err)
+		}
+		assignment := assignmentForRuntimeArtifactForTest(artifact)
+		install := installEdgePHPRuntimeArtifact
+		if assignment.RuntimeFamily == "psgi" {
+			install = installEdgePSGIRuntimeArtifact
+		}
+		for range 2 {
+			if err := install(artifact.Compressed, parsed, assignment); err != nil {
+				t.Fatal(err)
+			}
+			dir := filepath.Join("data", assignment.RuntimeFamily, "binaries", assignment.RuntimeID)
+			if info, err := os.Stat(dir); err != nil || info.Mode().Perm() != 0o755 {
+				t.Errorf("%s=%v err=%v", dir, info, err)
+			}
+		}
+	}
+}
+
+func TestBootstrapCenterProtectedGatewayPreservesEmptyExternalMode(t *testing.T) {
+	tmp := t.TempDir()
+	dbPath := filepath.Join(tmp, "gateway.db")
+	configPath := filepath.Join(tmp, "config.json")
+	raw := `{"admin":{"external_mode":""},"storage":{"db_driver":"sqlite","db_path":"db/tukuyomi.db","db_dsn":""}}`
+	if err := os.WriteFile(configPath, []byte(raw), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	restore := saveConfigFilePathForTest(t, configPath)
+	defer restore()
+	if err := InitLogsStatsStoreWithBackend("db", "sqlite", dbPath, "", 30); err != nil {
+		t.Fatal(err)
+	}
+	defer InitLogsStatsStore(false, "", 0)
+
+	if _, err := bootstrapCenterProtectedGatewayAppConfig(0, "", "", ""); err != nil {
+		t.Fatal(err)
+	}
+	_, _, after, err := loadAppConfigStorage(true)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if after.Admin.ExternalMode != "" {
+		t.Fatalf("external_mode=%q, want empty", after.Admin.ExternalMode)
+	}
+}
+
+func TestEdgeProxyGateCachesOnlyIdentityStatus(t *testing.T) {
+	restore := setEdgeRuntimeForTest(true, true)
+	defer restore()
+	store := initConfigDBStoreForTest(t)
+	identity := newEdgeDeviceIdentityForTest(t)
+	if gate := currentEdgeProxyGateState(); !gate.Locked || gate.Reason != edgeProxyLockReasonIdentityMissing {
+		t.Fatalf("missing: %+v", gate)
+	}
+	identity.EnrollmentStatus = edgeEnrollmentStatusApproved
+	if err := upsertEdgeDeviceIdentity(store, identity); err != nil {
+		t.Fatal(err)
+	}
+	if gate := currentEdgeProxyGateState(); gate.Locked {
+		t.Fatalf("approved: %+v", gate)
+	}
+	config.EdgeDeviceAuthEnabled = false
+	if gate := currentEdgeProxyGateState(); !gate.Locked || gate.Reason != edgeProxyLockReasonAuthDisabled {
+		t.Fatalf("disabled: %+v", gate)
+	}
+	config.EdgeDeviceAuthEnabled = true
+	cached := store.edgeProxyIdentity.Load()
+	if cached == nil || cached.expiresAt.After(time.Now().Add(time.Second)) {
+		t.Fatalf("invalid identity cache: %+v", cached)
+	}
+	fresh := *cached
+	fresh.expiresAt = time.Now().Add(time.Hour)
+	store.edgeProxyIdentity.Store(&fresh)
+	if _, err := store.exec("UPDATE edge_device_identities SET enrollment_status = ?", edgeEnrollmentStatusRevoked); err != nil {
+		t.Fatal(err)
+	}
+	if gate := currentEdgeProxyGateState(); gate.Locked {
+		t.Fatalf("cache miss after external change: %+v", gate)
+	}
+	expired := *store.edgeProxyIdentity.Load()
+	expired.expiresAt = time.Now()
+	store.edgeProxyIdentity.Store(&expired)
+	if gate := currentEdgeProxyGateState(); !gate.Locked || gate.Reason != edgeProxyLockReasonNotApproved {
+		t.Fatalf("expired: %+v", gate)
+	}
+	if err := upsertEdgeDeviceIdentity(store, identity); err != nil {
+		t.Fatal(err)
+	}
+	if gate := currentEdgeProxyGateState(); gate.Locked {
+		t.Fatalf("re-approved: %+v", gate)
+	}
+	identity.EnrollmentStatus = edgeEnrollmentStatusPending
+	if err := upsertEdgeDeviceIdentity(store, identity); err != nil {
+		t.Fatal(err)
+	}
+	if gate := currentEdgeProxyGateState(); !gate.Locked || gate.Reason != edgeProxyLockReasonNotApproved {
+		t.Fatalf("pending: %+v", gate)
+	}
+}
+
+func TestEdgeProxyGateCacheConcurrentRefresh(t *testing.T) {
+	restore := setEdgeRuntimeForTest(true, true)
+	defer restore()
+	store := initConfigDBStoreForTest(t)
+	identity := newEdgeDeviceIdentityForTest(t)
+	for range 10 {
+		identity.EnrollmentStatus = edgeEnrollmentStatusApproved
+		if err := upsertEdgeDeviceIdentity(store, identity); err != nil {
+			t.Fatal(err)
+		}
+		start := make(chan struct{})
+		done := make(chan struct{})
+		go func() {
+			<-start
+			currentEdgeProxyGateState()
+			close(done)
+		}()
+		identity.EnrollmentStatus = edgeEnrollmentStatusRevoked
+		close(start)
+		err := upsertEdgeDeviceIdentity(store, identity)
+		<-done
+		if err != nil {
+			t.Fatal(err)
+		}
+		if gate := currentEdgeProxyGateState(); !gate.Locked || gate.Reason != edgeProxyLockReasonNotApproved {
+			t.Fatalf("revoked: %+v", gate)
+		}
+	}
+}
+
+func TestEdgeProxyGateCacheIsLocalToStore(t *testing.T) {
+	restore := setEdgeRuntimeForTest(true, true)
+	defer restore()
+	store := initConfigDBStoreForTest(t)
+	identity := newEdgeDeviceIdentityForTest(t)
+	identity.EnrollmentStatus = edgeEnrollmentStatusApproved
+	if err := upsertEdgeDeviceIdentity(store, identity); err != nil {
+		t.Fatal(err)
+	}
+	if gate := currentEdgeProxyGateState(); gate.Locked {
+		t.Fatal(gate)
+	}
+	next := initConfigDBStoreForTest(t)
+	if gate := currentEdgeProxyGateState(); !gate.Locked || gate.Reason != edgeProxyLockReasonIdentityMissing {
+		t.Fatal(gate)
+	}
+	if err := next.db.Close(); err != nil {
+		t.Fatal(err)
+	}
+	if err := upsertEdgeDeviceIdentity(next, identity); err == nil {
+		t.Fatal("write to closed store succeeded")
+	}
+	for range 2 {
+		if gate := currentEdgeProxyGateState(); !gate.Locked || gate.Reason != edgeProxyLockReasonStoreError {
+			t.Fatal(gate)
+		}
+	}
+}
+
+func TestReplaceEdgeManagedRuntimeDirRefusesLinkedStage(t *testing.T) {
+	base, target := t.TempDir(), t.TempDir()
+	if err := os.Chmod(target, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	stage := filepath.Join(base, "stage")
+	if err := os.Symlink(target, stage); err != nil {
+		t.Fatal(err)
+	}
+	if err := replaceEdgeManagedRuntimeDir(base, "php-fpm", "php83", stage); err == nil {
+		t.Error("accepted linked stage")
+	}
+	if info, err := os.Stat(target); err != nil || info.Mode().Perm() != 0o700 {
+		t.Fatalf("target=%v err=%v", info, err)
+	}
+}
+
+func TestPrepareEdgeAppDeployDaemonCommandRejectsEscapingLink(t *testing.T) {
+	root := t.TempDir()
+	victimDir := t.TempDir()
+	victim := filepath.Join(victimDir, "victim.sh")
+	if err := os.WriteFile(victim, []byte("#!/bin/sh\n"), 0o640); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Chmod(victim, 0o660); err != nil {
+		t.Fatal(err)
+	}
+	persistent := filepath.Join(root, "persistent", "bin")
+	if err := os.MkdirAll(persistent, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	// What a process that can write to persistent storage can leave there.
+	if err := os.Symlink(victim, filepath.Join(persistent, "run.sh")); err != nil {
+		t.Fatal(err)
+	}
+	stage := filepath.Join(root, "releases", ".stage")
+	if err := os.MkdirAll(filepath.Join(stage, "app"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	binding := edgeAppDeployBinding{
+		RuntimeFamily:   "daemon",
+		ManagedRoot:     root,
+		Command:         "bin/run.sh",
+		PersistentPaths: []string{"bin"},
+		Roots:           []edgeAppDeployBoundRoot{{}},
+	}
+	binding.Roots[0].Root.RuntimeField = "app_root"
+	binding.Roots[0].Root.TargetSubpath = "app"
+	if err := linkEdgeAppDeployPersistentPaths(stage, root, binding); err != nil {
+		t.Fatal(err)
+	}
+	err := prepareEdgeAppDeployPackageBeforeSwitch(stage, binding)
+	info, statErr := os.Stat(victim)
+	if statErr != nil {
+		t.Fatal(statErr)
+	}
+	if err == nil || info.Mode().Perm() != 0o660 {
+		t.Fatalf("outside command: mode=%o err=%v", info.Mode().Perm(), err)
+	}
+}
+
+func TestPrepareEdgeAppDeployDaemonCommandRequiresRegularFile(t *testing.T) {
+	stage := t.TempDir()
+	app := filepath.Join(stage, "app")
+	if err := os.Mkdir(app, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	binding := edgeAppDeployBinding{RuntimeFamily: "daemon", Command: "run", Roots: []edgeAppDeployBoundRoot{{Root: edgeAppDeployRoot{RuntimeField: "app_root", TargetSubpath: "app"}}}}
+	command := filepath.Join(app, "run")
+	if err := syscall.Mkfifo(command, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := prepareEdgeAppDeployDaemonCommand(stage, binding); err == nil {
+		t.Error("accepted a pipe")
+	}
+	if err := os.Remove(command); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(app, "script"), []byte("#!/bin/sh\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink("script", command); err != nil {
+		t.Fatal(err)
+	}
+	if err := prepareEdgeAppDeployDaemonCommand(stage, binding); err != nil {
+		t.Fatal(err)
+	}
+	if info, err := os.Stat(command); err != nil || info.Mode()&0o111 == 0 {
+		t.Fatalf("local command: %+v, %v", info, err)
+	}
+}

@@ -53,7 +53,7 @@ make db-migrate
 make crs-install
 ```
 
-`make crs-install` は、既定で OWASP CRS `v4.23.0` をステージングします。インポートのたびに、UI で編集したルールを含め、DB 上のすべての WAF ルールアセットが置き換わります。別のバージョンの選び方と、導入済みの環境の更新については、[OWASP CRS の更新](docs/build/binary-deployment.ja.md#owasp-crs-の更新) を参照してください。
+`make crs-install` は、既定で OWASP CRS `v4.25.3` をステージングします。インポートのたびに、UI で編集したルールを含め、DB 上のすべての WAF ルールアセットが置き換わります。別のバージョンの選び方と、導入済みの環境の更新については、[OWASP CRS の更新](docs/build/binary-deployment.ja.md#owasp-crs-の更新) を参照してください。
 
 組み込み管理 UI と既定のアップストリームを含む最小構成で始める場合は、プリセットを適用します。
 

@@ -18,6 +18,9 @@ import (
 	"sync/atomic"
 	"time"
 
+	"go.opentelemetry.io/otel/attribute"
+	oteltrace "go.opentelemetry.io/otel/trace"
+
 	"tukuyomi/internal/config"
 	"tukuyomi/internal/proxybuffer"
 	"tukuyomi/internal/sendtimeout"
@@ -330,12 +333,14 @@ func (e *tukuyomiProxyEngine) serveUpgradeResponse(w http.ResponseWriter, r *htt
 		logTukuyomiProxyTunnelError(r, "write upgrade response", err)
 		return
 	}
-	// The 101 does not pass through the response writer.
-	recordProxyResponseStatus(r.Context(), res.StatusCode)
 	if err := brw.Flush(); err != nil {
 		logTukuyomiProxyTunnelError(r, "flush upgrade response", err)
 		return
 	}
+
+	// The 101 does not pass through the response writer.
+	recordProxyResponseStatus(r.Context(), res.StatusCode)
+	oteltrace.SpanFromContext(r.Context()).SetAttributes(attribute.Int("http.response.status_code", res.StatusCode))
 
 	if err := copyTukuyomiProxyTunnel(r, clientConn, brw, backConn); err != nil {
 		logTukuyomiProxyTunnelError(r, "copy tunnel", err)

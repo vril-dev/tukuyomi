@@ -55,9 +55,6 @@ type requestSecurityPlugin interface {
 ```
 
 - `Phase()` が返す値は `requestSecurityPluginPhasePreWAF` です。
-  `requestSecurityPluginPhasePostWAF` という定数もありますが、現在の proxy は
-  この phase の plugin を呼び出さないため、`PostWAF` を返す plugin は実行
-  されません
 - `Handle(...)` の戻り値:
   - `true`: 次の plugin へ進む
   - `false`: request は処理済みまたは blocked とみなし、chain を止める

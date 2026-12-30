@@ -68,6 +68,7 @@ func getRemoteSSHGatewayStream(c *gin.Context) {
 	conn, err := hijackRemoteSSHUpgrade(c)
 	if err != nil {
 		_ = CloseRemoteSSHSession(context.Background(), session.SessionID, err.Error(), time.Now().UTC().Unix())
+		remoteSSHRelayHub.terminate(session.SessionID, err.Error())
 		return
 	}
 	relayCtx, cancel := remoteSSHRelayContext(c.Request.Context(), session.ExpiresAtUnix)
@@ -97,6 +98,7 @@ func getRemoteSSHOperatorStream(c *gin.Context) {
 	conn, err := hijackRemoteSSHUpgrade(c)
 	if err != nil {
 		_ = CloseRemoteSSHSession(context.Background(), session.SessionID, err.Error(), time.Now().UTC().Unix())
+		remoteSSHRelayHub.terminate(session.SessionID, err.Error())
 		return
 	}
 	relayCtx, cancel := remoteSSHRelayContext(c.Request.Context(), session.ExpiresAtUnix)
@@ -274,15 +276,16 @@ type remoteSSHRelayTermination struct {
 }
 
 type remoteSSHRelayPair struct {
-	gateway              net.Conn
-	operator             net.Conn
-	ready                chan struct{}
-	done                 chan struct{}
-	doneOnce             sync.Once
-	lastActivityUnixNano atomic.Int64
-	errMu                sync.Mutex
-	err                  error
-	started              bool
+	gateway      net.Conn
+	operator     net.Conn
+	ready        chan struct{}
+	done         chan struct{}
+	doneOnce     sync.Once
+	created      time.Time
+	lastActivity atomic.Int64
+	errMu        sync.Mutex
+	err          error
+	started      bool
 }
 
 func newRemoteSSHRelayHub() *remoteSSHRelayHubState {
@@ -339,8 +342,9 @@ func (h *remoteSSHRelayHubState) add(sessionID string, role string, conn net.Con
 	pair := h.sessions[sessionID]
 	if pair == nil {
 		pair = &remoteSSHRelayPair{
-			ready: make(chan struct{}),
-			done:  make(chan struct{}),
+			created: time.Now(),
+			ready:   make(chan struct{}),
+			done:    make(chan struct{}),
 		}
 		pair.markActivity()
 		h.sessions[sessionID] = pair
@@ -401,7 +405,7 @@ func (h *remoteSSHRelayHubState) run(sessionID string, pair *remoteSSHRelayPair)
 		_ = pair.gateway.Close()
 		_ = pair.operator.Close()
 	}
-	idleTimeout := config.RemoteSSHIdleTimeout
+	idleTimeout := config.CurrentCenterSessionSettings().RemoteSSHIdleTimeout
 	if idleTimeout <= 0 {
 		idleTimeout = time.Duration(config.DefaultRemoteSSHIdleTimeoutSec) * time.Second
 	}
@@ -419,8 +423,8 @@ func (h *remoteSSHRelayHubState) run(sessionID string, pair *remoteSSHRelayPair)
 			case <-pair.done:
 				return
 			case <-ticker.C:
-				last := time.Unix(0, pair.lastActivityUnixNano.Load())
-				if time.Since(last) >= idleTimeout {
+				last := time.Duration(pair.lastActivity.Load())
+				if time.Since(pair.created)-last >= idleTimeout {
 					pair.setCloseErr(fmt.Errorf("idle timeout"))
 					once.Do(closeBoth)
 					return
@@ -498,7 +502,7 @@ func (c remoteSSHActivityConn) Write(p []byte) (int, error) {
 }
 
 func (p *remoteSSHRelayPair) markActivity() {
-	p.lastActivityUnixNano.Store(time.Now().UTC().UnixNano())
+	p.lastActivity.Store(int64(time.Since(p.created)))
 }
 
 func (p *remoteSSHRelayPair) setCloseErr(err error) {

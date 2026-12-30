@@ -2056,7 +2056,7 @@ func postCenterRemoteSSHSigningKeyRotate(c *gin.Context) {
 }
 
 func getPublicRemoteSSHSigningKey(c *gin.Context) {
-	if !config.RemoteSSHCenterEnabled {
+	if !config.CurrentCenterSessionSettings().RemoteSSHCenterEnabled {
 		c.JSON(http.StatusConflict, gin.H{"error": "remote ssh is disabled"})
 		return
 	}
@@ -2276,6 +2276,8 @@ func respondEnrollmentDecision(c *gin.Context, record EnrollmentRecord, err erro
 	switch {
 	case errors.Is(err, ErrEnrollmentNotFound):
 		c.JSON(http.StatusNotFound, gin.H{"error": "enrollment not found"})
+	case errors.Is(err, ErrDeviceIDConflict):
+		c.JSON(http.StatusConflict, gin.H{"error": ErrDeviceIDConflict.Error()})
 	case errors.Is(err, ErrEnrollmentAlreadyClosed):
 		c.JSON(http.StatusConflict, gin.H{"error": "enrollment is already closed"})
 	default:

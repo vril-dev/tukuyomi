@@ -14,6 +14,7 @@ import (
 	"strings"
 	"sync/atomic"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/gin-gonic/gin"
@@ -2363,5 +2364,315 @@ func TestProxyUnprocessedRequestSentAgainIsCountedOnce(t *testing.T) {
 	}
 	if failures, open := proxyBackendHealthForTest(t); attempts != 1 || errors != 0 || failures != 0 || open || inflight != 0 {
 		t.Fatalf("attempts=%d transport errors=%d passive failures=%d open circuit=%v in flight=%d, want 1, 0, 0, none and 0", attempts, errors, failures, open, inflight)
+	}
+}
+
+func nativeHTTP2PoolForTest(t *testing.T) (*nativeHTTP2Transport, *nativeHTTP2Session, *http.Request) {
+	t.Helper()
+	rt, err := buildProxyNativeHTTP2Transport(normalizeProxyRulesConfig(ProxyRulesConfig{MaxConnsPerHost: 1}), proxyTransportProfile{}, proxyHTTP2ModeH2C)
+	if err != nil {
+		t.Fatal(err)
+	}
+	conn, peer := net.Pipe()
+	key := nativeHTTP2ConnKey{address: "upstream.test:80"}
+	s := newNativeHTTP2Session(rt, key, conn)
+	rt.active[key] = 1
+	t.Cleanup(func() {
+		s.closeWithError(io.EOF)
+		_ = peer.Close()
+	})
+	return rt, s, httptest.NewRequest(http.MethodGet, "http://upstream.test/", nil)
+}
+
+func TestNativeHTTP2NewSessionWakesWaiters(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		rt, s, req := nativeHTTP2PoolForTest(t)
+		ctx, cancel := context.WithCancel(t.Context())
+		defer cancel()
+		const waiters = 3
+		streams := make(chan *nativeHTTP2Stream, waiters)
+		for range waiters {
+			go func() {
+				st, _ := rt.acquireStream(ctx, s.key, "", req.Clone(ctx), false)
+				streams <- st
+			}()
+		}
+		synctest.Wait()
+		if len(rt.waiters[s.key]) != waiters {
+			t.Fatal("requests did not wait for the connection")
+		}
+		first, err := rt.openFirstStream(ctx, s, req)
+		if err != nil || first == nil || first.id != 1 {
+			t.Fatalf("first stream=%v err=%v", first, err)
+		}
+		synctest.Wait()
+		if len(streams) != waiters || len(rt.waiters[s.key]) != 0 {
+			t.Fatal("requests still waiting for an available stream")
+		}
+		for range waiters {
+			if st := <-streams; st == nil || st.session != s || st.id == first.id {
+				t.Fatalf("unexpected shared stream: %v", st)
+			}
+		}
+	})
+}
+
+func TestNativeHTTP2SettingsWakeWaiters(t *testing.T) {
+	rt, s, req := nativeHTTP2PoolForTest(t)
+	s.remoteMaxStreams = 1
+	if _, err := rt.openFirstStream(t.Context(), s, req); err != nil {
+		t.Fatal(err)
+	}
+	s.writeFr = http2.NewFramer(io.Discard, nil)
+	s.wg.Add(1)
+	go s.writerLoop()
+	defer func() {
+		s.closeWithError(io.EOF)
+		s.wg.Wait()
+	}()
+	first, _, _ := rt.reserveSessionOrWait(t.Context(), s.key)
+	second, _, _ := rt.reserveSessionOrWait(t.Context(), s.key)
+	var buf bytes.Buffer
+	fr := http2.NewFramer(&buf, &buf)
+	if err := fr.WriteSettings(http2.Setting{ID: http2.SettingMaxConcurrentStreams, Val: 3}); err != nil {
+		t.Fatal(err)
+	}
+	frame, err := fr.ReadFrame()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := s.handleFrame(frame); err != nil {
+		t.Fatal(err)
+	}
+	for _, waiter := range []chan struct{}{first, second} {
+		select {
+		case <-waiter:
+		default:
+			t.Fatal("waiter did not see the increase in stream capacity")
+		}
+	}
+}
+
+func TestNativeHTTP2StreamAvailableBeforeWait(t *testing.T) {
+	rt, s, req := nativeHTTP2PoolForTest(t)
+	s.remoteMaxStreams = 1
+	st, err := rt.openFirstStream(t.Context(), s, req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, ok, err := s.openStream(t.Context(), req); ok || err != nil {
+		t.Fatalf("open on full session: ok=%t err=%v", ok, err)
+	}
+	s.releaseStream(st, nil)
+	waiter, dial, err := rt.reserveSessionOrWait(t.Context(), s.key)
+	if err != nil || dial || waiter != nil {
+		t.Fatalf("missed a stream released before waiting: waiter=%v dial=%t err=%v", waiter, dial, err)
+	}
+}
+
+func TestNativeHTTP2SessionPrivateUntilFirstStream(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		rt, s, req := nativeHTTP2PoolForTest(t)
+		s.remoteMaxStreams = 1
+		s.openSem <- struct{}{}
+		result := make(chan *nativeHTTP2Stream, 1)
+		go func() {
+			st, _ := rt.openFirstStream(t.Context(), s, req)
+			result <- st
+		}()
+		synctest.Wait()
+		visible := rt.snapshotSessions(s.key, false)
+		<-s.openSem
+		st := <-result
+		if len(visible) != 0 || st == nil || st.id != 1 || len(rt.snapshotSessions(s.key, false)) != 1 {
+			t.Fatal("session was not published with its first stream reserved")
+		}
+	})
+}
+
+func TestNativeHTTP2GoAwayReleasesConnectionSlot(t *testing.T) {
+	for _, idle := range []bool{true, false} {
+		t.Run(fmt.Sprintf("idle=%t", idle), func(t *testing.T) {
+			rt, s, req := nativeHTTP2PoolForTest(t)
+			st, err := rt.openFirstStream(t.Context(), s, req)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if idle {
+				s.releaseStream(st, nil)
+			} else {
+				st.markLocalClosed()
+				st.body.write([]byte("ok"))
+				st.markRemoteClosed()
+				st.body.end(nil)
+			}
+			var buf bytes.Buffer
+			fr := http2.NewFramer(&buf, &buf)
+			if err := fr.WriteGoAway(st.id, http2.ErrCodeNo, nil); err != nil {
+				t.Fatal(err)
+			}
+			frame, err := fr.ReadFrame()
+			if err != nil {
+				t.Fatal(err)
+			}
+			if err := s.handleFrame(frame); err != nil {
+				t.Fatal(err)
+			}
+			if !idle {
+				if s.isClosed() {
+					t.Fatal("connection closed with a live stream")
+				}
+				body, err := io.ReadAll(&nativeHTTP2ResponseBody{stream: st})
+				if err != nil || string(body) != "ok" {
+					t.Fatalf("body=%q err=%v", body, err)
+				}
+			}
+			if !s.isClosed() || len(rt.active) != 0 || len(rt.sessions) != 0 {
+				t.Fatal("drained connection held its slot after GOAWAY")
+			}
+		})
+	}
+}
+
+func TestNativeHTTP2RetiredTransportRejectsUnsendableRequest(t *testing.T) {
+	for _, retired := range []bool{false, true} {
+		rt, s, req := nativeHTTP2PoolForTest(t)
+		if retired {
+			rt.CloseIdleConnections()
+		}
+		req.Host = "invalid host"
+		if _, err := rt.openFirstStream(t.Context(), s, req); !isNativeRequestBuildError(err) {
+			t.Fatalf("expected request build error, got %v", err)
+		}
+		if s.isClosed() != retired || (len(rt.active) == 0) != retired || (len(rt.sessions) == 0) != retired {
+			t.Fatalf("retired=%t closed=%t active=%v", retired, s.isClosed(), rt.active)
+		}
+	}
+}
+
+type nativeHTTP2CloseGate struct {
+	net.Conn
+	started chan struct{}
+	release chan struct{}
+}
+
+func (c *nativeHTTP2CloseGate) Close() error {
+	close(c.started)
+	<-c.release
+	return c.Conn.Close()
+}
+
+func TestNativeHTTP2RetireWhileOpeningStream(t *testing.T) {
+	rt, s, req := nativeHTTP2PoolForTest(t)
+	conn, peer := net.Pipe()
+	defer peer.Close()
+	gate := &nativeHTTP2CloseGate{Conn: conn, started: make(chan struct{}), release: make(chan struct{})}
+	first := newNativeHTTP2Session(rt, s.key, gate)
+	rt.active[s.key]++
+	if !rt.addSession(s.key, first) || !rt.addSession(s.key, s) {
+		t.Fatal("idle sessions were not registered")
+	}
+	done := make(chan struct{})
+	go func() {
+		rt.CloseIdleConnections()
+		close(done)
+	}()
+	<-gate.started
+	st, ok, err := s.tryOpenStream(req)
+	close(gate.release)
+	<-done
+	if err != nil || ok && s.isClosed() {
+		t.Fatalf("retirement interrupted a new stream: opened=%t closed=%t err=%v", ok, s.isClosed(), err)
+	}
+	if ok {
+		s.releaseStream(st, nil)
+	}
+	if !s.isClosed() || len(rt.active) != 0 {
+		t.Fatal("retired connection stayed open")
+	}
+}
+
+func TestNativeHTTP2IdleSessionExpires(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		rt, s, req := nativeHTTP2PoolForTest(t)
+		st, err := rt.openFirstStream(t.Context(), s, req)
+		if err != nil {
+			t.Fatal(err)
+		}
+		s.releaseStream(st, nil)
+		time.Sleep(rt.idleWait - time.Nanosecond)
+		st, ok, err := s.openStream(t.Context(), req)
+		if err != nil || !ok {
+			t.Fatalf("reuse: ok=%t err=%v", ok, err)
+		}
+		time.Sleep(2 * rt.idleWait)
+		if s.isClosed() {
+			t.Fatal("active session expired")
+		}
+		s.releaseStream(st, nil)
+		time.Sleep(rt.idleWait - time.Nanosecond)
+		if s.isClosed() {
+			t.Fatal("reused session expired early")
+		}
+		time.Sleep(time.Nanosecond)
+		synctest.Wait()
+		if !s.isClosed() || len(rt.active) != 0 || len(rt.sessions) != 0 {
+			t.Fatal("idle session held its slot past the timeout")
+		}
+	})
+}
+
+func TestNativeHTTP2FirstStreamFailureReleasesSlot(t *testing.T) {
+	for _, reason := range []string{"closed", "zero capacity", "canceled"} {
+		t.Run(reason, func(t *testing.T) {
+			rt, s, req := nativeHTTP2PoolForTest(t)
+			ctx, cancel := context.WithCancel(t.Context())
+			defer cancel()
+			switch reason {
+			case "closed":
+				s.closeWithError(io.EOF)
+			case "zero capacity":
+				s.remoteMaxStreams = 0
+				s.reusable = false
+			case "canceled":
+				rt.CloseIdleConnections()
+				s.openSem <- struct{}{}
+				cancel()
+			}
+			st, err := rt.openFirstStream(ctx, s, req)
+			if st != nil || (err == nil) != (reason == "closed") || reason == "canceled" && !errors.Is(err, context.Canceled) {
+				t.Fatalf("stream=%v err=%v", st, err)
+			}
+			if !s.isClosed() || len(rt.active) != 0 || len(rt.sessions) != 0 {
+				t.Fatal("failed first stream held the connection slot")
+			}
+		})
+	}
+}
+
+func TestNativeHTTP2ConnectionEOFDuringResponse(t *testing.T) {
+	for _, complete := range []bool{false, true} {
+		t.Run(fmt.Sprintf("complete=%t", complete), func(t *testing.T) {
+			rt, s, req := nativeHTTP2PoolForTest(t)
+			st, err := rt.openFirstStream(t.Context(), s, req)
+			if err != nil {
+				t.Fatal(err)
+			}
+			st.markLocalClosed()
+			st.body.write([]byte("part"))
+			wantErr := io.ErrUnexpectedEOF
+			if complete {
+				st.markRemoteClosed()
+				st.body.end(nil)
+				wantErr = nil
+			}
+			s.closeWithError(io.EOF)
+			close(s.done)
+			body := &nativeHTTP2ResponseBody{stream: st}
+			defer body.Close()
+			if data, err := io.ReadAll(body); string(data) != "part" || !errors.Is(err, wantErr) {
+				t.Fatalf("data=%q err=%v want %v", data, err, wantErr)
+			}
+		})
 	}
 }

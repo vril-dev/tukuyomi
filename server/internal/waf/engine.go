@@ -167,13 +167,17 @@ func (e corazaEngine) inspect(req *http.Request, body []byte) (Decision, request
 	addCorazaRequestHeaders(tx, req)
 
 	var errs []error
-	if it := tx.ProcessRequestHeaders(); it == nil && len(body) > 0 {
+	tx.ProcessRequestHeaders()
+	if !tx.IsInterrupted() && len(body) > 0 {
 		if _, _, err := tx.WriteRequestBody(body); err != nil {
 			errs = append(errs, fmt.Errorf("body write: %w", err))
 		}
 	}
-	if _, err := tx.ProcessRequestBody(); err != nil {
-		errs = append(errs, fmt.Errorf("body: %w", err))
+	// Coraza logs an error when the body follows an interruption.
+	if !tx.IsInterrupted() {
+		if _, err := tx.ProcessRequestBody(); err != nil {
+			errs = append(errs, fmt.Errorf("body: %w", err))
+		}
 	}
 
 	matches, signals := splitRequestBodySignals(convertCorazaMatches(tx.MatchedRules()))

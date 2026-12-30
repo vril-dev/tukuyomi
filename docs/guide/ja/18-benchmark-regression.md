@@ -77,9 +77,10 @@ ApacheBench で負荷をかけます。
 
 実行の前に、次の点を確認してください。
 
-- 同じ checkout で compose stack が動いていると、作り直され、終了時に消えます。
-  `make smoke` も、終了時に stack を消します。`make bench-proxy` は、`BENCH_RUNNER=local` を付けると
-  Docker を使わず、build した `tukuyomi` を直接起動します。
+- benchmark は専用の compose stack を起動し、終了時に消します。checkout で動いている
+  stack はそのまま動き続けますが、CPU を使う分だけ計測に影響します。host の
+  `HOST_CORAZA_PORT`（既定 `19090`）は空けておいてください。`make bench-proxy` は、
+  `BENCH_RUNNER=local` を付けると Docker を使わず、build した `tukuyomi` を直接起動します。
 
 config の `storage.db_driver` が `mysql` / `pgsql` でも、一時の DB には SQLite を
 使うので、その DB は変わりません。`BENCH_ISOLATED_RUNTIME=0` を指定すると、config の
@@ -241,10 +242,10 @@ make bench
 ベンチマークが性能の話であるのに対し、`make smoke` 系は **挙動の妥当性**
 を確認するための回帰検証です。次のようなコマンドが揃っています。
 
-`make smoke` と `make ci-local` は、環境変数 `WAF_ADMIN_PASSWORD` の password で、`admin`
-として管理 UI の API に sign in します。DB が空なら、この password で管理者を作ります。
-`make setup` がランダムな password で作った後なら、`make compose-up` で起動して管理 UI で
-password を変更し、`WAF_ADMIN_PASSWORD` に新しい password を設定してください。
+`make smoke` と `make gotestwaf` は、checkout の一時的なコピーで動きます。DB と Compose の
+project も専用のものを使うので、checkout で動いている stack、その DB、設定はそのまま
+残ります。`make smoke` と `make ci-local` は、その DB に、環境変数 `WAF_ADMIN_PASSWORD` の
+password で管理者 `admin` を作ります。12 文字以上の好きな password を設定してください。
 
 | コマンド | 主目的 | 使いどころ |
 |---|---|---|
@@ -310,9 +311,9 @@ password を変更し、`WAF_ADMIN_PASSWORD` に新しい password を設定し�
   validation）+ `make smoke`。PR 前の最小ライン。
 - **`make ci-local-extended`**: `ci-local` 全部 + `smoke-extended`。tag
   打ちや packaging、deployment docs 変更前。
-- **`make gotestwaf`**: 現行 WAF 設定が **true-positive 攻撃をしきい値以上
-  block** できるか、necessary なら **false-positive / bypass** のしきい値
-  も維持されるか。`data/tmp/gotestwaf/` にレポート。
+- **`make gotestwaf`**: seed の設定と既定の CRS で、**攻撃の 42% 以上を block** し、
+  **正常な request の誤検知が 12% 以下**に収まるか（CI と同じしきい値）。
+  `data/tmp/gotestwaf/` にレポート。
 - **`make bench` / `make bench-proxy` / `make bench-waf` / `make bench-full`**:
   18.1 節を参照。
 

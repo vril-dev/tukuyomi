@@ -7,6 +7,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"regexp"
 	"strconv"
 	"strings"
 	"sync"
@@ -485,9 +486,8 @@ func TestSupervisorNoticesExitOfDaemonThatLeavesChild(t *testing.T) {
 	if err := os.WriteFile(filepath.Join(root, "bin", "daemon"), []byte("#!/bin/sh\nsleep 60 &\necho \"child $!\"\nexec sleep 60\n"), 0o755); err != nil {
 		t.Fatalf("write daemon script: %v", err)
 	}
-	restart := make(chan struct{}, 1)
-	sup := New(Options{OnRestart: func() { restart <- struct{}{} }})
 	spec := Spec{AppID: "forking", ProcessID: "forking", Enabled: true, AppRoot: root, Command: "bin/daemon", RestartPolicy: "on-failure"}
+	sup := New(Options{CurrentSpecs: func() []Spec { return []Spec{spec} }})
 	childPID := 0
 	t.Cleanup(func() {
 		if childPID > 0 {
@@ -524,11 +524,10 @@ func TestSupervisorNoticesExitOfDaemonThatLeavesChild(t *testing.T) {
 	if liveProcessForTest(childPID) {
 		t.Fatalf("the child %d outlived its daemon", childPID)
 	}
-	select {
-	case <-restart:
-	case <-time.After(10 * time.Second):
-		t.Fatal("the daemon was not scheduled to start again")
-	}
+	childPID = 0
+	waitDaemonStatus(t, sup, spec.AppID, func(status ProcessStatus) bool {
+		return status.Running && status.PID > 1 && status.PID != pid
+	})
 }
 
 // liveProcessForTest reports whether the process exists and is not a zombie.
@@ -766,6 +765,184 @@ func TestSupervisorStartsNothingAfterShutdown(t *testing.T) {
 	for _, status := range sup.Snapshot() {
 		if status.Running {
 			t.Fatalf("the daemon was started after the shutdown (pid %d, err=%v)", status.PID, err)
+		}
+	}
+}
+
+func TestDaemonLogPermissions(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "daemon-supervisor.log")
+	for _, mode := range []os.FileMode{0, 0o644, 0o600} {
+		if mode != 0 {
+			if err := os.Chmod(path, mode); err != nil {
+				t.Fatal(err)
+			}
+		}
+		w, err := newRotatingDaemonLogWriter(path, 1024, 1)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := w.Close(); err != nil {
+			t.Fatal(err)
+		}
+		info, err := os.Stat(path)
+		if err != nil {
+			t.Fatal(err)
+		}
+		got := info.Mode().Perm()
+		if got&^0o640 != 0 || mode != 0 && got != mode&0o640 {
+			t.Errorf("opened %o as %o", mode, got)
+		}
+	}
+}
+
+func TestSupervisorDoesNotRestartDuringDrain(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		restarted := false
+		s := New(Options{CurrentSpecs: func() []Spec { restarted = true; return nil }})
+		spec := Spec{AppID: "app", Enabled: true, RestartPolicy: "always"}
+		proc := &managedProcess{spec: spec, desired: true}
+		s.processes[spec.AppID] = proc
+		s.handleExit(proc, errors.New("signal: terminated"))
+		s.BeginShutdown()
+		time.Sleep(daemonRuntimeRestartDelay)
+		synctest.Wait()
+		if restarted {
+			t.Fatal("restarted while draining")
+		}
+	})
+}
+
+func TestSupervisorRestartOnlyRetriesExitedApp(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		var specs []Spec
+		s := New(Options{CurrentSpecs: func() []Spec { return specs }})
+		s.opMu.Lock()
+		for _, id := range []string{"retry", "once", "removed", "changed", "manual"} {
+			spec := Spec{AppID: id, ProcessID: id, Enabled: true, Command: "missing", RestartPolicy: "always"}
+			if id == "once" {
+				spec.RestartPolicy = "none"
+			}
+			proc := &managedProcess{spec: spec, signature: daemonRuntimeSpecSignature(spec), desired: true}
+			s.processes[id] = proc
+			s.handleExit(proc, errors.New("exit"))
+			switch id {
+			case "removed":
+				continue
+			case "changed":
+				spec.Command = "changed"
+			case "manual":
+				s.setManualStop(id)
+			}
+			specs = append(specs, spec)
+		}
+		s.opMu.Unlock()
+		time.Sleep(daemonRuntimeRestartDelay)
+		synctest.Wait()
+		for id, want := range map[string]string{"retry": "preflight_failed", "once": "exited", "removed": "exited", "changed": "exited", "manual": "exited"} {
+			if got := s.statuses[id].LastAction; got != want {
+				t.Errorf("%s: got %q want %q", id, got, want)
+			}
+		}
+	})
+}
+
+func TestSupervisorRetriesAfterRestartLimit(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		attempts := make(chan struct{}, daemonRuntimeMaxRestart+3)
+		spec := Spec{AppID: "app", Enabled: true, RestartPolicy: "always"}
+		s := New(Options{CurrentSpecs: func() []Spec { attempts <- struct{}{}; return []Spec{spec} }})
+		exit := func() {
+			proc := &managedProcess{spec: spec, signature: daemonRuntimeSpecSignature(spec), desired: true}
+			s.processes[spec.AppID] = proc
+			s.handleExit(proc, errors.New("exit"))
+			synctest.Wait()
+		}
+		start := time.Now()
+		for i := 1; i <= daemonRuntimeMaxRestart; i++ {
+			exit()
+			time.Sleep(daemonRuntimeRestartDelay)
+			synctest.Wait()
+			if len(attempts) != i {
+				t.Fatalf("exit %d: attempts=%d", i, len(attempts))
+			}
+		}
+		exit()
+		if got := s.Snapshot()[0].LastAction; got != "restart_limited" {
+			t.Fatalf("action=%s", got)
+		}
+		time.Sleep(time.Until(start.Add(daemonRuntimeRestartWindow)) - time.Nanosecond)
+		synctest.Wait()
+		if len(attempts) != daemonRuntimeMaxRestart {
+			t.Fatalf("retried early: %d", len(attempts))
+		}
+		time.Sleep(time.Nanosecond)
+		synctest.Wait()
+		if len(attempts) != daemonRuntimeMaxRestart+1 {
+			t.Fatalf("attempts at window boundary=%d", len(attempts))
+		}
+		exit()
+		time.Sleep(daemonRuntimeRestartDelay)
+		synctest.Wait()
+		if len(attempts) != daemonRuntimeMaxRestart+2 {
+			t.Fatalf("attempts after window=%d", len(attempts))
+		}
+	})
+}
+
+func TestDaemonLogDirectoriesKeepAppsSeparate(t *testing.T) {
+	withTempCWD(t)
+	s := New(Options{})
+	names := []string{"my app", "my_app", "監視", "集計", ".", "..", strings.Repeat("a", 64), strings.Repeat("a", 65)}
+	names = append(names, filepath.Base(filepath.Dir(s.logPath(names[0]))))
+	seen := map[string]bool{}
+	for _, id := range names {
+		path := s.logPath(id)
+		dir := filepath.Dir(path)
+		if filepath.Dir(dir) != filepath.Join("data", "daemon-apps") || seen[dir] {
+			t.Fatalf("%q uses %q", id, dir)
+		}
+		seen[dir] = true
+		if id == "my_app" && filepath.Base(dir) != id {
+			t.Fatal(dir)
+		}
+		s.updateStatus(Spec{AppID: id, ProcessID: id}, nil, false, 0, "stopped", "")
+		w, err := newRotatingDaemonLogWriter(path, 1, 1)
+		if err != nil {
+			t.Fatal(err)
+		}
+		for range 2 {
+			if _, err := w.Write([]byte(id)); err != nil {
+				_ = w.Close()
+				t.Fatal(err)
+			}
+		}
+		if err := w.Close(); err != nil {
+			t.Fatal(err)
+		}
+	}
+	for _, id := range names {
+		if tail, err := s.LogTail(id, 0); err != nil || tail.Tail != id {
+			t.Fatalf("%s tail=%+v err=%v", id, tail, err)
+		}
+	}
+	archives, err := s.PendingLogArchives(16)
+	if err != nil || len(archives) != len(names) {
+		t.Fatalf("archives=%v err=%v", archives, err)
+	}
+	centerID := regexp.MustCompile(`^[A-Za-z0-9._:-]{1,64}$`)
+	for _, a := range archives {
+		name := readGzipFileForTest(t, a.Path)
+		if a.LogFile != s.logPath(name) || a.AppID != filepath.Base(filepath.Dir(a.Path)) || !centerID.MatchString(a.AppID) || a.ProcessID != name {
+			t.Errorf("archive of %q=%+v", name, a)
+		}
+	}
+	pending, err := PendingLogArchives(16)
+	if err != nil || len(pending) != len(names) {
+		t.Fatalf("pending=%v err=%v", pending, err)
+	}
+	for i, a := range pending {
+		if a.AppID != archives[i].AppID || a.LogFile != archives[i].LogFile {
+			t.Errorf("without a supervisor: archive=%+v want %+v", a, archives[i])
 		}
 	}
 }

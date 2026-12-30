@@ -710,3 +710,54 @@ func mysqlSchemaForTest(t *testing.T, db *sql.DB) []string {
 	}
 	return out
 }
+
+func TestMigrateLogsStatsStoreWithBackendMySQLRepairsRuntimeNameCollations(t *testing.T) {
+	driver, dsn := pgtest.Store(t)
+	if driver != logStatsDBDriverMySQL {
+		t.Skip(pgtest.MySQLDSNEnv + " is not set")
+	}
+	const version = 47
+	migrateMySQLToVersionForTest(t, dsn, version)
+	db := openMySQLForTest(t, dsn)
+	tables := []string{"sites", "vhosts", "vhost_php_values", "vhost_php_admin_values", "scheduled_tasks", "scheduled_task_env", "vhost_psgi_env"}
+	for _, table := range tables {
+		if _, err := db.Exec("ALTER TABLE " + table + " MODIFY COLUMN name VARCHAR(191) CHARACTER SET utf8mb4 COLLATE utf8mb4_general_ci NOT NULL"); err != nil {
+			t.Fatal(err)
+		}
+	}
+	for range 2 {
+		if err := MigrateLogsStatsStoreWithBackend("db", driver, "", dsn); err != nil {
+			t.Fatal(err)
+		}
+		for _, table := range tables {
+			var collation string
+			if err := db.QueryRow(`SELECT collation_name FROM information_schema.columns WHERE table_schema = DATABASE() AND table_name = ? AND column_name = 'name'`, table).Scan(&collation); err != nil {
+				t.Fatal(err)
+			}
+			if collation != "utf8mb4_bin" {
+				t.Errorf("%s.name collation=%q", table, collation)
+			}
+		}
+	}
+	var got, dirty int
+	if err := db.QueryRow(`SELECT version, dirty FROM schema_migrations`).Scan(&got, &dirty); err != nil || got != version || dirty != 0 {
+		t.Fatalf("version=%d dirty=%d err=%v", got, dirty, err)
+	}
+	// A binary with migrations through version 47 must still find the database current.
+	source, err := sourceiofs.New(embeddedDBSchemaFS, path.Join("dbschema", driver))
+	if err != nil {
+		t.Fatal(err)
+	}
+	database, _, err := embeddedMigrationDatabaseDriver(db, driver)
+	if err != nil {
+		t.Fatal(err)
+	}
+	migrator, err := migrate.NewWithInstance("iofs", source, migrationDatabaseName(driver), database)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer migrator.Close()
+	if err := migrator.Up(); err != migrate.ErrNoChange {
+		t.Fatalf("migration at version %d: %v", version, err)
+	}
+}

@@ -2,6 +2,7 @@ package handler
 
 import (
 	"bufio"
+	"context"
 	"crypto/ecdsa"
 	"crypto/elliptic"
 	"crypto/rand"
@@ -20,6 +21,7 @@ import (
 	"sync"
 	"sync/atomic"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/quic-go/quic-go/http3"
@@ -1060,4 +1062,129 @@ func TestSendTimeoutFreesUpstreamOfStalledClient(t *testing.T) {
 			}
 		})
 	}
+}
+
+// A connection that was accepted before the shutdown can register after it.
+func TestNativeHTTP2ShutdownReachesLateConnection(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		srv := &nativeHTTP1Server{Handler: http.NotFoundHandler()}
+		srv.mu.Lock()
+		if err := srv.configureHTTP2Locked(); err != nil {
+			t.Fatal(err)
+		}
+		srv.mu.Unlock()
+		client, server := net.Pipe()
+		defer client.Close()
+		srv.wg.Add(1)
+		done := make(chan error, 1)
+		go func() {
+			ctx, cancel := context.WithTimeout(context.Background(), 4*time.Second)
+			defer cancel()
+			done <- srv.Shutdown(ctx)
+		}()
+		synctest.Wait()
+		go func() {
+			defer srv.wg.Done()
+			srv.h2.ServeConn(server, &http2.ServeConnOpts{BaseConfig: srv.h2Base, Handler: srv.h2Base.Handler})
+		}()
+		go func() {
+			_, _ = io.WriteString(client, http2.ClientPreface)
+			_ = http2.NewFramer(client, client).WriteSettings()
+		}()
+		for fr := http2.NewFramer(io.Discard, client); ; {
+			frame, err := fr.ReadFrame()
+			if err != nil {
+				t.Fatalf("no GOAWAY: %v", err)
+			}
+			if _, ok := frame.(*http2.GoAwayFrame); ok {
+				break
+			}
+		}
+		go func() { _, _ = io.Copy(io.Discard, client) }()
+		if err := <-done; err != nil {
+			t.Fatalf("shutdown=%v", err)
+		}
+	})
+}
+
+func TestNativeHTTP2ShutdownSendsGoAwayAndDrains(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		started, release := make(chan struct{}), make(chan struct{})
+		srv := &nativeHTTP1Server{Handler: http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			close(started)
+			<-release
+			_, _ = io.WriteString(w, "complete")
+		})}
+		open := func() *http2.Framer {
+			client, server := net.Pipe()
+			t.Cleanup(func() { _ = client.Close() })
+			srv.wg.Add(1)
+			go func() {
+				defer srv.wg.Done()
+				srv.serveHTTP2Conn(context.Background(), server)
+			}()
+			if err := client.SetDeadline(time.Now().Add(5 * time.Second)); err != nil {
+				t.Fatal(err)
+			}
+			if _, err := io.WriteString(client, http2.ClientPreface); err != nil {
+				t.Fatal(err)
+			}
+			fr := http2.NewFramer(client, client)
+			if err := fr.WriteSettings(); err != nil {
+				t.Fatal(err)
+			}
+			for {
+				frame, err := fr.ReadFrame()
+				if err != nil {
+					t.Fatal(err)
+				}
+				if f, ok := frame.(*http2.SettingsFrame); ok && f.IsAck() {
+					return fr
+				}
+			}
+		}
+		idle, active := open(), open()
+		nativeHTTP2RawWriteHeaders(t, active, 1, true, hpack.HeaderField{Name: ":method", Value: "GET"}, hpack.HeaderField{Name: ":scheme", Value: "https"}, hpack.HeaderField{Name: ":authority", Value: "example.test"}, hpack.HeaderField{Name: ":path", Value: "/"})
+		<-started
+		done := make(chan error, 1)
+		go func() {
+			ctx, cancel := context.WithTimeout(context.Background(), 4*time.Second)
+			defer cancel()
+			done <- srv.Shutdown(ctx)
+		}()
+		for i, fr := range []*http2.Framer{idle, active} {
+			frame, err := fr.ReadFrame()
+			for frame != nil && frame.Header().Type == http2.FrameWindowUpdate {
+				frame, err = fr.ReadFrame()
+			}
+			goaway, ok := frame.(*http2.GoAwayFrame)
+			if err != nil || !ok || goaway.ErrCode != http2.ErrCodeNo || goaway.LastStreamID != uint32(i) {
+				close(release)
+				t.Fatalf("connection %d: frame=%v err=%v, want GOAWAY", i, frame, err)
+			}
+		}
+		select {
+		case err := <-done:
+			close(release)
+			t.Fatalf("shutdown before stream ended: %v", err)
+		default:
+		}
+		close(release)
+		var body strings.Builder
+		for {
+			frame, err := active.ReadFrame()
+			if err != nil {
+				t.Fatal(err)
+			}
+			if f, ok := frame.(*http2.DataFrame); ok {
+				body.Write(f.Data())
+				if f.StreamEnded() {
+					break
+				}
+			}
+		}
+		if err := <-done; err != nil || body.String() != "complete" {
+			t.Fatalf("shutdown=%v response=%q", err, body.String())
+		}
+	})
 }

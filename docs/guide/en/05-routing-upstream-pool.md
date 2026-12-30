@@ -272,6 +272,13 @@ A backend in any of `draining` / `disabled` / `unhealthy` is **dropped
 from new target selection**. In-flight connections continue, while only
 new ones are rerouted. The one exception is described below.
 
+The Gateway counts incomplete upstream response bodies separately from
+failures while waiting for headers. After `passive_failure_threshold`
+consecutive incomplete bodies, passive health checks mark the backend
+`unhealthy` and the circuit breaker opens, each if enabled. A complete
+body resets the count. Client disconnects, cancellations and per-attempt
+timeouts do not count as body failures.
+
 A backend that passive health checks (`passive_health_enabled`) marked
 `unhealthy` comes back as follows:
 

@@ -193,6 +193,15 @@ defaults:
   firewall drops silently, can still fail: keep `idle_conn_timeout`
   (default 90 seconds) shorter than the upstream's keep-alive timeout,
   and keep TCP keepalive on.
+- The Gateway closes idle HTTP/1 and HTTP/2 upstream connections after
+  `idle_conn_timeout`. HTTP/2 PING frames leave this timer running.
+  Connections retired on reload and those that receive GOAWAY close when
+  their last request finishes.
+- At `max_conns_per_host`, waiting requests can use an HTTP/2 connection
+  as soon as it has room for more streams.
+- If another request has taken the last slot for a recovery probe, the
+  Gateway tries the next candidate. Skipped candidates do not count
+  toward the retry limit.
 - Retries (`retry_attempts`, `retry_methods`) send the request again to
   another target of the pool, each target at most once; a route with a
   single upstream is never retried. A request is sent again only when its
@@ -228,6 +237,8 @@ defaults:
   `server.forward_request_trailers=true` if an application reads them. (Versions
   1.7.4 to 1.7.6 always forwarded those of HTTP/2 and HTTP/3 clients. Response
   trailers, which gRPC uses, are not affected.)
+- When forwarding trailers to an HTTP/2 upstream, the Gateway returns
+  `400` for forbidden trailer names such as `Te` and `Keep-Alive`.
 - With that setting, trailers that an HTTP/2 or HTTP/3 client announces in the
   `Trailer` header are forwarded to an HTTP/2 or HTTP/1 upstream, whether or not the request
   has body data. The Gateway reads their values when the body ends, so they

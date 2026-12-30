@@ -1,7 +1,9 @@
 package handler
 
 import (
+	"context"
 	"fmt"
+	"math/rand/v2"
 	"net/http"
 	"net/http/httptest"
 	"net/netip"
@@ -423,5 +425,213 @@ func TestIPReputationStoreRefreshDedupesFeedEntries(t *testing.T) {
 	}
 	if store.isBlockedAt("10.0.0.5", time.Now().UTC()) || !store.isBlockedAt("10.0.0.6", time.Now().UTC()) {
 		t.Fatal("allowlisted feed entry must stay allowed and the rest must stay blocked")
+	}
+}
+
+func TestIPReputationLookupSharesReadLock(t *testing.T) {
+	store, err := newIPReputationStore(ipReputationConfig{Enabled: true, Blocklist: []string{"192.0.2.0/24"}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer store.Close()
+	store.mu.RLock()
+	defer store.mu.RUnlock()
+	result := make(chan bool, 1)
+	go func() { result <- store.IsBlocked("192.0.2.1") }()
+	select {
+	case blocked := <-result:
+		if !blocked {
+			t.Fatal("blocklist did not match")
+		}
+	case <-time.After(3 * time.Second):
+		t.Fatal("lookup waited for another reader")
+	}
+}
+
+func TestIPReputationLookupMatchesScan(t *testing.T) {
+	contains := func(prefixes []netip.Prefix, ip netip.Addr) bool {
+		for _, p := range prefixes {
+			if p.Contains(ip.Unmap()) {
+				return true
+			}
+		}
+		return false
+	}
+	for seed := range uint64(300) {
+		r := rand.New(rand.NewPCG(seed, 0))
+		cfg := ipReputationConfig{
+			Enabled:   true,
+			Blocklist: []string{"192.0.2.0/24", "2001:db8::/32", "::ffff:192.0.2.0/120", "::ffff:203.0.113.1"},
+			Allowlist: []string{"192.0.2.0/26", "2001:db8:1::/48"},
+		}
+		queries := []string{"192.0.2.100", "::ffff:192.0.2.5", "2001:db8:1::1", "2001:db8:2::1", "fe80::1%eth0", "bad", "::ffff:203.0.113.1"}
+		for i := range 24 {
+			var raw [16]byte
+			for j := range raw {
+				raw[j] = byte(r.Uint32())
+			}
+			ip := netip.AddrFrom16(raw)
+			if i%3 != 0 {
+				ip = netip.AddrFrom4([4]byte(raw[:4]))
+				queries = append(queries, ip.String())
+				if i%3 == 1 {
+					ip = netip.AddrFrom16(ip.As16())
+				}
+			}
+			queries = append(queries, ip.String())
+			p := netip.PrefixFrom(ip, r.IntN(ip.BitLen()+1))
+			cfg.Blocklist = append(cfg.Blocklist, p.String())
+			if r.IntN(2) == 0 {
+				cfg.Allowlist = append(cfg.Allowlist, netip.PrefixFrom(ip, r.IntN(ip.BitLen()+1)).String())
+			}
+		}
+		store, err := newIPReputationStore(cfg)
+		if err != nil {
+			t.Fatal(err)
+		}
+		allow, _ := parseIPPrefixList(cfg.Allowlist)
+		block, _ := parseIPPrefixList(cfg.Blocklist)
+		var active []netip.Prefix
+		for _, p := range block {
+			covered := false
+			for _, a := range allow {
+				covered = covered || a.Bits() <= p.Bits() && a.Contains(p.Addr())
+			}
+			if !covered {
+				active = append(active, p)
+			}
+		}
+		if status := store.Status(cfg); status.EffectiveAllowCount != len(allow) || status.EffectiveBlockCount != len(active) {
+			t.Fatalf("seed %d counts: %+v", seed, status)
+		}
+		for _, query := range queries {
+			ip, _ := netip.ParseAddr(query)
+			want := !contains(allow, ip) && contains(block, ip)
+			if got := store.IsBlocked(query); got != want {
+				t.Fatalf("seed %d, %s: blocked=%t want %t", seed, query, got, want)
+			}
+		}
+		store.Close()
+	}
+}
+
+func TestIPReputationFeedSizeLimit(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "feed")
+	const limit = 8 << 20
+	const first = "192.0.2.1\n"
+	padding := strings.Repeat("#"+strings.Repeat("x", 4094)+"\n", limit/4096)
+	data := first + padding[:limit-len(first)]
+	store, err := newIPReputationStore(ipReputationConfig{Enabled: true, FailOpen: true, FeedURLs: []string{path}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer store.Close()
+	for _, extra := range []string{"", "\n"} {
+		if err := os.WriteFile(path, []byte(data+extra), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		err := store.refresh(t.Context())
+		if (err != nil) != (extra != "") || store.IsBlocked("192.0.2.1") != (extra == "") {
+			t.Fatalf("size %d: err=%v status=%+v", len(data+extra), err, store.Status(ipReputationConfig{}))
+		}
+	}
+}
+
+func TestIPReputationFeedErrorRedactsSecrets(t *testing.T) {
+	ctx, cancel := context.WithCancel(t.Context())
+	cancel()
+	for _, source := range []string{
+		"https://feed-user:feed-secret@example.test/feed?api=feed-key#fragment",
+		"https://feed-user:feed-secret@%zz/feed?api=feed-key",
+		"file://feed-user:feed-secret@%zz/feed?api=feed-key",
+	} {
+		store, err := newIPReputationStore(ipReputationConfig{Enabled: true, FailOpen: true, FeedURLs: []string{source}})
+		if err != nil {
+			t.Fatal(err)
+		}
+		err = store.refresh(ctx)
+		store.Close()
+		if err == nil {
+			t.Fatal("expected feed failure")
+		}
+		for _, msg := range []string{err.Error(), store.Status(ipReputationConfig{}).LastRefreshError} {
+			if msg == "" || strings.Contains(msg, "feed-user") || strings.Contains(msg, "feed-secret") || strings.Contains(msg, "feed-key") || strings.Contains(msg, "fragment") {
+				t.Errorf("unsafe error %q", msg)
+			}
+		}
+	}
+}
+
+func TestIPReputationRefreshPublishesWholeSet(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "feed")
+	cfg := ipReputationConfig{
+		Enabled: true, FailOpen: true,
+		FeedURLs:  []string{path, path + ".missing"},
+		Allowlist: []string{"192.0.2.0/26"},
+		Blocklist: []string{"192.0.2.0/24"},
+	}
+	store, err := newIPReputationStore(cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer store.Close()
+	stop, done := make(chan struct{}), make(chan struct{})
+	go func() {
+		defer close(done)
+		for {
+			select {
+			case <-stop:
+				return
+			default:
+			}
+			status := store.Status(cfg)
+			if status.FeedAllowCount != status.FeedBlockCount || status.EffectiveAllowCount != 1+status.FeedAllowCount || status.EffectiveBlockCount != 1+status.FeedBlockCount {
+				t.Errorf("inconsistent refresh: %+v", status)
+				return
+			}
+			if store.IsBlocked("::ffff:192.0.2.1") || store.ApplyPenalty("192.0.2.1", time.Minute, time.Now()) {
+				t.Error("configured allowlist not applied")
+				return
+			}
+		}
+	}()
+	defer func() { close(stop); <-done }()
+	for range 10 {
+		if err := os.WriteFile(path, []byte("!2001:db8::1\n2001:db8::/32\n"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		if err := store.refresh(t.Context()); err != nil {
+			t.Fatal(err)
+		}
+		if !store.IsBlocked("192.0.2.100") || store.IsBlocked("192.0.2.1") || !store.IsBlocked("2001:db8::2") || store.ApplyPenalty("2001:db8::1", time.Minute, time.Now()) {
+			t.Fatal("partial success must use the merged lists")
+		}
+		if err := os.Remove(path); err != nil {
+			t.Fatal(err)
+		}
+		if err := store.refresh(t.Context()); err == nil {
+			t.Fatal("expected both feeds to fail")
+		}
+		if !store.IsBlocked("192.0.2.100") || store.IsBlocked("2001:db8::2") || !store.ApplyPenalty("2001:db8::1", time.Minute, time.Now()) {
+			t.Fatal("fail-open must check the local blocklist after the local allowlist")
+		}
+	}
+}
+
+func TestIPReputationFeedStatusOmitsResponseBody(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		http.Error(w, r.URL.RequestURI(), http.StatusForbidden)
+	}))
+	defer srv.Close()
+	store, err := newIPReputationStore(ipReputationConfig{Enabled: true, FeedURLs: []string{srv.URL + "/feed?api=feed-key"}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer store.Close()
+	if err := store.refresh(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+	if got := store.Status(ipReputationConfig{}).LastRefreshError; got != "feed 1: status=403" {
+		t.Fatalf("unexpected feed error %q", got)
 	}
 }

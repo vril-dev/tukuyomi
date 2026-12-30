@@ -76,6 +76,8 @@ Env typically required for container startup:
 - `server.graceful_shutdown_timeout_sec`: upper bound for draining
   live connections on deploy / reload. **Force-close after the
   budget.**
+- During shutdown, the Gateway sends GOAWAY on public HTTP/2 connections
+  and waits for active streams up to the shutdown timeout.
 - `server.max_header_bytes`: upper bound for the request line and
   headers together (default 64 KiB, kept between 1 KiB and 16 MiB). The
   WAF inspects all of it, so a large value lets one request take seconds
@@ -880,6 +882,11 @@ or `ua_churn_threshold` above that limit cannot be reached.
 `paths.ip_reputation_file` defaults to `conf/ip-reputation.json`.
 
 - Supports local files and HTTP / HTTPS feeds.
+- Keep each feed at or below **8 MiB**. The Gateway skips an oversized
+  feed in full and uses the feeds it can read. If all feeds fail,
+  `fail_open` determines how the Gateway handles requests.
+- Refresh errors identify each feed by its position in `feed_urls`,
+  starting at 1. They omit the URL and the HTTP response body.
 - Inline allowlist takes precedence over feed-based blocks.
 - Validating, reading or exporting the configuration does not fetch
   feeds. The Gateway fetches them when it applies the configuration
@@ -937,6 +944,9 @@ or `ua_churn_threshold` above that limit cannot be reached.
   **Settings > Observability** and apply to new entries after a restart. The
   security audit has its own settings.
 - Optional OTLP tracing under `observability.tracing`.
+- The server span records `101` for a successful Upgrade. If the proxy
+  takes over the connection but cannot send the response, the span omits
+  the status code.
 
 ### A.5.8 Notifications
 
@@ -1175,7 +1185,13 @@ Behavior:
 - A per-host cache scope **does not merge with the default scope**;
   on a match it **replaces** it.
 - A matched response can be stored in the internal file-backed cache.
-- The bounded **L1 memory cache** can be enabled.
+- The Gateway streams cached responses from disk. Transfers in progress
+  continue after you clear the cache.
+- Enable `memory_enabled` to also keep responses whose bodies fit within
+  `memory_max_bytes` in the L1 memory cache.
+- A response remains eligible for caching if the client disconnects just
+  after the Gateway sends all `Content-Length` bytes without a transfer
+  error.
 - `POST /tukuyomi-api/cache-store/clear` clears everything
   immediately.
 - Validating the cache store settings does not create `store_dir`. The

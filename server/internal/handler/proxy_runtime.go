@@ -263,8 +263,9 @@ type ProxyRulesConfig struct {
 	ErrorHTMLFile                string            `json:"error_html_file"`
 	ErrorRedirectURL             string            `json:"error_redirect_url"`
 
-	responseHeaderSanitizePolicy proxyResponseHeaderSanitizePolicy `json:"-"`
-	routeOrder                   []int                             `json:"-"`
+	responseHeaderSanitizePolicy proxyResponseHeaderSanitizePolicy    `json:"-"`
+	routeOrder                   []int                                `json:"-"`
+	upstreamCandidates           map[string]proxyRouteTargetCandidate `json:"-"`
 }
 
 type ProxyUpstreamTLSConfig struct {
@@ -1197,6 +1198,7 @@ func normalizeAndValidateProxyRules(in ProxyRulesConfig, sites SiteConfigFile, v
 	effectiveCfg.Routes = append(append([]ProxyRoute(nil), effectiveCfg.Routes...), vhostGeneratedRoutes(vhosts)...)
 	effectiveCfg.Routes = append(effectiveCfg.Routes, siteGeneratedRoutes(sites)...)
 	effectiveCfg.routeOrder = sortedProxyRouteIndexes(effectiveCfg.Routes)
+	effectiveCfg.upstreamCandidates = prepareProxyUpstreamCandidates(effectiveCfg)
 
 	if effectiveCfg.DialTimeout <= 0 {
 		return ProxyRulesConfig{}, ProxyRulesConfig{}, nil, proxyerror.Response{}, fmt.Errorf("dial_timeout must be > 0")
@@ -1371,6 +1373,7 @@ func normalizeProxyRulesConfig(in ProxyRulesConfig) ProxyRulesConfig {
 	out.BackendPools = normalizeProxyBackendPools(out.BackendPools)
 	out.Routes = normalizeProxyRoutes(out.Routes)
 	out.routeOrder = sortedProxyRouteIndexes(out.Routes)
+	out.upstreamCandidates = prepareProxyUpstreamCandidates(out)
 	out.DefaultRoute = normalizeProxyDefaultRoute(out.DefaultRoute)
 	out.HealthCheckPath = normalizeProxyHealthCheckPath(out.HealthCheckPath)
 	out.HealthCheckHeaders = normalizeProxyHealthCheckHeaders(out.HealthCheckHeaders)
@@ -2604,32 +2607,20 @@ func (d *dynamicProxyTransport) RoundTrip(req *http.Request) (*http.Response, er
 	// Targets skipped before sending do not use the body up.
 	bodyReplayable := req.Body == nil || req.GetBody != nil || proxyRequestKnownBodyless(req)
 	sentAttempts := 0
-	for attempt := 0; attempt < maxAttempts; attempt++ {
+	for i, candidate := range targets {
 		if err := baseCtx.Err(); err != nil {
 			lastErr = err
 			break
 		}
-		candidate := targets[attempt]
 		if normalizeProxyHTTP2Mode(candidate.HTTP2Mode) == proxyHTTP2ModeDefault && selection.SelectedHTTP2Mode != "" {
 			candidate.HTTP2Mode = selection.SelectedHTTP2Mode
-		}
-		attemptReq, cancel, err := cloneProxyRetryRequest(req, ctx, classification, candidate, sentAttempts, retryPolicy)
-		if err != nil {
-			if cancel != nil {
-				cancel()
-			}
-			lastErr = err
-			break
 		}
 		if tracker != nil && candidate.Key != "" {
 			passiveRetry, ok := tracker.AcquireTarget(candidate.Key)
 			if !ok {
-				if cancel != nil {
-					cancel()
-				}
 				if metrics != nil {
 					metrics.RecordError(candidate.Name, candidate.Target, candidate.Managed, proxyTransportErrorKindUnavailable)
-					if attempt+1 < maxAttempts {
+					if i+1 < len(targets) {
 						metrics.RecordRetry(candidate.Name, candidate.Target, candidate.Managed, proxyTransportRetryReasonUnavailable)
 					}
 				}
@@ -2642,10 +2633,19 @@ func (d *dynamicProxyTransport) RoundTrip(req *http.Request) (*http.Response, er
 			}
 		}
 
+		attemptReq, cancel, err := cloneProxyRetryRequest(req, ctx, classification, candidate, sentAttempts, retryPolicy)
+		if err != nil {
+			if tracker != nil && candidate.Key != "" {
+				tracker.ReleaseTarget(candidate.Key)
+			}
+			lastErr = err
+			break
+		}
 		otel.GetTextMapPropagator().Inject(ctx, propagation.HeaderCarrier(attemptReq.Header))
 		attemptStarted := time.Now()
 		attemptRT := proxyRoundTripperForCandidate(profiles, transports, candidate.TransportKey, selection.SelectedTransportKey, candidate.HTTP2Mode)
 		sentAttempts++
+		canRetry := sentAttempts < maxAttempts && i+1 < len(targets) && bodyReplayable
 		resp, err := attemptRT.RoundTrip(attemptReq)
 		if metrics != nil {
 			metrics.RecordAttempt(candidate.Name, candidate.Target, candidate.Managed, time.Since(attemptStarted))
@@ -2677,7 +2677,7 @@ func (d *dynamicProxyTransport) RoundTrip(req *http.Request) (*http.Response, er
 			}
 			if metrics != nil {
 				metrics.RecordError(candidate.Name, candidate.Target, candidate.Managed, proxyTransportErrorKindTransport)
-				if attempt+1 < maxAttempts && retryPolicy.Enabled() && bodyReplayable {
+				if canRetry {
 					metrics.RecordRetry(candidate.Name, candidate.Target, candidate.Managed, proxyTransportRetryReasonTransport)
 				}
 			}
@@ -2685,7 +2685,7 @@ func (d *dynamicProxyTransport) RoundTrip(req *http.Request) (*http.Response, er
 				cancel()
 			}
 			lastErr = err
-			if attempt+1 < maxAttempts && retryPolicy.Enabled() && bodyReplayable {
+			if canRetry {
 				if retryPolicy.Backoff > 0 {
 					select {
 					case <-baseCtx.Done():
@@ -2700,7 +2700,7 @@ func (d *dynamicProxyTransport) RoundTrip(req *http.Request) (*http.Response, er
 
 		passiveUnhealthyStatus := retryPolicy.PassiveUnhealthyStatus(resp.StatusCode)
 		statusCountsAsError := retryPolicy.StatusCountsAsError(resp.StatusCode)
-		shouldRetryStatus := retryPolicy.Enabled() && attempt+1 < maxAttempts && bodyReplayable && retryPolicy.RetryableStatus(resp.StatusCode)
+		shouldRetryStatus := canRetry && retryPolicy.RetryableStatus(resp.StatusCode)
 		if shouldRetryStatus {
 			if tracker != nil && candidate.Key != "" {
 				if passiveUnhealthyStatus {
@@ -2753,6 +2753,10 @@ func (d *dynamicProxyTransport) RoundTrip(req *http.Request) (*http.Response, er
 		}
 		resp.Body = &proxyTrackedReadCloser{
 			ReadCloser: resp.Body,
+			ctx:        attemptReq.Context(),
+			tracker:    tracker,
+			key:        candidate.Key,
+			status:     resp.StatusCode,
 			release: func() {
 				if tracker != nil && candidate.Key != "" {
 					tracker.ReleaseTarget(candidate.Key)
@@ -2869,6 +2873,10 @@ func roundTripSingleProxyTargetFast(req *http.Request, candidate proxyRouteTarge
 	if tracker != nil && candidate.Key != "" {
 		resp.Body = &proxyTrackedReadCloser{
 			ReadCloser: resp.Body,
+			ctx:        req.Context(),
+			tracker:    tracker,
+			key:        candidate.Key,
+			status:     resp.StatusCode,
 			release: func() {
 				tracker.ReleaseTarget(candidate.Key)
 			},
@@ -2900,9 +2908,14 @@ func (d *dynamicProxyTransport) Update(cfg ProxyRulesConfig) error {
 
 type proxyTrackedReadCloser struct {
 	io.ReadCloser
-	once    sync.Once
-	release func()
-	span    oteltrace.Span
+	ctx      context.Context
+	tracker  *upstreamHealthMonitor
+	key      string
+	status   int
+	bodyDone atomic.Bool
+	once     sync.Once
+	release  func()
+	span     oteltrace.Span
 }
 
 func cloneProxyRetryRequest(req *http.Request, ctx context.Context, classification proxyRouteClassification, candidate proxyRouteTargetCandidate, attempt int, retryPolicy proxyRetryPolicy) (*http.Request, context.CancelFunc, error) {
@@ -2963,10 +2976,23 @@ func proxyRequestKnownBodyless(req *http.Request) bool {
 	return req.ContentLength == 0 || (req.ContentLength < 0 && req.ProtoMajor == 1)
 }
 
+func (r *proxyTrackedReadCloser) Read(p []byte) (int, error) {
+	n, err := r.ReadCloser.Read(p)
+	if err == nil || r.tracker == nil || r.status == http.StatusSwitchingProtocols || r.bodyDone.Swap(true) {
+		return n, err
+	}
+	if r.ctx.Err() != nil || errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) || errors.Is(err, http.ErrAbortHandler) {
+		return n, err
+	}
+	r.tracker.recordPassiveBody(r.key, r.status, err)
+	return n, err
+}
+
 func (r *proxyTrackedReadCloser) Close() error {
 	if r == nil || r.ReadCloser == nil {
 		return nil
 	}
+	r.bodyDone.Store(true)
 	err := r.ReadCloser.Close()
 	r.once.Do(func() {
 		if r.release != nil {
@@ -3586,6 +3612,7 @@ type proxyBackendState struct {
 	Healthy                bool
 	InFlight               int
 	PassiveFailures        int
+	PassiveBodyFailures    int
 	CircuitState           string
 	CircuitOpenedAt        time.Time
 	CircuitReopenAt        time.Time
@@ -3926,32 +3953,57 @@ func (m *upstreamHealthMonitor) RecordPassiveFailure(key string, statusCode int,
 	}
 	m.mu.Lock()
 	defer m.mu.Unlock()
-	now := time.Now().UTC()
 	for _, backend := range m.backends {
 		if backend == nil || backend.Key != key {
 			continue
 		}
-		backend.LastFailureAt = now.Format(time.RFC3339Nano)
-		backend.LastStatusCode = statusCode
-		if err != nil {
-			backend.LastError = err.Error()
-			m.metrics.RecordPassiveFailure(backend.Name, backend.Target, true, proxyTransportPassiveFailureReasonTransport)
-		} else if statusCode > 0 {
-			backend.LastError = fmt.Sprintf("unexpected status code: %d", statusCode)
-			m.metrics.RecordPassiveFailure(backend.Name, backend.Target, true, proxyTransportPassiveFailureReasonStatus)
-		}
 		backend.PassiveFailures++
-		if m.cfg.PassiveHealthEnabled && backend.PassiveFailures >= proxyPassiveFailureThreshold(m.cfg) {
-			backend.Healthy = false
-			backend.PassiveRetryAt = now.Add(proxyCircuitOpenDuration(m.cfg))
+		m.recordPassiveFailureLocked(backend, statusCode, err, backend.PassiveFailures)
+		return
+	}
+}
+
+// A successful header precedes each broken body, so the two streaks are independent.
+func (m *upstreamHealthMonitor) recordPassiveBody(key string, statusCode int, err error) {
+	if key == "" {
+		return
+	}
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	for _, backend := range m.backends {
+		if backend == nil || backend.Key != key {
+			continue
 		}
-		if m.cfg.CircuitBreakerEnabled && backend.PassiveFailures >= proxyPassiveFailureThreshold(m.cfg) && backend.CircuitState != "open" {
-			backend.CircuitState = "open"
-			backend.CircuitOpenedAt = now
-			backend.CircuitReopenAt = now.Add(proxyCircuitOpenDuration(m.cfg))
-			m.metrics.RecordCircuitTransition(backend.Name, backend.Target, true, proxyTransportCircuitStateOpen)
+		if errors.Is(err, io.EOF) {
+			backend.PassiveBodyFailures = 0
+		} else {
+			backend.PassiveBodyFailures++
+			m.recordPassiveFailureLocked(backend, statusCode, err, backend.PassiveBodyFailures)
 		}
 		return
+	}
+}
+
+func (m *upstreamHealthMonitor) recordPassiveFailureLocked(backend *proxyBackendState, statusCode int, err error, failures int) {
+	now := time.Now().UTC()
+	backend.LastFailureAt = now.Format(time.RFC3339Nano)
+	backend.LastStatusCode = statusCode
+	if err != nil {
+		backend.LastError = err.Error()
+		m.metrics.RecordPassiveFailure(backend.Name, backend.Target, true, proxyTransportPassiveFailureReasonTransport)
+	} else if statusCode > 0 {
+		backend.LastError = fmt.Sprintf("unexpected status code: %d", statusCode)
+		m.metrics.RecordPassiveFailure(backend.Name, backend.Target, true, proxyTransportPassiveFailureReasonStatus)
+	}
+	if m.cfg.PassiveHealthEnabled && failures >= proxyPassiveFailureThreshold(m.cfg) {
+		backend.Healthy = false
+		backend.PassiveRetryAt = now.Add(proxyCircuitOpenDuration(m.cfg))
+	}
+	if m.cfg.CircuitBreakerEnabled && failures >= proxyPassiveFailureThreshold(m.cfg) && backend.CircuitState != "open" {
+		backend.CircuitState = "open"
+		backend.CircuitOpenedAt = now
+		backend.CircuitReopenAt = now.Add(proxyCircuitOpenDuration(m.cfg))
+		m.metrics.RecordCircuitTransition(backend.Name, backend.Target, true, proxyTransportCircuitStateOpen)
 	}
 }
 
@@ -3968,6 +4020,12 @@ func (m *upstreamHealthMonitor) RecordPassiveSuccess(key string, statusCode int)
 		}
 		backend.LastSuccessAt = now.Format(time.RFC3339Nano)
 		backend.LastStatusCode = statusCode
+		// Nothing is sent to an ejected backend until its wait is over, so this
+		// answer belongs to a request from before the failures.
+		if (m.cfg.CircuitBreakerEnabled && backend.CircuitState == "open" && now.Before(backend.CircuitReopenAt)) ||
+			(m.cfg.PassiveHealthEnabled && !backend.Healthy && now.Before(backend.PassiveRetryAt)) {
+			return
+		}
 		backend.LastError = ""
 		backend.PassiveFailures = 0
 		backend.Healthy = true
@@ -4291,7 +4349,7 @@ func proxyBackendStatus(cfg ProxyRulesConfig, backend *proxyBackendState, now ti
 		Enabled:                backend.Enabled,
 		Healthy:                backend.Healthy,
 		InFlight:               backend.InFlight,
-		PassiveFailures:        backend.PassiveFailures,
+		PassiveFailures:        max(backend.PassiveFailures, backend.PassiveBodyFailures),
 		CircuitState:           backend.CircuitState,
 		CircuitOpenedAt:        formatProxyTime(backend.CircuitOpenedAt),
 		CircuitReopenAt:        formatProxyTime(backend.CircuitReopenAt),
@@ -4467,6 +4525,7 @@ func copyProxyBackendHealth(dst *proxyBackendState, src *proxyBackendState) {
 	dst.LastStatusCode = src.LastStatusCode
 	dst.LastLatencyMS = src.LastLatencyMS
 	dst.PassiveFailures = src.PassiveFailures
+	dst.PassiveBodyFailures = src.PassiveBodyFailures
 	dst.CircuitState = src.CircuitState
 	dst.CircuitOpenedAt = src.CircuitOpenedAt
 	dst.CircuitReopenAt = src.CircuitReopenAt

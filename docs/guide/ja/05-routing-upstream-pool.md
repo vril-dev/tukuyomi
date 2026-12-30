@@ -270,6 +270,13 @@ override が無い backend は、DB `proxy_rules` の設定どおりに動きま
 connection はそのまま流れ、新規だけが他 backend に振り分けられます。
 例外は、次に説明する試行の 1 request だけです。
 
+アップストリームから応答の本文が途中までしか届かなかった場合、Gateway は
+その失敗をヘッダー受信までの失敗とは別に数えます。
+連続して `passive_failure_threshold` 回に達すると、有効な設定に従って
+バックエンドを `unhealthy` にするか、サーキットブレーカーを開きます。
+本文を最後まで受け取ると連続回数は 0 に戻ります。クライアントの切断、
+キャンセル、試行ごとのタイムアウトは本文の失敗に数えません。
+
 passive health（`passive_health_enabled`）が `unhealthy` にした backend は、
 次のように戻ります。
 

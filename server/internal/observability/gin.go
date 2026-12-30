@@ -81,7 +81,9 @@ func HTTPTracingHandler(next http.Handler) http.Handler {
 		sw := &httpTracingStatusWriter{ResponseWriter: w}
 		next.ServeHTTP(sw, r.WithContext(ctx))
 		status := sw.Status()
-		span.SetAttributes(attribute.Int("http.response.status_code", status))
+		if status != 0 {
+			span.SetAttributes(attribute.Int("http.response.status_code", status))
+		}
 		if status >= http.StatusInternalServerError {
 			span.SetStatus(codes.Error, http.StatusText(status))
 		} else {
@@ -95,6 +97,10 @@ type httpTracingStatusWriter struct {
 	http.ResponseWriter
 	status int
 }
+
+// hijackedStatus stands for a connection that was handed over. Whatever is sent
+// on it does not pass through the writer.
+const hijackedStatus = -1
 
 // Unwrap lets the proxy and http.ResponseController reach the wrapped writer,
 // which knows whether the response has been sent.
@@ -127,7 +133,7 @@ func (w *httpTracingStatusWriter) Status() int {
 	if w.status == 0 {
 		return http.StatusOK
 	}
-	return w.status
+	return max(w.status, 0)
 }
 
 func (w *httpTracingStatusWriter) Size() int {
@@ -148,7 +154,11 @@ func (w *httpTracingStatusWriter) Hijack() (net.Conn, *bufio.ReadWriter, error) 
 	if !ok {
 		return nil, nil, http.ErrNotSupported
 	}
-	return hijacker.Hijack()
+	conn, rw, err := hijacker.Hijack()
+	if err == nil && w.status == 0 {
+		w.status = hijackedStatus
+	}
+	return conn, rw, err
 }
 
 func (w *httpTracingStatusWriter) ReadFrom(r io.Reader) (int64, error) {

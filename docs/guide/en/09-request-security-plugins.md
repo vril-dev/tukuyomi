@@ -57,10 +57,7 @@ type requestSecurityPlugin interface {
 }
 ```
 
-- `Phase()` returns `requestSecurityPluginPhasePreWAF`. A constant
-  `requestSecurityPluginPhasePostWAF` also exists, but the proxy does not run
-  plugins of that phase today, so a plugin that returns `PostWAF` is never
-  called.
+- `Phase()` returns `requestSecurityPluginPhasePreWAF`.
 - The return of `Handle(...)`:
   - `true`: continue to the next plugin.
   - `false`: the request is considered handled or blocked; stop the

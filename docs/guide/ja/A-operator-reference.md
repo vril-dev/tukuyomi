@@ -68,6 +68,8 @@ container 起動で通常必要になる env:
 - `server.idle_timeout_sec`: keep-alive の request 間 idle 時間の上限
 - `server.graceful_shutdown_timeout_sec`: deploy / reload 時に live
   connection を drain する上限。**超過後は force close**
+- 停止時には、Gateway が公開側の HTTP/2 接続に GOAWAY を送り、
+  制限時間内で処理中のストリームの終了を待つ
 - `server.max_header_bytes`: request line と header を合わせた上限（既定
   64 KiB、1 KiB〜16 MiB の範囲に収める）。WAF はこの全体を検査するので、大きくすると
   1 件の request が秒単位の CPU 時間を使える。1.8.0 より前の既定は 1 MiB で、前の版で
@@ -808,6 +810,11 @@ bot behavior の判定では、1 つの IP address について、集計期間�
 `paths.ip_reputation_file` の既定は `conf/ip-reputation.json`。
 
 - local file と HTTP / HTTPS feed をサポート
+- feed は 1 件あたり **8 MiB** 以下にする。Gateway は上限を超えた feed を
+  丸ごと除き、読み込めた feed を使う。すべての feed の読み込みに失敗したときは、
+  `fail_open` の設定に従ってリクエストを処理する
+- 更新時のエラーには、`feed_urls` の先頭を 1 とした番号を表示する。
+  URL と HTTP の応答ボディは表示しない
 - inline allowlist が feed 由来 block より優先
 - 設定の検証・参照・エクスポートでは feed を取得しない。feed は設定の適用時
   （保存・起動）に取得し、以後は `refresh_interval_sec` ごとに更新する。
@@ -858,6 +865,8 @@ bot behavior の判定では、1 つの IP address について、集計期間�
   で、これも `[redacted]` にする。どちらも **Settings > Observability** で設定し、
   再起動の後の新しい記録に効く。security audit には別の設定がある
 - optional OTLP tracing は `observability.tracing`
+- Upgrade の応答を送信すると、サーバーのスパンに `101` を記録する。
+  接続を引き継いだ後に応答を送れなかった場合、スパンにはステータスコードを記録しない
 
 ### A.5.8　Notifications
 
@@ -1082,7 +1091,12 @@ no-DB fallback 実行時だけ意味を持ちます。
 - host ごとの cache scope は default scope に **merge されず、match 時は
   置き換わる**
 - match した response は internal file-backed cache に保存可能
-- optional の bounded **L1 memory cache** を有効化可能
+- Gateway はディスクに保存した応答をファイルから順に送る。
+  送信中にキャッシュを消去しても、その応答は最後まで届く
+- `memory_enabled` を有効にすると、本文が `memory_max_bytes` 以下の応答を
+  L1 メモリーキャッシュにも保存する
+- 本文を `Content-Length` の分だけ送り終え、転送エラーがなければ、
+  直後にクライアントが切断しても応答をキャッシュできる
 - `POST /tukuyomi-api/cache-store/clear` で即時全削除
 - cache store 設定の検証では `store_dir` を作らない。有効な設定を適用するときに
   Gateway が作成し、作成できなければ設定を拒否する

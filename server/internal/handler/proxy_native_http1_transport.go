@@ -12,6 +12,7 @@ import (
 	"net/http"
 	"net/http/httptrace"
 	"net/textproto"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -39,6 +40,7 @@ type nativeHTTP1Transport struct {
 	waiters    map[nativeHTTP1ConnKey][]chan struct{}
 	totalIdle  int
 	poolClosed bool
+	closeIdle  bool
 }
 
 type nativeHTTP1ConnKey struct {
@@ -48,11 +50,12 @@ type nativeHTTP1ConnKey struct {
 }
 
 type nativeHTTP1PooledConn struct {
-	key    nativeHTTP1ConnKey
-	conn   net.Conn
-	br     *bufio.Reader
-	bw     *bufio.Writer
-	idleAt time.Time
+	key       nativeHTTP1ConnKey
+	conn      net.Conn
+	br        *bufio.Reader
+	bw        *bufio.Writer
+	idleAt    time.Time
+	idleTimer *time.Timer
 }
 
 func buildProxyNativeHTTP1Transport(cfg ProxyRulesConfig, profile proxyTransportProfile) (*nativeHTTP1Transport, error) {
@@ -381,7 +384,11 @@ func (t *nativeHTTP1Transport) CloseIdleConnections() {
 	}
 	var closing []*nativeHTTP1PooledConn
 	t.mu.Lock()
+	t.closeIdle = true
 	for key, conns := range t.idle {
+		for _, pc := range conns {
+			pc.stopIdleTimerLocked()
+		}
 		closing = append(closing, conns...)
 		t.active[key] -= len(conns)
 		if t.active[key] <= 0 {
@@ -408,16 +415,11 @@ func (t *nativeHTTP1Transport) acquireConn(ctx context.Context, key nativeHTTP1C
 	if ctx == nil {
 		ctx = context.Background()
 	}
-	droppedIdle := false
 	for {
-		if skipIdle && !droppedIdle {
+		if skipIdle {
 			t.dropIdleConnsForKey(key)
-			droppedIdle = true
-		}
-		if !skipIdle {
-			if pc := t.takeIdleConn(key); pc != nil {
-				return pc, nil
-			}
+		} else if pc := t.takeIdleConn(key); pc != nil {
+			return pc, nil
 		}
 
 		waiter, canDial, err := t.reserveConnOrWait(ctx, key)
@@ -431,6 +433,9 @@ func (t *nativeHTTP1Transport) acquireConn(ctx context.Context, key nativeHTTP1C
 				return nil, err
 			}
 			return &nativeHTTP1PooledConn{key: key, conn: conn, br: bufio.NewReader(conn), bw: bufio.NewWriter(conn)}, nil
+		}
+		if waiter == nil {
+			continue
 		}
 		select {
 		case <-ctx.Done():
@@ -447,6 +452,9 @@ func (t *nativeHTTP1Transport) dropIdleConnsForKey(key nativeHTTP1ConnKey) {
 	var closing []*nativeHTTP1PooledConn
 	t.mu.Lock()
 	if conns := t.idle[key]; len(conns) > 0 {
+		for _, pc := range conns {
+			pc.stopIdleTimerLocked()
+		}
 		closing = append(closing, conns...)
 		t.totalIdle -= len(conns)
 		if t.totalIdle < 0 {
@@ -483,6 +491,7 @@ func (t *nativeHTTP1Transport) takeIdleConn(key nativeHTTP1ConnKey) *nativeHTTP1
 			return nil
 		}
 		pc := conns[len(conns)-1]
+		pc.stopIdleTimerLocked()
 		conns = conns[:len(conns)-1]
 		if len(conns) == 0 {
 			delete(t.idle, key)
@@ -527,6 +536,10 @@ func (t *nativeHTTP1Transport) reserveConnOrWait(ctx context.Context, key native
 	if t.maxConns <= 0 || t.active[key] < t.maxConns {
 		t.active[key]++
 		return nil, true, nil
+	}
+	// A request can return a connection between takeIdleConn and this lock.
+	if len(t.idle[key]) != 0 {
+		return nil, false, nil
 	}
 	waiter := make(chan struct{})
 	t.waiters[key] = append(t.waiters[key], waiter)
@@ -580,10 +593,11 @@ func (t *nativeHTTP1Transport) releaseConn(pc *nativeHTTP1PooledConn, reusable b
 	}
 	var closeConn bool
 	t.mu.Lock()
-	if reusable && !t.poolClosed && (t.maxIdle <= 0 || t.totalIdle < t.maxIdle) && (t.maxIdleKey <= 0 || len(t.idle[pc.key]) < t.maxIdleKey) {
+	if reusable && !t.poolClosed && !t.closeIdle && (t.maxIdle <= 0 || t.totalIdle < t.maxIdle) && (t.maxIdleKey <= 0 || len(t.idle[pc.key]) < t.maxIdleKey) {
 		pc.idleAt = time.Now()
 		t.idle[pc.key] = append(t.idle[pc.key], pc)
 		t.totalIdle++
+		t.startIdleTimerLocked(pc)
 		t.signalWaiterLocked(pc.key)
 		t.mu.Unlock()
 		return
@@ -598,6 +612,45 @@ func (t *nativeHTTP1Transport) releaseConn(pc *nativeHTTP1PooledConn, reusable b
 	if closeConn {
 		_ = pc.conn.Close()
 	}
+}
+
+func (pc *nativeHTTP1PooledConn) stopIdleTimerLocked() {
+	if pc != nil && pc.idleTimer != nil {
+		pc.idleTimer.Stop()
+		pc.idleTimer = nil
+	}
+}
+
+func (t *nativeHTTP1Transport) startIdleTimerLocked(pc *nativeHTTP1PooledConn) {
+	if t.idleWait <= 0 {
+		return
+	}
+
+	var timer *time.Timer
+	timer = time.AfterFunc(t.idleWait, func() {
+		t.mu.Lock()
+		// A timer already running at Stop may see a later idle period.
+		if pc.idleTimer != timer {
+			t.mu.Unlock()
+			return
+		}
+		pc.idleTimer = nil
+		conns := t.idle[pc.key]
+		i := slices.Index(conns, pc)
+		if i < 0 {
+			t.mu.Unlock()
+			return
+		}
+		if len(conns) == 1 {
+			delete(t.idle, pc.key)
+		} else {
+			t.idle[pc.key] = slices.Delete(conns, i, i+1)
+		}
+		t.totalIdle--
+		t.mu.Unlock()
+		t.releaseConn(pc, false)
+	})
+	pc.idleTimer = timer
 }
 
 func (t *nativeHTTP1Transport) releaseConnSlot(key nativeHTTP1ConnKey) {

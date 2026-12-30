@@ -189,6 +189,14 @@ Status API では、現在の HTTP/2 / h2c 関連設定を次の field で確認
   が閉じた connection や、NAT や firewall が黙って切った connection は、なお
   失敗しうる。`idle_conn_timeout`（既定 90 秒）は upstream の keep-alive の
   timeout より短くし、TCP keepalive は有効のままにすること
+- Gateway は HTTP/1 と HTTP/2 のアップストリーム接続を、使われないまま
+  `idle_conn_timeout` が過ぎると閉じる。HTTP/2 の PING ではこの時間を数え直さない。
+  設定の再読み込みで使わなくなった接続や、GOAWAY を受けた接続は、
+  処理中のリクエストが終わると閉じる
+- `max_conns_per_host` に達しても、HTTP/2 のストリームに空きができれば、
+  待っていたリクエストをその接続で送れる
+- 復旧を確かめるための枠がすでに埋まっている場合は、次の候補を使う。
+  送信前に飛ばした候補は再試行の回数に含めない
 - retry（`retry_attempts`、`retry_methods`）は、pool の中の別の target に
   1 回ずつ送り直す。upstream が 1 つの route では再送しない。また、送り直す
   のは body をもう一度読める場合だけ。`buffer_request_body`（proxy 全体の
@@ -222,6 +230,8 @@ Status API では、現在の HTTP/2 / h2c 関連設定を次の field で確認
   trailer を読む場合は `server.forward_request_trailers=true` を設定する（1.7.4〜1.7.6 は、
   HTTP/2 と HTTP/3 の client の trailer を常に転送していた）。gRPC が使う response の
   trailer には影響しない
+- HTTP/2 のアップストリームに転送するトレーラーに、禁止された名前
+  （`Te`、`Keep-Alive` など）があれば、Gateway は `400` を返す
 - この設定を有効にした場合、HTTP/2 または HTTP/3 の client が `Trailer` header で予告した trailer は、
   body のデータの有無にかかわらず、HTTP/2 と HTTP/1 のどちらの upstream へも
   転送する。値は body の終わりで読むので、client が最後にしか分からない値

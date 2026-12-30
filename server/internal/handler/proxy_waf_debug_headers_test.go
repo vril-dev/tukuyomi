@@ -7,6 +7,7 @@ import (
 	"net/url"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 )
 
@@ -116,13 +117,13 @@ func TestWriteProxyCachedResponseHonorsExposeWAFDebugHeaders(t *testing.T) {
 			)
 			rec := httptest.NewRecorder()
 			entry := proxyResponseCacheEntry{
-				Status: http.StatusOK,
+				Status: http.StatusOK, Size: 2,
 				Header: http.Header{
 					"Content-Type": []string{"text/plain"},
 				},
 			}
 
-			if err := writeProxyCachedResponse(rec, req, entry, []byte("ok")); err != nil {
+			if err := writeProxyCachedResponse(rec, req, entry, strings.NewReader("ok")); err != nil {
 				t.Fatalf("writeProxyCachedResponse: %v", err)
 			}
 

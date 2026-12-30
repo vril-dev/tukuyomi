@@ -10,6 +10,7 @@ import (
 	"net/url"
 	"os"
 	"path/filepath"
+	"reflect"
 	"slices"
 	"strconv"
 	"strings"
@@ -2344,5 +2345,81 @@ func TestProxyRouteLogFieldsRedactQueryValues(t *testing.T) {
 		if got := fmt.Sprint(evt["original_query"], " ", evt["rewritten_query"]); got != want {
 			t.Errorf("query_values=%v: %s want %s", keep, got, want)
 		}
+	}
+}
+
+func TestProxyPoolMemberPreparedCandidate(t *testing.T) {
+	cfg := mustValidateProxyRulesRaw(t, `{
+		"upstreams":[{"name":"app","url":"http://app.test/base","enabled":true,"weight":5}],
+		"backend_pools":[{"name":"pool","members":["app"]}],
+		"default_route":{"name":"all","action":{"backend_pool":"pool"}}
+	}`)
+	allocs := testing.AllocsPerRun(100, func() {
+		got, err := proxyRouteTargetCandidatesFromPoolMember(cfg, "app", 0, nil)
+		if err != nil || len(got) != 1 || got[0].Weight != 5 || got[0].Target.Path != "/base" {
+			t.Fatalf("got=%v err=%v", got, err)
+		}
+		got[0].Target.Path = "/changed"
+	})
+	if allocs > 3 {
+		t.Fatalf("pool member allocated %.0f objects, want only the candidate and URL copies", allocs)
+	}
+}
+
+func TestProxyRouteCandidateReloadAndOverrides(t *testing.T) {
+	raw := `{"upstreams":[{"name":"app","url":"http://app.test/path","enabled":true,"weight":3}],"default_route":{"name":"all","action":{"upstream":"app"}}}`
+	for _, host := range []string{"app.test", "other.test"} {
+		prepared, err := prepareProxyRulesRawWithSitesAndVhosts(strings.ReplaceAll(raw, "app.test", host), SiteConfigFile{}, VhostConfigFile{})
+		if err != nil {
+			t.Fatal(err)
+		}
+		for _, cfg := range []ProxyRulesConfig{prepared.cfg, prepared.effectiveCfg} {
+			up := cfg.Upstreams[0]
+			for _, mode := range []string{"", proxyHTTP2ModeH2C} {
+				got, err := proxyRouteTargetCandidateFromRefWithMode(cfg, "app", mode, 17)
+				if err != nil {
+					t.Fatal(err)
+				}
+				want, err := proxyRouteTargetCandidateFromRefWithMode(ProxyRulesConfig{Upstreams: cfg.Upstreams}, "app", mode, 17)
+				if err != nil || !reflect.DeepEqual(got, want) || got.Weight != 17 || got.Target.Host != host || got.Key != proxyBackendLookupKey(up.Name, up.URL) {
+					t.Fatalf("candidate=%+v fallback=%+v err=%v", got, want, err)
+				}
+				got.Target.Host = "changed.test"
+			}
+			health := newUpstreamHealthMonitorForTest(t, cfg)
+			targets, err := proxyRouteTargetCandidatesFromPoolMember(cfg, "app", 0, health)
+			if err != nil {
+				t.Fatal(err)
+			}
+			weight := 11
+			health.mu.Lock()
+			health.backends[0].WeightOverride = &weight
+			health.backends[0].AdminState = upstreamAdminStateDraining
+			health.mu.Unlock()
+			if a := proxyCandidateAvailabilities(health, targets)[targets[0].Key]; a.Selectable || a.Weight != weight {
+				t.Fatalf("live availability=%+v", a)
+			}
+		}
+	}
+}
+
+func BenchmarkProxyPoolMembers(b *testing.B) {
+	for _, n := range []int{1, 100, 1000} {
+		cfg := ProxyRulesConfig{}
+		pool := ProxyBackendPool{Name: "pool"}
+		for i := range n {
+			name := "node-" + strconv.Itoa(i)
+			cfg.Upstreams = append(cfg.Upstreams, ProxyUpstream{Name: name, URL: "http://" + name + ".test", Enabled: true})
+			pool.Members = append(pool.Members, name)
+		}
+		cfg.BackendPools = []ProxyBackendPool{pool}
+		cfg = normalizeProxyRulesConfig(cfg)
+		b.Run(strconv.Itoa(n), func(b *testing.B) {
+			for b.Loop() {
+				if _, _, err := buildProxyRouteTargetCandidates(cfg, ProxyRouteAction{BackendPool: "pool"}); err != nil {
+					b.Fatal(err)
+				}
+			}
+		})
 	}
 }

@@ -770,6 +770,7 @@ socket activation 有効時は、systemd が listening socket を保持するの
 間に届いた接続は拒否されず、新 process が起動するまで待たされます。旧 process は
 受け付け済みの HTTP request を drain して終了し、その後に新 process が同じ descriptor
 で起動します。`SIGTERM` / `SIGINT` / `SIGHUP` はすべて graceful shutdown を起動します。
+Gateway は公開側の HTTP/2 接続に GOAWAY を送り、処理中のストリームが終わるまで待ちます。
 Upgrade / WebSocket のような long-lived connection も tracking して、
 `server.graceful_shutdown_timeout_sec` まで待ち、timeout 後に force close
 します。HTTP/3 UDP socket handoff には対応しますが、既存 QUIC connection は
@@ -801,8 +802,11 @@ daemon を起動するときは `exec` を使うか、シグナルを転送し�
   worker を kill します。supervisor は、worker が終わった後に Runtime App を
   1 つずつ止めます。service ユニットの `TimeoutStopSec` には、この時間に
   Runtime App の停止にかかる時間（daemon では最長で `graceful_stop_sec`）を
-  足した値を設定してください。Gateway の sample ユニットは `45` で、Runtime App
-  の停止に 10 秒を見込んでいます。`tukuyomi release-activate` は worker を入れ替える
+  足した値を設定してください。Gateway の sample ユニットは `90` で、Runtime App
+  の停止に 55 秒を見込んでいます。sample ユニットには `KillMode=mixed` も入れて
+  あります。systemd の既定のままだと、PHP-FPM、Starman、daemon にも Gateway と
+  同時に停止シグナルが届き、処理中の request が `502` で失敗します。自分で用意した
+  ユニットにも、この 2 行を足してください。`tukuyomi release-activate` は worker を入れ替える
   コマンドで、最長 90 秒で終わるため、graceful shutdown の時間がそれより長い
   ときは、収まるように短くします。supervisor は入れ替わりません。1.7.3 以前から
   更新したときは、service を一度再起動してください。古い supervisor は、設定に

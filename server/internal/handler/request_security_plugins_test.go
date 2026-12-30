@@ -3,6 +3,9 @@ package handler
 import (
 	"context"
 	"encoding/base64"
+	"go/ast"
+	"go/parser"
+	"go/token"
 	"net/http"
 	"net/http/httptest"
 	"testing"
@@ -125,7 +128,7 @@ func TestRunRequestSecurityPluginsSkipsDisabledAndWrongPhase(t *testing.T) {
 		},
 		testRequestSecurityPlugin{
 			name:    "wrong-phase",
-			phase:   requestSecurityPluginPhasePostWAF,
+			phase:   "unknown",
 			enabled: true,
 			handle: func(_ *proxyServeContext, _ *requestSecurityPluginContext) bool {
 				order = append(order, "wrong-phase")
@@ -618,4 +621,28 @@ func readLastRequestSecurityLogEvent(t *testing.T) map[string]any {
 		t.Fatal("expected at least one db log event")
 	}
 	return map[string]any(events[len(events)-1])
+}
+
+func TestRequestSecurityPluginPhasesHaveDispatch(t *testing.T) {
+	// A phase constant lets custom plugins compile even if nothing dispatches it.
+	file, err := parser.ParseFile(token.NewFileSet(), "request_security_plugins.go", nil, parser.SkipObjectResolution)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, decl := range file.Decls {
+		group, ok := decl.(*ast.GenDecl)
+		if !ok || group.Tok != token.CONST {
+			continue
+		}
+		for _, spec := range group.Specs {
+			value := spec.(*ast.ValueSpec)
+			if id, ok := value.Type.(*ast.Ident); ok && id.Name == "requestSecurityPluginPhase" {
+				for _, name := range value.Names {
+					if name.Name != "requestSecurityPluginPhasePreWAF" {
+						t.Errorf("no dispatch for %s", name)
+					}
+				}
+			}
+		}
+	}
 }

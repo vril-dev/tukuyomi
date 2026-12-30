@@ -497,3 +497,69 @@ func TestProxyRetrySkipsUnavailableTargetWithoutUsingBody(t *testing.T) {
 		t.Fatalf("fallback received %v, want the whole body once", got)
 	}
 }
+
+func TestProxyRetryLimitCountsSentAttempts(t *testing.T) {
+	for _, tc := range []struct {
+		name     string
+		retry    int
+		halfOpen bool
+		want     int
+	}{
+		{"passive", 0, false, 1}, {"half open", 0, true, 1}, {"status retry", 1, false, 2}, {"retry limit", 1, true, 2},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			p := newPassiveRetryProxyForTest(t, "")
+			p.tracker.mu.Lock()
+			first := p.tracker.backends[0]
+			if tc.halfOpen {
+				p.tracker.cfg.CircuitBreakerEnabled = true
+				first.CircuitState = "half_open"
+			} else {
+				first.Healthy = false
+			}
+			p.tracker.mu.Unlock()
+			retry, ok := p.tracker.AcquireTarget(p.key)
+			if !ok {
+				t.Fatal("probe not acquired")
+			}
+			defer p.tracker.ReleaseTarget(p.key)
+			if retry {
+				defer p.tracker.EndPassiveRetry(p.key)
+			}
+			d := proxyRouteDecision{RewrittenPath: "/p", RetryPolicy: proxyRetryPolicy{Attempts: tc.retry, Methods: map[string]struct{}{"GET": {}}, StatusCodes: map[int]struct{}{503: {}}}}
+			for _, name := range []string{"primary", "second", "third", "fourth"} {
+				target := mustURL("http://" + name + ".test")
+				key := name
+				if name == "primary" {
+					key = p.key
+					target = first.Target
+				}
+				d.OrderedTargets = append(d.OrderedTargets, proxyRouteTargetCandidate{Key: key, Name: name, Managed: true, Target: target})
+			}
+			calls := 0
+			p.transport.transports["test"] = testRoundTripperFunc(func(r *http.Request) (*http.Response, error) {
+				calls++
+				if r.URL.Host != []string{"second.test", "third.test"}[calls-1] {
+					t.Fatalf("attempt %d to %q", calls, r.URL.Host)
+				}
+				code := http.StatusOK
+				if tc.retry > 0 && (calls == 1 || tc.halfOpen) {
+					code = http.StatusServiceUnavailable
+				}
+				return &http.Response{Request: r, StatusCode: code, Body: http.NoBody}, nil
+			})
+			req := httptest.NewRequest(http.MethodGet, "http://proxy.test/p", nil)
+			resp, err := p.transport.RoundTrip(req.WithContext(withProxyRouteDecision(req.Context(), d)))
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer resp.Body.Close()
+			if calls != tc.want || (resp.StatusCode == 503) != (tc.retry > 0 && tc.halfOpen) {
+				t.Fatalf("sent=%d status=%d", calls, resp.StatusCode)
+			}
+			if got, ok := findTransportMetricsSnapshotByLabel(p.tracker.metrics.Snapshot(), transportMetricsTestLabel("primary", first.Target.String())); !ok || got.RequestsTotal != 0 || got.ErrorsUnavailable != 1 {
+				t.Fatalf("skipped target metrics=%+v", got)
+			}
+		})
+	}
+}

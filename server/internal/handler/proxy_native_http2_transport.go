@@ -272,18 +272,14 @@ func (t *nativeHTTP2Transport) CloseIdleConnections() {
 	var sessions []*nativeHTTP2Session
 	t.mu.Lock()
 	for _, list := range t.sessions {
-		for _, s := range list {
-			if s.idle() {
-				sessions = append(sessions, s)
-			}
-		}
+		sessions = append(sessions, list...)
 	}
+	t.mu.Unlock()
 	if t.fallbackH1 != nil {
 		t.fallbackH1.CloseIdleConnections()
 	}
-	t.mu.Unlock()
 	for _, s := range sessions {
-		s.closeWithError(fmt.Errorf("native http2 idle close"))
+		s.closeIfIdle()
 	}
 }
 
@@ -311,21 +307,14 @@ func (t *nativeHTTP2Transport) acquireStream(ctx context.Context, key nativeHTTP
 				t.releaseSessionSlot(key)
 				return nil, err
 			}
-			if !t.addSession(key, s) {
-				t.releaseSessionSlot(key)
+			st, err := t.openFirstStream(ctx, s, req)
+			if st == nil && err == nil {
 				continue
 			}
-			st, ok, err := s.openStream(ctx, req)
-			if err != nil {
-				// The request is unusable, not the session, which other
-				// requests may already be using.
-				return nil, err
-			}
-			if !ok {
-				s.closeWithError(fmt.Errorf("native http2 new session has no stream capacity"))
-				return nil, fmt.Errorf("native http2 new session has no stream capacity")
-			}
-			return st, nil
+			return st, err
+		}
+		if waiter == nil {
+			continue
 		}
 		select {
 		case <-ctx.Done():
@@ -368,6 +357,15 @@ func (t *nativeHTTP2Transport) reserveSessionOrWait(ctx context.Context, key nat
 		t.active[key]++
 		return nil, true, nil
 	}
+	// A stream may have become available since snapshotSessions.
+	for _, s := range t.sessions[key] {
+		s.mu.Lock()
+		available := s.canOpenStreamLocked()
+		s.mu.Unlock()
+		if available {
+			return nil, false, nil
+		}
+	}
 	waiter := make(chan struct{})
 	t.waiters[key] = append(t.waiters[key], waiter)
 	return waiter, false, nil
@@ -409,16 +407,44 @@ func (t *nativeHTTP2Transport) removeSessionWaiter(key nativeHTTP2ConnKey, waite
 	}
 }
 
+func (t *nativeHTTP2Transport) openFirstStream(ctx context.Context, s *nativeHTTP2Session, req *http.Request) (*nativeHTTP2Stream, error) {
+	// The upstream may allow just one stream. Reserve it before sharing the session.
+	st, ok, err := s.openStream(ctx, req)
+	if !ok && err == nil {
+		if s.isClosed() {
+			t.releaseSessionSlot(s.key)
+			return nil, nil
+		}
+		err = fmt.Errorf("native http2 new session has no stream capacity")
+		s.closeWithError(err)
+		t.releaseSessionSlot(s.key)
+		return nil, err
+	}
+	// A rejected request can leave a usable session. Once HEADERS are
+	// queued, even a closed session may already have answered st.
+	if !t.addSession(s.key, s) {
+		s.closeWithError(fmt.Errorf("native http2 drained session close"))
+		t.releaseSessionSlot(s.key)
+	}
+	return st, err
+}
+
 func (t *nativeHTTP2Transport) addSession(key nativeHTTP2ConnKey, s *nativeHTTP2Session) bool {
 	t.mu.Lock()
 	defer t.mu.Unlock()
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	if s.closed {
+	if s.closed || s.activeStreams == 0 && (!s.reusable || t.closeIdle.Load()) {
 		return false
 	}
 	s.registered = true
 	t.sessions[key] = append(t.sessions[key], s)
+	if s.activeStreams == 0 {
+		s.startIdleTimerLocked()
+	}
+	if s.canOpenStreamLocked() {
+		t.signalAllWaitersLocked(key)
+	}
 	return true
 }
 
@@ -452,6 +478,13 @@ func (t *nativeHTTP2Transport) signalWaiter(key nativeHTTP2ConnKey) {
 	t.mu.Lock()
 	t.signalWaiterLocked(key)
 	t.mu.Unlock()
+}
+
+func (t *nativeHTTP2Transport) signalAllWaitersLocked(key nativeHTTP2ConnKey) {
+	for _, waiter := range t.waiters[key] {
+		close(waiter)
+	}
+	delete(t.waiters, key)
 }
 
 func (t *nativeHTTP2Transport) signalWaiterLocked(key nativeHTTP2ConnKey) {
@@ -558,6 +591,7 @@ type nativeHTTP2Session struct {
 	lastGoAwayCode      http2.ErrCode
 	windowNotify        chan struct{}
 	registered          bool
+	idleTimer           *time.Timer
 	rstWindowStart      time.Time
 	rstWindowCount      int
 }
@@ -813,7 +847,7 @@ func (s *nativeHTTP2Session) handleSettings(f *http2.SettingsFrame) error {
 	}
 	var initialDelta int64
 	var headerTableSize *uint32
-	var closeAfterAck bool
+	var closeAfterAck, wakeWaiters bool
 	if err := f.ForeachSetting(func(setting http2.Setting) error {
 		if err := setting.Valid(); err != nil {
 			return err
@@ -821,6 +855,7 @@ func (s *nativeHTTP2Session) handleSettings(f *http2.SettingsFrame) error {
 		switch setting.ID {
 		case http2.SettingMaxConcurrentStreams:
 			s.mu.Lock()
+			wakeWaiters = s.registered && s.reusable && setting.Val > s.remoteMaxStreams && setting.Val > s.activeStreams
 			s.remoteMaxStreams = setting.Val
 			if setting.Val == 0 {
 				s.reusable = false
@@ -867,6 +902,10 @@ func (s *nativeHTTP2Session) handleSettings(f *http2.SettingsFrame) error {
 	s.settingsOnce.Do(func() { close(s.settingsCh) })
 	if closeAfterAck {
 		s.closeWithError(fmt.Errorf("native http2 upstream disabled concurrent streams"))
+	} else if wakeWaiters && s.transport != nil {
+		s.transport.mu.Lock()
+		s.transport.signalAllWaitersLocked(s.key)
+		s.transport.mu.Unlock()
 	}
 	return nil
 }
@@ -898,6 +937,7 @@ func (s *nativeHTTP2Session) handleGoAway(f *http2.GoAwayFrame) error {
 		retry := st.id != 1 || f.ErrCode == http2.ErrCodeNo
 		s.releaseStream(st, nativeHTTP2StreamError{StreamID: st.id, Code: f.ErrCode, Unprocessed: retry})
 	}
+	s.closeIfIdle()
 	return nil
 }
 
@@ -1141,6 +1181,10 @@ func nativeHTTP2RequestHasBody(req *http.Request) bool {
 	return req.Body != nil && req.Body != http.NoBody
 }
 
+func (s *nativeHTTP2Session) canOpenStreamLocked() bool {
+	return !s.closed && s.reusable && s.nextStreamID <= (1<<31-1) && s.activeStreams < s.remoteMaxStreams
+}
+
 func (s *nativeHTTP2Session) tryOpenStream(req *http.Request) (*nativeHTTP2Stream, bool, error) {
 	fields, err := nativeHTTP2RequestHeaderFields(req)
 	if err != nil {
@@ -1150,14 +1194,11 @@ func (s *nativeHTTP2Session) tryOpenStream(req *http.Request) (*nativeHTTP2Strea
 		return nil, false, nativeRequestBuildError{Err: err}
 	}
 	s.mu.Lock()
-	if s.closed || !s.reusable || s.nextStreamID > (1<<31-1) {
+	if !s.canOpenStreamLocked() {
 		s.mu.Unlock()
 		return nil, false, nil
 	}
-	if s.activeStreams >= s.remoteMaxStreams {
-		s.mu.Unlock()
-		return nil, false, nil
-	}
+	s.stopIdleTimerLocked()
 	id := s.nextStreamID
 	s.nextStreamID += 2
 	st := &nativeHTTP2Stream{
@@ -1752,11 +1793,14 @@ func (s *nativeHTTP2Session) releaseStream(st *nativeHTTP2Stream, err error) boo
 				s.activeStreams--
 			}
 		}
-		closeDrainedSession = s.registered && !s.closed && s.activeStreams == 0 &&
-			(s.remoteMaxStreams == 0 || s.transport != nil && s.transport.closeIdle.Load())
-		if closeDrainedSession {
-			// No new stream may start before the session is closed.
-			s.reusable = false
+		if s.registered && !s.closed && s.activeStreams == 0 {
+			closeDrainedSession = !s.reusable || s.remoteMaxStreams == 0 || s.transport != nil && s.transport.closeIdle.Load()
+			if closeDrainedSession {
+				// No new stream may start before the session is closed.
+				s.reusable = false
+			} else {
+				s.startIdleTimerLocked()
+			}
 		}
 		s.notifyWindowLocked()
 		s.mu.Unlock()
@@ -1786,6 +1830,7 @@ func (s *nativeHTTP2Session) closeWithError(err error) {
 	s.closeOnce.Do(func() {
 		s.mu.Lock()
 		registered := s.registered
+		s.stopIdleTimerLocked()
 		s.closed = true
 		s.reusable = false
 		s.lastErr = err
@@ -1839,10 +1884,42 @@ func (s *nativeHTTP2Session) maxFrameSize() uint32 {
 	return s.remoteMaxFrameSize
 }
 
-func (s *nativeHTTP2Session) idle() bool {
+func (s *nativeHTTP2Session) startIdleTimerLocked() {
+	if s.transport == nil || s.transport.idleWait <= 0 {
+		return
+	}
+	var timer *time.Timer
+	timer = time.AfterFunc(s.transport.idleWait, func() {
+		s.mu.Lock()
+		// A stopped timer may still run after the session was used again.
+		if s.idleTimer != timer {
+			s.mu.Unlock()
+			return
+		}
+		s.idleTimer = nil
+		s.reusable = false
+		s.mu.Unlock()
+		s.closeWithError(fmt.Errorf("native http2 idle timeout"))
+	})
+	s.idleTimer = timer
+}
+
+func (s *nativeHTTP2Session) stopIdleTimerLocked() {
+	if s.idleTimer != nil {
+		s.idleTimer.Stop()
+		s.idleTimer = nil
+	}
+}
+
+func (s *nativeHTTP2Session) closeIfIdle() {
 	s.mu.Lock()
-	defer s.mu.Unlock()
-	return s.activeStreams == 0
+	if !s.registered || s.closed || s.activeStreams != 0 {
+		s.mu.Unlock()
+		return
+	}
+	s.reusable = false
+	s.mu.Unlock()
+	s.closeWithError(fmt.Errorf("native http2 idle close"))
 }
 
 func (s *nativeHTTP2Session) isClosed() bool {
@@ -2142,6 +2219,9 @@ func (st *nativeHTTP2Stream) mergeTrailers(trailer http.Header) {
 func (st *nativeHTTP2Stream) endBody(err error) {
 	if err == nil {
 		err = errNativeHTTP2StreamClosed
+	} else if err == io.EOF {
+		// Only END_STREAM can complete the response.
+		err = io.ErrUnexpectedEOF
 	}
 	st.body.end(err)
 }

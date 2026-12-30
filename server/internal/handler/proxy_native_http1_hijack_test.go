@@ -11,6 +11,9 @@ import (
 	"testing"
 	"time"
 
+	sdktrace "go.opentelemetry.io/otel/sdk/trace"
+	"go.opentelemetry.io/otel/sdk/trace/tracetest"
+
 	"tukuyomi/internal/config"
 )
 
@@ -289,5 +292,55 @@ func TestServeProxyTukuyomiEngineNativeHTTP1ServerForwardsInformationalResponses
 	}
 	if got := resp.Header.Get("Server"); got != "" {
 		t.Fatalf("final Server header=%q should be sanitized after informational response", got)
+	}
+}
+
+func TestProxyUpgradeReportsOnlySentStatus(t *testing.T) {
+	for _, send := range []bool{true, false} {
+		client, peer := net.Pipe()
+		backend, other := net.Pipe()
+		_ = other.Close()
+		ctx, cancel := context.WithCancel(context.Background())
+		defer cancel()
+		ctx, _ = withNewProxyRequestContextState(ctx)
+		spans := tracetest.NewSpanRecorder()
+		provider := sdktrace.NewTracerProvider(sdktrace.WithSpanProcessor(spans))
+		ctx, span := provider.Tracer("test").Start(ctx, "upgrade")
+		req := httptest.NewRequestWithContext(ctx, http.MethodGet, "/ws", nil)
+		w := newNativeHTTP1ResponseWriter(client, bufio.NewReader(client), req, nil, cancel, nil, nil)
+		res := &http.Response{StatusCode: http.StatusSwitchingProtocols, Header: http.Header{"Connection": {"Upgrade"}, "Upgrade": {"websocket"}}, Body: backend, Request: req}
+		done := make(chan error, 1)
+		if send {
+			go func() {
+				defer peer.Close()
+				r, err := http.ReadResponse(bufio.NewReader(peer), req)
+				if err == nil && r.StatusCode != 101 {
+					err = errors.New("missing upgrade")
+				}
+				done <- err
+			}()
+		} else {
+			_ = peer.Close()
+		}
+		(&tukuyomiProxyEngine{}).serveUpgradeResponse(w, req, req, res, "websocket")
+		span.End()
+		if send {
+			if err := <-done; err != nil {
+				t.Fatal(err)
+			}
+		}
+		status := 0
+		for _, a := range spans.Ended()[0].Attributes() {
+			if a.Key == "http.response.status_code" {
+				status = int(a.Value.AsInt64())
+			}
+		}
+		wantSpan, wantLog := 0, proxyStatusClientClosedRequest
+		if send {
+			wantSpan, wantLog = http.StatusSwitchingProtocols, http.StatusSwitchingProtocols
+		}
+		if logStatus := proxyAccessLogStatus(req, w); status != wantSpan || logStatus != wantLog {
+			t.Errorf("sent=%v span=%d log=%d", send, status, logStatus)
+		}
 	}
 }

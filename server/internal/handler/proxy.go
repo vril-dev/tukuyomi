@@ -202,6 +202,9 @@ func proxyClientRequestBuildError(req *http.Request, err error) error {
 	if !ok {
 		return nil
 	}
+	if _, clientErr := nativeHTTP2RequestTrailerDeclaration(req.Trailer); clientErr != nil {
+		return err
+	}
 	if !httpguts.ValidHostHeader(classification.OriginalHost) {
 		return err
 	}

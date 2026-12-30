@@ -809,7 +809,8 @@ sockets, so connections that arrive during the restart are not refused;
 they wait until the new process starts. The old process drains accepted
 HTTP requests and exits first, and then the new process starts on the
 same descriptors. `SIGTERM` / `SIGINT` /
-`SIGHUP` all initiate a graceful shutdown. Long-lived connections
+`SIGHUP` all initiate a graceful shutdown. The Gateway sends GOAWAY on
+public HTTP/2 connections and waits for active streams to finish. Long-lived connections
 (Upgrade / WebSocket) are tracked and waited on up to
 `server.graceful_shutdown_timeout_sec`, after which they are force
 closed. HTTP/3 UDP socket handoff is supported, but existing QUIC
@@ -843,8 +844,11 @@ the script forward the signal.
   After the worker, the supervisor stops the Runtime Apps one after
   another, so set `TimeoutStopSec` in the service unit to that time plus
   the time your Runtime Apps need to stop (for a daemon app, up to its
-  `graceful_stop_sec`). The Gateway sample unit uses `45`, which leaves
-  10 seconds for them. `tukuyomi release-activate` replaces the worker
+  `graceful_stop_sec`). The Gateway sample unit uses `90`, which leaves
+  55 seconds for them. It also sets `KillMode=mixed`: with the default of
+  systemd, PHP-FPM, Starman and the daemons get the stop signal together with
+  the Gateway, and requests that still need them fail with `502`. Add both
+  lines to a unit of your own. `tukuyomi release-activate` replaces the worker
   and ends after 90 seconds at most, so a longer graceful shutdown time
   is cut to fit. It does not replace the supervisor: after an update from
   1.7.3 or earlier, restart the service once, because the old supervisor

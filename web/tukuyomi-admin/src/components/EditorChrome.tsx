@@ -94,6 +94,7 @@ export function ParsedTextArea<T>({
   );
 }
 
+// eslint-disable-next-line react-refresh/only-export-components
 export function stringListEqual(a: string[], b: string[]) {
   if (a.length !== b.length) {
     return false;

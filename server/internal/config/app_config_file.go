@@ -569,7 +569,7 @@ func defaultAppConfigFile() appConfigFile {
 			Endpoint:        "",
 			APIKey:          "",
 			Model:           "",
-			TimeoutSec:      15,
+			TimeoutSec:      60,
 			RequireApproval: true,
 			ApprovalTTLSec:  600,
 			AuditFile:       "audit/fp-tuner-audit.ndjson",

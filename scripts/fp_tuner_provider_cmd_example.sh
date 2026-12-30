@@ -48,10 +48,10 @@ host_operator="streq"
 host_operand="${host}"
 if [[ "${scheme}" == "http" && ( -z "${split_port}" || "${split_port}" == "80" ) ]]; then
   host_operator="rx"
-  host_operand="^$(python3 -c 'import re,sys; print(re.escape(sys.argv[1]))' "${split_host}")(:80)?$"
+  host_operand="^$(python3 -c 'import re,sys; print(re.escape(sys.argv[1]).replace("\\-", "-"))' "${split_host}")(:80)?$"
 elif [[ "${scheme}" == "https" && ( -z "${split_port}" || "${split_port}" == "443" ) ]]; then
   host_operator="rx"
-  host_operand="^$(python3 -c 'import re,sys; print(re.escape(sys.argv[1]))' "${split_host}")(:443)?$"
+  host_operand="^$(python3 -c 'import re,sys; print(re.escape(sys.argv[1]).replace("\\-", "-"))' "${split_host}")(:443)?$"
 fi
 
 path="$(jq -r '.input.path // "/"' <<<"${payload}")"
@@ -67,7 +67,7 @@ if ! [[ "${rule_id}" =~ ^[0-9]+$ ]]; then
 fi
 
 matched_variable="$(jq -r '.input.matched_variable // "ARGS:q"' <<<"${payload}")"
-if ! [[ "${matched_variable}" =~ ^[A-Za-z0-9_.:!]+$ ]]; then
+if ! [[ "${matched_variable}" =~ ^[][A-Za-z0-9_.:!-]+$ ]]; then
   matched_variable="ARGS:q"
 fi
 

@@ -36,6 +36,11 @@ Tuner は次の第8章で扱うので、本章は **operator が手で進める�
 管理 API でログを取得し、対象の `rule_id` と `path` を確認します。Logs 画面
 で見える内容と同じデータを、API でも引けます。
 
+CRS を使うと、`waf_block` event の `rule_id` は、anomaly score の合計を判定する
+`949110` になります。緩和の対象は、request を検知した `matched_rule_id` の rule
+です。`matched_variable` と `matched_value` は、その rule が一致した箇所を示し
+ます。
+
 `/tukuyomi-api/logs/read?src=waf&req_id=<id>` を使えば、同じ `req_id` に
 対する WAF event を絞って読めます。client IP、UA、query を 1 件に narrow
 していきます。

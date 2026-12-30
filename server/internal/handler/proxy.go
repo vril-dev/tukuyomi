@@ -1541,6 +1541,12 @@ func serveProxyRequest(c *proxyServeContext) {
 			evt["request_body_reason"] = wafDecision.RequestBody.Reason
 		}
 		if havePrimaryMatch {
+			// null tells the event from one of a version without the field.
+			evt["matched_rule_id"] = nil
+			if primaryMatch.RuleID > 0 {
+				evt["matched_rule_id"] = primaryMatch.RuleID
+				evt["matched_rule_phase"] = primaryMatch.RulePhase
+			}
 			if primaryMatch.Variable != "" {
 				evt["matched_variable"] = primaryMatch.Variable
 			}
@@ -1590,6 +1596,12 @@ func serveProxyRequest(c *proxyServeContext) {
 			"request_body_reason": wafDecision.RequestBody.Reason,
 		}
 		if havePrimaryMatch {
+			// null tells the event from one of a version without the field.
+			evt["matched_rule_id"] = nil
+			if primaryMatch.RuleID > 0 {
+				evt["matched_rule_id"] = primaryMatch.RuleID
+				evt["matched_rule_phase"] = primaryMatch.RulePhase
+			}
 			if primaryMatch.Variable != "" {
 				evt["matched_variable"] = primaryMatch.Variable
 			}

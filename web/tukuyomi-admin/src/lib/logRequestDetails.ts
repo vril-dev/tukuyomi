@@ -109,6 +109,8 @@ const DETAIL_KEYS: Array<[keyof LogLine | string, string]> = [
   ["semantic_fingerprints", "Semantic Fingerprints"],
   ["semantic_feature_buckets", "Semantic Buckets"],
   ["semantic_stateful_history", "Stateful History"],
+  ["matched_rule_id", "Matched Rule ID"],
+  ["matched_rule_phase", "Matched Rule Phase"],
   ["matched_variable", "Matched Variable"],
   ["matched_value", "Matched Value"],
   ["limit", "Limit"],

@@ -2171,12 +2171,27 @@ components:
           format: date-time
         method:
           type: string
+        scheme:
+          type: string
+        host:
+          type: string
         path:
+          type: string
+        query:
           type: string
         policy:
           type: string
         rule_id:
           type: integer
+          description: >-
+            ID of the rule that detected the request: matched_rule_id of the
+            waf_block event. A rule that evaluates the anomaly score, such as
+            949110, is refused.
+        rule_phase:
+          type: string
+          description: >-
+            matched_rule_phase of the waf_block event. A rule of the
+            request_headers phase is refused.
         status:
           type: integer
         score:

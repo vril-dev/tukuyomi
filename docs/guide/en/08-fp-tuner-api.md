@@ -67,6 +67,19 @@ Notes:
 - `event` is **optional**. When omitted, the server looks up the most
   recent `waf_block` event from DB `waf_events`.
 - **Unknown fields are rejected.**
+- The exclusion is for the rule that **detected** the request. With CRS, the
+  `rule_id` of the event is `949110`, the rule that evaluates the anomaly
+  score. When `event` is omitted, or picked on the `FP Tuner` screen,
+  `matched_rule_id` is used. When you write the `event` yourself, set
+  `rule_id` to the value of `matched_rule_id`.
+- When several rules added to the score, **one proposal excludes one
+  rule**. If the request is still blocked after apply, propose again from
+  the new event.
+- **A proposal that would have no effect is not made; the answer is
+  `422`.** This applies to a rule that evaluates the anomaly score, a rule
+  of the request header phase (`phase:1`), and a variable whose name has
+  characters that a rule cannot carry. `docs/operations/fp-tuner-api.md`
+  has the details.
 - The provider is expected to return either a single safe scoped Coraza
   exclusion proposal, or an explicit `no_proposal`.
 
@@ -216,7 +229,10 @@ Safe-side behaviors of FP Tuner:
   optional-default-port regex** like `^example\.com(:80)?$` /
   `^example\.com(:443)?$`.
 - Mask categories include bearer / JWT-like tokens, email addresses,
-  IPv4 addresses, and common secret query keys.
+  IPv4 addresses, and common secret query keys. The path is masked
+  segment by segment, and the other segments are sent as they are. When a
+  part of the path is masked, the returned rule is still for the observed
+  path.
 - **Apply only accepts the scoped exclusion form.** Arbitrary rule
   insertion is impossible.
 - Propose / apply actions are **appended to
@@ -233,7 +249,11 @@ It is empty by default, and propose returns `502` while it is empty. If the
 provider needs authentication, set `FP Tuner API Key` (`fp_tuner.api_key`) on
 the same screen; it is sent as a Bearer token. `fp_tuner.model` is the model
 name and `fp_tuner.timeout_sec` is the timeout toward the provider (default
-15 seconds, 1 to 300). To use the OpenAI or Claude scripts in §8.8, start
+60 seconds, 1 to 300). An environment that has been in use since v1.8.1 or
+earlier has the former default of 15 seconds stored, which can be too short for
+an LLM. Change it to 60 seconds.
+
+To use the OpenAI or Claude scripts in §8.8, start
 `scripts/fp_tuner_provider_bridge.py` with `FP_TUNER_BRIDGE_MODE=command` and
 `FP_TUNER_BRIDGE_COMMAND` set to the script, set the environment variables of
 §8.8.1 or §8.8.2 in the same environment, and set the bridge URL (by default
@@ -282,9 +302,19 @@ Components:
 - Bridge server: `scripts/fp_tuner_provider_bridge.py`
 - Example command provider: `scripts/fp_tuner_provider_cmd_example.sh`
 - `BRIDGE_COMMAND=/path/to/cmd.sh` overrides the provider command.
+- `FP_TUNER_BRIDGE_COMMAND_TIMEOUT_SEC` is the timeout of the command
+  (default `50`).
+
+Keep the timeouts in this order, from short to long: the provider script
+(default 45 seconds), the bridge (50 seconds), and `fp_tuner.timeout_sec`
+of the Gateway (60 seconds). Otherwise the reason for a failure does not
+reach the Gateway.
 
 This lets you plug in any heuristic or AI system you have in-house as
 an FP Tuner provider.
+
+The next two scripts ask the LLM only whether an exclusion is justified
+and why. The bridge builds the exclusion rule from the observed event.
 
 ### 8.8.1 OpenAI-compatible command provider
 
@@ -297,10 +327,13 @@ or any compatible LLM gateway) is shipped:
   - `FP_TUNER_OPENAI_MODEL` (or `OPENAI_MODEL`, or the request's
     `model`)
 - Optional env:
+  - `FP_TUNER_OPENAI_EFFORT` (how much the model reasons, such as `low`,
+    `medium` or `high`; when it is not set, the default of the model
+    applies)
   - `FP_TUNER_OPENAI_API_TYPE` (default `responses`, or `chat`)
   - `FP_TUNER_OPENAI_BASE_URL` (default `https://api.openai.com/v1`)
   - `FP_TUNER_OPENAI_ENDPOINT` (override the full endpoint URL)
-  - `FP_TUNER_OPENAI_TIMEOUT_SEC` (default `30`)
+  - `FP_TUNER_OPENAI_TIMEOUT_SEC` (default `45`)
 
 Local mock validation:
 
@@ -318,14 +351,18 @@ shipped:
   - `FP_TUNER_CLAUDE_API_KEY` (or `ANTHROPIC_API_KEY`)
 - Optional env:
   - `FP_TUNER_CLAUDE_MODEL` (or `ANTHROPIC_MODEL`, or the request's
-    `model`; without any of them, the default in the script is used)
+    `model`; without any of them, `claude-sonnet-5-6` is used)
+  - `FP_TUNER_CLAUDE_EFFORT` (how much the model reasons, such as `low`,
+    `medium` or `high`; when it is not set, the default of the model
+    applies)
   - `FP_TUNER_CLAUDE_BASE_URL` (default `https://api.anthropic.com`)
   - `FP_TUNER_CLAUDE_ENDPOINT` (override the full endpoint URL;
     default `/v1/messages`)
   - `FP_TUNER_CLAUDE_API_VERSION` (default `2023-06-01`)
   - `FP_TUNER_CLAUDE_BETA` (optional `anthropic-beta` header value)
-  - `FP_TUNER_CLAUDE_TIMEOUT_SEC` (default `30`)
-  - `FP_TUNER_CLAUDE_MAX_TOKENS` (default `700`)
+  - `FP_TUNER_CLAUDE_TIMEOUT_SEC` (default `45`)
+  - `FP_TUNER_CLAUDE_MAX_TOKENS` (default `4096`; it includes the
+    thinking of models that think before they answer)
 
 Local mock validation:
 

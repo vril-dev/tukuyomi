@@ -23,6 +23,7 @@ import (
 	"tukuyomi/internal/bypassconf"
 	"tukuyomi/internal/config"
 	"tukuyomi/internal/waf"
+	"tukuyomi/internal/wafmatch"
 )
 
 const (
@@ -31,14 +32,15 @@ const (
 	fpTunerMaxMatchedValueBytes = 512
 	fpTunerMaxBodyBytes         = int64(1 * 1024 * 1024)
 	fpTunerApprovalTokenBytes   = 24
+	fpTunerRequestHeadersPhase  = "request_headers"
 )
 
 var (
-	fpTunerVariableAllowed     = regexp.MustCompile(`^[A-Za-z0-9_.:!]+$`)
+	fpTunerVariableAllowed     = regexp.MustCompile(`^[A-Za-z0-9_.:!\[\]-]+$`)
 	fpTunerHostRuleLinePattern = regexp.MustCompile(`^SecRule REQUEST_HEADERS:Host "@(streq|rx) [^"\r\n]+" "id:[0-9]{6,},phase:1,pass,nolog,chain,msg:'[^'\r\n]*'"$`)
 	fpTunerHostRuleLineParts   = regexp.MustCompile(`^SecRule REQUEST_HEADERS:Host "@(streq|rx) ([^"\r\n]+)" "id:([0-9]{6,}),phase:1,pass,nolog,chain,msg:'([^'\r\n]*)'"$`)
-	fpTunerPathRuleLinePattern = regexp.MustCompile(`^SecRule REQUEST_URI "@beginsWith [^"\r\n]+" "ctl:ruleRemoveTargetById=[0-9]+;[A-Za-z0-9_.:!]+"$`)
-	fpTunerPathRuleLineParts   = regexp.MustCompile(`^SecRule REQUEST_URI "@beginsWith ([^"\r\n]+)" "ctl:ruleRemoveTargetById=([0-9]+);([A-Za-z0-9_.:!]+)"$`)
+	fpTunerPathRuleLinePattern = regexp.MustCompile(`^SecRule REQUEST_URI "@beginsWith [^"\r\n]+" "ctl:ruleRemoveTargetById=[0-9]+;[A-Za-z0-9_.:!\[\]-]+"$`)
+	fpTunerPathRuleLineParts   = regexp.MustCompile(`^SecRule REQUEST_URI "@beginsWith ([^"\r\n]+)" "ctl:ruleRemoveTargetById=([0-9]+);([A-Za-z0-9_.:!\[\]-]+)"$`)
 	fpTunerMaskBearerToken     = regexp.MustCompile(`(?i)\bBearer\s+[A-Za-z0-9._~+/=-]+`)
 	fpTunerMaskJWT             = regexp.MustCompile(`\b[A-Za-z0-9_-]{20,}\.[A-Za-z0-9_-]{20,}\.[A-Za-z0-9_-]{20,}\b`)
 	fpTunerMaskEmail           = regexp.MustCompile(`\b[A-Za-z0-9._%+\-]+@[A-Za-z0-9.\-]+\.[A-Za-z]{2,}\b`)
@@ -68,6 +70,7 @@ type fpTunerEventInput struct {
 	Query           string `json:"query,omitempty"`
 	Policy          string `json:"policy,omitempty"`
 	RuleID          int    `json:"rule_id,omitempty"`
+	RulePhase       string `json:"rule_phase,omitempty"`
 	Status          int    `json:"status,omitempty"`
 	Score           int    `json:"score,omitempty"`
 	Reason          string `json:"reason,omitempty"`
@@ -468,10 +471,11 @@ func writeFPTunerProposeError(c *gin.Context, err error) {
 }
 
 func buildFPTunerProposeResult(event fpTunerEventInput, targetPath string) (fpTunerProposeResult, string, error) {
+	masked := maskFPTunerProviderInput(event)
 	providerReq := fpTunerProviderRequest{
 		Version:    "v1",
 		Model:      strings.TrimSpace(config.FPTunerModel),
-		Input:      maskFPTunerProviderInput(event),
+		Input:      masked,
 		TargetPath: targetPath,
 		Constraints: []string{
 			"Target engine is Coraza with ModSecurity-compatible exclusion syntax",
@@ -503,7 +507,7 @@ func buildFPTunerProposeResult(event fpTunerEventInput, targetPath string) (fpTu
 			Err:     fmt.Errorf("provider returned neither proposal nor no_proposal"),
 		}
 	}
-	proposal := fillFPTunerProposalDefaults(*decision.Proposal, event, targetPath)
+	proposal := fillFPTunerProposalDefaults(*decision.Proposal, masked, targetPath)
 	parsed, err := parseFPTunerRuleLine(proposal.RuleLine)
 	if err != nil {
 		return fpTunerProposeResult{}, "", &fpTunerProposeError{
@@ -513,13 +517,18 @@ func buildFPTunerProposeResult(event fpTunerEventInput, targetPath string) (fpTu
 			Err:     err,
 		}
 	}
-	if err := validateFPTunerProposalBinding(parsed, event); err != nil {
+	// The provider knows the event only in its masked form.
+	if err := validateFPTunerProposalBinding(parsed, masked); err != nil {
 		return fpTunerProposeResult{}, "", &fpTunerProposeError{
 			Status:  http.StatusUnprocessableEntity,
 			Message: "provider returned proposal outside the observed Coraza event scope",
 			Details: err.Error(),
 			Err:     err,
 		}
+	}
+	if masked.Path != event.Path {
+		// A rule for the masked path would match no request.
+		proposal.RuleLine = buildFPTunerRuleLine(event)
 	}
 	result := fpTunerProposeResult{
 		Input:    event,
@@ -602,6 +611,10 @@ func fpTunerEventInputFromLogLine(ln logLine) (fpTunerEventInput, bool) {
 	eventType := strings.TrimSpace(anyToString(ln["event"]))
 	switch eventType {
 	case "waf_block":
+		ruleID, rulePhase := anyToInt(ln["rule_id"]), ""
+		if matched, ok := ln["matched_rule_id"]; ok {
+			ruleID, rulePhase = anyToInt(matched), anyToString(ln["matched_rule_phase"])
+		}
 		event := fpTunerEventInput{
 			EventID:         anyToString(ln["req_id"]),
 			EventType:       eventType,
@@ -612,7 +625,8 @@ func fpTunerEventInputFromLogLine(ln logLine) (fpTunerEventInput, bool) {
 			Path:            anyToString(ln["path"]),
 			Query:           firstNonEmptyString(anyToString(ln["original_query"]), anyToString(ln["rewritten_query"])),
 			Policy:          "waf",
-			RuleID:          anyToInt(ln["rule_id"]),
+			RuleID:          ruleID,
+			RulePhase:       rulePhase,
 			Status:          anyToInt(ln["status"]),
 			MatchedVariable: anyToString(ln["matched_variable"]),
 			MatchedValue:    anyToString(ln["matched_value"]),
@@ -641,7 +655,7 @@ func normalizeFPTunerWAFEventInput(in fpTunerEventInput, ln logLine) fpTunerEven
 	in.Query = normalizeFPTunerQuery(in.Query)
 	in.MatchedVariable = strings.TrimSpace(in.MatchedVariable)
 	in.MatchedValue = strings.TrimSpace(in.MatchedValue)
-	if !shouldFallbackToQueryScope(in.MatchedVariable, in.MatchedValue) {
+	if _, ok := ln["matched_rule_id"]; ok || !shouldFallbackToQueryScope(in.MatchedVariable, in.MatchedValue) {
 		return in
 	}
 
@@ -713,6 +727,7 @@ func normalizeFPTunerWAFLogLine(ln logLine) logLine {
 	if !ok || input.EventType != "waf_block" {
 		return out
 	}
+	out["rule_id"] = input.RuleID
 	out["matched_variable"] = input.MatchedVariable
 	out["matched_value"] = input.MatchedValue
 	return out
@@ -734,6 +749,7 @@ func normalizeFPTunerEventInput(in fpTunerEventInput) fpTunerEventInput {
 	in.Path = normalizeFPTunerPath(in.Path)
 	in.Query = normalizeFPTunerQuery(in.Query)
 	in.Policy = strings.TrimSpace(in.Policy)
+	in.RulePhase = strings.TrimSpace(in.RulePhase)
 	if in.Status <= 0 {
 		in.Status = http.StatusForbidden
 	}
@@ -755,6 +771,13 @@ func validateFPTunerResolvedEventInput(field string, in fpTunerEventInput) error
 	}
 	if in.RuleID <= 0 {
 		return fmt.Errorf("%s.rule_id is required", field)
+	}
+	// An exclusion for these rules would be applied and have no effect.
+	if wafmatch.IsAnomalyEvaluationRule(in.RuleID) {
+		return fmt.Errorf("%s.rule_id %d only evaluates the anomaly score; use the ID of the rule that detected the request", field, in.RuleID)
+	}
+	if in.RulePhase == fpTunerRequestHeadersPhase {
+		return fmt.Errorf("%s.rule_id %d runs in the request header phase, before an exclusion takes effect; FP Tuner cannot exclude it", field, in.RuleID)
 	}
 	if strings.TrimSpace(in.MatchedVariable) == "" {
 		return fmt.Errorf("%s.matched_variable is required", field)
@@ -921,9 +944,13 @@ func requestFPTunerProposalHTTP(req fpTunerProviderRequest) (fpTunerProviderDeci
 }
 
 func decodeFPTunerProviderResponse(raw []byte) (fpTunerProviderDecision, error) {
+	type decidedProposal struct {
+		Decision string `json:"decision,omitempty"`
+		fpTunerProposal
+	}
 	type wrapped struct {
 		Decision   string             `json:"decision,omitempty"`
-		Proposal   *fpTunerProposal   `json:"proposal,omitempty"`
+		Proposal   *decidedProposal   `json:"proposal,omitempty"`
 		NoProposal *fpTunerNoProposal `json:"no_proposal,omitempty"`
 		Reason     string             `json:"reason,omitempty"`
 		Confidence float64            `json:"confidence,omitempty"`
@@ -931,9 +958,8 @@ func decodeFPTunerProviderResponse(raw []byte) (fpTunerProviderDecision, error) 
 
 	var env wrapped
 	if err := json.Unmarshal(raw, &env); err == nil {
-		if env.Proposal != nil && (strings.TrimSpace(env.Proposal.RuleLine) != "" || strings.TrimSpace(env.Proposal.Summary) != "") {
-			return fpTunerProviderDecision{Proposal: env.Proposal}, nil
-		}
+		// no_proposal wins over a rule in the same answer, so that a refusal
+		// never turns into an exclusion.
 		if env.NoProposal != nil {
 			return fpTunerProviderDecision{NoProposal: env.NoProposal}, nil
 		}
@@ -943,6 +969,24 @@ func decodeFPTunerProviderResponse(raw []byte) (fpTunerProviderDecision, error) 
 				Reason:     strings.TrimSpace(env.Reason),
 				Confidence: env.Confidence,
 			}}, nil
+		}
+		if env.Proposal != nil && strings.EqualFold(strings.TrimSpace(env.Proposal.Decision), "no_proposal") {
+			return fpTunerProviderDecision{NoProposal: &fpTunerNoProposal{
+				Decision:   "no_proposal",
+				Reason:     strings.TrimSpace(env.Proposal.Reason),
+				Confidence: env.Proposal.Confidence,
+			}}, nil
+		}
+		if err := validateFPTunerProviderDecision(env.Decision); err != nil {
+			return fpTunerProviderDecision{}, err
+		}
+		if env.Proposal != nil {
+			if err := validateFPTunerProviderDecision(env.Proposal.Decision); err != nil {
+				return fpTunerProviderDecision{}, err
+			}
+			if strings.TrimSpace(env.Proposal.RuleLine) != "" || strings.TrimSpace(env.Proposal.Summary) != "" {
+				return fpTunerProviderDecision{Proposal: &env.Proposal.fpTunerProposal}, nil
+			}
 		}
 	}
 
@@ -961,6 +1005,14 @@ func decodeFPTunerProviderResponse(raw []byte) (fpTunerProviderDecision, error) 
 	}
 
 	return fpTunerProviderDecision{}, fmt.Errorf("provider response must be fp_tuner proposal json or no_proposal json")
+}
+
+func validateFPTunerProviderDecision(decision string) error {
+	decision = strings.TrimSpace(decision)
+	if decision == "" || strings.EqualFold(decision, "proposal") {
+		return nil
+	}
+	return fmt.Errorf("provider decision must be proposal or no_proposal: %q", clampText(decision, 64))
 }
 
 func proposalHash(p fpTunerProposal) string {
@@ -1084,8 +1136,14 @@ func decodeJSONBodyStrict(c *gin.Context, out any) error {
 
 func maskFPTunerProviderInput(in fpTunerEventInput) fpTunerEventInput {
 	out := in
+	out.RulePhase = ""
 	out.MatchedValue = maskSensitiveText(out.MatchedValue)
-	out.Path = maskSensitiveText(out.Path)
+	// By segment: as a whole, any long path looks like a token.
+	segments := strings.Split(out.Path, "/")
+	for i, segment := range segments {
+		segments[i] = maskSensitiveText(segment)
+	}
+	out.Path = strings.Join(segments, "/")
 	out.Query = maskSensitiveText(out.Query)
 	return out
 }
@@ -1268,6 +1326,9 @@ func parseFPTunerRuleLine(line string) (fpTunerParsedRuleLine, error) {
 	targetRuleID, err := strconv.Atoi(pathParts[2])
 	if err != nil {
 		return fpTunerParsedRuleLine{}, fmt.Errorf("proposal.rule_line has invalid target rule id")
+	}
+	if wafmatch.IsAnomalyEvaluationRule(targetRuleID) {
+		return fpTunerParsedRuleLine{}, fmt.Errorf("proposal.rule_line must not target rule %d, which only evaluates the anomaly score", targetRuleID)
 	}
 	return fpTunerParsedRuleLine{
 		HostOperator: hostScope.Operator,

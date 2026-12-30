@@ -577,7 +577,7 @@ func applyAppConfig(cfg appConfigFile) {
 	FPTunerModel = strings.TrimSpace(cfg.FPTuner.Model)
 	timeoutSec := cfg.FPTuner.TimeoutSec
 	if timeoutSec < 1 || timeoutSec > 300 {
-		timeoutSec = 15
+		timeoutSec = 60
 	}
 	FPTunerTimeout = time.Duration(timeoutSec) * time.Second
 	FPTunerRequireApproval = cfg.FPTuner.RequireApproval

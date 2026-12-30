@@ -60,6 +60,7 @@ type EventInput = {
   path: string;
   query: string;
   rule_id: string;
+  rule_phase: string;
   status: string;
   matched_variable: string;
   matched_value: string;
@@ -76,6 +77,7 @@ type WAFLogLine = {
   original_query?: string;
   rewritten_query?: string;
   rule_id?: string | number;
+  matched_rule_phase?: string;
   status?: string | number;
   matched_variable?: string;
   matched_value?: string;
@@ -98,6 +100,7 @@ const defaultEvent: EventInput = {
   path: "",
   query: "",
   rule_id: "",
+  rule_phase: "",
   status: "403",
   matched_variable: "",
   matched_value: "",
@@ -231,6 +234,7 @@ export default function FPTunerPanel() {
       path: toStringField(line.path, ""),
       query: toStringField(line.original_query, toStringField(line.rewritten_query, "")),
       rule_id: toOptionalIntString(line.rule_id),
+      rule_phase: toStringField(line.matched_rule_phase, ""),
       status: toIntString(line.status, 403),
       matched_variable: toStringField(line.matched_variable, ""),
       matched_value: toStringField(line.matched_value, ""),
@@ -255,6 +259,7 @@ export default function FPTunerPanel() {
           path: eventInput.path.trim(),
           query: eventInput.query.trim(),
           rule_id: parseInt(eventInput.rule_id, 10) || 0,
+          ...(eventInput.rule_phase ? { rule_phase: eventInput.rule_phase } : {}),
           status: parseInt(eventInput.status, 10) || 403,
           matched_variable: eventInput.matched_variable.trim(),
           matched_value: eventInput.matched_value,
@@ -463,7 +468,7 @@ export default function FPTunerPanel() {
               <Field label="host" value={eventInput.host} onChange={(v) => updateEvent("host", v)} />
               <Field label="path" value={eventInput.path} onChange={(v) => updateEvent("path", v)} />
               <Field label="query" value={eventInput.query} onChange={(v) => updateEvent("query", v)} />
-              <Field label="rule_id" value={eventInput.rule_id} onChange={(v) => updateEvent("rule_id", v)} />
+              <Field label="rule_id" value={eventInput.rule_id} onChange={(v) => setEventInput((prev) => ({ ...prev, rule_id: v, rule_phase: "" }))} />
               <Field label="status" value={eventInput.status} onChange={(v) => updateEvent("status", v)} />
               <Field label="matched_variable" value={eventInput.matched_variable} onChange={(v) => updateEvent("matched_variable", v)} />
               <label className="text-xs text-neutral-600 block sm:col-span-2">

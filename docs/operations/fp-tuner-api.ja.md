@@ -36,6 +36,13 @@ Coraza によるブロックが誤検知と見込まれるリクエストにつ�
 
 - `event` は任意です。省略した場合、サーバーは DB の `waf_events` から最新の `waf_block` event を取得します。
 - 未定義のフィールドは拒否されます。
+- 除外の対象は、リクエストを検知したルールです。CRS を使うと、`waf_block` event の `rule_id` は、異常スコアの合計を判定する `949110` になります。`event` を省略したときと、`FP Tuner` 画面で event を選んだときは、`rule_id` の代わりに `matched_rule_id` を使います。`event` を自分で書くときは、`rule_id` に `matched_rule_id` の値を指定してください。
+- `rule_phase` は任意です。event の `matched_rule_phase` の値を指定します。
+- 複数のルールがスコアを加算したときは、1 回の提案で 1 つのルールを除外します。適用してもブロックされる場合は、新しい event からもう一度提案を作成してください。
+- 適用しても効果のない除外案は作成せず、`422` を返します。該当するのは次の場合です。
+  - `rule_id` が、異常スコアを判定するルール（`949110` など）である。v1.8.1 以前に記録された event には `matched_rule_id` がないため、CRS によるブロックはこれに該当します。
+  - ルールがリクエストヘッダーのフェーズ（`phase:1`）で動く。CRS のこのフェーズのルールは、`tukuyomi.conf` の除外ルールより先に動きます。
+  - `matched_variable` の名前に、ルールに書けない文字が含まれる。英数字と `_ . : ! - [ ]` を使えます。
 - プロバイダーは、適用範囲を安全に絞った Coraza 向けの除外案を 1 件返すか、明示的に `no_proposal` を返します。
 
 ### レスポンス
@@ -160,10 +167,10 @@ Coraza によるブロックが誤検知と見込まれるリクエストにつ�
 
 - プロバイダーへ送信するリクエスト本文は、外部送信前にサニタイズされます。
 - プロバイダーには、Coraza / ModSecurity 互換の「ホスト条件付き・範囲限定」の除外ルールだけを検討するよう指示します。
-- 対象 event が誤検知と判断できない場合、または根拠が不足している場合、プロバイダーは `no_proposal` を返せます。
+- 対象 event が誤検知と判断できない場合、または根拠が不足している場合、プロバイダーは `no_proposal` を返せます。同じ応答に除外ルールが含まれていても、`no_proposal` を優先します。`decision` が `proposal` でも `no_proposal` でもない応答はエラーになります。
 - 安全な除外案は、観測された `scheme + host[:default-port] + path + rule_id + matched_variable` に紐付けられます。
 - `http:80` / `https:443` では、host の条件に `^example\.com(:80)?$` や `^example\.com(:443)?$` のような、デフォルトポートだけを任意扱いにする正規表現を使うことがあります。
-- マスク対象には、Bearer / JWT 形式に近いトークン、email、IPv4、一般的な secret query key が含まれます。
+- マスク対象には、Bearer / JWT 形式に近いトークン、email、IPv4、一般的な secret query key が含まれます。path は `/` で区切った部分ごとにマスクし、該当しない部分はそのまま送信します。path の一部をマスクした場合も、返される除外ルールは観測された path に対するものです。
 - apply で受け付けるのは、範囲限定の除外ルール形式のみです。
 - propose / apply の操作は `fp_tuner.audit_file` のファイルに追記されます。デフォルトは `audit/fp-tuner-audit.ndjson` です。
 - 監査ログの出力先は、実行時 UID/GID、つまり `PUID` / `GUID`、で書き込めるようにしてください。
@@ -175,7 +182,7 @@ DB `app_config` の `fp_tuner` ブロックにあります。
 - `fp_tuner.endpoint`、プロバイダーの URL。デフォルトは空で、空のままだと propose は `502` を返します。`Settings` 画面の `FP Tuner Endpoint` に設定して保存し、Gateway を再起動します
 - `fp_tuner.api_key`、プロバイダーが認証を求めるときに Bearer トークンとして送ります
 - `fp_tuner.model`、モデル名
-- `fp_tuner.timeout_sec`、プロバイダーへのタイムアウト。デフォルトは `15`（1〜300）
+- `fp_tuner.timeout_sec`、プロバイダーへのタイムアウト。デフォルトは `60`（1〜300）。v1.8.1 以前から使っている環境には、以前のデフォルトの `15` が保存されています。LLM の応答には足りないことがあるため、`60` に変更してください
 - `fp_tuner.require_approval`、デフォルトは `true`
 - `fp_tuner.approval_ttl_sec`、デフォルトは `600`（10〜86400）
 - `fp_tuner.audit_file`、デフォルトは `audit/fp-tuner-audit.ndjson`
@@ -195,6 +202,11 @@ DB `app_config` の `fp_tuner` ブロックにあります。
 - Bridge サーバー: `scripts/fp_tuner_provider_bridge.py`
 - コマンドプロバイダー例: `scripts/fp_tuner_provider_cmd_example.sh`
 - `BRIDGE_COMMAND=/path/to/cmd.sh` でプロバイダーコマンドを上書きできます。
+- `FP_TUNER_BRIDGE_COMMAND_TIMEOUT_SEC`、コマンドのタイムアウト。デフォルトは `50`
+
+タイムアウトは、プロバイダーのスクリプト（デフォルト `45`）、Bridge（`50`）、Gateway の `fp_tuner.timeout_sec`（`60`）の順に長くします。順番が逆になると、失敗の理由が Gateway まで届きません。
+
+次の 2 つのスクリプトは、除外してよいかの判断とその理由だけを LLM に求めます。除外ルールは、観測された event から Bridge が組み立てます。
 
 ### OpenAI 互換コマンドプロバイダー
 
@@ -203,10 +215,11 @@ DB `app_config` の `fp_tuner` ブロックにあります。
   - `FP_TUNER_OPENAI_API_KEY`、または `OPENAI_API_KEY`
   - `FP_TUNER_OPENAI_MODEL`、または `OPENAI_MODEL`、またはプロバイダーへ送るリクエストの `model`
 - 任意環境変数:
+  - `FP_TUNER_OPENAI_EFFORT`、モデルの推論の深さ（`low`、`medium`、`high` など）。使える値はモデルによって異なります。指定しなければ送信せず、モデルの既定値になります
   - `FP_TUNER_OPENAI_API_TYPE`、デフォルトは `responses`、または `chat`
   - `FP_TUNER_OPENAI_BASE_URL`、デフォルトは `https://api.openai.com/v1`
   - `FP_TUNER_OPENAI_ENDPOINT`、エンドポイント URL 全体を上書き
-  - `FP_TUNER_OPENAI_TIMEOUT_SEC`、デフォルトは `30`
+  - `FP_TUNER_OPENAI_TIMEOUT_SEC`、デフォルトは `45`
 
 ローカルモック検証:
 
@@ -218,13 +231,14 @@ DB `app_config` の `fp_tuner` ブロックにあります。
 - 必須環境変数:
   - `FP_TUNER_CLAUDE_API_KEY`、または `ANTHROPIC_API_KEY`
 - 任意環境変数:
-  - `FP_TUNER_CLAUDE_MODEL`、または `ANTHROPIC_MODEL`、またはプロバイダーへ送るリクエストの `model`。どれも無ければスクリプトの既定値を使います
+  - `FP_TUNER_CLAUDE_MODEL`、または `ANTHROPIC_MODEL`、またはプロバイダーへ送るリクエストの `model`。どれも無ければ `claude-sonnet-5-6` を使います
+  - `FP_TUNER_CLAUDE_EFFORT`、モデルの推論の深さ（`low`、`medium`、`high` など）。使える値はモデルによって異なります。指定しなければ送信せず、モデルの既定値になります
   - `FP_TUNER_CLAUDE_BASE_URL`、デフォルトは `https://api.anthropic.com`
   - `FP_TUNER_CLAUDE_ENDPOINT`、エンドポイント URL 全体を上書き。デフォルトは `/v1/messages`
   - `FP_TUNER_CLAUDE_API_VERSION`、デフォルトは `2023-06-01`
   - `FP_TUNER_CLAUDE_BETA`、任意の `anthropic-beta` ヘッダー値
-  - `FP_TUNER_CLAUDE_TIMEOUT_SEC`、デフォルトは `30`
-  - `FP_TUNER_CLAUDE_MAX_TOKENS`、デフォルトは `700`
+  - `FP_TUNER_CLAUDE_TIMEOUT_SEC`、デフォルトは `45`
+  - `FP_TUNER_CLAUDE_MAX_TOKENS`、デフォルトは `4096`。回答の前に思考するモデルでは、思考の分もこの上限に含まれます
 
 ローカルモック検証:
 

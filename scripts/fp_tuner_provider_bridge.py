@@ -7,19 +7,22 @@ import subprocess
 import time
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
-from typing import Any, Dict
+from typing import Any, Dict, Optional
 
 DEFAULT_RULE_ID = 100004
 DEFAULT_VARIABLE = "ARGS:q"
 DEFAULT_CONFIDENCE = 0.82
+# Longer than the timeout of the provider scripts and shorter than
+# fp_tuner.timeout_sec of the Gateway, so that the innermost error is reported.
+DEFAULT_COMMAND_TIMEOUT_SEC = 50
 MAX_BODY_BYTES = 2 * 1024 * 1024
-VAR_RE = re.compile(r"^[A-Za-z0-9_.:!]+$")
+VAR_RE = re.compile(r"^[A-Za-z0-9_.:!\[\]-]+$")
 
 CFG: Dict[str, Any] = {
     "mode": "fixture",
     "fixture_file": "",
     "command": "",
-    "command_timeout_sec": 20,
+    "command_timeout_sec": DEFAULT_COMMAND_TIMEOUT_SEC,
     "request_log": "",
 }
 
@@ -101,6 +104,11 @@ def normalize_confidence(value: Any) -> float:
     return round(n, 4)
 
 
+def quote_host(host: str) -> str:
+    # The Gateway accepts a host quoted as by regexp.QuoteMeta of Go, which leaves "-" as is.
+    return re.escape(host).replace("\\-", "-")
+
+
 def build_host_match(host: str, scheme: str) -> tuple[str, str]:
     host_only, port = split_host_port(host)
     if not scheme:
@@ -109,9 +117,9 @@ def build_host_match(host: str, scheme: str) -> tuple[str, str]:
         elif port == "443":
             scheme = "https"
     if scheme == "http" and port in ("", "80") and host_only:
-        return "rx", "^" + re.escape(host_only) + "(:80)?$"
+        return "rx", "^" + quote_host(host_only) + "(:80)?$"
     if scheme == "https" and port in ("", "443") and host_only:
-        return "rx", "^" + re.escape(host_only) + "(:443)?$"
+        return "rx", "^" + quote_host(host_only) + "(:443)?$"
     return "streq", host
 
 
@@ -134,6 +142,51 @@ def decode_proposal_payload(raw: str) -> Dict[str, Any]:
             return dict(obj["proposal"])
         return dict(obj)
     raise ValueError("provider output must be a JSON object")
+
+
+def normalize_decision(value: Any) -> str:
+    return str(value or "").strip().lower()
+
+
+def decode_no_proposal(raw: str) -> Optional[Dict[str, Any]]:
+    """Returns the no_proposal of the provider output, or None if it is a proposal.
+
+    no_proposal wins over a rule in the same output, and any other decision is an
+    error, so that a refusal never turns into an exclusion.
+    """
+    obj = json.loads(raw)
+    if not isinstance(obj, dict):
+        raise ValueError("provider output must be a JSON object")
+    if isinstance(obj.get("no_proposal"), dict):
+        return build_no_proposal(obj["no_proposal"])
+
+    answers = [obj]
+    if isinstance(obj.get("proposal"), dict):
+        answers.append(obj["proposal"])
+    for answer in answers:
+        decision = normalize_decision(answer.get("decision"))
+        if decision == "no_proposal":
+            return build_no_proposal(answer)
+        if decision not in ("", "proposal"):
+            raise ValueError(f"provider decision must be proposal or no_proposal: {decision[:64]}")
+
+    answer = answers[-1]
+    if normalize_decision(answer.get("decision")) != "proposal" and not any(
+        str(answer.get(key) or "").strip() for key in ("rule_line", "summary")
+    ):
+        raise ValueError("provider output is neither a proposal nor no_proposal")
+    return None
+
+
+def build_no_proposal(answer: Dict[str, Any]) -> Dict[str, Any]:
+    out: Dict[str, Any] = {
+        "decision": "no_proposal",
+        "reason": str(answer.get("reason") or "").strip(),
+    }
+    confidence = answer.get("confidence")
+    if isinstance(confidence, (int, float)) and not isinstance(confidence, bool):
+        out["confidence"] = confidence
+    return out
 
 
 def fill_proposal_defaults(proposal: Dict[str, Any], req_obj: Dict[str, Any]) -> Dict[str, Any]:
@@ -180,21 +233,21 @@ def append_request_log(raw: str) -> None:
         f.write("\n")
 
 
-def build_proposal_from_fixture(req_obj: Dict[str, Any]) -> Dict[str, Any]:
+def answer_from_fixture(req_obj: Dict[str, Any]) -> Dict[str, Any]:
     fixture_path = str(CFG.get("fixture_file") or "").strip()
     fixture_proposal: Dict[str, Any] = {}
     if fixture_path:
         raw = Path(fixture_path).read_text(encoding="utf-8")
         fixture_proposal = decode_proposal_payload(raw)
-    return fill_proposal_defaults(fixture_proposal, req_obj)
+    return {"proposal": fill_proposal_defaults(fixture_proposal, req_obj)}
 
 
-def build_proposal_from_command(req_raw: str, req_obj: Dict[str, Any]) -> Dict[str, Any]:
+def answer_from_command(req_raw: str, req_obj: Dict[str, Any]) -> Dict[str, Any]:
     command = str(CFG.get("command") or "").strip()
     if not command:
         raise ValueError("FP_TUNER_BRIDGE_COMMAND is empty")
 
-    timeout_sec = parse_int(CFG.get("command_timeout_sec"), 20)
+    timeout_sec = parse_int(CFG.get("command_timeout_sec"), DEFAULT_COMMAND_TIMEOUT_SEC)
     proc = subprocess.run(
         command,
         input=req_raw,
@@ -212,16 +265,19 @@ def build_proposal_from_command(req_raw: str, req_obj: Dict[str, Any]) -> Dict[s
     if not out:
         raise RuntimeError("command output is empty")
 
+    no_proposal = decode_no_proposal(out)
+    if no_proposal is not None:
+        return {"no_proposal": no_proposal}
     proposal = decode_proposal_payload(out)
-    return fill_proposal_defaults(proposal, req_obj)
+    return {"proposal": fill_proposal_defaults(proposal, req_obj)}
 
 
-def resolve_proposal(req_raw: str, req_obj: Dict[str, Any]) -> Dict[str, Any]:
+def resolve_answer(req_raw: str, req_obj: Dict[str, Any]) -> Dict[str, Any]:
     mode = str(CFG.get("mode") or "fixture").strip().lower()
     if mode == "fixture":
-        return build_proposal_from_fixture(req_obj)
+        return answer_from_fixture(req_obj)
     if mode == "command":
-        return build_proposal_from_command(req_raw, req_obj)
+        return answer_from_command(req_raw, req_obj)
     raise ValueError(f"unsupported FP_TUNER_BRIDGE_MODE: {mode}")
 
 
@@ -268,12 +324,12 @@ class Handler(BaseHTTPRequestHandler):
 
         try:
             append_request_log(req_raw)
-            proposal = resolve_proposal(req_raw, req_obj)
+            answer = resolve_answer(req_raw, req_obj)
         except Exception as exc:
             self._send_json(502, {"ok": False, "error": str(exc)})
             return
 
-        self._send_json(200, {"proposal": proposal})
+        self._send_json(200, answer)
 
     def log_message(self, _fmt: str, *_args: Any) -> None:
         return
@@ -286,7 +342,9 @@ def main() -> int:
     CFG["mode"] = os.getenv("FP_TUNER_BRIDGE_MODE", "fixture").strip() or "fixture"
     CFG["fixture_file"] = os.getenv("FP_TUNER_BRIDGE_FIXTURE_FILE", "").strip()
     CFG["command"] = os.getenv("FP_TUNER_BRIDGE_COMMAND", "").strip()
-    CFG["command_timeout_sec"] = parse_int(os.getenv("FP_TUNER_BRIDGE_COMMAND_TIMEOUT_SEC"), 20)
+    CFG["command_timeout_sec"] = parse_int(
+        os.getenv("FP_TUNER_BRIDGE_COMMAND_TIMEOUT_SEC"), DEFAULT_COMMAND_TIMEOUT_SEC
+    )
     CFG["request_log"] = os.getenv("FP_TUNER_BRIDGE_REQUEST_LOG", "").strip()
 
     server = ThreadingHTTPServer((host, port), Handler)

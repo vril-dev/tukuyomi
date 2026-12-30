@@ -40,6 +40,11 @@ shaped to keep these five in order.
 Pull logs through the admin API and identify the offending `rule_id`
 and `path`. The Logs screen exposes the same data.
 
+With CRS, the `rule_id` of a `waf_block` event is `949110`, the rule that
+evaluates the anomaly score. The rule to mitigate is `matched_rule_id`, the one
+that detected the request. `matched_variable` and `matched_value` show what that
+rule matched.
+
 `/tukuyomi-api/logs/read?src=waf&req_id=<id>` filters WAF events to a
 single `req_id`. Narrow client IP, UA, and query down to a single case.
 

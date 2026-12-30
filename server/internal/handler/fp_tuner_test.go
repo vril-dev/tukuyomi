@@ -4,9 +4,12 @@ import (
 	"bytes"
 	"encoding/json"
 	"fmt"
+	"io"
+	"net"
 	"net/http"
 	"net/http/httptest"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"strings"
 	"testing"
@@ -15,6 +18,7 @@ import (
 
 	"github.com/gin-gonic/gin"
 	"tukuyomi/internal/config"
+	"tukuyomi/internal/waf"
 )
 
 func containsExactString(values []string, want string) bool {
@@ -79,6 +83,39 @@ func TestDecodeFPTunerProviderResponseNoProposal(t *testing.T) {
 	}
 	if !strings.Contains(decision.NoProposal.Reason, "real attack payload") {
 		t.Fatalf("reason=%q", decision.NoProposal.Reason)
+	}
+}
+
+func TestDecodeFPTunerProviderResponseRefusalIsNeverAProposal(t *testing.T) {
+	const rule = `"summary":"ok","rule_line":"SecRule REQUEST_HEADERS:Host \"@streq a.example\" \"id:190123,phase:1,pass,nolog,chain,msg:'m'\"\nSecRule REQUEST_URI \"@beginsWith /\" \"ctl:ruleRemoveTargetById=100004;ARGS:q\""`
+	refusals := map[string]string{
+		"decision beside a proposal": `{"decision":"no_proposal","reason":"attack","proposal":{` + rule + `}}`,
+		"decision inside a proposal": `{"proposal":{"decision":"no_proposal","reason":"attack",` + rule + `}}`,
+		"decision beside a rule":     `{"decision":"NO_PROPOSAL","reason":"attack",` + rule + `}`,
+		"both objects":               `{"no_proposal":{"reason":"attack"},"proposal":{` + rule + `}}`,
+	}
+	for name, raw := range refusals {
+		decision, err := decodeFPTunerProviderResponse([]byte(raw))
+		if err != nil {
+			t.Fatalf("%s: %v", name, err)
+		}
+		if decision.Proposal != nil || decision.NoProposal == nil || decision.NoProposal.Reason != "attack" {
+			t.Fatalf("%s: decision=%+v", name, decision)
+		}
+	}
+
+	for name, raw := range map[string]string{
+		"unknown decision":          `{"decision":"reject",` + rule + `}`,
+		"unknown decision, wrapped": `{"proposal":{"decision":"reject",` + rule + `}}`,
+	} {
+		if decision, err := decodeFPTunerProviderResponse([]byte(raw)); err == nil {
+			t.Fatalf("%s: decision=%+v", name, decision)
+		}
+	}
+
+	decision, err := decodeFPTunerProviderResponse([]byte(`{"proposal":{"decision":"proposal",` + rule + `}}`))
+	if err != nil || decision.Proposal == nil || decision.Proposal.RuleLine == "" {
+		t.Fatalf("explicit proposal: decision=%+v err=%v", decision, err)
 	}
 }
 
@@ -147,6 +184,21 @@ func TestMaskSensitiveText(t *testing.T) {
 	}
 	if strings.Contains(out, "10.1.2.3") {
 		t.Fatalf("ip should be masked: %s", out)
+	}
+}
+
+func TestMaskFPTunerProviderInputMasksPathBySegment(t *testing.T) {
+	for path, want := range map[string]string{
+		"/api/v1/products/search/items":                 "/api/v1/products/search/items",
+		"/wp-content/plugins/example/ajax.php":          "/wp-content/plugins/example/ajax.php",
+		"/reset/Zm9vYmFyYmF6cXV4MTIzNDU2Nzg5MA/confirm": "/reset/[redacted-token]/confirm",
+		"/users/a@example.com/edit":                     "/users/[redacted-email]/edit",
+		"/hosts/10.1.2.3/":                              "/hosts/[redacted-ip]/",
+		"/v/token=abc":                                  "/v/token=[redacted]",
+	} {
+		if got := maskFPTunerProviderInput(fpTunerEventInput{Path: path}).Path; got != want {
+			t.Errorf("path %q: got %q want=%q", path, got, want)
+		}
 	}
 }
 
@@ -605,6 +657,64 @@ func TestProposeFPTuningHTTPModeSanitizesProviderPayload(t *testing.T) {
 	}
 }
 
+func TestBuildFPTunerProposeResultScopesRuleToObservedPath(t *testing.T) {
+	restore := saveFPTunerConfigForTest(t)
+	defer restore()
+	config.FPTunerTimeout = 2 * time.Second
+	config.FPTunerRequireApproval = true
+
+	for _, path := range []string{
+		"/search",
+		"/reset/Zm9vYmFyYmF6cXV4MTIzNDU2Nzg5MA",
+		"/users/a@example.com/edit",
+	} {
+		var sentPath, rulePath string
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			var in fpTunerProviderRequest
+			if err := json.NewDecoder(r.Body).Decode(&in); err != nil {
+				t.Errorf("provider decode error: %v", err)
+			}
+			sentPath = in.Input.Path
+			if rulePath != "" {
+				in.Input.Path = rulePath
+			}
+			_ = json.NewEncoder(w).Encode(map[string]any{"proposal": map[string]any{
+				"summary": "ok", "rule_line": buildFPTunerRuleLine(in.Input),
+			}})
+		}))
+		config.FPTunerEndpoint = srv.URL
+		event := normalizeFPTunerEventInput(fpTunerEventInput{
+			Scheme: "https", Host: "shop.example.com", Path: path, RuleID: 942190,
+			MatchedVariable: "ARGS:q", MatchedValue: "union select committee members",
+		})
+
+		result, _, err := buildFPTunerProposeResult(event, "tukuyomi.conf")
+		if err != nil {
+			t.Fatalf("path %q: %v", path, err)
+		}
+		if masked := path != "/search"; masked != strings.Contains(sentPath, "[redacted-") {
+			t.Fatalf("path %q: provider got %q", path, sentPath)
+		}
+		parsed, err := parseFPTunerRuleLine(result.Proposal.RuleLine)
+		if err != nil {
+			t.Fatalf("path %q: %v", path, err)
+		}
+		if err := validateFPTunerProposalBinding(parsed, event); err != nil {
+			t.Fatalf("path %q: %v", path, err)
+		}
+		// The token has to match the rule that the operator sees.
+		if err := consumeFPTunerApprovalToken(result.Approval.Token, *result.Proposal); err != nil {
+			t.Fatalf("path %q: %v", path, err)
+		}
+
+		rulePath = "/"
+		if _, _, err := buildFPTunerProposeResult(event, "tukuyomi.conf"); err == nil {
+			t.Fatalf("path %q: a rule for %q was accepted", path, rulePath)
+		}
+		srv.Close()
+	}
+}
+
 func TestProposeFPTuningRejectsMismatchedTargetRuleID(t *testing.T) {
 	gin.SetMode(gin.TestMode)
 
@@ -763,6 +873,385 @@ func TestRequestFPTunerProposalHTTPStatusError(t *testing.T) {
 	}
 	if !strings.Contains(err.Error(), "provider returned HTTP 502") {
 		t.Fatalf("unexpected error: %v", err)
+	}
+}
+
+// The scripts are shipped apart from the Gateway, so the test runs the bridge
+// and each provider script in front of a mock LLM API.
+func TestFPTunerProviderScripts(t *testing.T) {
+	for _, name := range []string{"bash", "curl", "jq", "python3"} {
+		if _, err := exec.LookPath(name); err != nil {
+			t.Skipf("%s is not installed", name)
+		}
+	}
+	scripts, err := filepath.Abs("../../../scripts")
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	const key = "provider-test-key"
+	// The rule and the types are what current models answer; the Gateway accepts
+	// only the rule that the bridge builds from the event.
+	const proposalText = `{"decision":"proposal","id":10005,"summary":"ok","confidence":"medium","rule_line":"SecRule REQUEST_HEADERS:Host \"@streq my-shop.example.com\" \"id:1000001,phase:1,pass,nolog,chain\"\n  SecRule REQUEST_URI \"@beginsWith /search\" \"ctl:ruleRemoveTargetById=942190;ARGS:q\""}`
+	const refusalText = `{"decision":"no_proposal","reason":"real attack","confidence":0.97}`
+	apis := []struct {
+		name   string
+		script string
+		path   string
+		env    []string
+		effort string // environment variable
+		sent   string // field of the request
+		answer func(text string) string
+		cut    string
+	}{
+		{
+			name: "claude", script: "fp_tuner_provider_claude.sh", path: "/v1/messages",
+			env:    []string{"FP_TUNER_CLAUDE_API_KEY=" + key, "FP_TUNER_CLAUDE_MODEL=test-model", "FP_TUNER_CLAUDE_BASE_URL=%s"},
+			effort: "FP_TUNER_CLAUDE_EFFORT", sent: `"output_config":{"effort":"low"}`,
+			answer: func(text string) string {
+				return fmt.Sprintf(`{"stop_reason":"end_turn","content":[{"type":"thinking","thinking":""},{"type":"text","text":%q}]}`, text)
+			},
+			cut: `{"stop_reason":"max_tokens","content":[{"type":"thinking","thinking":""}]}`,
+		},
+		{
+			name: "openai responses", script: "fp_tuner_provider_openai.sh", path: "/v1/responses",
+			env:    []string{"FP_TUNER_OPENAI_API_KEY=" + key, "FP_TUNER_OPENAI_MODEL=test-model", "FP_TUNER_OPENAI_BASE_URL=%s/v1"},
+			effort: "FP_TUNER_OPENAI_EFFORT", sent: `"reasoning":{"effort":"low"}`,
+			answer: func(text string) string {
+				return fmt.Sprintf(`{"status":"completed","output":[{"type":"reasoning","summary":[]},{"type":"message","content":[{"type":"output_text","text":%q}]}]}`, text)
+			},
+			cut: `{"status":"incomplete","incomplete_details":{"reason":"max_output_tokens"},"output":[]}`,
+		},
+		{
+			name: "openai chat", script: "fp_tuner_provider_openai.sh", path: "/v1/chat/completions",
+			env:    []string{"FP_TUNER_OPENAI_API_KEY=" + key, "FP_TUNER_OPENAI_MODEL=test-model", "FP_TUNER_OPENAI_BASE_URL=%s/v1", "FP_TUNER_OPENAI_API_TYPE=chat"},
+			effort: "FP_TUNER_OPENAI_EFFORT", sent: `"reasoning_effort":"low"`,
+			answer: func(text string) string {
+				return fmt.Sprintf(`{"choices":[{"finish_reason":"stop","message":{"content":%q}}]}`, text)
+			},
+			cut: `{"choices":[{"finish_reason":"length","message":{"content":"{"}}]}`,
+		},
+	}
+
+	for _, api := range apis {
+		t.Run(api.name, func(t *testing.T) {
+			var status int
+			var answer, sent string
+			llm := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				if r.URL.Path != api.path {
+					t.Errorf("path=%q want=%q", r.URL.Path, api.path)
+				}
+				if got := r.Header.Get("x-api-key") + r.Header.Get("Authorization"); strings.TrimPrefix(got, "Bearer ") != key {
+					t.Errorf("credential=%q", got)
+				}
+				raw, _ := io.ReadAll(r.Body)
+				var body map[string]any
+				if err := json.Unmarshal(raw, &body); err != nil {
+					t.Errorf("decode request: %v", err)
+				}
+				var compact bytes.Buffer
+				_ = json.Compact(&compact, raw)
+				sent = compact.String()
+				if body["model"] != "test-model" {
+					t.Errorf("model=%v", body["model"])
+				}
+				// Current models answer 400 to a sampling parameter.
+				for _, name := range []string{"temperature", "top_p", "top_k"} {
+					if _, ok := body[name]; ok {
+						t.Errorf("request has %s", name)
+					}
+				}
+				w.WriteHeader(status)
+				_, _ = io.WriteString(w, answer)
+			}))
+			defer llm.Close()
+
+			restore := saveFPTunerConfigForTest(t)
+			defer restore()
+			config.FPTunerTimeout = 20 * time.Second
+			config.FPTunerEndpoint = startFPTunerBridgeForTest(t, scripts, api.script, api.env, llm.URL)
+			request := fpTunerProviderRequest{TargetPath: "tukuyomi.conf", Input: fpTunerEventInput{
+				Scheme: "https", Host: "my-shop.example.com", Path: "/search", RuleID: 942190, MatchedVariable: "ARGS:q",
+			}}
+
+			status, answer = http.StatusOK, api.answer(proposalText)
+			decision, err := requestFPTunerProposalHTTP(request)
+			if err != nil || decision.Proposal == nil {
+				t.Fatalf("proposal: decision=%+v err=%v", decision, err)
+			}
+			parsed, err := parseFPTunerRuleLine(decision.Proposal.RuleLine)
+			if err != nil {
+				t.Fatalf("rule_line=%q: %v", decision.Proposal.RuleLine, err)
+			}
+			if err := validateFPTunerProposalBinding(parsed, request.Input); err != nil {
+				t.Fatal(err)
+			}
+			if strings.Contains(sent, "effort") {
+				t.Fatalf("effort was sent without the setting: %s", sent)
+			}
+
+			answer = api.answer(refusalText)
+			decision, err = requestFPTunerProposalHTTP(request)
+			if err != nil || decision.Proposal != nil || decision.NoProposal == nil || decision.NoProposal.Reason != "real attack" {
+				t.Fatalf("no_proposal: decision=%+v err=%v", decision, err)
+			}
+
+			for _, failure := range []struct {
+				status int
+				answer string
+				want   string
+			}{
+				{http.StatusOK, api.answer(`{"decision":"reject","summary":"attack"}`), "provider decision must be"},
+				{http.StatusOK, api.answer(`{"reason":"cannot tell"}`), "neither a proposal nor no_proposal"},
+				{http.StatusOK, api.cut, "stopped before the end"},
+				{http.StatusBadRequest, `{"error":{"message":"unknown model"}}`, "HTTP 400: unknown model"},
+			} {
+				status, answer = failure.status, failure.answer
+				decision, err = requestFPTunerProposalHTTP(request)
+				if err == nil || !strings.Contains(err.Error(), failure.want) {
+					t.Fatalf("want %q: decision=%+v err=%v", failure.want, decision, err)
+				}
+			}
+
+			status, answer = http.StatusOK, api.answer(proposalText)
+			for effort, want := range map[string]string{"low": "", "Low;x": "must be an effort level"} {
+				config.FPTunerEndpoint = startFPTunerBridgeForTest(t, scripts, api.script, append([]string{api.effort + "=" + effort}, api.env...), llm.URL)
+				sent = ""
+				_, err := requestFPTunerProposalHTTP(request)
+				if want == "" && (err != nil || !strings.Contains(sent, api.sent)) {
+					t.Fatalf("effort %q: request=%s err=%v", effort, sent, err)
+				}
+				if want != "" && (err == nil || !strings.Contains(err.Error(), want) || sent != "") {
+					t.Fatalf("effort %q: request=%s err=%v", effort, sent, err)
+				}
+			}
+		})
+	}
+}
+
+func startFPTunerBridgeForTest(t *testing.T, scripts, provider string, env []string, llmURL string) string {
+	t.Helper()
+	listener, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	addr := listener.Addr().(*net.TCPAddr)
+	_ = listener.Close()
+
+	cmd := exec.Command("python3", filepath.Join(scripts, "fp_tuner_provider_bridge.py"))
+	cmd.Env = []string{
+		"PATH=" + os.Getenv("PATH"),
+		fmt.Sprintf("FP_TUNER_BRIDGE_PORT=%d", addr.Port),
+		"FP_TUNER_BRIDGE_MODE=command",
+		"FP_TUNER_BRIDGE_COMMAND='" + filepath.Join(scripts, provider) + "'",
+	}
+	for _, entry := range env {
+		cmd.Env = append(cmd.Env, strings.ReplaceAll(entry, "%s", llmURL))
+	}
+	if err := cmd.Start(); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() {
+		_ = cmd.Process.Kill()
+		_ = cmd.Wait()
+	})
+
+	base := "http://" + addr.String()
+	for deadline := time.Now().Add(20 * time.Second); time.Now().Before(deadline); time.Sleep(50 * time.Millisecond) {
+		resp, err := http.Get(base + "/healthz")
+		if err != nil {
+			continue
+		}
+		_ = resp.Body.Close()
+		if resp.StatusCode == http.StatusOK {
+			return base + "/propose"
+		}
+	}
+	t.Fatal("the bridge did not start")
+	return ""
+}
+
+// The rules score a request and a last one blocks it, as CRS does.
+func TestFPTunerExclusionTakesEffectOnScoredRules(t *testing.T) {
+	r, _ := startBodyInspectionProxyForTest(t, 4096, config.WAFRequestBodyOversizeInspectPrefix)
+	restore := saveFPTunerConfigForTest(t)
+	defer restore()
+	if _, _, err := getLogsStatsStore().writeWAFRuleAssetsVersion("", []wafRuleAssetVersion{{
+		Path: config.DefaultBaseRuleAssetPath,
+		Kind: wafRuleAssetKindBase,
+		Raw: []byte(`SecRuleEngine On
+SecRequestBodyAccess On
+SecRule REQUEST_FILENAME "@rx ." "id:901340,phase:1,pass,nolog,setvar:tx.score=0"
+SecRule REQUEST_HEADERS:User-Agent "@contains scanner" "id:913100,phase:1,pass,log,severity:CRITICAL,setvar:tx.score=+5"
+SecRule ARGS|REQUEST_COOKIES "@contains union select" "id:942190,phase:2,pass,log,severity:CRITICAL,setvar:tx.score=+5"
+SecRule REQUEST_HEADERS:X-Note "@contains note" "id:920350,phase:2,pass,log,severity:WARNING,setvar:tx.score=+3"
+SecRule ARGS:own "@streq blocked" "id:100777,phase:2,deny,status:403,log"
+SecRule ARGS:flag "@streq 1" "id:100778,phase:2,pass,nolog,setvar:tx.flag=1"
+SecRule TX:flag "@eq 1" "id:100779,phase:2,deny,status:403,log"
+SecRule TX:score "@ge 5" "id:949110,phase:2,deny,status:403,log"
+`),
+	}}, configVersionSourceImport, "", "test waf asset import", 0); err != nil {
+		t.Fatalf("write waf rule assets: %v", err)
+	}
+	if err := waf.ReloadBaseWAF(); err != nil {
+		t.Fatalf("reload waf: %v", err)
+	}
+	provider := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_, _ = io.WriteString(w, `{"decision":"proposal","summary":"ok"}`)
+	}))
+	defer provider.Close()
+	config.FPTunerEndpoint = provider.URL
+	config.FPTunerTimeout = 2 * time.Second
+	config.FPTunerRequireApproval = true
+
+	type request struct{ host, path, query, header, value, body string }
+	send := func(in request) int {
+		t.Helper()
+		method := http.MethodGet
+		if in.body != "" {
+			method = http.MethodPost
+		}
+		req := httptest.NewRequest(method, "http://"+in.host+in.path+"?"+in.query, strings.NewReader(in.body))
+		if in.body != "" {
+			req.Header.Set("Content-Type", "application/json")
+		}
+		if in.header != "" {
+			req.Header.Set(in.header, in.value)
+		}
+		rec := httptest.NewRecorder()
+		r.ServeHTTP(rec, req)
+		return rec.Code
+	}
+	call := func(handler gin.HandlerFunc, body any) (int, map[string]json.RawMessage) {
+		t.Helper()
+		raw, err := json.Marshal(body)
+		if err != nil {
+			t.Fatal(err)
+		}
+		rec := httptest.NewRecorder()
+		c, _ := gin.CreateTestContext(rec)
+		c.Request = httptest.NewRequest(http.MethodPost, "/", bytes.NewReader(raw))
+		handler(c)
+		var out map[string]json.RawMessage
+		if err := json.Unmarshal(rec.Body.Bytes(), &out); err != nil {
+			t.Fatalf("response %q: %v", rec.Body.String(), err)
+		}
+		return rec.Code, out
+	}
+	lastBlock := func() map[string]any {
+		t.Helper()
+		events := readProxyLogEvents(t)
+		for i := len(events) - 1; i >= 0; i-- {
+			if events[i]["event"] == "waf_block" {
+				return events[i]
+			}
+		}
+		t.Fatal("no waf_block event")
+		return nil
+	}
+
+	const attack = "union+select+password"
+	for _, tc := range []struct {
+		name     string
+		in       request
+		rule     int
+		variable string
+	}{
+		{"argument beside a lower score", request{host: "a.example", path: "/search", query: "q=union+select+committee", header: "X-Note", value: "note"}, 942190, "ARGS:q"},
+		{"argument with a hyphen", request{host: "b.example", path: "/search", query: "search-word=union+select+committee"}, 942190, "ARGS:search-word"},
+		{"argument with brackets", request{host: "c.example", path: "/search", query: "items%5B0%5D=union+select+committee"}, 942190, "ARGS:items[0]"},
+		{"cookie", request{host: "d.example", path: "/search", header: "Cookie", value: "my-pref=union select committee"}, 942190, "REQUEST_COOKIES:my-pref"},
+		{"JSON body", request{host: "e.example", path: "/search", body: `{"items":[{"search-word":"union select committee"}]}`}, 942190, "ARGS:json.items.0.search-word"},
+		{"rule that blocks by itself", request{host: "f.example", path: "/search", query: "own=blocked"}, 100777, "ARGS:own"},
+	} {
+		if got := send(tc.in); got != http.StatusForbidden {
+			t.Fatalf("%s: status=%d before the exclusion", tc.name, got)
+		}
+		event := lastBlock()
+		if anyToInt(event["matched_rule_id"]) != tc.rule || event["matched_rule_phase"] != "request_body" {
+			t.Fatalf("%s: event=%v", tc.name, event)
+		}
+		status, proposed := call(ProposeFPTuning, map[string]any{})
+		if status != http.StatusOK {
+			t.Fatalf("%s: propose status=%d body=%s", tc.name, status, proposed)
+		}
+		var proposal fpTunerProposal
+		var approval fpTunerApproval
+		if json.Unmarshal(proposed["proposal"], &proposal) != nil || json.Unmarshal(proposed["approval"], &approval) != nil {
+			t.Fatalf("%s: propose body=%s", tc.name, proposed)
+		}
+		if want := fmt.Sprintf(`"ctl:ruleRemoveTargetById=%d;%s"`, tc.rule, tc.variable); !strings.HasSuffix(proposal.RuleLine, want) {
+			t.Fatalf("%s: rule_line=%q want suffix %q", tc.name, proposal.RuleLine, want)
+		}
+		if status, applied := call(ApplyFPTuning, map[string]any{"proposal": proposal, "simulate": false, "approval_token": approval.Token}); status != http.StatusOK {
+			t.Fatalf("%s: apply status=%d body=%s", tc.name, status, applied)
+		}
+		if got := send(tc.in); got != http.StatusOK {
+			t.Fatalf("%s: status=%d after the exclusion", tc.name, got)
+		}
+		for name, other := range map[string]request{
+			"other argument": {host: tc.in.host, path: tc.in.path, query: "z=" + attack},
+			"other path":     {host: tc.in.host, path: "/other", query: "q=" + attack},
+			"other host":     {host: "z.example", path: tc.in.path, query: "q=" + attack},
+		} {
+			if got := send(other); got != http.StatusForbidden {
+				t.Fatalf("%s: %s: status=%d", tc.name, name, got)
+			}
+		}
+	}
+
+	// These would be applied and change nothing, so they are refused.
+	for _, tc := range []struct {
+		name string
+		in   request
+		rule any
+		want string
+	}{
+		{"request header phase", request{host: "g.example", path: "/", header: "User-Agent", value: "scanner"}, 913100, "request header phase"},
+		{"rule on TX only", request{host: "g.example", path: "/", query: "flag=1"}, nil, "rule_id is required"},
+		{"name that a rule cannot carry", request{host: "g.example", path: "/", query: "a%22b=union+select+x"}, 942190, "matched_variable is required"},
+	} {
+		if got := send(tc.in); got != http.StatusForbidden {
+			t.Fatalf("%s: status=%d", tc.name, got)
+		}
+		event := lastBlock()
+		if got, ok := event["matched_rule_id"]; !ok || anyToInt(got) != anyToInt(tc.rule) {
+			t.Fatalf("%s: event=%v", tc.name, event)
+		}
+		if status, body := call(ProposeFPTuning, map[string]any{}); status != http.StatusUnprocessableEntity || !strings.Contains(string(body["error"]), tc.want) {
+			t.Fatalf("%s: propose status=%d body=%s", tc.name, status, body)
+		}
+	}
+	rec := httptest.NewRecorder()
+	c, _ := gin.CreateTestContext(rec)
+	c.Request = httptest.NewRequest(http.MethodGet, "/?limit=3", nil)
+	GetFPTunerRecentWAFBlocks(c)
+	var recent fpTunerRecentWAFBlocksResponse
+	if err := json.Unmarshal(rec.Body.Bytes(), &recent); err != nil || len(recent.Lines) != 3 {
+		t.Fatalf("recent blocks: %s err=%v", rec.Body.String(), err)
+	}
+	for i, want := range []int{942190, 0, 913100} {
+		if got := anyToInt(recent.Lines[i]["rule_id"]); got != want {
+			t.Fatalf("recent block %d: rule_id=%d want=%d", i, got, want)
+		}
+	}
+}
+
+func TestFPTunerRefusesTheAnomalyEvaluationRule(t *testing.T) {
+	// An event of a version without matched_rule_id.
+	event, ok := fpTunerEventInputFromLogLine(logLine{
+		"event": "waf_block", "original_host": "a.example", "path": "/", "rule_id": float64(949110),
+		"matched_variable": "ARGS:q", "matched_value": "x",
+	})
+	if !ok {
+		t.Fatal("event was not read")
+	}
+	if _, _, err := resolveFPTunerEventInputs(fpTunerProposeBody{Event: &event}); err == nil || !strings.Contains(err.Error(), "anomaly score") {
+		t.Fatalf("err=%v", err)
+	}
+	line := testScopedFPTunerRuleLine("a.example", "http", "/", 949110, "TX:blocking_inbound_anomaly_score")
+	if err := validateFPTunerRuleLine(line); err == nil || !strings.Contains(err.Error(), "anomaly score") {
+		t.Fatalf("err=%v", err)
 	}
 }
 

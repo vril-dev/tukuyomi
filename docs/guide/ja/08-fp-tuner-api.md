@@ -67,6 +67,18 @@ FP Tuner v1 が提供するのは、次の 2 つの endpoint です。
 - `event` は **optional** です。省略した場合、server は DB `waf_events`
   から最新の `waf_block` event を探します。
 - **unknown field は reject** されます。
+- 除外の対象は、request を **検知した rule** です。CRS を使うと、event の
+  `rule_id` は anomaly score の合計を判定する `949110` になります。`event` を
+  省略したときと `FP Tuner` 画面で event を選んだときは、`matched_rule_id` を
+  使います。`event` を自分で書くときは、`rule_id` に `matched_rule_id` の値を
+  指定してください。
+- 複数の rule が score を加算したときは、**1 回の proposal で 1 つの rule** を
+  外します。apply しても block される場合は、新しい event からもう一度
+  propose します。
+- **apply しても効果のない proposal は作らず、`422` を返します**。anomaly score を
+  判定する rule、request header の phase（`phase:1`）で動く rule、名前に
+  rule へ書けない文字を含む variable が該当します。条件の詳細は
+  `docs/operations/fp-tuner-api.ja.md` にあります。
 - provider は、安全な scoped Coraza exclusion proposal を **1 件**、または
   明示的な `no_proposal` を返す前提で動きます。
 
@@ -213,7 +225,9 @@ FP Tuner の安全側の挙動は次のとおりです。
   `^example\.com(:443)?$` のような **narrow な optional-default-port regex**
   を使うことがある。
 - mask 対象には次が含まれる: bearer / JWT-like token、email、IPv4、common
-  secret query key。
+  secret query key。path は `/` で区切った部分ごとに mask し、該当しない部分は
+  そのまま送る。path の一部を mask した場合も、返される rule は観測された path に
+  対するもの。
 - **apply で受け付けるのは scoped exclusion format だけ**。任意の rule
   insertion はできない。
 - propose / apply の action は、**`fp_tuner.audit_file`**（default
@@ -228,8 +242,11 @@ propose を使うには、provider の URL を `Settings` 画面の `FP Tuner En
 空で、空のままだと propose は `502` を返します。provider が認証を求めるときは、
 同じ画面の `FP Tuner API Key`（`fp_tuner.api_key`。Bearer として送ります）を
 設定します。モデル名は `fp_tuner.model`、provider への timeout は
-`fp_tuner.timeout_sec`（既定 15 秒、1〜300）です。8.8 節の OpenAI / Claude 用の
-script を使うときは、`FP_TUNER_BRIDGE_MODE=command` と、その script を指す
+`fp_tuner.timeout_sec`（既定 60 秒、1〜300）です。v1.8.1 以前から使っている環境には、
+以前の既定値の 15 秒が保存されています。LLM の応答には足りないことがあるため、60 秒に
+変更してください。
+
+8.8 節の OpenAI / Claude 用の script を使うときは、`FP_TUNER_BRIDGE_MODE=command` と、その script を指す
 `FP_TUNER_BRIDGE_COMMAND` を付けて `scripts/fp_tuner_provider_bridge.py` を起動し、
 同じ環境に 8.8.1 節または 8.8.2 節の環境変数を設定します。bridge の URL（既定は
 `http://127.0.0.1:18091/propose`）を endpoint に設定してください。
@@ -276,9 +293,18 @@ scripts/test_fp_tuner_bridge_command.sh
 - Bridge server: `scripts/fp_tuner_provider_bridge.py`
 - Example command provider: `scripts/fp_tuner_provider_cmd_example.sh`
 - `BRIDGE_COMMAND=/path/to/cmd.sh` で provider command を override できる
+- `FP_TUNER_BRIDGE_COMMAND_TIMEOUT_SEC`（default `50`）で command の timeout を
+  変えられる
+
+timeout は、provider の script（default 45 秒）、bridge（50 秒）、Gateway の
+`fp_tuner.timeout_sec`（60 秒）の順に長くします。順番が逆になると、失敗の理由が
+Gateway まで届きません。
 
 これにより、自社で持っている任意の AI / heuristic 判定 system を、
 FP Tuner の provider として差し込めます。
+
+次の 2 つの script は、除外してよいかの判断とその理由だけを LLM に求めます。
+exclusion rule は、観測された event から bridge が組み立てます。
 
 ### 8.8.1　OpenAI 互換の Command Provider
 
@@ -291,10 +317,12 @@ OpenAI 互換 API（OpenAI、Azure OpenAI、互換 endpoint を提供する各�
   - `FP_TUNER_OPENAI_MODEL`（または `OPENAI_MODEL`、または provider request
     の `model`）
 - Optional env:
+  - `FP_TUNER_OPENAI_EFFORT`（モデルの推論の深さ。`low`、`medium`、`high`
+    など。指定しなければ送らず、モデルの既定値になる）
   - `FP_TUNER_OPENAI_API_TYPE`（default `responses`、または `chat`）
   - `FP_TUNER_OPENAI_BASE_URL`（default `https://api.openai.com/v1`）
   - `FP_TUNER_OPENAI_ENDPOINT`（full endpoint URL を override）
-  - `FP_TUNER_OPENAI_TIMEOUT_SEC`（default `30`）
+  - `FP_TUNER_OPENAI_TIMEOUT_SEC`（default `45`）
 
 local mock validation:
 
@@ -311,14 +339,17 @@ Anthropic Claude Messages API を呼ぶ provider も同梱されています。
   - `FP_TUNER_CLAUDE_API_KEY`（または `ANTHROPIC_API_KEY`）
 - Optional env:
   - `FP_TUNER_CLAUDE_MODEL`（または `ANTHROPIC_MODEL`、または provider
-    request の `model`。どれも無ければ script の既定値を使う）
+    request の `model`。どれも無ければ `claude-sonnet-5-6` を使う）
+  - `FP_TUNER_CLAUDE_EFFORT`（モデルの推論の深さ。`low`、`medium`、`high`
+    など。指定しなければ送らず、モデルの既定値になる）
   - `FP_TUNER_CLAUDE_BASE_URL`（default `https://api.anthropic.com`）
   - `FP_TUNER_CLAUDE_ENDPOINT`（full endpoint URL を override。default
     `/v1/messages`）
   - `FP_TUNER_CLAUDE_API_VERSION`（default `2023-06-01`）
   - `FP_TUNER_CLAUDE_BETA`（optional な `anthropic-beta` header value）
-  - `FP_TUNER_CLAUDE_TIMEOUT_SEC`（default `30`）
-  - `FP_TUNER_CLAUDE_MAX_TOKENS`（default `700`）
+  - `FP_TUNER_CLAUDE_TIMEOUT_SEC`（default `45`）
+  - `FP_TUNER_CLAUDE_MAX_TOKENS`（default `4096`。回答の前に思考する
+    モデルでは、思考の分も含む）
 
 local mock validation:
 

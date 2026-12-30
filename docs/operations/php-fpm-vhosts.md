@@ -87,7 +87,7 @@ If a runtime bundle is removed from `data/php-fpm/binaries/<runtime_id>/`, it di
 Notes:
 
 - `php-fpm-copy` defaults to `/opt/tukuyomi`; override with `DEST=/srv/tukuyomi` when needed
-- `php-fpm-prune` uses the same default destination and checks only the Runtime App references in the `vhosts.json` at the destination plus the runtime pid before deleting the staged bundle; it does not check the DB, so open `/runtime-apps` first and confirm that no Runtime App uses that runtime
+- `php-fpm-prune` uses the same default destination. It refuses while a saved Runtime App uses the runtime: the Gateway keeps `data/php-fpm/runtime/<runtime_id>/` for as long as one does. If you removed the last Runtime App while the Gateway was stopped, start it once before you prune
 - Docker is required only while building the runtime bundle; runtime execution does not depend on Docker once the bundle is staged. Each build pulls the current official PHP base image (`docker build --pull`), so the build host needs access to the container registry (Docker Hub by default)
 - PHP, base image library, and PECL extension security updates are operator-managed, so rebuild and restage the bundle when those updates are needed, then confirm the PHP version in `detected_version` of `data/php-fpm/binaries/<runtime_id>/runtime.json`
 - the bundled runtime includes the major DB extensions needed for SQLite, MySQL/MariaDB, and PostgreSQL

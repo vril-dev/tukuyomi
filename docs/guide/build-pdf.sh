@@ -120,6 +120,7 @@ PY
 
   echo "[2/3][$lang] Chrome headless: rendering HTML -> PDF"
 
+  local chrome_status=0
   google-chrome \
     --headless \
     --disable-gpu \
@@ -130,8 +131,14 @@ PY
     --run-all-compositor-stages-before-draw \
     --print-to-pdf="$out" \
     "file://$tmp/book.html" \
-    2>&1 | grep -v -E "(DevTools listening|Fontconfig|^$)" || true
+    >"$tmp/chrome.log" 2>&1 || chrome_status=$?
+  grep -v -E "(DevTools listening|Fontconfig|^$)" "$tmp/chrome.log" || true
 
+  if (( chrome_status != 0 )); then
+    echo "Chrome failed with status $chrome_status: $out" >&2
+    rm -f "$out"
+    exit 2
+  fi
   if [[ ! -s "$out" ]]; then
     echo "PDF was not generated: $out" >&2
     exit 2

@@ -111,6 +111,8 @@ benchmark_runtime_admin_password "[waf-bench]"
 proxy_api_init
 
 tmp_dir="$(mktemp -d)"
+# The stack of the checkout keeps running: this one has its own name.
+export COMPOSE_PROJECT_NAME="tukuyomi-bench-$$"
 upstream_pid=""
 baseline_raw=""
 
@@ -127,7 +129,7 @@ cleanup() {
   fi
   (
     cd "${ROOT_DIR}"
-    PUID="${HOST_PUID}" GUID="${HOST_GUID}" CORAZA_PORT="${HOST_CORAZA_PORT}" docker compose down --remove-orphans >/dev/null 2>&1 || true
+    PUID="${HOST_PUID}" GUID="${HOST_GUID}" CORAZA_PORT="${HOST_CORAZA_PORT}" docker compose down --remove-orphans --rmi local >/dev/null 2>&1 || true
   )
   restore_config_file_backups || true
   benchmark_runtime_cleanup || true

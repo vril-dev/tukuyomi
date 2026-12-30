@@ -18,9 +18,9 @@
 このスクリプトは次を自動実行します。
 
 - 既定では、ベンチマーク専用の一時設定 ／ SQLite DB を準備（設定の `storage.db_driver` が `mysql` ／ `pgsql` でも SQLite を使う）
-- ローカルの `tukuyomi` compose スタックを起動
+- 専用の `tukuyomi` compose スタック（`tukuyomi-bench-<pid>`）を起動。チェックアウトで動いているスタックはそのまま動き続ける。ホストの `HOST_CORAZA_PORT`（既定 `19090`）を空けておくこと
 - `scripts/benchmark_upstream.go` の並行処理対応 Go アップストリームモックを一時起動
-- 終了時に `docker compose down` で compose スタックを削除（同じチェックアウトで動いているスタックも、作り直して削除します）。`BENCH_RUNNER=local` では Docker を使わず、ビルドした `tukuyomi` を直接起動
+- 終了時に専用のスタックを削除。`BENCH_RUNNER=local` では Docker を使わず、ビルドした `tukuyomi` を直接起動
 - `/tukuyomi-api/proxy-rules` 経由でプロキシプリセットを適用
 - `BENCH_PROXY_MODE=proxy-only` を明示しない限り、WAF 検査を含む通常のプロキシリスナー経路を計測
 - ウォームアップ実行
@@ -36,9 +36,9 @@
 このスクリプトは次を自動実行します。
 
 - 既定では、ベンチマーク専用の一時設定 ／ SQLite DB を準備（設定の `storage.db_driver` が `mysql` ／ `pgsql` でも SQLite を使う）
-- ローカルの `tukuyomi` compose スタックを起動
+- 専用の `tukuyomi` compose スタック（`tukuyomi-bench-<pid>`）を起動。チェックアウトで動いているスタックはそのまま動き続ける。ホストの `HOST_CORAZA_PORT`（既定 `19090`）を空けておくこと
 - `scripts/benchmark_upstream.go` の並行処理対応 Go アップストリームモックを一時起動
-- 終了時に `docker compose down` で compose スタックを削除（同じチェックアウトで動いているスタックも、作り直して削除します）
+- 終了時に専用のスタックを削除
 - `/tukuyomi-api/proxy-rules` 経由で、ベンチマーク用の安定したプロキシルートを適用
 - 必要に応じて、計測中だけレート制限ルールを一時的に無効化
 - WAF ／プロキシの計測にチャレンジ／ブロックの副作用が混じらないよう、必要に応じて bot-defense、semantic、IP レピュテーションのガード設定を一時的に無効化
@@ -282,4 +282,4 @@ JSON アーティファクトを追加しても、このタスクではベンチ
 ## 関連ドキュメント
 
 - 回帰テストコマンド整理: [regression-matrix.ja.md](regression-matrix.ja.md)
-- WAF 回帰: [README.ja.md#WAF回帰テストGoTestWAF](../../README.ja.md#WAF回帰テストGoTestWAF)
+- WAF 回帰: [regression-matrix.ja.md](regression-matrix.ja.md#make-gotestwaf)

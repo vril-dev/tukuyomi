@@ -30,6 +30,7 @@ dist/
 /bin/
 runtime/
 /.npm-cache/
+/.tmp-*
 
 # Editor/IDE
 # .idea/

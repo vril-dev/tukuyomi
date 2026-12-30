@@ -555,12 +555,12 @@ runtime bundle を build して配置します。
 ```bash
 make php-fpm-build RUNTIME=php85
 sudo make php-fpm-copy RUNTIME=php85
-sudo chown -R tukuyomi:tukuyomi /opt/tukuyomi/data/php-fpm/runtime
 ```
 
-`sudo make php-fpm-copy` が作る `data/php-fpm/runtime/` は root の所有になります。
-service はこの directory に書き込むので、所有者を実行 user に変えます
-（`INSTALL_USER` を変えた場合はその名前）。`php-fpm-copy` には `rsync` が必要です。
+service が書き込むため、`sudo make php-fpm-copy` は、新しく作る directory を配備先の
+`data/` と同じ所有者にします。1.8.0 以前の版でコピーして `data/php-fpm/runtime/` が
+root の所有のまま残っている場合は、`chown -R` で実行 user に変えてください。
+`php-fpm-copy` には `rsync` が必要です。
 
 別の配備先に stage する場合:
 
@@ -587,9 +587,8 @@ PHP-FPM bundle を扱うときの補足は次のとおりです。
 - 配置後は Options の Runtime Inventory で Refresh するか、必要に応じて
   `tukuyomi` を restart してください。
 - 不要になった staged runtime bundle は、`sudo make php-fpm-prune RUNTIME=php85`
-  で削除できます。`binaries/<runtime_id>` と `runtime/<runtime_id>` を消します。この
-  command が確認するのは配備先の `vhosts.json` と実行中の pid だけなので、その runtime
-  を使う Runtime App が DB に無いことを、先に `/runtime-apps` で確かめてください。
+  で削除できます。`binaries/<runtime_id>` を消します。その runtime を使う Runtime App
+  が保存されている間は、`runtime/<runtime_id>` があるため、削除を断ります。
 - `data/php-fpm/runtime/` はコピー対象ではなく、`tukuyomi` 起動後に Runtime
   App 定義から生成されます。
 - Docker が必要なのは `php-fpm-build` の build 時だけです。bundle 配置後の

@@ -586,12 +586,12 @@ For the default layout under `/opt/tukuyomi`:
 ```bash
 make php-fpm-build RUNTIME=php85
 sudo make php-fpm-copy RUNTIME=php85
-sudo chown -R tukuyomi:tukuyomi /opt/tukuyomi/data/php-fpm/runtime
 ```
 
-`sudo make php-fpm-copy` creates `data/php-fpm/runtime/` owned by root. The
-service writes there, so hand it to the runtime user (your `INSTALL_USER` if
-you changed it). `php-fpm-copy` needs `rsync`.
+`sudo make php-fpm-copy` gives the directories that it creates the owner of the
+deployment's `data/`, because the service writes there. If you copied with
+1.8.0 or earlier and `data/php-fpm/runtime/` still belongs to root, hand it to
+the runtime user with `chown -R`. `php-fpm-copy` needs `rsync`.
 
 To stage somewhere else:
 
@@ -618,10 +618,9 @@ PHP-FPM bundle notes:
   import into an empty DB, never against a DB in use.
 - After placement, refresh the runtime inventory under Options or
   restart `tukuyomi` if needed.
-- `sudo make php-fpm-prune RUNTIME=php85` removes an unused staged
-  bundle: `binaries/<runtime_id>` and `runtime/<runtime_id>`. It checks only
-  the `vhosts.json` at the destination and running PIDs, so first confirm
-  under `/runtime-apps` that no Runtime App in the DB uses the runtime.
+- `sudo make php-fpm-prune RUNTIME=php85` removes the staged bundle
+  `binaries/<runtime_id>`. It refuses while a saved Runtime App uses the
+  runtime, which it sees by `runtime/<runtime_id>`.
 - `data/php-fpm/runtime/` is not copy material. It is generated from
   Runtime App definitions after `tukuyomi` starts.
 - Docker is required only at `php-fpm-build` time. Once the bundle is

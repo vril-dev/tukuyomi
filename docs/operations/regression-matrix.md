@@ -5,15 +5,18 @@ Use it when you need to choose the smallest command that still proves the behavi
 
 ## Command intent
 
-`make smoke` and `make ci-local` sign in as `admin` with `WAF_ADMIN_PASSWORD`.
-In an empty DB they create that administrator with this password. If
-`make setup` already created it with a random one, run `make compose-up`, change
-the password in the admin UI, and set `WAF_ADMIN_PASSWORD` to the new one. Other scripts that sign in to this stack,
-such as the FP tuner tests and the PHP-FPM and PSGI runtime controls, need the
-same variable.
+`make smoke` and `make gotestwaf` run in a temporary copy of the checkout, with a
+SQLite DB and a Compose project of their own. A stack of the checkout that is
+running stays as it is, and so do its DB and settings. Both use the host port
+`HOST_CORAZA_PORT` (default `19090`) and port `18080` for the test upstream, so
+these must be free.
 
-`make smoke` runs on the compose stack of the checkout, also when it is already
-running, and removes it with `docker compose down` at the end.
+`make smoke` and `make ci-local` create the administrator `admin` with
+`WAF_ADMIN_PASSWORD` in that DB, so set the variable to any password of 12
+characters or more. Scripts that sign in to the stack of the checkout, such as the
+FP tuner tests and the PHP-FPM and PSGI runtime controls, need the password of its
+administrator in the same variable. If `make setup` created it with a random one,
+run `make compose-up` and change the password in the admin UI first.
 
 | Command | Primary purpose | When to run it |
 | --- | --- | --- |
@@ -148,8 +151,8 @@ Use it before tagging, packaging, or rewriting deployment documentation.
 This does not validate admin UI or deployment guides.
 It proves:
 
-- the current WAF configuration blocks enough true-positive attacks to satisfy the configured threshold
-- optional false-positive and bypass thresholds still hold
+- the seed configuration with the default CRS blocks enough true-positive attacks. The thresholds are those of the CI: at least 42% blocked (`GOTESTWAF_MIN_BLOCKED_RATIO`) and at most 12% false positives (`GOTESTWAF_MAX_FALSE_POSITIVE_RATIO`)
+- the optional bypass threshold (`MAX_BYPASS_RATIO`) holds when it is set
 - reports are produced under `data/tmp/gotestwaf/`
 
 Use it after CRS, request-inspection, bypass, semantic, or rate-limit changes that could alter enforcement behavior.

@@ -18,9 +18,9 @@ It is intentionally operator-facing: the goal is to make benchmark runs comparab
 The script:
 
 - prepares an isolated benchmark config and SQLite DB by default, also when `storage.db_driver` in the config is `mysql` or `pgsql`
-- starts the local `tukuyomi` compose stack
+- starts a `tukuyomi` compose stack of its own (`tukuyomi-bench-<pid>`); a stack of the checkout keeps running. The host port `HOST_CORAZA_PORT` (default `19090`) must be free
 - launches a temporary concurrent Go upstream mock from `scripts/benchmark_upstream.go`
-- removes the compose stack with `docker compose down` at the end; a stack already running from the same checkout is recreated and removed as well. With `BENCH_RUNNER=local`, starts the built `tukuyomi` directly instead, without Docker
+- removes that stack at the end. With `BENCH_RUNNER=local`, starts the built `tukuyomi` directly instead, without Docker
 - applies proxy presets through `/tukuyomi-api/proxy-rules`
 - measures the normal proxy listener path, including WAF inspection, unless `BENCH_PROXY_MODE=proxy-only` is explicitly set
 - warms the route
@@ -36,9 +36,9 @@ Use it to compare proxy tuning presets and to catch large regressions before rel
 The script:
 
 - prepares an isolated benchmark config and SQLite DB by default, also when `storage.db_driver` in the config is `mysql` or `pgsql`
-- starts the local `tukuyomi` compose stack
+- starts a `tukuyomi` compose stack of its own (`tukuyomi-bench-<pid>`); a stack of the checkout keeps running. The host port `HOST_CORAZA_PORT` (default `19090`) must be free
 - launches a temporary concurrent Go upstream mock from `scripts/benchmark_upstream.go`
-- removes the compose stack with `docker compose down` at the end; a stack already running from the same checkout is recreated and removed as well
+- removes that stack at the end
 - applies a stable benchmark proxy route through `/tukuyomi-api/proxy-rules`
 - optionally disables rate-limit rules during the run
 - optionally disables bot-defense, semantic, and IP-reputation guard files during the run so WAF/proxy measurements are not mixed with challenge/block side effects
@@ -281,4 +281,4 @@ Good comparison questions:
 ## Related docs
 
 - regression command map: [regression-matrix.md](regression-matrix.md)
-- WAF regression: [README.md#WAF-Regression-Test-GoTestWAF](../../README.md#WAF-Regression-Test-GoTestWAF)
+- WAF regression: [regression-matrix.md](regression-matrix.md#make-gotestwaf)

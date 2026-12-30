@@ -72,7 +72,18 @@ jobs:
             exit 1
           fi
 
-          ci_runs="$(gh api "repos/${GH_REPO}/actions/workflows/ci.yml/runs?head_sha=${TAGGED_SHA}&event=push&branch=main&status=success" --jq '.total_count')"
+          # A finished run can take some minutes to appear in the filtered list.
+          ci_runs=0
+          for attempt in 1 2 3 4 5 6 7 8 9 10; do
+            ci_runs="$(gh api "repos/${GH_REPO}/actions/workflows/ci.yml/runs?head_sha=${TAGGED_SHA}&event=push&branch=main&status=success" --jq '.total_count')"
+            if [[ "${ci_runs}" -ge 1 ]]; then
+              break
+            fi
+            if [[ "${attempt}" -lt 10 ]]; then
+              echo "main CI of ${TAGGED_SHA} is not listed as passed yet; checking again in 30 seconds"
+              sleep 30
+            fi
+          done
           if [[ "${ci_runs}" -lt 1 ]]; then
             echo "main CI has not passed for ${TAGGED_SHA}; wait for it or re-run it, then push the tag again" >&2
             exit 1

@@ -87,7 +87,7 @@ sudo make php-fpm-prune RUNTIME=php83
 補足:
 
 - `php-fpm-copy` の既定配置先は `/opt/tukuyomi` です。別の配置先にする場合は、`DEST=/srv/tukuyomi` のように指定します
-- `php-fpm-prune` も既定配置先は `/opt/tukuyomi` です。確認するのは、配置先の `vhosts.json` 内の Runtime App 参照と実行中 pid だけです。DB 上の参照は確認しないので、先に `/runtime-apps` を開き、そのランタイムを使う Runtime App が無いことを確かめてから削除します
+- `php-fpm-prune` も既定配置先は `/opt/tukuyomi` です。保存された Runtime App がそのランタイムを使っている間は、削除を断ります。Gateway が、使われている間だけ `data/php-fpm/runtime/<runtime_id>/` を置くためです。Gateway を止めている間に最後の Runtime App を削除した場合は、一度起動してから実行します
 - Docker が必要なのはランタイムバンドルのビルド時だけです。バンドル配置後の実行時には Docker に依存しません。ビルドのたびに公式 PHP ベースイメージの最新版を取得する（`docker build --pull`）ため、ビルドするホストからコンテナーレジストリ（既定では Docker Hub）へ接続できる必要があります
 - PHP、ベースイメージのライブラリ、PECL 拡張のセキュリティ更新は運用者が管理します。必要に応じてバンドルを再ビルドし、再配置します。再ビルド後は `data/php-fpm/binaries/<runtime_id>/runtime.json` の `detected_version` で PHP のバージョンを確認します
 - 同梱ランタイムには、SQLite / MySQL(MariaDB) / PostgreSQL の主要 DB 用拡張を標準で含めます

@@ -246,6 +246,22 @@ if ! jq -e '.proxy.routes | length == 1' <<<"${route_snapshot}" >/dev/null; then
   exit 1
 fi
 
+# The Gateway may have started before the echo server. Its first health check then
+# failed, and the backend takes no request until the next one.
+backend_healthy=0
+for _ in $(seq 1 40); do
+  if proxy_api_get_snapshot | jq -e '.health.healthy_backends >= 1' >/dev/null; then
+    backend_healthy=1
+    break
+  fi
+  sleep 1
+done
+if [[ "${backend_healthy}" != "1" ]]; then
+  echo "[proxy-smoke][ERROR] the upstream did not become healthy" >&2
+  proxy_api_get_snapshot | jq '.health' >&2 || true
+  exit 1
+fi
+
 route_request_code="$(curl -sS -D "${proxy_route_headers}" -o "${proxy_route_body}" -w "%{http_code}" \
   -H "Host: ${PROTECTED_HOST}" \
   "${PROXY_BASE_URL}/servicea/users?lang=en&utm_source=ads&debug=true&tag=base")"

@@ -457,12 +457,12 @@ For the standard `/opt/tukuyomi` layout:
 ```bash
 make php-fpm-build RUNTIME=php85
 sudo make php-fpm-copy RUNTIME=php85
-sudo chown -R tukuyomi:tukuyomi /opt/tukuyomi/data/php-fpm/runtime
 ```
 
-`sudo make php-fpm-copy` creates `data/php-fpm/runtime/` owned by root. The
-service writes there, so hand it to the runtime user (your `INSTALL_USER` if you
-changed it). `php-fpm-copy` needs `rsync`.
+`sudo make php-fpm-copy` gives the directories that it creates the owner of the
+deployment's `data/`, because the service writes there. If you copied with 1.8.0
+or earlier and `data/php-fpm/runtime/` still belongs to root, hand it to the
+runtime user with `chown -R`. `php-fpm-copy` needs `rsync`.
 
 To stage into a different deployment root:
 
@@ -485,7 +485,7 @@ Notes:
 - `php-fpm-copy` syncs `data/php-fpm/binaries/<runtime_id>/` into the binary deployment tree
 - `make db-import` replaces the DB settings (proxy, `sites`, the policies, and so on) with the seed contents every time it runs; use it only for the first import into an empty DB, never against a DB in use
 - after staging, refresh Options Runtime Inventory or restart `tukuyomi` when needed
-- remove an unneeded staged runtime bundle with `sudo make php-fpm-prune RUNTIME=php85`, which deletes `binaries/<runtime_id>` and `runtime/<runtime_id>`; it checks only the `vhosts.json` at the destination and the runtime pid, so first confirm under `/runtime-apps` that no Runtime App in the DB uses the runtime
+- remove an unneeded staged runtime bundle with `sudo make php-fpm-prune RUNTIME=php85`, which deletes `binaries/<runtime_id>`. It refuses while a saved Runtime App uses the runtime, which it sees by `runtime/<runtime_id>`
 - `data/php-fpm/runtime/` is not copied; `tukuyomi` generates it later from Runtime App definitions
 - Docker is needed only for `php-fpm-build`; runtime execution does not depend on Docker after the bundle is staged. Each build pulls the current official PHP base image (`docker build --pull`), so the build host needs access to the container registry (Docker Hub by default)
 - PHP, base image libraries, and PECL extension security updates remain operator-managed: rebuild and restage the bundle when you need those updates, then confirm the PHP version in `detected_version` of `data/php-fpm/binaries/<runtime_id>/runtime.json`

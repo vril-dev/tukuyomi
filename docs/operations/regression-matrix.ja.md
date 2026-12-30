@@ -5,12 +5,11 @@
 
 ## コマンドの役割
 
-`make smoke` と `make ci-local` は、環境変数 `WAF_ADMIN_PASSWORD` のパスワードで `admin` としてサインインします。
-DB が空なら、このパスワードで管理者を作ります。`make setup` がランダムなパスワードで作った後なら、`make compose-up` で起動して
-管理画面でパスワードを変更し、変更後のパスワードを `WAF_ADMIN_PASSWORD` に設定してください。
-この環境にサインインするほかのスクリプト（FP tuner の試験、PHP-FPM と PSGI の実行環境の操作）にも、同じ変数が必要です。
+`make smoke` と `make gotestwaf` は、チェックアウトの一時的なコピーで動きます。SQLite の DB と Compose のプロジェクトも専用のものを使うので、チェックアウトで動いている環境、その DB、設定はそのまま残ります。
+どちらもホストの `HOST_CORAZA_PORT`（既定 `19090`）と、試験用アップストリームの `18080` を使います。この 2 つのポートを空けておいてください。
 
-`make smoke` は、同じチェックアウトの compose 環境をそのまま使い（動いている場合も同じ）、終了時に `docker compose down` で削除します。
+`make smoke` と `make ci-local` は、その DB に、環境変数 `WAF_ADMIN_PASSWORD` のパスワードで管理者 `admin` を作ります。12 文字以上の好きなパスワードを設定してください。
+チェックアウトの環境にサインインするスクリプト（FP tuner の試験、PHP-FPM と PSGI の実行環境の操作）には、その環境の管理者のパスワードを同じ変数で渡します。`make setup` がランダムなパスワードで作った場合は、先に `make compose-up` で起動して、管理画面でパスワードを変更してください。
 
 | コマンド | 主目的 | 使いどころ |
 | --- | --- | --- |
@@ -140,8 +139,8 @@ tag 打ちや packaging、deployment docs 変更前に使います。
 
 Admin UI や deployment guide は確認しません。以下を確認します。
 
-- 現行 WAF 設定が true-positive 攻撃をしきい値以上 block できる
-- 必要に応じて false-positive / bypass のしきい値も維持できる
+- シードの設定と既定の CRS で、true-positive 攻撃をしきい値以上 block できる。しきい値は CI と同じで、block が 42% 以上（`GOTESTWAF_MIN_BLOCKED_RATIO`）、false-positive が 12% 以下（`GOTESTWAF_MAX_FALSE_POSITIVE_RATIO`）
+- `MAX_BYPASS_RATIO` を設定した場合は、bypass のしきい値も維持できる
 - `data/tmp/gotestwaf/` にレポートが出る
 
 CRS、request-inspection、bypass、semantic、rate-limit の変更で enforcement に影響が出る時に使います。

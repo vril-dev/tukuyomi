@@ -18,6 +18,9 @@ WAF_ADMIN_PASSWORD ?=
 TUKUYOMI_ADMIN_BOOTSTRAP_PASSWORD ?= $(WAF_ADMIN_PASSWORD)
 TUKUYOMI_ADMIN_BOOTSTRAP_USERNAME ?= $(if $(TUKUYOMI_ADMIN_BOOTSTRAP_PASSWORD),$(WAF_ADMIN_USERNAME))
 PROTECTED_HOST ?= protected.example.test
+# The thresholds of the CI.
+GOTESTWAF_MIN_BLOCKED_RATIO ?= 42
+GOTESTWAF_MAX_FALSE_POSITIVE_RATIO ?= 12
 
 BENCH_REQUESTS ?= 120
 WARMUP_REQUESTS ?= 20
@@ -88,7 +91,7 @@ export PUID GUID CORAZA_PORT HOST_CORAZA_PORT WAF_LISTEN_PORT WAF_ADMIN_USERNAME
 	compose-config compose-config-mysql compose-config-scheduled-tasks compose-up compose-up-scheduled-tasks compose-down mysql-up mysql-down \
 	preset-list preset-apply preset-check preset-check-minimal \
 	migrate-proxy-config migrate-proxy-config-check \
-	smoke smoke-extended binary-deployment-smoke container-deployment-smoke deployment-smoke release-binary-smoke http3-public-entry-smoke bench bench-proxy bench-waf bench-full gotestwaf \
+	smoke workspace-smoke smoke-extended binary-deployment-smoke container-deployment-smoke deployment-smoke release-binary-smoke http3-public-entry-smoke bench bench-proxy bench-waf bench-full gotestwaf workspace-gotestwaf \
 	check ci-local ci-local-extended clean
 
 help:
@@ -789,13 +792,16 @@ migrate-proxy-config:
 migrate-proxy-config-check:
 	./scripts/migrate_proxy_config.sh --check
 
-smoke: db-import ui-build-sync center-ui-build-sync
-	@set -euo pipefail; \
-	backup="$$(mktemp)"; \
-	had_proxy_seed=0; \
-	if [ -f data/conf/proxy.json ]; then cp data/conf/proxy.json "$$backup"; had_proxy_seed=1; fi; \
-	trap 'if [ "$$had_proxy_seed" = "1" ]; then cp "$$backup" data/conf/proxy.json >/dev/null 2>&1 || true; fi; rm -f "$$backup"; PUID="$(PUID)" GUID="$(GUID)" CORAZA_PORT="$(HOST_CORAZA_PORT)" docker compose down --remove-orphans >/dev/null 2>&1 || true' EXIT; \
-	PUID="$(PUID)" GUID="$(GUID)" CORAZA_PORT="$(HOST_CORAZA_PORT)" WAF_LISTEN_PORT="$(WAF_LISTEN_PORT)" TUKUYOMI_ADMIN_BOOTSTRAP_USERNAME="$(TUKUYOMI_ADMIN_BOOTSTRAP_USERNAME)" TUKUYOMI_ADMIN_BOOTSTRAP_PASSWORD="$(TUKUYOMI_ADMIN_BOOTSTRAP_PASSWORD)" docker compose up -d --build coraza >/dev/null; \
+smoke: ui-build-sync center-ui-build-sync
+	./scripts/run_in_test_workspace.sh smoke $(MAKE) workspace-smoke
+
+# These two import the seeds, so they replace the settings of the DB. They run
+# only in the copy of the checkout that `make smoke` and `make gotestwaf` make.
+WORKSPACE_ONLY = @test -n "$(TUKUYOMI_TEST_WORKSPACE)" || { echo "[$@][ERROR] this target replaces the settings of the DB: use make $(@:workspace-%=%)" >&2; exit 1; }
+
+workspace-smoke: $(if $(TUKUYOMI_TEST_WORKSPACE),db-import crs-install)
+	$(WORKSPACE_ONLY)
+	PUID="$(PUID)" GUID="$(GUID)" CORAZA_PORT="$(HOST_CORAZA_PORT)" WAF_LISTEN_PORT="$(WAF_LISTEN_PORT)" TUKUYOMI_ADMIN_BOOTSTRAP_USERNAME="$(TUKUYOMI_ADMIN_BOOTSTRAP_USERNAME)" TUKUYOMI_ADMIN_BOOTSTRAP_PASSWORD="$(TUKUYOMI_ADMIN_BOOTSTRAP_PASSWORD)" docker compose up -d --build coraza >/dev/null
 	HOST_CORAZA_PORT="$(HOST_CORAZA_PORT)" WAF_LISTEN_PORT="$(WAF_LISTEN_PORT)" WAF_ADMIN_USERNAME="$(WAF_ADMIN_USERNAME)" WAF_ADMIN_PASSWORD="$(WAF_ADMIN_PASSWORD)" PROTECTED_HOST="$(PROTECTED_HOST)" PROXY_ECHO_PORT="18080" PROXY_ECHO_URL="http://host.docker.internal:18080" ./scripts/ci_proxy_admin_smoke.sh
 
 binary-deployment-smoke:
@@ -831,21 +837,18 @@ bench-waf:
 bench-full: bench-proxy bench-waf
 
 gotestwaf:
+	TEST_WORKSPACE_REPORTS="data/tmp/gotestwaf" ./scripts/run_in_test_workspace.sh gotestwaf $(MAKE) workspace-gotestwaf
+
+# The upstream has to answer: GoTestWAF scores bypasses and false positives by its
+# responses.
+workspace-gotestwaf:
+	$(WORKSPACE_ONLY)
 	@set -euo pipefail; \
-	backup="$$(mktemp)"; \
-	had_proxy_seed=0; \
-	if [ -f data/conf/proxy.json ]; then cp data/conf/proxy.json "$$backup"; had_proxy_seed=1; fi; \
-	trap 'if [ "$$had_proxy_seed" = "1" ]; then cp "$$backup" data/conf/proxy.json >/dev/null 2>&1 || true; else rm -f data/conf/proxy.json; fi; rm -f "$$backup"' EXIT; \
-	proxy_source="data/conf/proxy.json"; \
-	mkdir -p data/conf; \
-	tmp_proxy="$$(mktemp)"; \
-	if [ -f "$$proxy_source" ]; then \
-		jq '.upstreams = [{"name":"gotestwaf-unreachable","url":"http://127.0.0.1:9081","weight":1,"enabled":true}]' "$$proxy_source" > "$$tmp_proxy"; \
-	else \
-		jq '.domains.proxy | .upstreams = [{"name":"gotestwaf-unreachable","url":"http://127.0.0.1:9081","weight":1,"enabled":true}]' seeds/conf/config-bundle.json > "$$tmp_proxy"; \
-	fi; \
-	mv "$$tmp_proxy" data/conf/proxy.json; \
-	HOST_CORAZA_PORT="$(HOST_CORAZA_PORT)" WAF_LISTEN_PORT="$(WAF_LISTEN_PORT)" ./scripts/run_gotestwaf.sh
+	jq '.domains.proxy | .upstreams = [{"name":"gotestwaf-echo","url":"http://host.docker.internal:18080","weight":1,"enabled":true}] | .default_route = {"name":"gotestwaf-default","enabled":true,"action":{"upstream":"gotestwaf-echo"}}' seeds/conf/config-bundle.json > data/conf/proxy.json; \
+	$(MAKE) db-import; \
+	python3 ./scripts/proxy_echo_server.py 18080 >data/tmp/proxy-echo.log 2>&1 & echo_pid=$$!; \
+	trap 'kill "$$echo_pid" >/dev/null 2>&1 || true' EXIT; \
+	MIN_BLOCKED_RATIO="$(GOTESTWAF_MIN_BLOCKED_RATIO)" MAX_FALSE_POSITIVE_RATIO="$(GOTESTWAF_MAX_FALSE_POSITIVE_RATIO)" HOST_CORAZA_PORT="$(HOST_CORAZA_PORT)" WAF_LISTEN_PORT="$(WAF_LISTEN_PORT)" ./scripts/run_gotestwaf.sh
 
 check: go-test ui-test center-ui-test compose-config compose-config-mysql preset-check-minimal
 

@@ -355,10 +355,9 @@ VPS や bare metal で初期設定ポートから `:80` / `:443` へ移行する
 ```bash
 make php-fpm-build RUNTIME=php85
 sudo make php-fpm-copy RUNTIME=php85
-sudo chown -R tukuyomi:tukuyomi /opt/tukuyomi/data/php-fpm/runtime
 ```
 
-`sudo make php-fpm-copy` が作る `data/php-fpm/runtime/` は root の所有になります。サービスはこのディレクトリに書き込むので、所有者を実行ユーザーに変えます（`INSTALL_USER` を変えた場合はその名前）。`php-fpm-copy` には `rsync` が必要です。
+サービスが書き込むため、`sudo make php-fpm-copy` は、新しく作るディレクトリを配備先の `data/` と同じ所有者にします。1.8.0 以前の版でコピーして `data/php-fpm/runtime/` が root の所有のまま残っている場合は、`chown -R` で実行ユーザーに変えてください。`php-fpm-copy` には `rsync` が必要です。
 
 別の配備先にステージングする場合:
 
@@ -379,7 +378,7 @@ make php-fpm-copy RUNTIME=php85 DEST="$HOME/tukuyomi"
 - `php-fpm-copy` は `data/php-fpm/binaries/<runtime_id>/` をバイナリ配備ツリーへ同期します
 - `make db-import` は、実行するたびに proxy、`sites`、各ポリシーなど DB の設定をシードの内容で置き換えます。空の DB への初回のインポートにだけ使い、稼働中の DB には実行しないでください
 - 配置後は、Options の Runtime Inventory で Refresh するか、必要に応じて `tukuyomi` を再起動してください
-- 不要になったステージング済みランタイムバンドルは、`sudo make php-fpm-prune RUNTIME=php85` で削除できます。`binaries/<runtime_id>` と `runtime/<runtime_id>` を削除します。確認するのは配備先の `vhosts.json` と実行中の pid だけなので、そのランタイムを使う Runtime App が DB に無いことを、先に `/runtime-apps` で確かめてください
+- 不要になったステージング済みランタイムバンドルは、`sudo make php-fpm-prune RUNTIME=php85` で削除できます。`binaries/<runtime_id>` を削除します。そのランタイムを使う Runtime App が保存されている間は、`runtime/<runtime_id>` があるため、削除を断ります
 - `data/php-fpm/runtime/` はコピー対象ではなく、`tukuyomi` 起動後に Runtime App 定義から生成されます
 - Docker が必要なのは `php-fpm-build` のビルド時のみです。バンドル配置後の `tukuyomi` 実行時には Docker は不要です。ビルドのたびに公式 PHP ベースイメージの最新版を取得する（`docker build --pull`）ため、ビルドするホストからコンテナーレジストリ（既定では Docker Hub）へ接続できる必要があります
 - PHP ／ベースイメージライブラリ ／ PECL 拡張のセキュリティ更新は、バンドルを再ビルドしたうえで再配置する必要があります。再ビルド後は `data/php-fpm/binaries/<runtime_id>/runtime.json` の `detected_version` で PHP のバージョンを確認してください

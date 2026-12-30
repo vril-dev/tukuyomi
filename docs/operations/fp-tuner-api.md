@@ -183,21 +183,24 @@ These settings are in the `fp_tuner` block of DB `app_config`:
 - `fp_tuner.approval_ttl_sec` (default `600`, 10 to 86400)
 - `fp_tuner.audit_file` (default `audit/fp-tuner-audit.ndjson`)
 
-## Local HTTP Mode Contract Test
+## End-to-End Check
 
-Run `scripts/test_fp_tuner_http.sh` to verify:
+`make fp-tuner-smoke` starts a Gateway with a DB of its own and checks the whole flow: CRS blocks a request, an exclusion is proposed, approved and applied, and the request passes. It also checks that an attack gets no exclusion and stays blocked. A mock answers for the LLM, so no API key is needed.
 
-- HTTP-provider propose/apply flow
-- provider request masking behavior
-- response contract handling with a local stub provider
+To check with a real LLM, set `FP_TUNER_SMOKE_LIVE=1` and the environment variables of the providers below. `FP_TUNER_SMOKE_PROVIDERS` limits the check to `claude` or `openai`. Only made-up requests are sent.
 
-## Command Bridge Test
+```bash
+FP_TUNER_SMOKE_LIVE=1 FP_TUNER_SMOKE_PROVIDERS=claude make fp-tuner-smoke
+```
 
-Run `scripts/test_fp_tuner_bridge_command.sh` to verify command-based provider integration.
+## Command Providers
+
+The bridge passes the request of the Gateway to the standard input of a command and returns the JSON on its standard output to the Gateway.
 
 - Bridge server: `scripts/fp_tuner_provider_bridge.py`
 - Example command provider: `scripts/fp_tuner_provider_cmd_example.sh`
-- Override provider command via `BRIDGE_COMMAND=/path/to/cmd.sh`
+- `FP_TUNER_BRIDGE_MODE=command`: run the command. Without it, the bridge returns a fixed answer
+- `FP_TUNER_BRIDGE_COMMAND`: the command to run
 - `FP_TUNER_BRIDGE_COMMAND_TIMEOUT_SEC`: the timeout of the command (default `50`)
 
 Keep the timeouts in this order, from short to long: the provider script (default `45`), the bridge (`50`), and `fp_tuner.timeout_sec` of the Gateway (`60`). Otherwise the reason for a failure does not reach the Gateway.
@@ -217,10 +220,6 @@ The next two scripts ask the LLM only whether an exclusion is justified and why.
   - `FP_TUNER_OPENAI_ENDPOINT` (override full endpoint URL)
   - `FP_TUNER_OPENAI_TIMEOUT_SEC` (default `45`)
 
-Local mock validation:
-
-- `scripts/test_fp_tuner_openai_command.sh`
-
 ### Claude Messages Command Provider
 
 - Script: `scripts/fp_tuner_provider_claude.sh`
@@ -235,7 +234,3 @@ Local mock validation:
   - `FP_TUNER_CLAUDE_BETA` (optional `anthropic-beta` header value)
   - `FP_TUNER_CLAUDE_TIMEOUT_SEC` (default `45`)
   - `FP_TUNER_CLAUDE_MAX_TOKENS` (default `4096`; it includes the thinking of models that think before they answer)
-
-Local mock validation:
-
-- `scripts/test_fp_tuner_claude_command.sh`

@@ -14,8 +14,7 @@ these must be free.
 `make smoke` and `make ci-local` create the administrator `admin` with
 `WAF_ADMIN_PASSWORD` in that DB, so set the variable to any password of 12
 characters or more. Scripts that sign in to the stack of the checkout, such as the
-FP tuner tests and the PHP-FPM and PSGI runtime controls, need the password of its
-administrator in the same variable. If `make setup` created it with a random one,
+PHP-FPM and PSGI runtime controls, need the password of its administrator in the same variable. If `make setup` created it with a random one,
 run `make compose-up` and change the password in the admin UI first.
 
 | Command | Primary purpose | When to run it |
@@ -24,6 +23,7 @@ run `make compose-up` and change the password in the admin UI first.
 | `make deployment-smoke` | Replay the documented binary-placement and sample-container guides (does not start systemd units) | Before changing `docs/build`, packaging, or runtime layout |
 | `make release-binary-smoke` | Build/extract the public tarball and validate the bundle-local Docker smoke | Before publishing binary artifacts |
 | `make http3-public-entry-smoke` | Validate the built-in HTTPS + HTTP/3 listener with a live runtime | After changing TLS/HTTP/3 listener behavior or before recommending direct H3 ingress |
+| `make fp-tuner-smoke` | FP Tuner end to end with CRS: block, propose, approve, apply, resend (a mock answers for the LLM) | After changes to FP Tuner, CRS or the WAF log |
 | `make smoke-extended` | `smoke` + `deployment-smoke` | Before releases or when you changed both runtime and deployment docs |
 | `make ci-local` | `check` + `smoke` | Local CI baseline before opening a PR |
 | `make ci-local-extended` | `check` + `smoke-extended` | Local release/readiness sweep |

@@ -187,21 +187,24 @@ DB `app_config` の `fp_tuner` ブロックにあります。
 - `fp_tuner.approval_ttl_sec`、デフォルトは `600`（10〜86400）
 - `fp_tuner.audit_file`、デフォルトは `audit/fp-tuner-audit.ndjson`
 
-## ローカル HTTP モードの仕様確認
+## 通しの確認
 
-`scripts/test_fp_tuner_http.sh` を実行すると、次を確認できます。
+`make fp-tuner-smoke` を実行すると、専用の DB を使う Gateway を起動し、CRS によるブロックから除外案の作成、承認、適用、再送までを確認します。攻撃のリクエストが、除外案にならず、適用後もブロックされることも確認します。通常は LLM の代わりにモックが応答するため、API キーは不要です。
 
-- HTTP プロバイダー経由の propose / apply の処理
-- プロバイダーへ送るリクエストのマスク処理
-- ローカル stub プロバイダーを使ったレスポンス処理
+実際の LLM で確認するときは、`FP_TUNER_SMOKE_LIVE=1` と、下記のプロバイダーの環境変数を指定します。`FP_TUNER_SMOKE_PROVIDERS` で `claude` か `openai` に絞れます。送信するのは確認用の架空のリクエストだけです。
 
-## Command Bridge の確認
+```bash
+FP_TUNER_SMOKE_LIVE=1 FP_TUNER_SMOKE_PROVIDERS=claude make fp-tuner-smoke
+```
 
-`scripts/test_fp_tuner_bridge_command.sh` を実行すると、コマンド実行型プロバイダーとの連携を確認できます。
+## コマンド実行型プロバイダー
+
+Bridge は、Gateway からのリクエストをコマンドの標準入力に渡し、標準出力の JSON を Gateway に返します。
 
 - Bridge サーバー: `scripts/fp_tuner_provider_bridge.py`
 - コマンドプロバイダー例: `scripts/fp_tuner_provider_cmd_example.sh`
-- `BRIDGE_COMMAND=/path/to/cmd.sh` でプロバイダーコマンドを上書きできます。
+- `FP_TUNER_BRIDGE_MODE=command`、コマンドを実行します。指定しないと、固定の応答を返します
+- `FP_TUNER_BRIDGE_COMMAND`、実行するコマンド
 - `FP_TUNER_BRIDGE_COMMAND_TIMEOUT_SEC`、コマンドのタイムアウト。デフォルトは `50`
 
 タイムアウトは、プロバイダーのスクリプト（デフォルト `45`）、Bridge（`50`）、Gateway の `fp_tuner.timeout_sec`（`60`）の順に長くします。順番が逆になると、失敗の理由が Gateway まで届きません。
@@ -221,10 +224,6 @@ DB `app_config` の `fp_tuner` ブロックにあります。
   - `FP_TUNER_OPENAI_ENDPOINT`、エンドポイント URL 全体を上書き
   - `FP_TUNER_OPENAI_TIMEOUT_SEC`、デフォルトは `45`
 
-ローカルモック検証:
-
-- `scripts/test_fp_tuner_openai_command.sh`
-
 ### Claude Messages コマンドプロバイダー
 
 - スクリプト: `scripts/fp_tuner_provider_claude.sh`
@@ -239,7 +238,3 @@ DB `app_config` の `fp_tuner` ブロックにあります。
   - `FP_TUNER_CLAUDE_BETA`、任意の `anthropic-beta` ヘッダー値
   - `FP_TUNER_CLAUDE_TIMEOUT_SEC`、デフォルトは `45`
   - `FP_TUNER_CLAUDE_MAX_TOKENS`、デフォルトは `4096`。回答の前に思考するモデルでは、思考の分もこの上限に含まれます
-
-ローカルモック検証:
-
-- `scripts/test_fp_tuner_claude_command.sh`

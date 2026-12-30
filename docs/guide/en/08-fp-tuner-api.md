@@ -274,34 +274,37 @@ Disabling the approval token would let an operator apply changes
 without explicit approval. Production keeps it at `true` as the
 **safe-side default**.
 
-## 8.7 Local HTTP-mode contract test
+## 8.7 End-to-end check
 
-The repository ships scripts that verify the propose / apply flow
-against the HTTP provider, including provider request masking and
-response contract handling against a local stub provider:
+`make fp-tuner-smoke` starts a Gateway with a DB of its own and checks the
+whole flow: CRS blocks a request, an exclusion is proposed, approved and
+applied, and the request passes. It also checks that an attack gets no
+proposal and stays blocked. A mock answers for the LLM, so no API key is
+needed.
 
 ```bash
-scripts/test_fp_tuner_http.sh
+make fp-tuner-smoke
 ```
 
-Wiring it into CI is a good way to make sure the provider-side contract
-does not silently break.
+To check with a real LLM, set `FP_TUNER_SMOKE_LIVE=1` and the environment
+variables of §8.8.1 or §8.8.2. Only made-up requests are sent.
 
-## 8.8 Command bridge tests
+```bash
+FP_TUNER_SMOKE_LIVE=1 FP_TUNER_SMOKE_PROVIDERS=claude make fp-tuner-smoke
+```
+
+## 8.8 Command providers
 
 Beyond HTTP providers, **command-based providers** can also be wired
 in. The minimal contract is "start a single shell command, send the
-request on stdin, read the response on stdout":
-
-```bash
-scripts/test_fp_tuner_bridge_command.sh
-```
+request on stdin, read the response on stdout".
 
 Components:
 
 - Bridge server: `scripts/fp_tuner_provider_bridge.py`
 - Example command provider: `scripts/fp_tuner_provider_cmd_example.sh`
-- `BRIDGE_COMMAND=/path/to/cmd.sh` overrides the provider command.
+- `FP_TUNER_BRIDGE_COMMAND` is the provider command (with
+  `FP_TUNER_BRIDGE_MODE=command`).
 - `FP_TUNER_BRIDGE_COMMAND_TIMEOUT_SEC` is the timeout of the command
   (default `50`).
 
@@ -335,12 +338,6 @@ or any compatible LLM gateway) is shipped:
   - `FP_TUNER_OPENAI_ENDPOINT` (override the full endpoint URL)
   - `FP_TUNER_OPENAI_TIMEOUT_SEC` (default `45`)
 
-Local mock validation:
-
-```bash
-scripts/test_fp_tuner_openai_command.sh
-```
-
 ### 8.8.2 Claude Messages command provider
 
 A provider that calls the Anthropic Claude Messages API is also
@@ -363,12 +360,6 @@ shipped:
   - `FP_TUNER_CLAUDE_TIMEOUT_SEC` (default `45`)
   - `FP_TUNER_CLAUDE_MAX_TOKENS` (default `4096`; it includes the
     thinking of models that think before they answer)
-
-Local mock validation:
-
-```bash
-scripts/test_fp_tuner_claude_command.sh
-```
 
 In both cases, the `proposal.rule_line` emitted by the provider obeys
 the contracts we already covered (scoped exclusion shape, strict

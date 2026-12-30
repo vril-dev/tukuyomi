@@ -265,34 +265,36 @@ script を呼びません。
 approval token を切ると、operator が承認なしで apply を投げられます。本番
 運用では **`true` のまま運用するのが安全側既定** です。
 
-## 8.7　Local HTTP Mode の Contract Test
+## 8.7　通しの確認
 
-HTTP provider 経由の propose / apply フロー、provider request の masking
-動作、local stub provider に対する response contract handling を、リポジトリ
-同梱のスクリプトで検証できます。
-
-```bash
-scripts/test_fp_tuner_http.sh
-```
-
-CI に組み込んで、provider 周りの contract が崩れていないかを継続的に確認
-すると安心です。
-
-## 8.8　Command Bridge Test
-
-HTTP provider に加えて、**command-based provider** との連携も検証できます。
-これは「shell command を 1 本起動して、stdin に request を渡し、stdout で
-response を受け取る」という最小契約です。
+`make fp-tuner-smoke` は、専用の DB を使う Gateway を起動し、CRS による block から
+propose、承認、apply、再送までを確認します。攻撃の request が proposal にならず、
+apply の後も block されることも確認します。通常は LLM の代わりに mock が応答する
+ため、API key は不要です。
 
 ```bash
-scripts/test_fp_tuner_bridge_command.sh
+make fp-tuner-smoke
 ```
+
+実際の LLM で確認するときは、`FP_TUNER_SMOKE_LIVE=1` と、8.8.1 節または 8.8.2 節の
+環境変数を指定します。送信するのは確認用の架空の request だけです。
+
+```bash
+FP_TUNER_SMOKE_LIVE=1 FP_TUNER_SMOKE_PROVIDERS=claude make fp-tuner-smoke
+```
+
+## 8.8　Command Provider
+
+HTTP provider に加えて、**command-based provider** も使えます。これは「shell
+command を 1 本起動して、stdin に request を渡し、stdout で response を受け取る」
+という最小契約です。
 
 主な構成要素:
 
 - Bridge server: `scripts/fp_tuner_provider_bridge.py`
 - Example command provider: `scripts/fp_tuner_provider_cmd_example.sh`
-- `BRIDGE_COMMAND=/path/to/cmd.sh` で provider command を override できる
+- `FP_TUNER_BRIDGE_COMMAND` に provider command を指定する（`FP_TUNER_BRIDGE_MODE=command`
+  のとき）
 - `FP_TUNER_BRIDGE_COMMAND_TIMEOUT_SEC`（default `50`）で command の timeout を
   変えられる
 
@@ -324,12 +326,6 @@ OpenAI 互換 API（OpenAI、Azure OpenAI、互換 endpoint を提供する各�
   - `FP_TUNER_OPENAI_ENDPOINT`（full endpoint URL を override）
   - `FP_TUNER_OPENAI_TIMEOUT_SEC`（default `45`）
 
-local mock validation:
-
-```bash
-scripts/test_fp_tuner_openai_command.sh
-```
-
 ### 8.8.2　Claude Messages の Command Provider
 
 Anthropic Claude Messages API を呼ぶ provider も同梱されています。
@@ -350,12 +346,6 @@ Anthropic Claude Messages API を呼ぶ provider も同梱されています。
   - `FP_TUNER_CLAUDE_TIMEOUT_SEC`（default `45`）
   - `FP_TUNER_CLAUDE_MAX_TOKENS`（default `4096`。回答の前に思考する
     モデルでは、思考の分も含む）
-
-local mock validation:
-
-```bash
-scripts/test_fp_tuner_claude_command.sh
-```
 
 OpenAI / Claude のどちらの場合も、provider が出力する `proposal.rule_line`
 は、本章の safety contract（scoped exclusion 形式 / strict allow-list /

@@ -300,6 +300,9 @@ jobs:
           PROXY_ECHO_URL="http://host.docker.internal:18080" \
           ./scripts/ci_proxy_admin_smoke.sh
 
+      - name: Run FP Tuner end to end
+        run: make fp-tuner-smoke
+
       - name: Run GoTestWAF
         env:
           GOTESTWAF_AUTO_DOWN: "1"

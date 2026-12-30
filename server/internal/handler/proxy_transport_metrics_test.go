@@ -970,3 +970,26 @@ func TestMetricsExposeDistinctSeriesForDuplicateNameSameHostUpstreams(t *testing
 		t.Fatalf("metrics body still exports collapsed duplicate-name label:\n%s", body)
 	}
 }
+
+// What leaves the Gateway about an upstream request: the span, the log of a
+// change and the cookie of a sticky session.
+func TestUpstreamCredentialsStayInTheGateway(t *testing.T) {
+	const raw = "http://svc:S3CRET@127.0.0.1:8080/base?token=S3CRET&page=1"
+	if got := proxyTracedURL(mustURL(raw)); got != "http://127.0.0.1:8080/base?token=[redacted]&page=[redacted]" {
+		t.Errorf("traced url=%q", got)
+	}
+	if got := proxyTargetLabel(mustURL(raw)); got != "http://[redacted]@127.0.0.1:8080/base?[redacted]" {
+		t.Errorf("target label=%q", got)
+	}
+	backend := func(raw string) *proxyBackendState {
+		return &proxyBackendState{Name: "a", Key: proxyBackendLookupKey("a", raw), Target: mustURL(raw)}
+	}
+	secret := backend(raw)
+	if one, two := proxyBackendStickyID(secret), proxyBackendStickyID(backend(strings.ReplaceAll(raw, "S3CRET", "other"))); one != two || one == secret.Key {
+		t.Errorf("the sticky id covers the credentials: %q and %q", one, two)
+	}
+	plain := backend("http://127.0.0.1:8080/base")
+	if got := proxyBackendStickyID(plain); got != plain.Key {
+		t.Errorf("sticky id=%q want the key %q", got, plain.Key)
+	}
+}

@@ -2337,7 +2337,7 @@ func TestProxyRouteLogFieldsRedactQueryValues(t *testing.T) {
 	req = req.WithContext(withProxyRouteClassification(req.Context(), classification))
 	for keep, want := range map[bool]string{
 		false: "id=[redacted]&token=[redacted] token=[redacted]&v=[redacted]",
-		true:  "id=7&token=s3cret token=s3cret&v=2",
+		true:  "id=7&token=s3cret token=s3cret&v=[redacted]",
 	} {
 		config.RequestLogQueryValues = keep
 		evt := map[string]any{}

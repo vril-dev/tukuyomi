@@ -9,6 +9,8 @@ import (
 	"sync"
 	"sync/atomic"
 	"time"
+
+	"tukuyomi/internal/edgeconfigsnapshot"
 )
 
 var latencyBucketsSeconds = []float64{
@@ -319,12 +321,13 @@ func LabelsSet(labels []string) map[string]struct{} {
 // Managed backends keep a stable, path-safe backend key label, while direct
 // absolute route targets fall back to the normalized absolute URL itself.
 // SyncUpstreams constrains both cases to the active config set so direct
-// targets stay bounded.
+// targets stay bounded. Neither the URL nor the hash of it in the key covers
+// credentials.
 func UpstreamLabel(name string, target *url.URL, managed bool) string {
 	trimmedName := strings.TrimSpace(name)
 	trimmedTarget := ""
 	if target != nil {
-		trimmedTarget = strings.TrimSpace(target.String())
+		trimmedTarget = edgeconfigsnapshot.RedactURL(strings.TrimSpace(target.String()))
 	}
 	if managed {
 		if trimmedName != "" && trimmedTarget != "" {

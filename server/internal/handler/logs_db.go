@@ -82,6 +82,8 @@ type wafEventStore struct {
 	retentionDays       int
 	lastWAFArchiveCheck time.Time
 	edgeProxyIdentity   atomic.Pointer[edgeProxyIdentityStatus]
+	// upstreamURLsCheckedID is the last row that redactStoredUpstreamURLs read.
+	upstreamURLsCheckedID int64
 }
 
 type logIngestState struct {
@@ -803,6 +805,12 @@ func (s *wafEventStore) ReadWAFLogs(logPath string, tail int, cursor *int64, dir
 		return nil, nil, false, false, err
 	}
 
+	if searchQuery != "" {
+		if err := s.redactStoredUpstreamURLs(); err != nil {
+			return nil, nil, false, false, err
+		}
+	}
+
 	countQuery := `SELECT COUNT(*) FROM waf_events`
 	whereClause, countArgs := s.buildWAFLogFilterWhere(countryFilter, searchQuery, from, to)
 	countQuery += whereClause
@@ -882,6 +890,65 @@ func (s *wafEventStore) ReadWAFLogs(logPath string, tail int, cursor *int64, dir
 	hasNext := end < totalLines
 
 	return out, &nextCur, hasPrev, hasNext, nil
+}
+
+// redactStoredUpstreamURLs rewrites the rows that an earlier version stored with
+// the credentials of an upstream. A search compares the stored text, so its hits
+// would confirm a guess of what the response hides. Each row is checked once in
+// the life of the store. The caller holds s.mu.
+func (s *wafEventStore) redactStoredUpstreamURLs() error {
+	var last int64
+	if err := s.queryRow(`SELECT COALESCE(MAX(id), 0) FROM waf_events`).Scan(&last); err != nil {
+		return err
+	}
+	// The keys of a stored line are sorted, and no value behind this one holds
+	// these characters, so few rows without credentials match.
+	const batch = 500
+	query := `SELECT id, raw_json FROM waf_events WHERE id > ? AND id <= ? AND (raw_json LIKE ? OR raw_json LIKE ? OR raw_json LIKE ? OR raw_json LIKE ?) ORDER BY id LIMIT ` + strconv.Itoa(batch)
+	key := `%"` + loggedUpstreamURLKey + `"%`
+	for s.upstreamURLsCheckedID < last {
+		rows, err := s.query(query, s.upstreamURLsCheckedID, last, key+"@%", key+"?%", key+"#%", key+";%")
+		if err != nil {
+			return err
+		}
+		read, checked := 0, last
+		changed := map[int64]string{}
+		for rows.Next() {
+			var id int64
+			var raw string
+			if err := rows.Scan(&id, &raw); err != nil {
+				rows.Close()
+				return err
+			}
+			read++
+			if read == batch {
+				checked = id
+			}
+			if redacted := string(redactRawLogLine([]byte(raw))); redacted != raw {
+				changed[id] = redacted
+			}
+		}
+		if err := errors.Join(rows.Err(), rows.Close()); err != nil {
+			return err
+		}
+		if len(changed) > 0 {
+			tx, err := s.db.Begin()
+			if err != nil {
+				return err
+			}
+			for id, redacted := range changed {
+				if _, err := s.txExec(tx, `UPDATE waf_events SET raw_json = ? WHERE id = ?`, redacted, id); err != nil {
+					_ = tx.Rollback()
+					return err
+				}
+			}
+			if err := tx.Commit(); err != nil {
+				return err
+			}
+		}
+		s.upstreamURLsCheckedID = checked
+	}
+	return nil
 }
 
 func (s *wafEventStore) buildWAFLogFilterWhere(countryFilter string, searchQuery string, from time.Time, to time.Time) (string, []any) {
@@ -983,6 +1050,12 @@ func (s *wafEventStore) DownloadWAFLogs(logPath string, w io.Writer, from, to ti
 		return err
 	}
 
+	if searchQuery != "" {
+		if err := s.redactStoredUpstreamURLs(); err != nil {
+			return err
+		}
+	}
+
 	query := `SELECT raw_json FROM waf_events WHERE ts_unix >= 0`
 	args := make([]any, 0, 4)
 	if !from.IsZero() {
@@ -1014,7 +1087,7 @@ func (s *wafEventStore) DownloadWAFLogs(logPath string, w io.Writer, from, to ti
 		if err := rows.Scan(&raw); err != nil {
 			return err
 		}
-		if _, err := io.WriteString(w, raw); err != nil {
+		if _, err := w.Write(redactRawLogLine([]byte(raw))); err != nil {
 			return err
 		}
 		if _, err := io.WriteString(w, "\n"); err != nil {

@@ -308,3 +308,23 @@ func TestNotificationSubjectPrefixMustBeSingleLine(t *testing.T) {
 		t.Fatalf("single-line prefix: config=%+v err=%v", rt, err)
 	}
 }
+
+// The URL of a webhook is its secret.
+func TestNotificationErrorDoesNotHoldTheWebhookURL(t *testing.T) {
+	mgr := newNotificationManager("test")
+	for name, target := range map[string]string{
+		"refused connection": "http://127.0.0.1:1/services/S3CRET?token=S3CRET",
+		"unknown scheme":     "nope://127.0.0.1/S3CRET",
+		"no URL":             "http://127.0.0.1:port/S3CRET",
+	} {
+		t.Run(name, func(t *testing.T) {
+			mgr.dispatchAsync(notificationConfig{Enabled: true, Sinks: []notificationSinkConfig{{
+				Name: "chat", Type: notificationSinkTypeWebhook, Enabled: true, WebhookURL: target, TimeoutSec: 5,
+			}}}, notificationDispatch{})
+			got := mgr.Status().LastDispatchErr
+			if got == "" || strings.Contains(got, "S3CRET") {
+				t.Fatalf("last error = %q, want one without the URL", got)
+			}
+		})
+	}
+}

@@ -14,6 +14,7 @@ import (
 	"strings"
 	"time"
 
+	"tukuyomi/internal/edgeconfigsnapshot"
 	"tukuyomi/internal/logredact"
 	"tukuyomi/internal/proxystickysession"
 	"tukuyomi/internal/requestpath"
@@ -1396,7 +1397,7 @@ func appendProxyRouteLogFields(evt map[string]any, req *http.Request) {
 		evt["selected_upstream"] = selection.SelectedUpstream
 	}
 	if selection.SelectedUpstreamURL != "" {
-		evt["selected_upstream_url"] = selection.SelectedUpstreamURL
+		evt["selected_upstream_url"] = edgeconfigsnapshot.RedactURL(selection.SelectedUpstreamURL)
 	}
 	if selection.SelectedHTTP2Mode != "" {
 		evt["selected_http2_mode"] = selection.SelectedHTTP2Mode
@@ -1430,7 +1431,7 @@ func appendProxyRouteLogFields(evt map[string]any, req *http.Request) {
 		evt["rewritten_path"] = classification.RewrittenPath
 	}
 	if classification.RewrittenQuery != "" {
-		evt["rewritten_query"] = logredact.Query(classification.RewrittenQuery)
+		evt["rewritten_query"] = logredact.RewrittenQuery(classification.RewrittenQuery, classification.OriginalQuery)
 	}
 }
 

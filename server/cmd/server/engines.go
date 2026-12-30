@@ -63,6 +63,7 @@ func registerAdminAPIRoutes(r *gin.Engine) {
 		handler.AdminAccessMiddleware("api"),
 		handler.AdminRateLimitMiddleware(),
 		middleware.AdminAuth(),
+		adminhttp.GatewayReadRedactions.Middleware(config.APIBasePath),
 	)
 	adminMutate := adminhttp.ReadOnlyMutationMiddleware()
 	passwordChecks := handler.AdminPasswordCheckLimit(handler.NewAdminPasswordCheckGuard())

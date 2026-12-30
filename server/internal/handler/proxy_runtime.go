@@ -33,6 +33,7 @@ import (
 	"tukuyomi/internal/bypassconf"
 	"tukuyomi/internal/config"
 	"tukuyomi/internal/edgeconfigsnapshot"
+	"tukuyomi/internal/logredact"
 	"tukuyomi/internal/observability"
 	"tukuyomi/internal/proxyaccesslog"
 	"tukuyomi/internal/proxycompression"
@@ -2446,9 +2447,18 @@ func proxyTargetLabel(target *url.URL) string {
 		return "-"
 	}
 	if value := strings.TrimSpace(target.String()); value != "" {
-		return value
+		return edgeconfigsnapshot.RedactURL(value)
 	}
 	return "-"
+}
+
+// proxyTracedURL is the URL of an upstream request without the credentials that
+// the configuration puts into it.
+func proxyTracedURL(target *url.URL) string {
+	traced := *target
+	traced.User = nil
+	traced.RawQuery = logredact.QueryNames(target.RawQuery)
+	return traced.String()
 }
 
 func safeProxyValue(raw string) string {
@@ -2460,7 +2470,7 @@ func safeProxyValue(raw string) string {
 }
 
 func emitProxyConfigApplied(msg string, cfg ProxyRulesConfig) {
-	log.Printf("[PROXY][INFO] %s proxy_engine_mode=%s upstream=%s upstream_count=%d strategy=%s force_http2=%t h2c_upstream=%t disable_compression=%t expose_waf_debug_headers=%t emit_upstream_name_request_header=%t response_compression_enabled=%t response_compression_algorithms=%s response_compression_min_bytes=%d response_compression_mime_types=%d upstream_keepalive_sec=%d expect_continue_timeout=%ds buffer_request_body=%t max_response_buffer_bytes=%d flush_interval_ms=%d health_check_path=%s health_check_interval_sec=%d health_check_timeout_sec=%d error_html_file=%s error_redirect_url=%s response_header_sanitize_mode=%s response_header_sanitize_remove=%d response_header_sanitize_keep=%d response_header_sanitize_debug=%t tls_insecure_skip_verify=%t mtls=%t", msg, normalizeProxyEngineMode(config.ProxyEngineMode), proxyDisplayUpstream(cfg), len(proxyConfiguredUpstreams(cfg)), cfg.LoadBalancingStrategy, cfg.ForceHTTP2, cfg.H2CUpstream, cfg.DisableCompression, cfg.ExposeWAFDebugHeaders, cfg.EmitUpstreamNameRequestHeader, cfg.ResponseCompression.Enabled, strings.Join(cfg.ResponseCompression.Algorithms, ","), cfg.ResponseCompression.MinBytes, len(cfg.ResponseCompression.MIMETypes), cfg.UpstreamKeepAliveSec, cfg.ExpectContinueTimeout, cfg.BufferRequestBody, cfg.MaxResponseBufferBytes, cfg.FlushIntervalMS, cfg.HealthCheckPath, cfg.HealthCheckInterval, cfg.HealthCheckTimeout, safeProxyValue(cfg.ErrorHTMLFile), safeProxyValue(cfg.ErrorRedirectURL), cfg.ResponseHeaderSanitize.Mode, len(cfg.ResponseHeaderSanitize.CustomRemove), len(cfg.ResponseHeaderSanitize.CustomKeep), cfg.ResponseHeaderSanitize.DebugLog, cfg.TLSInsecureSkipVerify, cfg.TLSClientCert != "")
+	log.Printf("[PROXY][INFO] %s proxy_engine_mode=%s upstream=%s upstream_count=%d strategy=%s force_http2=%t h2c_upstream=%t disable_compression=%t expose_waf_debug_headers=%t emit_upstream_name_request_header=%t response_compression_enabled=%t response_compression_algorithms=%s response_compression_min_bytes=%d response_compression_mime_types=%d upstream_keepalive_sec=%d expect_continue_timeout=%ds buffer_request_body=%t max_response_buffer_bytes=%d flush_interval_ms=%d health_check_path=%s health_check_interval_sec=%d health_check_timeout_sec=%d error_html_file=%s error_redirect_url=%s response_header_sanitize_mode=%s response_header_sanitize_remove=%d response_header_sanitize_keep=%d response_header_sanitize_debug=%t tls_insecure_skip_verify=%t mtls=%t", msg, normalizeProxyEngineMode(config.ProxyEngineMode), proxyDisplayUpstream(cfg), len(proxyConfiguredUpstreams(cfg)), cfg.LoadBalancingStrategy, cfg.ForceHTTP2, cfg.H2CUpstream, cfg.DisableCompression, cfg.ExposeWAFDebugHeaders, cfg.EmitUpstreamNameRequestHeader, cfg.ResponseCompression.Enabled, strings.Join(cfg.ResponseCompression.Algorithms, ","), cfg.ResponseCompression.MinBytes, len(cfg.ResponseCompression.MIMETypes), cfg.UpstreamKeepAliveSec, cfg.ExpectContinueTimeout, cfg.BufferRequestBody, cfg.MaxResponseBufferBytes, cfg.FlushIntervalMS, cfg.HealthCheckPath, cfg.HealthCheckInterval, cfg.HealthCheckTimeout, safeProxyValue(cfg.ErrorHTMLFile), safeProxyValue(edgeconfigsnapshot.RedactURL(cfg.ErrorRedirectURL)), cfg.ResponseHeaderSanitize.Mode, len(cfg.ResponseHeaderSanitize.CustomRemove), len(cfg.ResponseHeaderSanitize.CustomKeep), cfg.ResponseHeaderSanitize.DebugLog, cfg.TLSInsecureSkipVerify, cfg.TLSClientCert != "")
 }
 
 func emitProxyTLSInsecureWarning(cfg ProxyRulesConfig) {
@@ -2560,7 +2570,7 @@ func (d *dynamicProxyTransport) RoundTrip(req *http.Request) (*http.Response, er
 			oteltrace.WithAttributes(
 				attribute.String("http.request.method", req.Method),
 				attribute.String("server.address", req.URL.Host),
-				attribute.String("url.full", req.URL.String()),
+				attribute.String("url.full", proxyTracedURL(req.URL)),
 			),
 		)
 	}
@@ -3463,7 +3473,7 @@ func proxyDisplayUpstream(cfg ProxyRulesConfig) string {
 			names = append(names, "discovery:"+proxyDiscoverySource(upstream.Discovery))
 			continue
 		}
-		names = append(names, upstream.URL)
+		names = append(names, edgeconfigsnapshot.RedactURL(upstream.URL))
 	}
 	if len(names) == 0 {
 		return "-"
@@ -3861,6 +3871,16 @@ func (m *upstreamHealthMonitor) ReleaseTarget(key string) {
 	}
 }
 
+// proxyBackendStickyID is the key of the backend, unless the key covers
+// credentials in the URL: a client can read the id in its cookie.
+func proxyBackendStickyID(backend *proxyBackendState) string {
+	target := backend.Target.String()
+	if redacted := edgeconfigsnapshot.RedactURL(target); redacted != target {
+		return proxyBackendLookupKey(backend.Name, redacted)
+	}
+	return backend.Key
+}
+
 func (m *upstreamHealthMonitor) RouteCandidatesForUpstream(cfg ProxyRulesConfig, upstream ProxyUpstream, weight int, explicitMode string) []proxyRouteTargetCandidate {
 	if m == nil || strings.TrimSpace(upstream.Name) == "" {
 		return nil
@@ -3884,7 +3904,7 @@ func (m *upstreamHealthMonitor) RouteCandidatesForUpstream(cfg ProxyRulesConfig,
 			Managed:      true,
 			HTTP2Mode:    proxyConfiguredHTTP2Mode(cfg, mode),
 			TransportKey: backend.TransportKey,
-			StickyID:     backend.Key,
+			StickyID:     proxyBackendStickyID(backend),
 		})
 	}
 	sort.SliceStable(out, func(i, j int) bool {

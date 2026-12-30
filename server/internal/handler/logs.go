@@ -22,6 +22,7 @@ import (
 	"github.com/gin-gonic/gin"
 
 	"tukuyomi/internal/config"
+	"tukuyomi/internal/edgeconfigsnapshot"
 	"tukuyomi/internal/eventasync"
 	"tukuyomi/internal/requestmeta"
 )
@@ -311,7 +312,7 @@ func LogsRead(c *gin.Context) {
 			return
 		}
 
-		normalizeCountryInLines(lines)
+		normalizeLogLines(lines)
 		pageStart := int64(0)
 		pageEnd := int64(len(lines))
 		c.JSON(http.StatusOK, readResp{
@@ -350,7 +351,7 @@ func LogsRead(c *gin.Context) {
 		return
 	}
 
-	normalizeCountryInLines(lines)
+	normalizeLogLines(lines)
 	pageStart, pageEnd := computePageBounds(dir, nextCur, len(lines))
 	lines = filterLinesByCountry(lines, countryFilter)
 
@@ -426,10 +427,12 @@ func LogsDownload(c *gin.Context) {
 	for {
 		b, err := br.ReadBytes('\n')
 		if len(b) > 0 {
+			// The search must not find what the line hides.
+			b = redactRawLogLine(bytes.TrimSpace(b))
 			var m map[string]any
 			if json.Unmarshal(b, &m) == nil {
 				if ts, ok := m["ts"].(string); ok && tsInRange(ts, from, to) && requestmeta.CountryMatchesFilter(m["country"], countryFilter) && logRawMatchesSearch(b, searchQuery) {
-					if _, err := gw.Write(b); err != nil {
+					if _, err := gw.Write(append(b, '\n')); err != nil {
 						break
 					}
 				}
@@ -1115,8 +1118,42 @@ func filterLinesByCountry(lines []logLine, filter string) []logLine {
 	return out
 }
 
-func normalizeCountryInLines(lines []logLine) {
+const loggedUpstreamURLKey = "selected_upstream_url"
+
+// redactLoggedUpstreamURL covers the lines that were stored while the log still
+// took the URL of the upstream as configured.
+func redactLoggedUpstreamURL(line logLine) {
+	if raw, ok := line[loggedUpstreamURLKey].(string); ok {
+		line[loggedUpstreamURLKey] = edgeconfigsnapshot.RedactURL(raw)
+	}
+}
+
+// redactRawLogLine is redactLoggedUpstreamURL for a stored line.
+func redactRawLogLine(raw []byte) []byte {
+	if !bytes.Contains(raw, []byte(loggedUpstreamURLKey)) {
+		return raw
+	}
+	decoder := json.NewDecoder(bytes.NewReader(raw))
+	decoder.UseNumber()
+	var line logLine
+	if err := decoder.Decode(&line); err != nil {
+		return raw
+	}
+	before, _ := line[loggedUpstreamURLKey].(string)
+	redactLoggedUpstreamURL(line)
+	if line[loggedUpstreamURLKey] == before {
+		return raw
+	}
+	out, err := json.Marshal(line)
+	if err != nil {
+		return raw
+	}
+	return out
+}
+
+func normalizeLogLines(lines []logLine) {
 	for _, line := range lines {
+		redactLoggedUpstreamURL(line)
 		line["country"] = requestmeta.NormalizeCountryFromAny(line["country"])
 	}
 }

@@ -35,7 +35,21 @@ func TestRedaction(t *testing.T) {
 		t.Errorf("MatchedValue=%q", got)
 	}
 
+	if got := RewrittenQuery("a=1&api_key=s3cret", "a=1"); got != "a=[redacted]&api_key=[redacted]" {
+		t.Errorf("RewrittenQuery=%q", got)
+	}
+
 	config.RequestLogQueryValues, config.RequestLogMatchedValues = true, true
+	for in, want := range map[string]string{
+		"":                   "",
+		"a=1&b=2":            "a=1&b=2",
+		"a=1&api_key=s3cret": "a=1&api_key=[redacted]",
+		"b=s3cret":           "b=[redacted]",
+	} {
+		if got := RewrittenQuery(in, "b=2&a=1"); got != want {
+			t.Errorf("RewrittenQuery(%q) with query_values=%q want %q", in, got, want)
+		}
+	}
 	if got := URI("/p?a=1"); got != "/p?a=1" {
 		t.Errorf("URI with query_values=%q", got)
 	}

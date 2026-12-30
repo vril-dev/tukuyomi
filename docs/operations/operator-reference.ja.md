@@ -188,6 +188,7 @@ TLS 証明書の選択は TLS ハンドシェイク時点で完了するため�
   それ以外の管理 API は、そのユーザーの個人アクセストークンを使った場合も `403` を返します。
   Gateway と Center は、`admin.read_only=true` でも初回のパスワード変更ができます。
 - ユーザーの役割は `owner`・`operator`・`viewer` の 3 つで、seed の `role` で決めます。`viewer` にできるのは、管理画面と管理 API での参照、自分のパスワードの変更、自分の 2段階認証の設定、自分の API トークンの失効だけです。それ以外の変更は、トークンを使った場合も `403` になります。`operator` の権限は `owner` と同じです。
+- 設定に含まれる秘密の値は、その設定を変更できる人にだけ表示します。`viewer` と、権限が `Read only` のトークンには、Runtime App とスケジュールタスクの環境変数の値・コマンド・引数、PHP の値、パスワードのハッシュ、設定で加えるヘッダーとクエリの値、URL のユーザー情報とクエリ、フィードの URL のパスを `[redacted]` と表示します。これらの設定の ETag は空になります。この権限で書き出した設定をリストアに使うときは、`[redacted]` を実際の値に置き換えてください。Center では、プロキシルール、デバイスから届いた設定、配布のスクリプトとその出力も同じです。配布したアプリのファイルの中身を読むには、変更の権限が要ります。アップストリームの URL のパスは表示するので、トークンを入れないでください。
 - パスワードを変更すると、そのユーザーのほかのセッションが終了し、個人アクセストークンもすべて失効します。有効なトークンは 1 人 20 個までです。失効または期限切れから 30 日たったトークンは、そのユーザーが次にトークンを作るときに一覧から消えます。
 - `admin_auth_audit` で、サインイン（パスワードだけなら `signed_in`、2 段階認証なら
   `mfa_verified`）、パスワードの変更（`password_changed`）、API トークンの発行と
@@ -619,7 +620,7 @@ DB `app_config` の `waf.request_body` で、リクエストボディを WAF に
 
 ### dry-run の例
 
-管理 UI の `User` 画面で、権限を `Read and write` にした個人アクセストークンを作り、環境変数 `WAF_ADMIN_TOKEN` に入れておきます（`POST` を送るため、既定の `Read only` では 403 になります）。次の例は、既定の `:9090` で待ち受けている tukuyomi に送ります。
+管理 UI の `User` 画面で、個人アクセストークンを作り、環境変数 `WAF_ADMIN_TOKEN` に入れておきます。権限は既定の `Read only` で足ります。保存する前の設定を `raw` に入れて試すときは、`Read and write` のトークンを使います。次の例は、既定の `:9090` で待ち受けている tukuyomi に送ります。
 
 ```bash
 curl -sS \
@@ -637,7 +638,7 @@ curl -sS \
 - `rewritten_host`、`rewritten_path`、`rewritten_query`
 - `selected_route`
 - `proxy_route` はルート分類後、WAF と最終ターゲット選定の前に出力されるため、`selected_upstream` ／ `selected_upstream_url` は出力しません
-- `proxy_access` および選定後のトランスポートログは、最終ターゲットが確定した後でのみ `selected_upstream` ／ `selected_upstream_url` を出力します
+- `proxy_access` および選定後のトランスポートログは、最終ターゲットが確定した後でのみ `selected_upstream` ／ `selected_upstream_url` を出力します。`selected_upstream_url` のユーザー情報とクエリは `[redacted]` にします。以前の版が保存した行も同じです
 
 リクエストフロー:
 
@@ -839,7 +840,7 @@ curl -sS \
 
 - `/metrics` は TLS、アップストリーム HA、レート制限、セマンティック、リクエストセキュリティのカウンタを公開します
 - WAF ／アクセスイベントは DB を正(SoT)として保持します。セキュリティ監査は別系統のファイル／エビデンスストリームとして残り、ファイルローテーション設定はファイルベースの監査／レガシーログストリームに適用されます
-- ログとイベントには、クエリのパラメーターの名前だけを残し、値は `[redacted]` にします（`original_query`、`rewritten_query`、`[WAF] Blocked` の行）。`observability.request_log.query_values=true` にすると値も残します。WAF のルールが一致した文字列（`matched_value`）は、誤検知の調整に使うため既定で残します。クライアントが送ったパスワードやトークンが入ることがあります。`observability.request_log.matched_values=false` にすると、これも `[redacted]` にします。どちらも **Settings > Observability** で設定でき、再起動の後の新しい記録に効きます。セキュリティ監査には別の設定があります
+- ログとイベントには、クエリのパラメーターの名前だけを残し、値は `[redacted]` にします（`original_query`、`rewritten_query`、`[WAF] Blocked` の行）。`observability.request_log.query_values=true` にすると値も残します。ルートのクエリ書き換えが加えた値は、この設定でも残しません。WAF のルールが一致した文字列（`matched_value`）は、誤検知の調整に使うため既定で残します。クライアントが送ったパスワードやトークンが入ることがあります。`observability.request_log.matched_values=false` にすると、これも `[redacted]` にします。どちらも **Settings > Observability** で設定でき、再起動の後の新しい記録に効きます。セキュリティ監査には別の設定があります
 - 任意の OTLP トレーシングは `observability.tracing` で設定します
 - Upgrade の応答を送信すると、サーバーのスパンに `101` を記録します。接続を引き継いだ後に応答を送れなかった場合、スパンにはステータスコードを記録しません。
 

@@ -662,7 +662,7 @@ func (m *notificationManager) dispatch(cfg notificationConfig, dispatch notifica
 		switch sink.Type {
 		case notificationSinkTypeWebhook:
 			if err := m.sendWebhook(sink, dispatch); err != nil {
-				errs = append(errs, fmt.Sprintf("%s: %v", sinkDisplayName(sink), err))
+				errs = append(errs, fmt.Sprintf("%s: %v", sinkDisplayName(sink), withoutURL(err)))
 			}
 		case notificationSinkTypeEmail:
 			if err := sendNotificationEmail(sink, dispatch); err != nil {
@@ -701,6 +701,16 @@ func (m *notificationManager) sendWebhook(sink notificationSinkConfig, dispatch 
 		return fmt.Errorf("unexpected webhook status: %d", res.StatusCode)
 	}
 	return nil
+}
+
+// withoutURL drops the URL that url.Error puts into its text: the URL of a
+// webhook is its secret.
+func withoutURL(err error) error {
+	var urlErr *url.Error
+	if errors.As(err, &urlErr) {
+		return urlErr.Err
+	}
+	return err
 }
 
 var errTooManyRedirects = errors.New("stopped after 10 redirects")

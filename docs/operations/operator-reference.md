@@ -288,6 +288,16 @@ routing runs.
   API, change the own password, manage the own two-step verification and revoke
   the own API tokens; every other change returns `403`, also with a token. An
   `operator` has the same rights as an `owner`.
+- Settings show their secrets only to whoever may change them. A `viewer` and a
+  token with the `Read only` scope see `[redacted]` in place of environment
+  values, commands and arguments of Runtime Apps and scheduled tasks, PHP values,
+  password hashes, the values of headers and query parameters that a setting adds,
+  the user information and query of URLs, and the path of feed URLs. ETags of
+  these settings are empty for them, and a configuration export made this way has
+  to be filled in before a restore. On Center the same applies to proxy rules, to
+  the configuration that a device sent, and to the scripts and the script output
+  of a deployment. The content of a deployed file needs a sign-in with write
+  access. The path of an upstream URL is shown, so keep tokens out of it.
 - Changing the password ends the user's other sessions and revokes all of the
   user's personal access tokens. A user can have 20 active tokens. Revoked and
   expired ones leave the list 30 days later, when the user creates another one.
@@ -758,7 +768,7 @@ refreshes the load-balancer cookie itself.
 
 ### Dry-Run Example
 
-In the admin UI, open the `User` screen and create a personal access token with the `Read and write` scope. Keep it in the environment variable `WAF_ADMIN_TOKEN`. The default `Read only` scope is rejected with `403` because this request is a `POST`. The example sends the request to tukuyomi listening on the default `:9090`.
+In the admin UI, open the `User` screen and create a personal access token with the default `Read only` scope. Keep it in the environment variable `WAF_ADMIN_TOKEN`. To check a draft that is not saved yet, send it as `raw` with a token that has the `Read and write` scope. The example sends the request to tukuyomi listening on the default `:9090`.
 
 ```bash
 curl -sS \
@@ -776,7 +786,7 @@ Route-related logs include:
 - `rewritten_host`, `rewritten_path`, `rewritten_query`
 - `selected_route`
 - `proxy_route` is emitted after route classification but before WAF / final target selection, so it does not disclose `selected_upstream` or `selected_upstream_url`
-- `proxy_access` and post-selection transport logs disclose `selected_upstream` and `selected_upstream_url` only after a final target has been chosen
+- `proxy_access` and post-selection transport logs disclose `selected_upstream` and `selected_upstream_url` only after a final target has been chosen. The user information and the query of `selected_upstream_url` are `[redacted]`, also in lines stored by earlier versions
 
 Request flow is:
 
@@ -987,7 +997,8 @@ Key ideas:
 - WAF/access events are DB-backed. Security audit remains a separate file/evidence stream; file rotation settings apply to file-backed audit/legacy log streams.
 - Logs and events show the names of query parameters and `[redacted]` in place of
   their values (`original_query`, `rewritten_query`, the `[WAF] Blocked` line).
-  `observability.request_log.query_values=true` keeps the values. The text that a
+  `observability.request_log.query_values=true` keeps the values, except those that
+  a query rewrite of the route adds. The text that a
   WAF rule matched (`matched_value`) stays by default, because the false positive
   tuning needs it, and can hold a password or a token that a client sent;
   `observability.request_log.matched_values=false` replaces it too. Both are under

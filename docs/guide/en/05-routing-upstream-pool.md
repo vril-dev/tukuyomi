@@ -485,10 +485,10 @@ this host / path classify into?**" via
 `/tukuyomi-api/proxy-rules/dry-run`.
 
 In the admin UI, open the `User` screen and create a personal access token
-with the `Read and write` scope. Keep it in the environment variable
-`WAF_ADMIN_TOKEN`. The default `Read only` scope is rejected with `403`
-because this request is a `POST`. The example sends the request to a Gateway
-that listens on the default `:9090`.
+with the default `Read only` scope. Keep it in the environment variable
+`WAF_ADMIN_TOKEN`. To check a draft that is not saved yet, send it as `raw`
+with a token that has the `Read and write` scope. The example sends the request
+to a Gateway that listens on the default `:9090`.
 
 ```bash
 curl -sS \

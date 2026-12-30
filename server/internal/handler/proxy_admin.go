@@ -9,6 +9,7 @@ import (
 	"github.com/gin-gonic/gin"
 
 	"tukuyomi/internal/config"
+	"tukuyomi/internal/middleware"
 )
 
 type proxyRulesPutBody struct {
@@ -382,6 +383,12 @@ func DryRunProxyRulesHandler(c *gin.Context) {
 	}
 	if !strings.HasPrefix(path, "/") {
 		path = "/" + path
+	}
+
+	// Checking a draft reads the files that it names.
+	if strings.TrimSpace(in.Raw) != "" && !middleware.AdminMayWrite(c) {
+		c.JSON(http.StatusForbidden, gin.H{"error": "checking a draft needs a sign-in with write access"})
+		return
 	}
 
 	var (

@@ -2936,14 +2936,14 @@ func applyEdgeProxyRuleAssignment(ctx context.Context, identity edgeDeviceIdenti
 	if err != nil {
 		status.ApplyState = "failed"
 		status.LocalProxyETag = currentETag
-		status.ApplyError = err.Error()
+		status.ApplyError = edgeconfigsnapshot.RedactURLsInText(err.Error())
 		setEdgeProxyRuleApplyStatus(status)
 		return
 	}
 	if err := checkProxyRulesNotRedacted(raw); err != nil {
 		status.ApplyState = "failed"
 		status.LocalProxyETag = currentETag
-		status.ApplyError = err.Error()
+		status.ApplyError = edgeconfigsnapshot.RedactURLsInText(err.Error())
 		setEdgeProxyRuleApplyStatus(status)
 		return
 	}
@@ -2959,7 +2959,7 @@ func applyEdgeProxyRuleAssignment(ctx context.Context, identity edgeDeviceIdenti
 		}
 		status.ApplyState = "failed"
 		status.LocalProxyETag = currentETag
-		status.ApplyError = err.Error()
+		status.ApplyError = edgeconfigsnapshot.RedactURLsInText(err.Error())
 		setEdgeProxyRuleApplyStatus(status)
 		return
 	}

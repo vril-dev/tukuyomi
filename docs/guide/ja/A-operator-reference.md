@@ -281,6 +281,14 @@ MinIO integration test は通常回帰では skip されます。実行する場
   `viewer` にできるのは、参照、自分の password の変更、自分の 2段階認証の設定、
   自分の API token の失効だけ。それ以外の変更は、token を使っても `403` になる。
   `operator` の権限は `owner` と同じ
+- 設定に含まれる秘密の値は、その設定を変更できる人にだけ表示する。`viewer` と、
+  権限が `Read only` の token には、Runtime App と scheduled task の環境変数の値・
+  command・引数、PHP の値、password の hash、設定で加える header と query の値、URL の
+  user 情報と query、feed の URL の path を `[redacted]` と表示する。これらの設定の ETag は
+  空になる。この権限で書き出した設定を restore に使うときは、`[redacted]` を実際の値に
+  置き換える。Center では、proxy rule、デバイスから届いた設定、配布の script とその出力も
+  同じ。配布した app のファイルの中身を読むには、変更の権限が要る。upstream の URL の
+  path は表示するので、token を入れない
 - password を変更すると、その user のほかの session が終わり、personal access
   token もすべて失効する。有効な token は 1 人 20 個まで。失効または期限切れから
   30 日たった token は、その user が次に token を作るときに一覧から消える
@@ -666,10 +674,10 @@ draining / unhealthy な sticky target は無視。`same_site=none` には
 
 ### A.3.7　Dry-run
 
-管理 UI の `User` 画面で、権限を `Read and write` にした personal access token
-を作り、環境変数 `WAF_ADMIN_TOKEN` に入れておく（`POST` を送るため、既定の
-`Read only` では 403 になる）。次の例は、既定の `:9090` で待ち受けている
-Gateway に送る。
+管理 UI の `User` 画面で personal access token を作り、環境変数
+`WAF_ADMIN_TOKEN` に入れておく。権限は既定の `Read only` で足りる。保存する前の
+設定を `raw` に入れて試すときは、`Read and write` の token を使う。次の例は、既定の
+`:9090` で待ち受けている Gateway に送る。
 
 ```bash
 curl -sS \
@@ -859,11 +867,14 @@ bot behavior の判定では、1 つの IP address について、集計期間�
   legacy log stream に適用される
 - log と event には、query の parameter 名だけを残し、値は `[redacted]` にする
   （`original_query`、`rewritten_query`、`[WAF] Blocked` の行）。
-  `observability.request_log.query_values=true` で値も残す。WAF の rule が一致した
+  `observability.request_log.query_values=true` で値も残す。route の query rewrite が
+  加えた値は、この設定でも残さない。WAF の rule が一致した
   文字列（`matched_value`）は、誤検知の調整に使うため既定で残す。client が送った
   password や token が入ることがある。`observability.request_log.matched_values=false`
   で、これも `[redacted]` にする。どちらも **Settings > Observability** で設定し、
   再起動の後の新しい記録に効く。security audit には別の設定がある
+- `selected_upstream_url` の user 情報と query は `[redacted]` にする。以前の版が保存した
+  行も同じ
 - optional OTLP tracing は `observability.tracing`
 - Upgrade の応答を送信すると、サーバーのスパンに `101` を記録する。
   接続を引き継いだ後に応答を送れなかった場合、スパンにはステータスコードを記録しない

@@ -71,7 +71,7 @@ make db-migrate
 make crs-install
 ```
 
-`make crs-install` stages OWASP CRS `v4.23.0` by default. Each import replaces
+`make crs-install` stages OWASP CRS `v4.25.3` by default. Each import replaces
 all WAF rule assets in the DB, including rules edited in the UI. To choose
 another version or to update an existing installation, see
 [Updating the OWASP CRS](docs/build/binary-deployment.md#updating-the-owasp-crs).

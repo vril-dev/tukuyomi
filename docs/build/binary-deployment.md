@@ -646,13 +646,32 @@ running service reads it from DB `waf_rule_assets`. To move an existing
 installation to another CRS version, or to re-import the same version, import
 the WAF rule assets into that installation's DB again.
 
-- the default version is `v4.23.0`
+- the default version is `v4.25.3`, of the long-term support line of CRS
 - `make install` takes the version from `CRS_VERSION=<tag>`;
   `scripts/stage_waf_rule_assets.sh <stage-root> [crs-version]` and
   `scripts/install_crs.sh [crs-version]` take it as an argument
 - `make crs-install` and `make crs-ensure` always stage the default version
 - staging downloads the CRS archive from GitHub, so the host that runs it needs
   `curl`, `tar`, and outbound HTTPS
+
+### What changes with CRS v4.25.3
+
+tukuyomi 1.8.0 and earlier installed CRS `v4.23.0`. The rules of `v4.25.3` also
+stop upload names such as `shell.php::$DATA` in the `X-Filename` headers, and more
+template and encoding attacks. At the default paranoia level 1, check two things
+before you update a site:
+
+- A JSON key that is exactly the name of a command, such as `whoami`, `mysqldump`
+  or `python3`, is refused by rule 932260. Names in common use, such as `date`,
+  `set` or `env`, are not affected.
+- A path that holds `[` and `]`, also as `%5B` and `%5D`, is refused by rule
+  932130. The files of Next.js below `/_next/static/` are excluded when the
+  rules are staged.
+
+Exclude a field or a path that your application needs with the
+[FP Tuner](../guide/en/08-fp-tuner-api.md) or a rule of your own, or stay on another
+version with `CRS_VERSION=<tag>`. The versions before `v4.25.3` lack the security
+fixes that CRS published on 2026-12-22.
 
 ### What an import replaces and keeps
 

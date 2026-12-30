@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-VERSION="${1:-v4.23.0}"
+VERSION="${1:-v4.25.3}"
 ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 DEST_DIR="${DEST_DIR:-${ROOT_DIR}/data/tmp/waf-rule-assets/rules/crs}"
 

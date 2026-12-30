@@ -21,7 +21,7 @@ trap cleanup EXIT
 mkdir -p "${STAGE_PARENT}"
 STAGE_ROOT="$(mktemp -d "${STAGE_PARENT}/crs.XXXXXX")"
 WAF_RULE_SEED_CRS_SETUP_OVERRIDE="${ROOT_DIR}/../../seeds/waf/rules/crs-setup-high-paranoia.conf" \
-  "${ROOT_DIR}/../../scripts/stage_waf_rule_assets.sh" "${STAGE_ROOT}" "${1:-v4.23.0}"
+  "${ROOT_DIR}/../../scripts/stage_waf_rule_assets.sh" "${STAGE_ROOT}" "${1:-v4.25.3}"
 
 if [[ ! -f "${ROOT_DIR}/.env" ]]; then
   cp "${ROOT_DIR}/.env.example" "${ROOT_DIR}/.env"

@@ -356,6 +356,86 @@ func TestPutSettingsListenerAdminSavesSubsetAndPreservesSecrets(t *testing.T) {
 	}
 }
 
+func TestSettingsListenerAdminFPTunerProvider(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+	restore := saveConfigFilePathForTest(t, writeSettingsConfigFixture(t))
+	defer restore()
+	initSettingsDBStoreForTest(t)
+
+	type response struct {
+		ETag   string         `json:"etag"`
+		Config map[string]any `json:"config"`
+	}
+	call := func(handler gin.HandlerFunc, method, etag string, body any) (int, response, string) {
+		t.Helper()
+		raw, err := json.Marshal(body)
+		if err != nil {
+			t.Fatal(err)
+		}
+		rec := httptest.NewRecorder()
+		c, _ := gin.CreateTestContext(rec)
+		c.Request = httptest.NewRequest(method, "/", bytes.NewReader(raw))
+		c.Request.Header.Set("If-Match", etag)
+		handler(c)
+		var out response
+		if err := json.Unmarshal(rec.Body.Bytes(), &out); err != nil {
+			t.Fatalf("response %q: %v", rec.Body.String(), err)
+		}
+		return rec.Code, out, rec.Body.String()
+	}
+	fpTuner := func(r response) map[string]any { return r.Config["fp_tuner"].(map[string]any) }
+
+	_, current, raw := call(GetSettingsListenerAdmin, http.MethodGet, "", nil)
+	if got := fpTuner(current); got["provider"] != "http" || got["api_key"] != "[redacted]" || strings.Contains(raw, "fp-secret-token") {
+		t.Fatalf("fp_tuner=%v", got)
+	}
+
+	for _, step := range []struct {
+		name    string
+		set     map[string]any
+		unset   string
+		wantKey string
+	}{
+		{"redacted key is kept", map[string]any{"provider": "claude", "effort": "High"}, "", "fp-secret-token"},
+		{"missing key is kept", map[string]any{"model": "m"}, "api_key", "fp-secret-token"},
+		{"new key", map[string]any{"provider": "openai", "api_key": " new-secret-key "}, "", "new-secret-key"},
+		{"empty key is removed", map[string]any{"api_key": ""}, "", ""},
+	} {
+		values := fpTuner(current)
+		for key, value := range step.set {
+			values[key] = value
+		}
+		delete(values, step.unset)
+		code, saved, raw := call(PutSettingsListenerAdmin, http.MethodPut, current.ETag, map[string]any{"config": current.Config})
+		if code != http.StatusOK {
+			t.Fatalf("%s: status=%d body=%s", step.name, code, raw)
+		}
+		stored, err := loadSettingsAppConfigOnly()
+		if err != nil {
+			t.Fatal(err)
+		}
+		if stored.FPTuner.APIKey != step.wantKey {
+			t.Fatalf("%s: api_key=%q want=%q", step.name, stored.FPTuner.APIKey, step.wantKey)
+		}
+		if step.wantKey != "" && strings.Contains(raw, step.wantKey) {
+			t.Fatalf("%s: the response holds the key", step.name)
+		}
+		if stored.FPTuner.Provider != values["provider"] || stored.FPTuner.Effort != "high" {
+			t.Fatalf("%s: stored=%+v", step.name, stored.FPTuner)
+		}
+		current = saved
+	}
+
+	for field, value := range map[string]string{"provider": "gemini", "effort": "very high", "endpoint": "llm.example/v1"} {
+		_, fresh, _ := call(GetSettingsListenerAdmin, http.MethodGet, "", nil)
+		fpTuner(fresh)[field] = value
+		code, _, raw := call(PutSettingsListenerAdmin, http.MethodPut, fresh.ETag, map[string]any{"config": fresh.Config})
+		if code != http.StatusUnprocessableEntity || !strings.Contains(raw, "fp_tuner."+field) {
+			t.Fatalf("%s=%q: status=%d body=%s", field, value, code, raw)
+		}
+	}
+}
+
 func TestLoadSettingsAppConfigUsesNormalizedDBAndPreservesBootstrapDBConnection(t *testing.T) {
 	gin.SetMode(gin.TestMode)
 

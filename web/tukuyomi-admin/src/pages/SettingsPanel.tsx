@@ -186,8 +186,11 @@ type ListenerAdminConfig = {
     enable: boolean;
   };
   fp_tuner: {
+    provider: string;
     endpoint: string;
+    api_key: string;
     model: string;
+    effort: string;
     timeout_sec: number;
     require_approval: boolean;
     approval_ttl_sec: number;
@@ -482,9 +485,12 @@ function createEmptyListenerAdminConfig(): ListenerAdminConfig {
       enable: true,
     },
     fp_tuner: {
+      provider: "http",
       endpoint: "",
+      api_key: "",
       model: "",
-      timeout_sec: 15,
+      effort: "",
+      timeout_sec: 60,
       require_approval: true,
       approval_ttl_sec: 600,
       audit_file: "audit/fp-tuner-audit.ndjson",
@@ -3032,7 +3038,58 @@ export default function SettingsPanel() {
                             />
                             {tx("Enable CRS by default")}
                           </label>
-                          <Field label={tx("FP Tuner Endpoint")}>
+                          <Field label={tx("FP Tuner Provider")}>
+                            <select
+                              value={listenerAdminConfig.fp_tuner.provider}
+                              onChange={(e) =>
+                                // The other values belong to the previous provider.
+                                setListenerAdminConfig((current) => ({
+                                  ...current,
+                                  fp_tuner: {
+                                    ...current.fp_tuner,
+                                    provider: e.target.value,
+                                    endpoint: "",
+                                    api_key: "",
+                                    model: "",
+                                    effort: "",
+                                  },
+                                }))
+                              }
+                              className="w-full rounded border border-neutral-200 bg-white"
+                            >
+                              <option value="http">{tx("HTTP endpoint (bridge)")}</option>
+                              <option value="openai">OpenAI</option>
+                              <option value="claude">Claude</option>
+                            </select>
+                          </Field>
+                          <Field
+                            label={tx("FP Tuner API Key")}
+                            hint={tx("Stored secrets are shown as [redacted]. Leave the value to keep the secret, or enter a new one.")}
+                          >
+                            <input
+                              type="password"
+                              autoComplete="new-password"
+                              value={listenerAdminConfig.fp_tuner.api_key}
+                              onChange={(e) =>
+                                setListenerAdminConfig((current) => ({
+                                  ...current,
+                                  fp_tuner: {
+                                    ...current.fp_tuner,
+                                    api_key: e.target.value,
+                                  },
+                                }))
+                              }
+                              className="w-full rounded border border-neutral-200 bg-white"
+                            />
+                          </Field>
+                          <Field
+                            label={tx("FP Tuner Endpoint")}
+                            hint={
+                              listenerAdminConfig.fp_tuner.provider === "http"
+                                ? undefined
+                                : tx("Leave blank for the official API. Set the full URL only for a compatible server.")
+                            }
+                          >
                             <input
                               value={listenerAdminConfig.fp_tuner.endpoint}
                               onChange={(e) =>
@@ -3050,12 +3107,35 @@ export default function SettingsPanel() {
                           <Field label={tx("FP Tuner Model")}>
                             <input
                               value={listenerAdminConfig.fp_tuner.model}
+                              placeholder={
+                                { openai: "gpt-6.2-sol", claude: "claude-sonnet-5-6" }[
+                                  listenerAdminConfig.fp_tuner.provider
+                                ] ?? ""
+                              }
                               onChange={(e) =>
                                 setListenerAdminConfig((current) => ({
                                   ...current,
                                   fp_tuner: {
                                     ...current.fp_tuner,
                                     model: e.target.value,
+                                  },
+                                }))
+                              }
+                              className="w-full rounded border border-neutral-200 bg-white"
+                            />
+                          </Field>
+                          <Field
+                            label={tx("FP Tuner Effort")}
+                            hint={tx("How much the model reasons, such as low, medium or high. The levels differ by model. Leave blank for the default of the model.")}
+                          >
+                            <input
+                              value={listenerAdminConfig.fp_tuner.effort}
+                              onChange={(e) =>
+                                setListenerAdminConfig((current) => ({
+                                  ...current,
+                                  fp_tuner: {
+                                    ...current.fp_tuner,
+                                    effort: e.target.value,
                                   },
                                 }))
                               }
@@ -3121,16 +3201,6 @@ export default function SettingsPanel() {
                             />
                             {tx("Require FP Tuner approval")}
                           </label>
-                        </div>
-                        <div className="rounded border border-amber-300 bg-amber-50 px-3 py-2 text-xs text-amber-900">
-                          {tx(
-                            "FP Tuner API key is currently {state}. Manage the literal key outside this panel.",
-                            {
-                              state: secretStatus.fp_tuner_api_key_configured
-                                ? tx("configured")
-                                : tx("not configured"),
-                            },
-                          )}
                         </div>
                       </section>
                     </div>
@@ -3333,11 +3403,20 @@ export default function SettingsPanel() {
   );
 }
 
-function Field({ label, children }: { label: string; children: ReactNode }) {
+function Field({
+  label,
+  hint,
+  children,
+}: {
+  label: string;
+  hint?: string;
+  children: ReactNode;
+}) {
   return (
     <label className="block space-y-1">
       <span className="block text-xs text-neutral-600">{label}</span>
       {children}
+      {hint ? <span className="block text-xs text-neutral-500">{hint}</span> : null}
     </label>
   );
 }

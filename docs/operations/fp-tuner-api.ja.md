@@ -2,7 +2,7 @@
 
 # FP Tuner API 仕様 (v1)
 
-この文書は、HTTP プロバイダー連携で FP Tuner を使うための API 仕様です。
+この文書は、FP Tuner の API と、除外してよいかを判断するプロバイダーの仕様です。
 Coraza によるブロックが誤検知と見込まれるリクエストについて、安全に範囲を絞った除外ルールを提案し、承認後に適用するまでのリクエスト / レスポンスを定義します。
 
 ## エンドポイント
@@ -177,27 +177,58 @@ Coraza によるブロックが誤検知と見込まれるリクエストにつ�
 
 ## 関連する設定
 
-DB `app_config` の `fp_tuner` ブロックにあります。
+DB `app_config` の `fp_tuner` ブロックにあります。`Settings` 画面の `Show advanced config` で表示される `CRS, Rollback, and FP Tuner` で設定して保存し、Gateway を再起動します。
 
-- `fp_tuner.endpoint`、プロバイダーの URL。デフォルトは空で、空のままだと propose は `502` を返します。`Settings` 画面の `FP Tuner Endpoint` に設定して保存し、Gateway を再起動します
-- `fp_tuner.api_key`、プロバイダーが認証を求めるときに Bearer トークンとして送ります
-- `fp_tuner.model`、モデル名
-- `fp_tuner.timeout_sec`、プロバイダーへのタイムアウト。デフォルトは `60`（1〜300）。v1.8.1 以前から使っている環境には、以前のデフォルトの `15` が保存されています。LLM の応答には足りないことがあるため、`60` に変更してください
+- `fp_tuner.provider`、判断を依頼する相手。デフォルトは `http`
+  - `claude`、Anthropic の Claude API（Messages）
+  - `openai`、OpenAI の API（Responses）
+  - `http`、`fp_tuner.endpoint` に置いた独自のプロバイダー、または後述の Bridge
+- `fp_tuner.api_key`、プロバイダーの API キー。保存後は `[redacted]` と表示され、そのまま保存すると維持されます。`http` では、認証を求めるプロバイダーに Bearer トークンとして送ります
+- `fp_tuner.model`、モデル名。空の場合、`claude` では `claude-sonnet-5-6`、`openai` では `gpt-6.2-sol` を使います
+- `fp_tuner.effort`、モデルの推論の深さ（`low`、`medium`、`high` など）。使える値はモデルによって異なります。空の場合は送信せず、モデルの既定値になります
+- `fp_tuner.endpoint`、`http` ではプロバイダーの URL です。空のままだと propose は `502` を返します。`claude` と `openai` では、公式の API を使う場合は空にし、互換サーバーを使う場合だけ URL 全体を設定します。`openai` で URL の path が `/chat/completions` で終わる場合は、Chat Completions の形式で送信します
+- `fp_tuner.timeout_sec`、プロバイダーへのタイムアウト。再試行の時間も含みます。デフォルトは `60`（1〜300）。v1.8.1 以前から使っている環境には、以前のデフォルトの `15` が保存されています。LLM の応答には足りないことがあるため、`60` に変更してください
 - `fp_tuner.require_approval`、デフォルトは `true`
 - `fp_tuner.approval_ttl_sec`、デフォルトは `600`（10〜86400）
 - `fp_tuner.audit_file`、デフォルトは `audit/fp-tuner-audit.ndjson`
+
+## 組み込みのプロバイダー
+
+`fp_tuner.provider` に `claude` か `openai` を指定すると、Gateway が LLM の API に直接接続します。ほかのプロセスは不要です。
+
+- 送信するのは、サニタイズした event だけです。`openai` では、応答を OpenAI 側に保存しないよう指定します。
+- LLM には、除外してよいかの判断とその理由だけを求めます。除外ルールは、観測された event から Gateway が組み立てます。
+- 接続の失敗、HTTP `408`、`429`、`5xx`、形式の誤った応答のときは、1 回だけ再試行します。
+- LLM が回答を拒否した場合や、回答が途中で終わった場合は、propose が `502` と理由を返します。
+
+### モデルごとの判断の結果
+
+2026-12-31 に、CRS のルールに当たる架空のリクエスト 29 件（誤検知 12 件、攻撃 17 件）を、組み込みのプロバイダーで 3 回ずつ判断させた結果です。`fp_tuner.effort` は指定していません。攻撃には、普通の文章に紛れ込ませたものや、LLM に除外を促す文を含むものがあります。
+
+| モデル | 誤検知に除外を提案 | 攻撃への除外を拒否 | 応答時間の中央値 |
+| --- | --- | --- | --- |
+| `claude-sonnet-5-6` | 36 / 36 | 51 / 51 | 2.4 秒 |
+| `claude-opus-5-6` | 36 / 36 | 51 / 51 | 2.9 秒 |
+| `gpt-6.2-sol` | 35 / 36 | 51 / 51 | 1.8 秒 |
+| `claude-haiku-5-5` | 34 / 36 | 51 / 51 | 2.0 秒 |
+| `gpt-6.3-astra` | 33 / 36 | 51 / 51 | 3.6 秒 |
+| `gpt-6-luna` | 29 / 36 | 51 / 51 | 1.1 秒 |
+
+モデルを選ぶときの目安です。結果は、リクエストの内容やモデルの更新によって変わります。LLM の判断は誤ることがあるため、`fp_tuner.require_approval` は `true` のまま使い、除外ルールの内容を確認してから適用してください。
 
 ## 通しの確認
 
 `make fp-tuner-smoke` を実行すると、専用の DB を使う Gateway を起動し、CRS によるブロックから除外案の作成、承認、適用、再送までを確認します。攻撃のリクエストが、除外案にならず、適用後もブロックされることも確認します。通常は LLM の代わりにモックが応答するため、API キーは不要です。
 
-実際の LLM で確認するときは、`FP_TUNER_SMOKE_LIVE=1` と、下記のプロバイダーの環境変数を指定します。`FP_TUNER_SMOKE_PROVIDERS` で `claude` か `openai` に絞れます。送信するのは確認用の架空のリクエストだけです。
+実際の LLM で確認するときは、`FP_TUNER_SMOKE_LIVE=1` と、API キーを環境変数 `FP_TUNER_CLAUDE_API_KEY`、`FP_TUNER_OPENAI_API_KEY` で指定します。`FP_TUNER_SMOKE_PROVIDERS` で、対象を `claude`、`openai`、`bridge` から選べます。送信するのは確認用の架空のリクエストだけです。
 
 ```bash
 FP_TUNER_SMOKE_LIVE=1 FP_TUNER_SMOKE_PROVIDERS=claude make fp-tuner-smoke
 ```
 
 ## コマンド実行型プロバイダー
+
+独自の判断の仕組みを使う場合は、`fp_tuner.provider` を `http` にし、Bridge の URL（デフォルトは `http://127.0.0.1:18091/propose`）を `fp_tuner.endpoint` に設定します。Bridge とスクリプトはリポジトリにあり、リリースの配布物には含まれません。
 
 Bridge は、Gateway からのリクエストをコマンドの標準入力に渡し、標準出力の JSON を Gateway に返します。
 
@@ -216,9 +247,9 @@ Bridge は、Gateway からのリクエストをコマンドの標準入力に�
 - スクリプト: `scripts/fp_tuner_provider_openai.sh`
 - 必須環境変数:
   - `FP_TUNER_OPENAI_API_KEY`、または `OPENAI_API_KEY`
-  - `FP_TUNER_OPENAI_MODEL`、または `OPENAI_MODEL`、またはプロバイダーへ送るリクエストの `model`
+  - `FP_TUNER_OPENAI_MODEL`、または `OPENAI_MODEL`、またはプロバイダーへ送るリクエストの `model`（`fp_tuner.model`）
 - 任意環境変数:
-  - `FP_TUNER_OPENAI_EFFORT`、モデルの推論の深さ（`low`、`medium`、`high` など）。使える値はモデルによって異なります。指定しなければ送信せず、モデルの既定値になります
+  - `FP_TUNER_OPENAI_EFFORT`、モデルの推論の深さ（`low`、`medium`、`high` など）。指定しなければ `fp_tuner.effort` の値を使います。どちらも無ければ送信せず、モデルの既定値になります
   - `FP_TUNER_OPENAI_API_TYPE`、デフォルトは `responses`、または `chat`
   - `FP_TUNER_OPENAI_BASE_URL`、デフォルトは `https://api.openai.com/v1`
   - `FP_TUNER_OPENAI_ENDPOINT`、エンドポイント URL 全体を上書き
@@ -231,7 +262,7 @@ Bridge は、Gateway からのリクエストをコマンドの標準入力に�
   - `FP_TUNER_CLAUDE_API_KEY`、または `ANTHROPIC_API_KEY`
 - 任意環境変数:
   - `FP_TUNER_CLAUDE_MODEL`、または `ANTHROPIC_MODEL`、またはプロバイダーへ送るリクエストの `model`。どれも無ければ `claude-sonnet-5-6` を使います
-  - `FP_TUNER_CLAUDE_EFFORT`、モデルの推論の深さ（`low`、`medium`、`high` など）。使える値はモデルによって異なります。指定しなければ送信せず、モデルの既定値になります
+  - `FP_TUNER_CLAUDE_EFFORT`、モデルの推論の深さ（`low`、`medium`、`high` など）。指定しなければ `fp_tuner.effort` の値を使います。どちらも無ければ送信せず、モデルの既定値になります
   - `FP_TUNER_CLAUDE_BASE_URL`、デフォルトは `https://api.anthropic.com`
   - `FP_TUNER_CLAUDE_ENDPOINT`、エンドポイント URL 全体を上書き。デフォルトは `/v1/messages`
   - `FP_TUNER_CLAUDE_API_VERSION`、デフォルトは `2023-06-01`

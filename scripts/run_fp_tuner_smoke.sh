@@ -1,15 +1,16 @@
 #!/usr/bin/env bash
 # Runs FP Tuner end to end on a Gateway of its own: CRS blocks a request, the
-# bridge and a provider script propose an exclusion, it is approved and applied,
-# and the request passes while an attack stays blocked. A mock answers for the LLM
-# unless FP_TUNER_SMOKE_LIVE=1.
+# provider proposes an exclusion, it is approved and applied, and the request passes
+# while an attack stays blocked. A mock answers for the LLM unless
+# FP_TUNER_SMOKE_LIVE=1. The providers claude and openai are those of the Gateway,
+# and bridge runs the Claude script behind the command bridge.
 set -euo pipefail
 
 ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 
 FP_TUNER_SMOKE_SKIP_BUILD="${FP_TUNER_SMOKE_SKIP_BUILD:-0}"
 FP_TUNER_SMOKE_LIVE="${FP_TUNER_SMOKE_LIVE:-0}"
-FP_TUNER_SMOKE_PROVIDERS="${FP_TUNER_SMOKE_PROVIDERS:-claude openai}"
+FP_TUNER_SMOKE_PROVIDERS="${FP_TUNER_SMOKE_PROVIDERS:-claude openai bridge}"
 FP_TUNER_SMOKE_PORT="${FP_TUNER_SMOKE_PORT:-19096}"
 FP_TUNER_SMOKE_UPSTREAM_PORT="${FP_TUNER_SMOKE_UPSTREAM_PORT:-18086}"
 FP_TUNER_SMOKE_BRIDGE_PORT="${FP_TUNER_SMOKE_BRIDGE_PORT:-18087}"
@@ -148,29 +149,72 @@ PY
 }
 
 start_bridge() {
-  local provider="$1"
-  stop_process "${BRIDGE_PID}"
   (
     if [[ "${FP_TUNER_SMOKE_LIVE}" != "1" ]]; then
       export FP_TUNER_CLAUDE_API_KEY="mock" FP_TUNER_CLAUDE_BASE_URL="http://127.0.0.1:${FP_TUNER_SMOKE_LLM_PORT}"
-      export FP_TUNER_OPENAI_API_KEY="mock" FP_TUNER_OPENAI_BASE_URL="http://127.0.0.1:${FP_TUNER_SMOKE_LLM_PORT}/v1"
-      export FP_TUNER_OPENAI_MODEL="mock" FP_TUNER_OPENAI_API_TYPE="responses"
-      unset FP_TUNER_CLAUDE_ENDPOINT FP_TUNER_OPENAI_ENDPOINT
+      unset FP_TUNER_CLAUDE_ENDPOINT
     fi
     FP_TUNER_BRIDGE_PORT="${FP_TUNER_SMOKE_BRIDGE_PORT}" \
     FP_TUNER_BRIDGE_MODE="command" \
-    FP_TUNER_BRIDGE_COMMAND="'${ROOT_DIR}/scripts/fp_tuner_provider_${provider}.sh'" \
+    FP_TUNER_BRIDGE_COMMAND="'${ROOT_DIR}/scripts/fp_tuner_provider_claude.sh'" \
     exec python3 "${ROOT_DIR}/scripts/fp_tuner_provider_bridge.py"
   ) >"${RUNTIME_DIR}/bridge.log" 2>&1 &
   BRIDGE_PID="$!"
   wait_for_http_code "200" "http://127.0.0.1:${FP_TUNER_SMOKE_BRIDGE_PORT}/healthz" || fail "the bridge did not start"
 }
 
+start_gateway() {
+  stop_process "${SERVER_PID}"
+  (cd "${RUNTIME_DIR}" && exec "${ROOT_DIR}/bin/tukuyomi") >>"${RUNTIME_DIR}/gateway.log" 2>&1 &
+  SERVER_PID="$!"
+  wait_for_http_code "200" "http://127.0.0.1:${FP_TUNER_SMOKE_PORT}/healthz" || fail "the Gateway did not start"
+}
+
+# select_provider <provider>: saves the settings as the Settings screen does and
+# restarts the Gateway. The key stays out of the arguments of the commands.
+select_provider() {
+  local provider="$1" settings code
+  export SMOKE_KEY="" SMOKE_ENDPOINT="" SMOKE_MODEL=""
+  case "$1" in
+    claude)
+      SMOKE_KEY="${FP_TUNER_CLAUDE_API_KEY:-mock}"
+      SMOKE_ENDPOINT="http://127.0.0.1:${FP_TUNER_SMOKE_LLM_PORT}/v1/messages"
+      SMOKE_MODEL="${FP_TUNER_CLAUDE_MODEL:-}"
+      ;;
+    openai)
+      SMOKE_KEY="${FP_TUNER_OPENAI_API_KEY:-mock}"
+      SMOKE_ENDPOINT="http://127.0.0.1:${FP_TUNER_SMOKE_LLM_PORT}/v1/responses"
+      SMOKE_MODEL="${FP_TUNER_OPENAI_MODEL:-}"
+      ;;
+    bridge)
+      provider="http"
+      SMOKE_ENDPOINT="http://127.0.0.1:${FP_TUNER_SMOKE_BRIDGE_PORT}/propose"
+      ;;
+  esac
+  if [[ "${FP_TUNER_SMOKE_LIVE}" == "1" && "${provider}" != "http" ]]; then
+    SMOKE_ENDPOINT=""
+  fi
+
+  proxy_api_login_session
+  proxy_api_set_admin_auth_args
+  settings="$(curl -fsS "${PROXY_ADMIN_AUTH_ARGS[@]}" "${PROXY_API_URL}/settings/listener-admin")"
+  code="$(jq --arg provider "${provider}" '
+      .config.fp_tuner += {provider: $provider, api_key: env.SMOKE_KEY, endpoint: env.SMOKE_ENDPOINT, model: env.SMOKE_MODEL}
+      | {config: .config}' <<<"${settings}" |
+    curl -sS -o "${response}" -w "%{http_code}" "${PROXY_ADMIN_AUTH_ARGS[@]}" \
+      -H "If-Match: $(jq -r '.etag' <<<"${settings}")" -H "Content-Type: application/json" \
+      -X PUT --data @- "${PROXY_API_URL}/settings/listener-admin")"
+  [[ "${code}" == "200" ]] || fail "save the settings of ${provider}: status=${code} $(cat "${response}")"
+  unset SMOKE_KEY SMOKE_ENDPOINT SMOKE_MODEL
+  start_gateway
+  proxy_api_login_session
+}
+
 for name in curl jq make python3; do
   need_cmd "${name}"
 done
 for provider in ${FP_TUNER_SMOKE_PROVIDERS}; do
-  [[ -x "${ROOT_DIR}/scripts/fp_tuner_provider_${provider}.sh" ]] || fail "unknown provider: ${provider}"
+  [[ "${provider}" =~ ^(claude|openai|bridge)$ ]] || fail "unknown provider: ${provider}"
 done
 
 if [[ "${FP_TUNER_SMOKE_SKIP_BUILD}" != "1" ]]; then
@@ -184,10 +228,8 @@ mkdir -p "${RUNTIME_DIR}"/{conf,db,audit,cache/response,data/tmp,data/scheduled-
 touch "${RUNTIME_DIR}/conf/crs-disabled.conf"
 jq --arg listen_addr ":${FP_TUNER_SMOKE_PORT}" \
   --arg session_secret "$(od -An -N32 -tx1 /dev/urandom | tr -d ' \n')" \
-  --arg endpoint "http://127.0.0.1:${FP_TUNER_SMOKE_BRIDGE_PORT}/propose" \
   '.server.listen_addr = $listen_addr
-   | .admin.session_secret = $session_secret
-   | .fp_tuner.endpoint = $endpoint' \
+   | .admin.session_secret = $session_secret' \
   "${ROOT_DIR}/data/conf/config.json" >"${RUNTIME_DIR}/conf/config.json"
 
 # Settings of the checkout must not lead the smoke to another DB.
@@ -212,9 +254,7 @@ wait_for_http_code "200" "http://127.0.0.1:${FP_TUNER_SMOKE_UPSTREAM_PORT}/healt
 if [[ "${FP_TUNER_SMOKE_LIVE}" != "1" ]]; then
   start_mock_llm
 fi
-(cd "${RUNTIME_DIR}" && exec "${ROOT_DIR}/bin/tukuyomi") >"${RUNTIME_DIR}/gateway.log" 2>&1 &
-SERVER_PID="$!"
-wait_for_http_code "200" "http://127.0.0.1:${FP_TUNER_SMOKE_PORT}/healthz" || fail "the Gateway did not start"
+start_gateway
 
 # shellcheck source=./lib/proxy_api.sh
 source "${ROOT_DIR}/scripts/lib/proxy_api.sh"
@@ -241,7 +281,10 @@ latest='{"target_path": "tukuyomi.conf"}'
 
 for provider in ${FP_TUNER_SMOKE_PROVIDERS}; do
   log "provider ${provider}: block, propose, approve, apply"
-  start_bridge "${provider}"
+  if [[ "${provider}" == "bridge" ]]; then
+    start_bridge
+  fi
+  select_provider "${provider}"
   host="my-shop.${provider}.example.com"
 
   expect_status "attack" 403 "${host}" "${path}" "${argument}" "${attack}"

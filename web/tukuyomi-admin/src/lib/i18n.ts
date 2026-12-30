@@ -30,6 +30,16 @@ const JA_STRINGS: Record<string, string> = {
   "Bot Defense": "Bot Defense",
   "Semantic Security": "Semantic Security",
   "FP Tuner": "FP Tuner",
+  "FP Tuner Provider": "FP Tuner のプロバイダー",
+  "HTTP endpoint (bridge)": "HTTP エンドポイント（Bridge）",
+  "FP Tuner API Key": "FP Tuner の API キー",
+  "FP Tuner Endpoint": "FP Tuner のエンドポイント",
+  "Leave blank for the official API. Set the full URL only for a compatible server.":
+    "公式の API を使う場合は空欄にします。互換サーバーを使う場合だけ、URL 全体を入力します。",
+  "FP Tuner Model": "FP Tuner のモデル",
+  "FP Tuner Effort": "FP Tuner の推論の深さ（effort）",
+  "How much the model reasons, such as low, medium or high. The levels differ by model. Leave blank for the default of the model.":
+    "モデルの推論の深さです。low、medium、high などを指定します。使える値はモデルによって異なります。空欄の場合は、モデルの既定値になります。",
   "Cache Rules": "Cache Rules",
   "Proxy Rules": "Proxy Rules",
   Sites: "Sites",

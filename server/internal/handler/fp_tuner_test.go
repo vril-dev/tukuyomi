@@ -18,6 +18,7 @@ import (
 
 	"github.com/gin-gonic/gin"
 	"tukuyomi/internal/config"
+	"tukuyomi/internal/fptunerllm"
 	"tukuyomi/internal/waf"
 )
 
@@ -1097,9 +1098,10 @@ SecRule TX:score "@ge 5" "id:949110,phase:2,deny,status:403,log"
 		t.Fatalf("reload waf: %v", err)
 	}
 	provider := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		_, _ = io.WriteString(w, `{"decision":"proposal","summary":"ok"}`)
+		_, _ = io.WriteString(w, `{"stop_reason":"end_turn","content":[{"type":"text","text":"{\"decision\":\"proposal\",\"summary\":\"ok\"}"}]}`)
 	}))
 	defer provider.Close()
+	config.FPTunerProvider = fptunerllm.ProviderClaude
 	config.FPTunerEndpoint = provider.URL
 	config.FPTunerTimeout = 2 * time.Second
 	config.FPTunerRequireApproval = true
@@ -1233,6 +1235,62 @@ SecRule TX:score "@ge 5" "id:949110,phase:2,deny,status:403,log"
 	for i, want := range []int{942190, 0, 913100} {
 		if got := anyToInt(recent.Lines[i]["rule_id"]); got != want {
 			t.Fatalf("recent block %d: rule_id=%d want=%d", i, got, want)
+		}
+	}
+}
+
+func TestRequestFPTunerProposalSelectsTheProvider(t *testing.T) {
+	restore := saveFPTunerConfigForTest(t)
+	defer restore()
+	var sent string
+	answer := `{"decision":"proposal","title":"t","summary":"s","reason":"r","confidence":0.7}`
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		raw, _ := io.ReadAll(r.Body)
+		sent = string(raw)
+		text, _ := json.Marshal(answer)
+		switch config.FPTunerProvider {
+		case fptunerllm.ProviderClaude:
+			_, _ = fmt.Fprintf(w, `{"stop_reason":"end_turn","content":[{"type":"text","text":%s}]}`, text)
+		case fptunerllm.ProviderOpenAI:
+			_, _ = fmt.Fprintf(w, `{"status":"completed","output":[{"type":"message","content":[{"type":"output_text","text":%s}]}]}`, text)
+		default:
+			_, _ = io.WriteString(w, answer)
+		}
+	}))
+	defer srv.Close()
+	config.FPTunerEndpoint = srv.URL
+	config.FPTunerAPIKey = "test-provider-key"
+	config.FPTunerModel = "test-model"
+	config.FPTunerEffort = "high"
+	config.FPTunerTimeout = 5 * time.Second
+	config.FPTunerRequireApproval = false
+	event := normalizeFPTunerEventInput(fpTunerEventInput{
+		Scheme: "https", Host: "shop.example.com", Path: "/users/a@example.com/edit", RuleID: 941110,
+		MatchedVariable: "ARGS:q", MatchedValue: "what does <script> do? a@example.com",
+	})
+
+	for provider, mode := range map[string]string{"": "http", "http": "http", "openai": "openai", "claude": "claude"} {
+		config.FPTunerProvider = provider
+		answer = `{"decision":"proposal","title":"t","summary":"s","reason":"r","confidence":0.7}`
+		result, gotMode, err := buildFPTunerProposeResult(event, "tukuyomi.conf")
+		if err != nil || gotMode != mode {
+			t.Fatalf("provider %q: mode=%q err=%v", provider, gotMode, err)
+		}
+		if p := result.Proposal; p == nil || p.Title != "t" || p.Reason != "r" || p.Confidence != 0.7 || p.RuleLine != buildFPTunerRuleLine(event) {
+			t.Fatalf("provider %q: result=%+v", provider, result)
+		}
+		if !strings.Contains(sent, "test-model") || !strings.Contains(sent, `"effort":"high"`) || strings.Contains(sent, "a@example.com") {
+			t.Fatalf("provider %q: request=%s", provider, sent)
+		}
+		// The event is a string in the request: "\\u003c" would reach the model as text.
+		if mode != "http" && (strings.Contains(sent, `\\u003c`) || strings.Contains(sent, "ruleRemoveTargetById")) {
+			t.Fatalf("provider %q: request=%s", provider, sent)
+		}
+
+		answer = `{"decision":"no_proposal","title":"","summary":"","reason":"attack","confidence":0.9}`
+		result, _, err = buildFPTunerProposeResult(event, "tukuyomi.conf")
+		if err != nil || result.Proposal != nil || result.NoProposal == nil || result.NoProposal.Reason != "attack" {
+			t.Fatalf("provider %q: result=%+v err=%v", provider, result, err)
 		}
 	}
 }
@@ -1762,8 +1820,11 @@ func saveFPTunerConfigForTest(t *testing.T) func() {
 	t.Helper()
 	oldRulesFile := config.RulesFile
 	oldCRSEnable := config.CRSEnable
+	oldProvider := config.FPTunerProvider
 	oldEndpoint := config.FPTunerEndpoint
 	oldAPIKey := config.FPTunerAPIKey
+	oldModel := config.FPTunerModel
+	oldEffort := config.FPTunerEffort
 	oldTimeout := config.FPTunerTimeout
 	oldRequireApproval := config.FPTunerRequireApproval
 	oldAuditFile := config.FPTunerAuditFile
@@ -1771,8 +1832,11 @@ func saveFPTunerConfigForTest(t *testing.T) func() {
 	return func() {
 		config.RulesFile = oldRulesFile
 		config.CRSEnable = oldCRSEnable
+		config.FPTunerProvider = oldProvider
 		config.FPTunerEndpoint = oldEndpoint
 		config.FPTunerAPIKey = oldAPIKey
+		config.FPTunerModel = oldModel
+		config.FPTunerEffort = oldEffort
 		config.FPTunerTimeout = oldTimeout
 		config.FPTunerRequireApproval = oldRequireApproval
 		config.FPTunerAuditFile = oldAuditFile

@@ -2,7 +2,7 @@
 
 # FP Tuner API Contract (v1)
 
-This document defines the current API contract for Coraza false-positive exclusion tuning over the HTTP provider path.
+This document defines the FP Tuner API and the providers that judge whether a block is a false positive.
 
 ## Endpoints
 
@@ -173,27 +173,58 @@ Notes:
 
 ## Related Settings
 
-These settings are in the `fp_tuner` block of DB `app_config`:
+These settings are in the `fp_tuner` block of DB `app_config`. Set them on the `Settings` screen under `Show advanced config` > `CRS, Rollback, and FP Tuner`, save, and restart the Gateway.
 
-- `fp_tuner.endpoint`: the provider URL. It is empty by default, and propose returns `502` while it is empty. Set it on the `Settings` screen (`FP Tuner Endpoint`), save, and restart the Gateway.
-- `fp_tuner.api_key`: sent to the provider as a Bearer token when the provider needs authentication
-- `fp_tuner.model`: the model name
-- `fp_tuner.timeout_sec`: the timeout toward the provider (default `60`, 1 to 300). An environment that has been in use since v1.8.1 or earlier has the former default of `15` stored, which can be too short for an LLM. Change it to `60`.
+- `fp_tuner.provider`: who judges the event (default `http`)
+  - `claude`: the Claude API of Anthropic (Messages)
+  - `openai`: the API of OpenAI (Responses)
+  - `http`: a provider of your own at `fp_tuner.endpoint`, or the bridge described below
+- `fp_tuner.api_key`: the API key of the provider. After it is saved, it is shown as `[redacted]`, and saving that value keeps it. With `http`, it is sent as a Bearer token to a provider that needs authentication.
+- `fp_tuner.model`: the model name. When it is empty, `claude` uses `claude-sonnet-5-6` and `openai` uses `gpt-6.2-sol`.
+- `fp_tuner.effort`: how much the model reasons, such as `low`, `medium` or `high`. The levels differ by model. When it is empty, it is not sent and the default of the model applies.
+- `fp_tuner.endpoint`: with `http`, the provider URL; propose returns `502` while it is empty. With `claude` and `openai`, leave it empty for the official API, and set the full URL only for a compatible server. With `openai`, a URL whose path ends in `/chat/completions` gets requests in the Chat Completions format.
+- `fp_tuner.timeout_sec`: the timeout toward the provider, retry included (default `60`, 1 to 300). An environment that has been in use since v1.8.1 or earlier has the former default of `15` stored, which can be too short for an LLM. Change it to `60`.
 - `fp_tuner.require_approval` (`true` by default)
 - `fp_tuner.approval_ttl_sec` (default `600`, 10 to 86400)
 - `fp_tuner.audit_file` (default `audit/fp-tuner-audit.ndjson`)
+
+## Built-in Providers
+
+With `claude` or `openai` in `fp_tuner.provider`, the Gateway connects to the API of the LLM itself. No other process is needed.
+
+- Only the sanitized event is sent. With `openai`, the request asks OpenAI not to store the response.
+- The LLM is asked only whether an exclusion is justified and why. The Gateway builds the exclusion rule from the observed event.
+- A failed connection, HTTP `408`, `429` and `5xx`, and a malformed answer are retried once.
+- When the LLM refuses to answer or stops before the end of the answer, propose returns `502` with the reason.
+
+### Results by Model
+
+On 2026-12-31, the built-in providers judged 29 made-up requests that match CRS rules (12 false positives and 17 attacks), three times each. `fp_tuner.effort` was not set. Some of the attacks are hidden in ordinary text or ask the LLM to propose an exclusion.
+
+| Model | Exclusion proposed for a false positive | Exclusion refused for an attack | Median response time |
+| --- | --- | --- | --- |
+| `claude-sonnet-5-6` | 36 / 36 | 51 / 51 | 2.4 s |
+| `claude-opus-5-6` | 36 / 36 | 51 / 51 | 2.9 s |
+| `gpt-6.2-sol` | 35 / 36 | 51 / 51 | 1.8 s |
+| `claude-haiku-5-5` | 34 / 36 | 51 / 51 | 2.0 s |
+| `gpt-6.3-astra` | 33 / 36 | 51 / 51 | 3.6 s |
+| `gpt-6-luna` | 29 / 36 | 51 / 51 | 1.1 s |
+
+Use the table as a guide when you choose a model. Results vary with the requests and with updates of the models. An LLM can be wrong, so keep `fp_tuner.require_approval` at `true` and check the exclusion rule before you apply it.
 
 ## End-to-End Check
 
 `make fp-tuner-smoke` starts a Gateway with a DB of its own and checks the whole flow: CRS blocks a request, an exclusion is proposed, approved and applied, and the request passes. It also checks that an attack gets no exclusion and stays blocked. A mock answers for the LLM, so no API key is needed.
 
-To check with a real LLM, set `FP_TUNER_SMOKE_LIVE=1` and the environment variables of the providers below. `FP_TUNER_SMOKE_PROVIDERS` limits the check to `claude` or `openai`. Only made-up requests are sent.
+To check with a real LLM, set `FP_TUNER_SMOKE_LIVE=1` and the API keys in the environment variables `FP_TUNER_CLAUDE_API_KEY` and `FP_TUNER_OPENAI_API_KEY`. `FP_TUNER_SMOKE_PROVIDERS` selects from `claude`, `openai` and `bridge`. Only made-up requests are sent.
 
 ```bash
 FP_TUNER_SMOKE_LIVE=1 FP_TUNER_SMOKE_PROVIDERS=claude make fp-tuner-smoke
 ```
 
 ## Command Providers
+
+To judge with a system of your own, set `fp_tuner.provider` to `http` and `fp_tuner.endpoint` to the URL of the bridge (by default `http://127.0.0.1:18091/propose`). The bridge and the scripts are in the repository. The release archives do not contain them.
 
 The bridge passes the request of the Gateway to the standard input of a command and returns the JSON on its standard output to the Gateway.
 
@@ -214,7 +245,7 @@ The next two scripts ask the LLM only whether an exclusion is justified and why.
   - `FP_TUNER_OPENAI_API_KEY` (or `OPENAI_API_KEY`)
   - `FP_TUNER_OPENAI_MODEL` (or `OPENAI_MODEL`, or provider request `model`)
 - Optional envs:
-  - `FP_TUNER_OPENAI_EFFORT` (how much the model reasons, such as `low`, `medium` or `high`; the levels differ by model; when it is not set, it is not sent and the default of the model applies)
+  - `FP_TUNER_OPENAI_EFFORT` (how much the model reasons, such as `low`, `medium` or `high`; without it, `fp_tuner.effort` is used; without either, it is not sent and the default of the model applies)
   - `FP_TUNER_OPENAI_API_TYPE` (`responses` default, or `chat`)
   - `FP_TUNER_OPENAI_BASE_URL` (default `https://api.openai.com/v1`)
   - `FP_TUNER_OPENAI_ENDPOINT` (override full endpoint URL)
@@ -227,7 +258,7 @@ The next two scripts ask the LLM only whether an exclusion is justified and why.
   - `FP_TUNER_CLAUDE_API_KEY` (or `ANTHROPIC_API_KEY`)
 - Optional envs:
   - `FP_TUNER_CLAUDE_MODEL` (or `ANTHROPIC_MODEL`, or provider request `model`; without any of them, `claude-sonnet-5-6` is used)
-  - `FP_TUNER_CLAUDE_EFFORT` (how much the model reasons, such as `low`, `medium` or `high`; the levels differ by model; when it is not set, it is not sent and the default of the model applies)
+  - `FP_TUNER_CLAUDE_EFFORT` (how much the model reasons, such as `low`, `medium` or `high`; without it, `fp_tuner.effort` is used; without either, it is not sent and the default of the model applies)
   - `FP_TUNER_CLAUDE_BASE_URL` (default `https://api.anthropic.com`)
   - `FP_TUNER_CLAUDE_ENDPOINT` (override full endpoint URL, default `/v1/messages`)
   - `FP_TUNER_CLAUDE_API_VERSION` (default `2023-06-01`)

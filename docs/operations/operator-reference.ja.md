@@ -32,7 +32,7 @@
 | `proxy` | ロールバック履歴と、プロセス全体のプロキシエンジン制御 |
 | `crs` | CRS 有効化フラグ |
 | `storage` | DB のみのランタイムストア（`sqlite`、`mysql`、`pgsql`）、保持期間、同期間隔、ログファイルローテーションの上限 |
-| `fp_tuner` | 外部プロバイダーのエンドポイント、承認、タイムアウト、監査 |
+| `fp_tuner` | 判断を依頼する AI（OpenAI、Claude、独自のプロバイダー）、承認、タイムアウト、監査 |
 | `request_metadata` | `header` ／ `mmdb` など接続元国の解決方法 |
 | `observability` | OTLP トレーシング設定 |
 

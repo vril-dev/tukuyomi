@@ -7,10 +7,10 @@ Coraza exclusion rules**, and applies them under operator approval.
 
 ![FP Tuner screen](../../images/ui-samples/10-fp-tuner.png)
 
-The contract here is v1: the HTTP-provider Coraza false-positive
-exclusion tuning flow. We cover the Propose and Apply endpoints, the
-approval token, audit trail, related settings, and the OpenAI- /
-Claude-Messages-compatible command providers.
+The contract here is v1 of the Coraza false-positive exclusion tuning flow.
+We cover the Propose and Apply endpoints, the approval token, the audit trail,
+the settings that connect to OpenAI and Claude, and the command providers for a
+system of your own.
 
 ## 8.1 Why FP Tuner exists
 
@@ -243,23 +243,37 @@ Safe-side behaviors of FP Tuner:
 
 ## 8.6 Related settings
 
-To use propose, set the provider URL in `FP Tuner Endpoint`
-(`fp_tuner.endpoint`) on the `Settings` screen, save, and restart the Gateway.
-It is empty by default, and propose returns `502` while it is empty. If the
-provider needs authentication, set `FP Tuner API Key` (`fp_tuner.api_key`) on
-the same screen; it is sent as a Bearer token. `fp_tuner.model` is the model
-name and `fp_tuner.timeout_sec` is the timeout toward the provider (default
-60 seconds, 1 to 300). An environment that has been in use since v1.8.1 or
-earlier has the former default of 15 seconds stored, which can be too short for
-an LLM. Change it to 60 seconds.
+To use propose, set the AI that judges the event on the `Settings` screen. Open
+`Show advanced config`, fill in the following values under `CRS, Rollback, and
+FP Tuner`, save, and restart the Gateway.
 
-To use the OpenAI or Claude scripts in §8.8, start
-`scripts/fp_tuner_provider_bridge.py` with `FP_TUNER_BRIDGE_MODE=command` and
-`FP_TUNER_BRIDGE_COMMAND` set to the script, set the environment variables of
-§8.8.1 or §8.8.2 in the same environment, and set the bridge URL (by default
-`http://127.0.0.1:18091/propose`) as the endpoint. Without
-`FP_TUNER_BRIDGE_MODE=command` the bridge runs in its fixture mode and does not
-call the script.
+| Setting | Default | Purpose |
+|---|---|---|
+| `fp_tuner.provider` | `http` | `claude` (Claude API), `openai` (OpenAI API) or `http` (a provider of your own) |
+| `fp_tuner.api_key` | empty | API key of the provider. It is shown as `[redacted]` after it is saved, and saving that value keeps it |
+| `fp_tuner.model` | empty | Model name. When empty, `claude` uses `claude-sonnet-5-6` and `openai` uses `gpt-6.2-sol` |
+| `fp_tuner.effort` | empty | How much the model reasons, such as `low`, `medium` or `high`. When empty, the default of the model applies |
+| `fp_tuner.endpoint` | empty | With `http`, the provider URL (required). With `claude` and `openai`, the full URL of a compatible server only |
+| `fp_tuner.timeout_sec` | `60` | Timeout toward the provider, retry included (seconds, 1 to 300) |
+
+With `claude` or `openai`, the Gateway connects to the API of the LLM itself.
+No other process is needed. Only the sanitized event is sent, and the LLM is
+asked only whether an exclusion is justified and why. **The Gateway builds the
+rule from the event**, so a rule written by an LLM is never applied.
+
+Start with the default model. In a test on 2026-12-31 with 29 made-up requests,
+judged three times each, all six models of OpenAI and Claude refused every
+exclusion for an attack. They proposed an exclusion for 81 to 100% of the false
+positives, depending on the model. `docs/operations/fp-tuner-api.md` has the
+results by model. An LLM can be wrong, so **check the rule before you approve
+it**, as before.
+
+An environment that has been in use since v1.8.1 or earlier has the former
+default of 15 seconds stored in `fp_tuner.timeout_sec`, which can be too short
+for an LLM. Change it to 60 seconds.
+
+To judge with a system of your own, choose `http` and set the URL of the bridge
+in §8.8, or of your own provider, as the endpoint.
 
 The approval and audit settings are the following three, in the `fp_tuner`
 block of DB `app_config`:
@@ -287,7 +301,7 @@ make fp-tuner-smoke
 ```
 
 To check with a real LLM, set `FP_TUNER_SMOKE_LIVE=1` and the environment
-variables of §8.8.1 or §8.8.2. Only made-up requests are sent.
+variables `FP_TUNER_CLAUDE_API_KEY` and `FP_TUNER_OPENAI_API_KEY`. Only made-up requests are sent.
 
 ```bash
 FP_TUNER_SMOKE_LIVE=1 FP_TUNER_SMOKE_PROVIDERS=claude make fp-tuner-smoke
@@ -295,9 +309,14 @@ FP_TUNER_SMOKE_LIVE=1 FP_TUNER_SMOKE_PROVIDERS=claude make fp-tuner-smoke
 
 ## 8.8 Command providers
 
-Beyond HTTP providers, **command-based providers** can also be wired
-in. The minimal contract is "start a single shell command, send the
-request on stdin, read the response on stdout".
+With `fp_tuner.provider` set to `http`, a system of your own can be wired in
+as a **command-based provider**. The minimal contract is "start a single
+shell command, send the request on stdin, read the response on stdout".
+
+Start the bridge with `FP_TUNER_BRIDGE_MODE=command` and
+`FP_TUNER_BRIDGE_COMMAND`, and set its URL (by default
+`http://127.0.0.1:18091/propose`) as the endpoint. The bridge and the scripts
+are in the repository. The release archives do not contain them.
 
 Components:
 
@@ -331,8 +350,7 @@ or any compatible LLM gateway) is shipped:
     `model`)
 - Optional env:
   - `FP_TUNER_OPENAI_EFFORT` (how much the model reasons, such as `low`,
-    `medium` or `high`; when it is not set, the default of the model
-    applies)
+    `medium` or `high`; without it, `fp_tuner.effort` is used)
   - `FP_TUNER_OPENAI_API_TYPE` (default `responses`, or `chat`)
   - `FP_TUNER_OPENAI_BASE_URL` (default `https://api.openai.com/v1`)
   - `FP_TUNER_OPENAI_ENDPOINT` (override the full endpoint URL)
@@ -350,8 +368,7 @@ shipped:
   - `FP_TUNER_CLAUDE_MODEL` (or `ANTHROPIC_MODEL`, or the request's
     `model`; without any of them, `claude-sonnet-5-6` is used)
   - `FP_TUNER_CLAUDE_EFFORT` (how much the model reasons, such as `low`,
-    `medium` or `high`; when it is not set, the default of the model
-    applies)
+    `medium` or `high`; without it, `fp_tuner.effort` is used)
   - `FP_TUNER_CLAUDE_BASE_URL` (default `https://api.anthropic.com`)
   - `FP_TUNER_CLAUDE_ENDPOINT` (override the full endpoint URL;
     default `/v1/messages`)
@@ -373,8 +390,8 @@ chapter.
   the operator approves, and the system applies**.
 - The propose / apply pair is hardened by **a strict allowlist, an
   approval token, and an audit log**.
-- Providers are pluggable via a command-provider format — OpenAI,
-  Claude, and so on.
+- The Gateway connects to OpenAI and Claude itself, and a provider of your
+  own can take their place.
 - The safe-side defaults are `simulate=true` and
   `fp_tuner.require_approval=true`.
 

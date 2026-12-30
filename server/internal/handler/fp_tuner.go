@@ -2,6 +2,7 @@ package handler
 
 import (
 	"bytes"
+	"context"
 	"crypto/rand"
 	"crypto/sha256"
 	"encoding/json"
@@ -22,6 +23,7 @@ import (
 	"github.com/gin-gonic/gin"
 	"tukuyomi/internal/bypassconf"
 	"tukuyomi/internal/config"
+	"tukuyomi/internal/fptunerllm"
 	"tukuyomi/internal/waf"
 	"tukuyomi/internal/wafmatch"
 )
@@ -142,6 +144,7 @@ type fpTunerProposal struct {
 type fpTunerProviderRequest struct {
 	Version     string            `json:"version"`
 	Model       string            `json:"model,omitempty"`
+	Effort      string            `json:"effort,omitempty"`
 	Input       fpTunerEventInput `json:"input"`
 	TargetPath  string            `json:"target_path"`
 	Constraints []string          `json:"constraints"`
@@ -475,6 +478,7 @@ func buildFPTunerProposeResult(event fpTunerEventInput, targetPath string) (fpTu
 	providerReq := fpTunerProviderRequest{
 		Version:    "v1",
 		Model:      strings.TrimSpace(config.FPTunerModel),
+		Effort:     config.FPTunerEffort,
 		Input:      masked,
 		TargetPath: targetPath,
 		Constraints: []string{
@@ -892,8 +896,47 @@ func clampText(v string, max int) string {
 }
 
 func requestFPTunerProposal(req fpTunerProviderRequest) (fpTunerProviderDecision, string, error) {
-	p, err := requestFPTunerProposalHTTP(req)
-	return p, "http", err
+	switch provider := config.FPTunerProvider; provider {
+	case fptunerllm.ProviderOpenAI, fptunerllm.ProviderClaude:
+		p, err := requestFPTunerProposalLLM(provider, req)
+		return p, provider, err
+	default:
+		p, err := requestFPTunerProposalHTTP(req)
+		return p, config.FPTunerProviderHTTP, err
+	}
+}
+
+// requestFPTunerProposalLLM asks the model for the decision only. The caller builds
+// the rule from the event.
+func requestFPTunerProposalLLM(provider string, req fpTunerProviderRequest) (fpTunerProviderDecision, error) {
+	var event bytes.Buffer
+	enc := json.NewEncoder(&event)
+	enc.SetEscapeHTML(false) // the model should see "<script>", not an escape
+	if err := enc.Encode(req.Input); err != nil {
+		return fpTunerProviderDecision{}, err
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), config.FPTunerTimeout)
+	defer cancel()
+	answer, err := fptunerllm.Judge(ctx, fptunerllm.Config{
+		Provider: provider,
+		Endpoint: config.FPTunerEndpoint,
+		APIKey:   config.FPTunerAPIKey,
+		Model:    req.Model,
+		Effort:   req.Effort,
+	}, bytes.TrimSpace(event.Bytes()))
+	if err != nil {
+		return fpTunerProviderDecision{}, err
+	}
+	if answer.Decision != fptunerllm.DecisionProposal {
+		noProposal := normalizeFPTunerNoProposal(fpTunerNoProposal{Reason: answer.Reason, Confidence: answer.Confidence})
+		return fpTunerProviderDecision{NoProposal: &noProposal}, nil
+	}
+	return fpTunerProviderDecision{Proposal: &fpTunerProposal{
+		Title:      answer.Title,
+		Summary:    answer.Summary,
+		Reason:     answer.Reason,
+		Confidence: answer.Confidence,
+	}}, nil
 }
 
 func requestFPTunerProposalHTTP(req fpTunerProviderRequest) (fpTunerProviderDecision, error) {

@@ -9,6 +9,7 @@ import (
 	"github.com/gin-gonic/gin"
 
 	"tukuyomi/internal/config"
+	"tukuyomi/internal/edgeconfigsnapshot"
 	"tukuyomi/internal/serverruntime"
 	"tukuyomi/internal/wafengine"
 )
@@ -244,12 +245,17 @@ type settingsListenerAdminCRSConfig struct {
 }
 
 type settingsListenerAdminFPTunerConfig struct {
-	Endpoint        string `json:"endpoint"`
-	Model           string `json:"model"`
-	TimeoutSec      int    `json:"timeout_sec"`
-	RequireApproval bool   `json:"require_approval"`
-	ApprovalTTLSec  int    `json:"approval_ttl_sec"`
-	AuditFile       string `json:"audit_file"`
+	Provider string `json:"provider"`
+	Endpoint string `json:"endpoint"`
+	// APIKey is read as [redacted]. A request without it, or with that value, keeps
+	// the stored key.
+	APIKey          *string `json:"api_key,omitempty"`
+	Model           string  `json:"model"`
+	Effort          string  `json:"effort"`
+	TimeoutSec      int     `json:"timeout_sec"`
+	RequireApproval bool    `json:"require_approval"`
+	ApprovalTTLSec  int     `json:"approval_ttl_sec"`
+	AuditFile       string  `json:"audit_file"`
 }
 
 type settingsListenerAdminTracingConfig struct {
@@ -615,6 +621,10 @@ func buildRuntimePublicListeners(listeners []config.ServerPublicListener) []sett
 }
 
 func buildSettingsListenerAdminConfig(cfg config.AppConfigFile) settingsListenerAdminConfig {
+	fpTunerAPIKey := ""
+	if cfg.FPTuner.APIKey != "" {
+		fpTunerAPIKey = edgeconfigsnapshot.RedactedValue
+	}
 	return settingsListenerAdminConfig{
 		Server: settingsListenerAdminServerConfig{
 			ListenAddr:                  cfg.Server.ListenAddr,
@@ -810,8 +820,11 @@ func buildSettingsListenerAdminConfig(cfg config.AppConfigFile) settingsListener
 			Enable: cfg.CRS.Enable,
 		},
 		FPTuner: settingsListenerAdminFPTunerConfig{
+			Provider:        cfg.FPTuner.Provider,
 			Endpoint:        cfg.FPTuner.Endpoint,
+			APIKey:          &fpTunerAPIKey,
 			Model:           cfg.FPTuner.Model,
+			Effort:          cfg.FPTuner.Effort,
 			TimeoutSec:      cfg.FPTuner.TimeoutSec,
 			RequireApproval: cfg.FPTuner.RequireApproval,
 			ApprovalTTLSec:  cfg.FPTuner.ApprovalTTLSec,
@@ -975,8 +988,13 @@ func applySettingsListenerAdminConfig(cfg *config.AppConfigFile, next settingsLi
 	cfg.CRS.Enable = next.CRS.Enable
 
 	cfg.FPTuner.Mode = ""
+	cfg.FPTuner.Provider = next.FPTuner.Provider
 	cfg.FPTuner.Endpoint = next.FPTuner.Endpoint
+	if key := next.FPTuner.APIKey; key != nil && *key != edgeconfigsnapshot.RedactedValue {
+		cfg.FPTuner.APIKey = *key
+	}
 	cfg.FPTuner.Model = next.FPTuner.Model
+	cfg.FPTuner.Effort = next.FPTuner.Effort
 	cfg.FPTuner.TimeoutSec = next.FPTuner.TimeoutSec
 	cfg.FPTuner.MockResponseFile = ""
 	cfg.FPTuner.RequireApproval = next.FPTuner.RequireApproval

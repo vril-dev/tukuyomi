@@ -42,7 +42,7 @@ Major blocks:
 | `proxy` | Rollback history and process-wide proxy engine controls |
 | `crs` | CRS enable flag |
 | `storage` | DB-only runtime store (`sqlite` / `mysql` / `pgsql`), retention, sync interval, log file rotation limit |
-| `fp_tuner` | External provider endpoint, approval, timeout, audit |
+| `fp_tuner` | AI that judges a block (OpenAI, Claude or your own provider), approval, timeout, audit |
 | `request_metadata` | Country resolution method (`header` / `mmdb`, etc.) |
 | `observability` | OTLP tracing settings |
 

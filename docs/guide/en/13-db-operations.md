@@ -33,6 +33,15 @@ The current schema version and a dirty flag are recorded in
 `schema_migrations`. The listener and the runtime sync loop **do not
 start** at this point.
 
+MySQL distinguishes case and accents in the names below. For example,
+you can save `PATH` and `Path` as separate environment variables.
+At startup and during `make db-migrate`, tukuyomi checks the columns for
+site, Runtime App and scheduled task names, PHP setting names and environment
+variable names. It sets their collation to `utf8mb4_bin` where needed.
+The change requires permission to run `ALTER TABLE`. The schema version
+stays at 47. The Gateway converts task names to lower case. Two PSGI
+apps or two daemons cannot have names differing only in case.
+
 After migration, install / refresh CRS and import WAF rule assets into
 the DB:
 
@@ -91,6 +100,11 @@ make db-import
   `upstream_runtime`, and PHP-FPM runtime inventory into their
   feature tables.
 - After import, **the DB rows are authoritative**.
+
+Check `vhosts` before importing. Set `mode` wherever you set `runtime_id`.
+If two PSGI apps or two daemons have names differing only in case, rename
+one of them. If validation of `vhosts` fails, settings already imported
+remain in the DB.
 
 To run the import command from outside the bundle root, point
 `WAF_DB_IMPORT_SEED_BUNDLE_FILE` at the config bundle path.

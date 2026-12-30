@@ -144,11 +144,17 @@ data/app-deployments/<app-id>/
 
 複数の論理ルートは、この 1 つの `current` symlink 配下に配置されます。たとえば PHP-FPM package では `public/` を `current/public` に、PSGI package では `app/` と `static/` を `current/app` と `current/static` に割り当てられます。daemon package では `app/` を `current/app` へ割り当てます。Gateway は、対象 Runtime App が期待する Center 管理パスを向いていない場合、deploy と rollback をブロックします。これにより、Center が任意の `document_root` や `app_root` を置き換えることを防ぎます。
 
+Gateway とは別の `run_user` でも、Center から新たに配布したアプリの
+リリースディレクトリに入れます。Gateway はこのディレクトリと、Center から
+インストールする PHP-FPM、PSGI の各バンドルの最上位ディレクトリに `0755` を
+設定します。以前の版で入れなかったリリースも、もう一度配布すると直ります。
+上位のディレクトリの権限は変えないので、`run_user` で入れることを確認してください。
+
 baseline adoption または最初の Center 管理 deploy が成功すると、Gateway は対象 Runtime Apps の参照先を書き換えます。PHP-FPM では、`document_root` が元の `data/runtime-sites/<app-id>/...` 配下から、通常は `data/app-deployments/<app-id>/current/public` へ変わります。PSGI では、`app_root` や `document_root` が対応する `current/<runtime-subpath>` へ変わります。daemon app では、`app_root` が `data/app-deployments/<app-id>/current/app` へ変わり、設定済みの `persistent_paths` は `data/app-deployments/<app-id>/persistent/` 配下の安定ディレクトリへ symlink されます。切り替え後の元 `data/runtime-sites/<app-id>/...` ディレクトリは、初回採用時のソースであり、以後の反映先ではありません。以後の変更は Center へ新しい package をアップロードして配備します。ローカル管理へ戻す場合は、Runtime Apps の参照先を意図的にローカルパスへ戻してください。
 
 baseline adoption が読み取る採用元は、Gateway ローカルの相対パス `data/runtime-sites/` 配下だけです。Center 管理へ採用する前に、対象アプリのソースツリーを `data/runtime-sites/<app-id>/` 配下へ配置してください。
 
-`daemon` Runtime App では、Gateway が supervisor log のライフサイクルも管理します。書き込み中のログは `data/daemon-apps/<app-id>/daemon-supervisor.log` に置かれ、無制限に増えないように圧縮済みアーカイブへローテーションされます。Center と連携していない Gateway は、そのアーカイブをローカルに保持するだけです。Center に承認済みの Gateway は、署名付きステータスポーリングの中で閉じたアーカイブをアップロードします。Center 側では対象デバイスの `Runtime App Deploy` 画面からダウンロードまたは削除できます。書き込み中のログ本体はアップロードしません。
+`daemon` Runtime App では、Gateway が supervisor log のライフサイクルも管理します。書き込み中のログは `data/daemon-apps/<ログのディレクトリ>/daemon-supervisor.log` です。アプリ名に空白などを含むとディレクトリ名にハッシュが付くので、実際のパスは Gateway の `/runtime-apps` で確認してください。Gateway はログを圧縮済みアーカイブへローテーションします。Center と連携していない Gateway は、そのアーカイブをローカルに保持するだけです。Center に承認済みの Gateway は、署名付きステータスポーリングの中で閉じたアーカイブをアップロードします。Center 側では対象デバイスの `Runtime App Deploy` 画面からダウンロードまたは削除できます。書き込み中のログ本体はアップロードしません。
 
 この機能は Center 側の `TUKUYOMI_CENTER_EXPERIMENTAL_APP_DEPLOY_ENABLED` で保護されています。中核となる Gateway / Center 登録経路を変えずに、運用画面から試験機能だけを外せるようにするためです。
 

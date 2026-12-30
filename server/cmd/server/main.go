@@ -146,6 +146,14 @@ func runServerWithConfig(workerReady *workerReadyNotifier, configLoaded bool) {
 			log.Fatalf("[FATAL] failed to initialize runtime apps: %v", err)
 		}
 	}
+	// From here on a signal has to stop the Runtime Apps too, so it waits until
+	// the Gateway has started. Before, it ends the process, which may be waiting
+	// for the database.
+	sigCh, cleanupSignals, err := newServerSignalChannel()
+	if err != nil {
+		log.Fatalf("[FATAL] initialize server signals: %v", err)
+	}
+	defer cleanupSignals()
 	runtimeAppsShutdown := func() {}
 	stopEdgeRefresh := func() {}
 	fatalf := func(format string, args ...any) {
@@ -418,12 +426,6 @@ func runServerWithConfig(workerReady *workerReadyNotifier, configLoaded bool) {
 		log.Printf("[SERVER] systemd socket activation enabled fds=%d", len(activation.fds))
 	}
 	lifecycle := newManagedServerLifecycle(config.ServerGracefulShutdownTimeout)
-	sigCh, cleanupSignals, err := newServerSignalChannel()
-	if err != nil {
-		fatalf("[FATAL] initialize server signals: %v", err)
-	}
-	defer cleanupSignals()
-
 	publicSrv := &handler.NativeHTTP1Server{
 		Handler:           publicHandler,
 		ReadTimeout:       config.ServerReadTimeout,

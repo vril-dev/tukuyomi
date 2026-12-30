@@ -61,6 +61,12 @@ data/app-deployments/<app-id>/current
 
 PHP-FPM では、通常 package 内の `public/` を `current/public` へ配置します。PSGI では、`app/` と `static/` を同じ `current` release 配下の別パスへ割り当てる運用ができます。daemon app では、`app/` を `current/app` へ割り当てます。Gateway は、対象 Runtime App が期待する Center 管理パスを向いていない場合、deploy と rollback をブロックします。これにより、Center が任意のディレクトリを置き換えることを防ぎます。
 
+Gateway とは別の `run_user` でも、Center から新たに配布したアプリの
+リリースディレクトリに入れます。Gateway はこのディレクトリと、Center から
+インストールする PHP-FPM、PSGI の各バンドルの最上位ディレクトリに `0755` を
+設定します。以前の版で入れなかったリリースも、もう一度配布すると直ります。
+上位のディレクトリの権限は変えないので、`run_user` で入れることを確認してください。
+
 baseline adoption（初回採用）または最初の Center 管理 deploy が成功すると、Gateway は対象 Runtime Apps の参照先を書き換えます。PHP-FPM では、`document_root` が元の `data/runtime-sites/<app-id>/...` 配下から、通常は次のパスへ変わります。
 
 ```text

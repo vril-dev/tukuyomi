@@ -81,6 +81,9 @@ func repairEmbeddedDBSchemaCompatibility(db *sql.DB, driver string) error {
 	if err := repairRuntimeAssignmentArtifactForeignKey(db, driver); err != nil {
 		return err
 	}
+	if err := repairRuntimeNameCollations(db, driver); err != nil {
+		return err
+	}
 	return nil
 }
 
@@ -182,6 +185,34 @@ SELECT COUNT(*)
 	}
 	if _, err := db.Exec(`ALTER TABLE ` + tableName + ` DROP CONSTRAINT IF EXISTS ` + constraintName); err != nil {
 		return fmt.Errorf("repair %s.%s constraint: %w", tableName, constraintName, err)
+	}
+	return nil
+}
+
+// MySQL's default collation can merge distinct names and environment keys.
+func repairRuntimeNameCollations(db *sql.DB, driver string) error {
+	if driver != logStatsDBDriverMySQL {
+		return nil
+	}
+	for _, tableName := range []string{
+		"sites", "vhosts", "vhost_php_values", "vhost_php_admin_values",
+		"scheduled_tasks", "scheduled_task_env", "vhost_psgi_env",
+	} {
+		var collation string
+		if err := db.QueryRow(`
+SELECT collation_name
+  FROM information_schema.columns
+ WHERE table_schema = DATABASE()
+   AND table_name = ?
+   AND column_name = 'name'`, tableName).Scan(&collation); err != nil {
+			return fmt.Errorf("inspect %s.name collation: %w", tableName, err)
+		}
+		if collation == "utf8mb4_bin" {
+			continue
+		}
+		if _, err := db.Exec(`ALTER TABLE ` + tableName + ` MODIFY COLUMN name VARCHAR(191) CHARACTER SET utf8mb4 COLLATE utf8mb4_bin NOT NULL`); err != nil {
+			return fmt.Errorf("repair %s.name collation: %w", tableName, err)
+		}
 	}
 	return nil
 }

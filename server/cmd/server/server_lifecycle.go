@@ -13,6 +13,8 @@ import (
 	"sync/atomic"
 	"syscall"
 	"time"
+
+	"tukuyomi/internal/handler"
 )
 
 type managedServerLifecycle struct {
@@ -113,6 +115,7 @@ func (l *managedServerLifecycle) wait(sigCh <-chan os.Signal) error {
 }
 
 func (l *managedServerLifecycle) shutdown() error {
+	handler.BeginRuntimeAppShutdown()
 	l.shuttingDown.Store(true)
 	ctx, cancel := context.WithTimeout(context.Background(), l.shutdownTimeout)
 	defer cancel()

@@ -33,9 +33,14 @@ PHP-FPM が `runtime_id` 単位で master を持ち、その下に複数 vhost �
 ごとに行いたいことを考えての設計差分です。
 
 process の名前には app の名前を小文字にしたものを使うため、大文字と小文字の
-違いだけの名前を持つ PSGI app は 2 つ登録できません。検証と保存で拒否します。
+違いだけの名前を持つ PSGI app は 2 つ登録できません。検証、保存、ロールバック、
+`make db-import` で拒否します。
 保存済みの設定にすでにある場合、読み込みはできますが、どちらかの名前を変える
 まで保存できません。
+
+設定ファイルで PSGI の `runtime_id` を指定するときは、`mode` を `psgi` に
+してください。Gateway は環境変数の値を含む `process.json` をランタイムの
+ディレクトリに権限 `0600` で書き込みます。
 
 ## 11.2　Movable Type の形
 
@@ -70,6 +75,9 @@ tukuyomi の役割は、
   表示**
 
 までです。`mt-config.cgi` のミスは Starman の起動時に出るログで追います。
+
+起動エラーに表示されるパスでは、先頭の `/app/` は省略されます。
+`sites/app/site.psgi` のように途中にある `app` はそのまま表示されます。
 
 公開 traffic の routing は、PHP-FPM と同じ形になります。すなわち、
 **`Proxy Rules > Upstreams` に `psgi://<hostname>:<listen_port>` の upstream
@@ -118,6 +126,10 @@ process の状態が `restart_limited` になり、その 1 分が過ぎてか�
 次の起動を待っている process には `make psgi-reload` も同じように働きますが、
 `make psgi-down` で止めた process は起動しません。Starman の出力は、runtime の
 ディレクトリにある `starman-supervisor.log` に残ります。
+
+このログの権限は `0640` です。`0644` のログも次に書き込み用に開くと
+`0640` になります。`0600` のログはそのままです。別のユーザーでログを
+収集するときは、所有グループと読み取り権限を確認してください。
 
 ## 11.4　Build
 

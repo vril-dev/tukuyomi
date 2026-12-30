@@ -812,6 +812,22 @@ same descriptors. `SIGTERM` / `SIGINT` /
 closed. HTTP/3 UDP socket handoff is supported, but existing QUIC
 connections do not survive process replacement.
 
+If you send a stop signal while Runtime Apps are starting, the Gateway
+finishes startup before shutting down. Before that, for example while it
+waits for the database, the signal ends it at once. Once shutdown begins, it suspends
+automatic restarts of Runtime Apps while requests drain.
+
+In `supervised` mode, a stop during worker replacement cancels a pending
+activation. If the switch has already taken place, the supervisor also waits
+for the previous worker to finish draining requests. If the supervisor is
+killed, the worker stops accepting new connections, drains requests and exits.
+
+On Linux, if the Gateway process that started the apps is killed, the
+kernel sends `SIGTERM` to the PHP-FPM and Starman masters and daemons
+it started directly. Their children do not receive this signal from the
+kernel. Use `exec` to launch a daemon from a wrapper script or have
+the script forward the signal.
+
 ## 3.12 Notes
 
 - Sample units use `WorkingDirectory=/opt/tukuyomi`, so the relative

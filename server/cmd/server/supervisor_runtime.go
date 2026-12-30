@@ -59,6 +59,7 @@ type supervisorWorkerGeneration struct {
 type supervisorRuntime struct {
 	mu             sync.Mutex
 	replaceMu      sync.Mutex
+	stopping       bool
 	executable     string
 	listeners      *supervisorListenerSet
 	readyTimeout   time.Duration
@@ -104,6 +105,10 @@ func runSupervisorServer() error {
 	if err := handler.SyncAppConfigStorage(); err != nil {
 		return fmt.Errorf("sync supervisor app config: %w", err)
 	}
+	// From here on a signal has to stop the Runtime Apps and the worker too.
+	sigCh := make(chan os.Signal, 2)
+	signal.Notify(sigCh, os.Interrupt, syscall.SIGTERM, syscall.SIGHUP)
+	defer signal.Stop(sigCh)
 	if err := initRuntimeAppsProcessOwner(); err != nil {
 		return fmt.Errorf("initialize supervisor runtime apps owner: %w", err)
 	}
@@ -174,10 +179,6 @@ func runSupervisorServer() error {
 		}
 	}()
 
-	sigCh := make(chan os.Signal, 2)
-	signal.Notify(sigCh, os.Interrupt, syscall.SIGTERM, syscall.SIGHUP)
-	defer signal.Stop(sigCh)
-
 	return runtime.Run(active, sigCh)
 }
 
@@ -213,7 +214,11 @@ func (r *supervisorRuntime) Run(active *supervisorWorkerGeneration, sigCh <-chan
 	if r == nil || active == nil || active.worker == nil {
 		return fmt.Errorf("active worker is required")
 	}
-	r.setActive(active)
+	r.mu.Lock()
+	if r.active == nil {
+		r.setActiveLocked(active)
+	}
+	r.mu.Unlock()
 	for {
 		active = r.activeGeneration()
 		if active == nil || active.worker == nil {
@@ -223,12 +228,20 @@ func (r *supervisorRuntime) Run(active *supervisorWorkerGeneration, sigCh <-chan
 		activeChange := r.activeChangeChannel()
 		select {
 		case sig := <-sigCh:
-			active = r.activeGeneration()
+			handler.BeginRuntimeAppShutdown()
+			r.mu.Lock()
+			r.stopping = true
+			active = r.active
+			r.mu.Unlock()
 			if active == nil || active.worker == nil {
 				return fmt.Errorf("active worker is required")
 			}
 			log.Printf("[SUPERVISOR] received %s; draining active worker", sig)
-			return active.worker.Drain(r.drainGrace(active))
+			err := active.worker.Drain(r.drainGrace(active))
+			// A replacement may still be draining the previous worker.
+			r.replaceMu.Lock()
+			r.replaceMu.Unlock()
+			return err
 		case err := <-waitCh:
 			if r.activeGeneration() != active {
 				continue
@@ -291,6 +304,12 @@ func (r *supervisorRuntime) ReplaceWithExecutable(ctx context.Context, active *s
 	if !r.enableReplace {
 		return nil, fmt.Errorf("worker replacement is disabled")
 	}
+	r.mu.Lock()
+	stopping := r.stopping
+	r.mu.Unlock()
+	if stopping {
+		return nil, fmt.Errorf("supervisor is stopping")
+	}
 	if active.id > r.nextGeneration {
 		r.nextGeneration = active.id
 	}
@@ -302,7 +321,17 @@ func (r *supervisorRuntime) ReplaceWithExecutable(ctx context.Context, active *s
 		}
 		return nil, err
 	}
+	// Shutdown must see either the previous worker or its fully activated replacement.
+	r.mu.Lock()
+	if r.stopping {
+		r.mu.Unlock()
+		if err := candidate.worker.Stop(r.stopTimeout); err != nil {
+			return nil, fmt.Errorf("supervisor is stopping: stop candidate worker: %w", err)
+		}
+		return nil, fmt.Errorf("supervisor is stopping")
+	}
 	if err := candidate.worker.Activate(); err != nil {
+		r.mu.Unlock()
 		_ = candidate.worker.Stop(r.stopTimeout)
 		if stateErr := r.recordWorkerActivationFailure("replace", active, candidate, err, started); stateErr != nil {
 			return nil, fmt.Errorf("activate candidate worker: %w; record activation failure: %v", err, stateErr)
@@ -312,9 +341,12 @@ func (r *supervisorRuntime) ReplaceWithExecutable(ctx context.Context, active *s
 	candidate.activated = r.now()
 	previous := supervisorGenerationStateFromGeneration(active, "previous")
 	if err := r.recordWorkerActivationSuccess("replace", candidate, &previous, started); err != nil {
+		r.mu.Unlock()
 		_ = candidate.worker.Stop(r.stopTimeout)
 		return nil, fmt.Errorf("persist candidate worker state: %w", err)
 	}
+	r.setActiveLocked(candidate)
+	r.mu.Unlock()
 	log.Printf(
 		"[SUPERVISOR] worker activated generation=%d pid=%d previous_generation=%d previous_pid=%d",
 		candidate.id,
@@ -322,7 +354,6 @@ func (r *supervisorRuntime) ReplaceWithExecutable(ctx context.Context, active *s
 		active.id,
 		active.worker.ProcessID(),
 	)
-	r.setActive(candidate)
 	grace := r.drainGrace(active)
 	if deadline, ok := ctx.Deadline(); ok {
 		// Stay inside the request that asked for the replacement.
@@ -530,6 +561,10 @@ func (r *supervisorRuntime) setActive(active *supervisorWorkerGeneration) {
 	}
 	r.mu.Lock()
 	defer r.mu.Unlock()
+	r.setActiveLocked(active)
+}
+
+func (r *supervisorRuntime) setActiveLocked(active *supervisorWorkerGeneration) {
 	r.active = active
 	if r.activeChange == nil {
 		r.activeChange = make(chan struct{})

@@ -109,7 +109,12 @@ PHP-FPM Runtime App の必須項目は次のとおりです。
 - `listen_port`
 - `document_root`
 - `runtime_id`
-- `mode`（PHP-FPM は `php-fpm`。省くと `static` になり、PHP は実行されず、`runtime_id` は無視されます）
+- `mode`（PHP-FPM は `php-fpm`）
+
+`runtime_id` を指定するときは、必ず `mode` も指定してください。省くと検証、
+保存、インポートに失敗し、起動時に `vhosts.json` からも読み込めません。
+両方を省くと `static` になります。公開ディレクトリに PHP ファイルを置くと、
+ソースコードがそのまま配信されます。
 
 任意項目は次のとおりです。
 
@@ -170,7 +175,9 @@ PHP-FPM app / PSGI app が `try_files` でドキュメントルートから返�
 対象です。ファイルを返す応答（200 と 206）には、`ETag`、`Last-Modified`、
 `Accept-Ranges: bytes` を付けます。
 
-- `If-None-Match` と `If-Modified-Since` には 304 を返します
+- `If-None-Match` が一致すれば 304 を返します。このヘッダーが無い場合は、
+  ファイルの更新時刻が `If-Modified-Since` と同じか、それより前なら 304 を
+  返します。1 秒でも新しければ変更ありとして扱います
 - `If-Match`（無ければ `If-Unmodified-Since`）がファイルに合わないときは、範囲指定の
   リクエストでも 412 を返します。静的ファイルの `ETag` は、大きさと更新時刻から作る強い
   タグなので、`If-Match` には受け取ったままの `ETag` が一致します。弱いタグにしたもの
@@ -245,7 +252,7 @@ daemon mode では、`hostname`、`listen_port`、`document_root`、rewrite、�
 - `run_user` を省くと、daemon は Gateway と同じユーザーで動きます。Gateway が root で動いていれば root になるので、専用のユーザーを `run_user` に指定してください。
 - `app_root`、コマンドのあるディレクトリ、その上位のディレクトリには、信頼度の低いユーザーが書き込めないようにしてください。コマンドを差し替えられるユーザーは、daemon のユーザーとしてプログラムを動かせます。
 
-2 つの daemon app の名前が、大文字と小文字の違いだけになることは認めません。PSGI app どうしも同じです。プロセス名には app の名前を小文字にしたものを使うためです。このような名前は、検証と保存で拒否します。保存済みの設定にすでにある場合、読み込みはできますが、どちらかの名前を変えるまで保存できません。
+2 つの daemon app の名前が、大文字と小文字の違いだけになることは認めません。PSGI app どうしも同じです。プロセス名には app の名前を小文字にしたものを使うためです。このような名前は、検証、保存、ロールバック、`make db-import` で拒否します。保存済みの設定にすでにある場合、読み込みはできますが、どちらかの名前を変えるまで保存できません。
 
 daemon Runtime App は generated proxy target や route を作りません。HTTP の管理エンドポイントを公開する場合だけ、Proxy Rules で明示的な upstream と route を作成してください。MQTT など非 HTTP の待ち受けは、プロトコル専用の traffic control layer を設定するまでは、専用のローカルネットワークまたは VLAN に閉じます。
 
@@ -271,8 +278,13 @@ broker 風 daemon package の雛形は `examples/daemon-mqtt-broker/` にあり�
 daemon supervisor の出力先は次のファイルです。
 
 ```text
-data/daemon-apps/<app-id>/daemon-supervisor.log
+data/daemon-apps/<ログのディレクトリ>/daemon-supervisor.log
 ```
+
+実際のログのパスは `/runtime-apps` で確認できます。たとえば `my app` と
+`my_app` は別のディレクトリを使います。名前に空白や日本語が含まれる場合や
+名前が `.`、`..` の場合は、ディレクトリ名にハッシュが付きます。既存のログは
+元の場所に残るので、ログ収集の設定も確認してください。
 
 Gateway はこのログが無制限に増えないようにローテーションします。閉じたアーカイブは
 圧縮済みの `*.log.gz` としてローカルに保持します。Center と連携していない Gateway
@@ -370,9 +382,30 @@ make php-fpm-remove RUNTIME=php83
 
 このとき Gateway は、ランタイムの起動時に、生成したランタイムのディレクトリ（`data/.../runtime/<id>`）もそのユーザーに渡し、ディレクトリの外へ出られないパスだけで中を読み書きします。ランタイムのユーザーが置いたシンボリックリンクは、生成ファイルを書き直すときに置き換えられます。`php-fpm-supervisor.log` や `starman-supervisor.log` がディレクトリ外のファイルへのリンクになっているランタイムは起動しません。ディレクトリの外は何も変更されません。
 
+Gateway が生成する `php-fpm.conf` と各プールの設定ファイルの権限は
+`0600` です。プールの設定には `php_value` や `php_admin_value` の値が
+含まれます。Gateway が root でランタイムの `run_user` が別の場合は、
+ファイルの差し替え前に所有者をそのユーザーにします。
+
+ログを別のユーザーで収集する場合は、各ログファイルの所有グループを確認し、
+そのグループで読み取れるようにしてください。Gateway は `php-fpm-supervisor.log`、
+`starman-supervisor.log`、`daemon-supervisor.log` を権限 `0640` で作ります。
+既存の `0644` のログも次に書き込み用に開いたときに `0640` になります。
+`umask` などで `0600` になっているログの権限は変わりません。
+
+PHP-FPM、PSGI、daemon の自動再起動は、終了したプロセスだけが対象です。
+ほかのプロセスが起動し直しても、停止中のものは停止したままで、再試行を
+待っているものは予定の時刻まで待ちます。
+
 daemon Runtime App は `name` 単位で監視されます。`/runtime-apps` から `Start`、`Restart`、`Stop` を実行できます。App Deploy の restart behavior から、package 切り替え後に daemon を reload / restart することもできます。
 
 daemon はフォアグラウンドで動き続ける必要があります。起動したプロセスが終了すると、app は停止したものとして扱われます。daemon は独立したプロセスグループで動き、終了または停止した後にそのグループでまだ動いている子プロセスは、tukuyomi が `SIGKILL` で終了させます。停止のときの `SIGTERM` は、起動したプロセスにだけ送られます。ラッパースクリプトを使う場合は、`exec` でプログラムを起動するか、シグナルをプログラムに渡してください。そうしないと、プログラムは graceful stop なしで終了します。停止を要求した後は、プロセスがどの終了コードやシグナルで終わっても、停止したものとして扱います。
+
+daemon が異常終了すると、既定の `restart_policy=on-failure` では、2 秒後に
+起動し直します。`always` は正常終了でも起動し直し、
+`none` は自動で起動し直しません。1 分間に 5 回起動し直しても終了が続くと、
+状態が `restart_limited` になります。その 1 分が過ぎたら自動で再試行するため、
+設定を保存し直す必要はありません。
 
 ## テスト / スモークテスト
 

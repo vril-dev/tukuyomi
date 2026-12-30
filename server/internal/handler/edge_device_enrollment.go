@@ -4023,6 +4023,12 @@ func installEdgeAppDeployPackage(ctx context.Context, binding edgeAppDeployBindi
 		if !st.IsDir() {
 			return "", "", fmt.Errorf("app deploy release path is not a directory")
 		}
+		// An earlier version left it closed to the runtime user.
+		if st.Mode().Perm()&0o055 != 0o055 {
+			if err := chmodEdgeStageDirectory(releaseAbs); err != nil {
+				return "", "", err
+			}
+		}
 		return releaseAbs, "", nil
 	} else if !os.IsNotExist(err) {
 		return "", "", err
@@ -4052,11 +4058,25 @@ func installEdgeAppDeployPackage(ctx context.Context, binding edgeAppDeployBindi
 	if err := prepareEdgeAppDeployPackageBeforeSwitch(stageAbs, binding); err != nil {
 		return "", output, err
 	}
+	if err := chmodEdgeStageDirectory(stageAbs); err != nil {
+		return "", output, err
+	}
 	if err := os.Rename(stageAbs, releaseAbs); err != nil {
 		return "", output, err
 	}
 	stageMoved = true
 	return releaseAbs, output, nil
+}
+
+// The runtime user needs to enter the published directory. A deploy script
+// may have replaced the stage with a link.
+func chmodEdgeStageDirectory(stageDir string) error {
+	dir, err := os.OpenFile(stageDir, os.O_RDONLY|syscall.O_DIRECTORY|syscall.O_NOFOLLOW, 0)
+	if err != nil {
+		return err
+	}
+	defer dir.Close()
+	return dir.Chmod(0o755)
 }
 
 func extractEdgeAppDeployPackageToStage(parsed appdeploybundle.Parsed, stageDir string, roots []edgeAppDeployBoundRoot) error {
@@ -5137,6 +5157,9 @@ func replaceEdgeManagedRuntimeDir(baseAbs string, runtimeFamily string, runtimeI
 	}
 	if !edgePathWithin(baseAbs, stageAbs) {
 		return fmt.Errorf("runtime stage path escapes managed directory")
+	}
+	if err := chmodEdgeStageDirectory(stageAbs); err != nil {
+		return err
 	}
 	backupAbs := filepath.Join(baseAbs, "."+id+".backup-"+strconv.FormatInt(time.Now().UTC().UnixNano(), 36))
 	backupMoved := false

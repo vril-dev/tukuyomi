@@ -772,6 +772,21 @@ Upgrade / WebSocket のような long-lived connection も tracking して、
 します。HTTP/3 UDP socket handoff には対応しますが、既存 QUIC connection は
 process replacement をまたいでは維持されません。
 
+Runtime App の起動中に停止シグナルを送ると、Gateway は起動処理を終えてから
+停止します。それより前（データベースの応答を待っている間など）は、すぐに終了します。停止処理に入ると、リクエストの完了を待っている間も Runtime App を
+自動で起動し直しません。
+
+`supervised` でワーカーの入れ替え中に停止すると、切り替え前なら
+スーパーバイザーは新しいワーカーの起動を取り消します。切り替え後なら、
+処理中のリクエストが残る旧ワーカーの終了も待ちます。
+スーパーバイザーが強制終了すると、ワーカーは新しい接続の受け付けをやめ、
+処理中のリクエストの完了を待って終了します。
+
+Linux では、Runtime App を起動した Gateway プロセスが強制終了すると、
+カーネルは、Gateway が直接起動した PHP-FPM と Starman のマスター、daemon に
+`SIGTERM` を送ります。その先の子プロセスには届きません。ラッパースクリプトで
+daemon を起動するときは `exec` を使うか、シグナルを転送してください。
+
 ## 3.12　補足メモ
 
 - sample ユニットは `WorkingDirectory=/opt/tukuyomi` を使うため、相対 `conf/`

@@ -53,16 +53,7 @@ func workerDrainFileFromEnv(getenv func(string) string) (*os.File, error) {
 func watchWorkerDrain(file *os.File, sigCh chan<- os.Signal) {
 	defer file.Close()
 	var buf [1]byte
-	_, err := io.ReadFull(file, buf[:])
-	if err != nil {
-		if err != io.EOF && err != io.ErrUnexpectedEOF {
-			sigCh <- syscall.SIGTERM
-		}
-		return
-	}
-	if buf[0] == '1' {
-		sigCh <- syscall.SIGTERM
-		return
-	}
+	// EOF also requests a drain when the supervisor dies without writing.
+	_, _ = io.ReadFull(file, buf[:])
 	sigCh <- syscall.SIGTERM
 }

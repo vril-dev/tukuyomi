@@ -645,3 +645,26 @@ func TestImportScheduledTaskConfigStorageResetsDefaultTaskMarker(t *testing.T) {
 		t.Fatalf("bootstrap after the second import result=%+v err=%v, want the default task added again", result, err)
 	}
 }
+
+func TestScheduledTaskLogPermissions(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "tasks.json")
+	task := ScheduledTaskRecord{Name: "check", Command: "echo done", TimeoutSec: 10}
+	logPath := scheduledTaskLogPath(path, task.Name)
+	for i := range 2 {
+		if i == 1 {
+			if err := os.Chmod(logPath, 0o644); err != nil {
+				t.Fatal(err)
+			}
+		}
+		if err := executeScheduledTask(t.Context(), task, path, time.Now(), ""); err != nil {
+			t.Fatal(err)
+		}
+		info, err := os.Stat(logPath)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if got := info.Mode().Perm(); got&^0o640 != 0 || i == 1 && got != 0o640 {
+			t.Errorf("mode=%o", got)
+		}
+	}
+}

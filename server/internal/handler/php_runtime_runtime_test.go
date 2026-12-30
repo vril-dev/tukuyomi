@@ -713,11 +713,8 @@ func TestPSGIHandleExitTreatsUnreadyExitAsStartFailure(t *testing.T) {
 	if status.LastAction != "start_failed" {
 		t.Fatalf("last_action=%q want start_failed", status.LastAction)
 	}
-	if strings.Contains(status.LastError, "/app/") {
-		t.Fatalf("last_error=%q should not expose container root", status.LastError)
-	}
-	if !strings.Contains(status.LastError, "DB unavailable") {
-		t.Fatalf("last_error=%q missing load error", status.LastError)
+	if want := "Error while loading data/runtime-sites/app/app.psgi: DB unavailable"; status.LastError != want {
+		t.Fatalf("last_error=%q want %q", status.LastError, want)
 	}
 	if _, ok := sup.processes["vhost-1"]; ok {
 		t.Fatal("unready process should not stay registered")
@@ -1783,5 +1780,45 @@ func resetPHPFoundationRuntimesForTest(t *testing.T) func() {
 		scheduledTaskRuntimeMu.Lock()
 		scheduledTaskRt = prevScheduledTasks
 		scheduledTaskRuntimeMu.Unlock()
+	}
+}
+
+func TestVhostRuntimeIDRequiresMode(t *testing.T) {
+	restore := resetPHPFoundationRuntimesForTest(t)
+	defer restore()
+	t.Chdir(t.TempDir())
+	previous := config.VhostConfigFile
+	t.Cleanup(func() { config.VhostConfigFile = previous })
+	config.VhostConfigFile = filepath.Join(t.TempDir(), "vhosts.json")
+	raw := `{"vhosts":[{"name":"app","hostname":"127.0.0.1","listen_port":9400,"document_root":"public","runtime_id":"php85"}]}`
+	if err := os.WriteFile(config.VhostConfigFile, []byte(raw), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	check := func(err error) {
+		t.Helper()
+		if err == nil || !strings.Contains(err.Error(), "vhosts[0].runtime_id requires mode") {
+			t.Errorf("want runtime_id validation, got %v", err)
+		}
+	}
+	_, err := ValidateVhostConfigRaw(raw)
+	check(err)
+	_, err = ValidateVhostConfigRaw(strings.Replace(raw, `"name"`, `"mode":"  ","name"`, 1))
+	check(err)
+	check(InitVhostRuntime(config.VhostConfigFile, 2))
+	if got := currentVhostConfig(); len(got.Vhosts) != 0 {
+		t.Errorf("invalid app is active: %+v", got)
+	}
+	_, _, err = ApplyVhostConfigRaw("", raw)
+	check(err)
+	store := initConfigDBStoreForTest(t)
+	check(importVhostConfigStorage())
+	if _, _, found, err := store.loadActiveVhostConfig(); err != nil || found {
+		t.Fatalf("imported invalid app: found=%v err=%v", found, err)
+	}
+	for _, valid := range []string{strings.Replace(raw, `,"runtime_id":"php85"`, "", 1), strings.Replace(raw, `"name"`, `"mode":"static","name"`, 1)} {
+		cfg, err := ValidateVhostConfigRaw(valid)
+		if err != nil || cfg.Vhosts[0].Mode != "static" || cfg.Vhosts[0].RuntimeID != "" {
+			t.Fatalf("static app: %+v err=%v", cfg, err)
+		}
 	}
 }

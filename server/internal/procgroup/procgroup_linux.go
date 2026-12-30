@@ -3,13 +3,43 @@ package procgroup
 import (
 	"errors"
 	"os"
+	"os/exec"
+	"runtime"
 	"strconv"
 	"strings"
+	"sync"
 	"syscall"
 	"unsafe"
 )
 
 const pPID = 1 // idtype of waitid(2) that selects a process id
+
+type startRequest struct {
+	cmd  *exec.Cmd
+	done chan error
+}
+
+var (
+	startOnce     sync.Once
+	startRequests = make(chan startRequest)
+)
+
+func start(cmd *exec.Cmd) error {
+	// Linux sends Pdeathsig when the creating thread exits. Keep that
+	// thread alive for the lifetime of the Gateway.
+	startOnce.Do(func() {
+		go func() {
+			runtime.LockOSThread()
+			for req := range startRequests {
+				req.done <- req.cmd.Start()
+			}
+		}()
+	})
+	cmd.SysProcAttr.Pdeathsig = syscall.SIGTERM
+	done := make(chan error)
+	startRequests <- startRequest{cmd: cmd, done: done}
+	return <-done
+}
 
 // waitExited returns when the process has exited, without reaping it.
 func waitExited(pid int) error {

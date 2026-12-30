@@ -171,3 +171,42 @@ func TestValidatePHPRuntimeLaunchRejectsUnreadableDocumentRoot(t *testing.T) {
 		t.Fatalf("unexpected error: %v", err)
 	}
 }
+
+func TestRuntimeConfigFilePermissions(t *testing.T) {
+	dir := t.TempDir()
+	phpDir, psgiDir := filepath.Join(dir, "php"), filepath.Join(dir, "psgi")
+	pool := filepath.Join(phpDir, "pools", "app.conf")
+	php := phpRuntimeMaterialization{RuntimeID: "php", RuntimeDir: phpDir, ConfigFile: filepath.Join(phpDir, "php-fpm.conf"),
+		ConfigBody: "[global]\n", Pools: map[string]string{pool: "[app]\n"}}
+	psgi := PSGIRuntimeMaterializedStatus{ProcessID: "app", RuntimeDir: psgiDir, ManifestFile: filepath.Join(psgiDir, "process.json"),
+		Env: map[string]string{"APP_MODE": "production"}}
+	uid, gid := os.Geteuid(), os.Getegid()
+	if uid == 0 {
+		uid, gid = 65534, 65534
+		php.RunUser, php.RunGroup = strconv.Itoa(uid), strconv.Itoa(gid)
+		psgi.RunUser, psgi.RunGroup = php.RunUser, php.RunGroup
+	}
+	for i := range 2 {
+		if err := writePHPRuntimeMaterialization(php); err != nil {
+			t.Fatal(err)
+		}
+		if err := writePSGIRuntimeMaterialization(psgi); err != nil {
+			t.Fatal(err)
+		}
+		for _, path := range []string{php.ConfigFile, pool, psgi.ManifestFile} {
+			info, err := os.Stat(path)
+			if err != nil {
+				t.Fatal(err)
+			}
+			stat := info.Sys().(*syscall.Stat_t)
+			if info.Mode().Perm() != 0o600 || stat.Uid != uint32(uid) || stat.Gid != uint32(gid) {
+				t.Errorf("%s mode=%o owner=%d:%d, want 0600 %d:%d", path, info.Mode().Perm(), stat.Uid, stat.Gid, uid, gid)
+			}
+			if i == 0 {
+				if err := os.Chmod(path, 0o644); err != nil {
+					t.Fatal(err)
+				}
+			}
+		}
+	}
+}

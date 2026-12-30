@@ -4518,3 +4518,79 @@ func TestRunEdgeAppDeployScriptDeadlineDuringOutputWait(t *testing.T) {
 		}
 	}
 }
+
+func TestInstallEdgeAppDeployReleasePermissions(t *testing.T) {
+	root := t.TempDir()
+	binding := edgeAppDeployBinding{RuntimeFamily: "daemon", Command: "run", ManagedRoot: root, Roots: []edgeAppDeployBoundRoot{{Root: edgeAppDeployRoot{RuntimeField: "app_root", TargetSubpath: "app"}}}}
+	downloaded := edgeDownloadedAppDeployPackage{PackageRevision: strings.Repeat("a", 64), Parsed: appdeploybundle.Parsed{Files: []appdeploybundle.File{{Path: "run", Body: []byte("#!/bin/sh\nexit 0\n"), Mode: 0o755}}}}
+	release, _, err := installEdgeAppDeployPackage(t.Context(), binding, edgeAppDeployDeviceAssignment{}, downloaded)
+	if err != nil {
+		t.Fatal(err)
+	}
+	info, err := os.Stat(release)
+	if err != nil || info.Mode().Perm() != 0o755 {
+		t.Errorf("release=%v err=%v", info, err)
+	}
+	// A release of an earlier version is closed to the runtime user.
+	if err := os.Chmod(release, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	again, _, err := installEdgeAppDeployPackage(t.Context(), binding, edgeAppDeployDeviceAssignment{}, downloaded)
+	if err != nil || again != release {
+		t.Fatalf("release=%q err=%v", again, err)
+	}
+	if info, err := os.Stat(release); err != nil || info.Mode().Perm() != 0o755 {
+		t.Errorf("reused release=%v err=%v", info, err)
+	}
+	downloaded.PackageRevision = strings.Repeat("b", 64)
+	downloaded.Parsed.Files = nil
+	if _, _, err := installEdgeAppDeployPackage(t.Context(), binding, edgeAppDeployDeviceAssignment{}, downloaded); err == nil {
+		t.Fatal("accepted empty package")
+	}
+	entries, err := os.ReadDir(filepath.Join(root, "releases"))
+	if err != nil || len(entries) != 1 || entries[0].Name() != filepath.Base(release) {
+		t.Fatalf("releases=%v err=%v", entries, err)
+	}
+}
+
+func TestInstallEdgeRuntimeArtifactPermissions(t *testing.T) {
+	defer resetPHPFoundationRuntimesForTest(t)()
+	t.Chdir(t.TempDir())
+	for _, artifact := range []runtimeartifactbundle.Build{buildGatewayRuntimeArtifactForTest(t, "php83"), buildGatewayPSGIRuntimeArtifactForTest(t, "perl538")} {
+		parsed, err := runtimeartifactbundle.Parse(artifact.Compressed)
+		if err != nil {
+			t.Fatal(err)
+		}
+		assignment := assignmentForRuntimeArtifactForTest(artifact)
+		install := installEdgePHPRuntimeArtifact
+		if assignment.RuntimeFamily == "psgi" {
+			install = installEdgePSGIRuntimeArtifact
+		}
+		for range 2 {
+			if err := install(artifact.Compressed, parsed, assignment); err != nil {
+				t.Fatal(err)
+			}
+			dir := filepath.Join("data", assignment.RuntimeFamily, "binaries", assignment.RuntimeID)
+			if info, err := os.Stat(dir); err != nil || info.Mode().Perm() != 0o755 {
+				t.Errorf("%s=%v err=%v", dir, info, err)
+			}
+		}
+	}
+}
+
+func TestReplaceEdgeManagedRuntimeDirRefusesLinkedStage(t *testing.T) {
+	base, target := t.TempDir(), t.TempDir()
+	if err := os.Chmod(target, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	stage := filepath.Join(base, "stage")
+	if err := os.Symlink(target, stage); err != nil {
+		t.Fatal(err)
+	}
+	if err := replaceEdgeManagedRuntimeDir(base, "php-fpm", "php83", stage); err == nil {
+		t.Error("accepted linked stage")
+	}
+	if info, err := os.Stat(target); err != nil || info.Mode().Perm() != 0o700 {
+		t.Fatalf("target=%v err=%v", info, err)
+	}
+}

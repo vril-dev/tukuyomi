@@ -18,6 +18,7 @@ import (
 	"sort"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"syscall"
 	"time"
 
@@ -162,6 +163,17 @@ func InitDaemonRuntimeSupervisor() error {
 	daemonRuntimeSupervisorRt = sup
 	daemonRuntimeSupervisorMu.Unlock()
 	return reconcileDaemonRuntimeSupervisorWithConfig(currentVhostConfig())
+}
+
+// BeginRuntimeAppShutdown keeps running apps available for requests still draining.
+func BeginRuntimeAppShutdown() {
+	daemonRuntimeSupervisorInstance().BeginShutdown()
+	if s := phpRuntimeSupervisorInstance(); s != nil {
+		s.closed.Store(true)
+	}
+	if s := psgiRuntimeSupervisorInstance(); s != nil {
+		s.closed.Store(true)
+	}
 }
 
 func ShutdownDaemonRuntimeSupervisor() error {
@@ -360,10 +372,8 @@ func daemonRuntimeSupervisorOptions() daemonruntime.Options {
 		ValidateIdentity: func(identity daemonruntime.Identity) error {
 			return validatePHPRuntimePrivilegeTransition(fromDaemonRuntimeIdentity(identity))
 		},
-		TrimError: trimStatusError,
-		OnRestart: func() {
-			_ = localReconcileDaemonRuntimeSupervisor()
-		},
+		TrimError:    trimStatusError,
+		CurrentSpecs: daemonRuntimeAppSpecsSnapshot,
 	}
 }
 
@@ -673,9 +683,8 @@ type phpRuntimeSupervisor struct {
 	statuses        map[string]PHPRuntimeProcessStatus
 	restarts        map[string]phpRuntimeRestartState
 	manuallyStopped map[string]bool
-	// closed is set by shutdown and guarded by opMu. A start that waited for
-	// the shutdown to finish must not leave a process behind.
-	closed bool
+	// Stop starting children while existing requests drain.
+	closed atomic.Bool
 }
 
 var (
@@ -830,7 +839,7 @@ func (s *phpRuntimeSupervisor) reconcile(desired []PHPRuntimeMaterializedStatus)
 	// being tried. ensureRuntime has recorded in the status why it is down.
 	for _, runtimeID := range runtimeIDs {
 		mat := desiredMap[runtimeID]
-		if err := s.ensureRuntime(mat); err != nil {
+		if err := s.ensureRuntime(mat, ""); err != nil {
 			failed = append(failed, fmt.Errorf("php runtime %q: %w", runtimeID, err))
 		}
 	}
@@ -840,7 +849,7 @@ func (s *phpRuntimeSupervisor) reconcile(desired []PHPRuntimeMaterializedStatus)
 func (s *phpRuntimeSupervisor) shutdown() error {
 	s.opMu.Lock()
 	defer s.opMu.Unlock()
-	s.closed = true
+	s.closed.Store(true)
 	s.mu.Lock()
 	runtimeIDs := make([]string, 0, len(s.processes))
 	for runtimeID := range s.processes {
@@ -857,7 +866,7 @@ func (s *phpRuntimeSupervisor) shutdown() error {
 	return errors.Join(failed...)
 }
 
-func (s *phpRuntimeSupervisor) ensureRuntime(mat PHPRuntimeMaterializedStatus) error {
+func (s *phpRuntimeSupervisor) ensureRuntime(mat PHPRuntimeMaterializedStatus, expectedSignature string) error {
 	if mat.Error != "" {
 		s.mu.Lock()
 		defer s.mu.Unlock()
@@ -871,6 +880,9 @@ func (s *phpRuntimeSupervisor) ensureRuntime(mat PHPRuntimeMaterializedStatus) e
 	if err != nil {
 		s.updateStatus(mat, nil, false, 0, "reconcile_error", err.Error())
 		return err
+	}
+	if expectedSignature != "" && signature != expectedSignature {
+		return nil
 	}
 	identity, err := resolvePHPRuntimeIdentity(mat)
 	if err != nil {
@@ -923,7 +935,7 @@ func (s *phpRuntimeSupervisor) startRuntime(runtimeID string) error {
 	s.mu.Lock()
 	delete(s.manuallyStopped, runtimeID)
 	s.mu.Unlock()
-	return s.ensureRuntime(mat)
+	return s.ensureRuntime(mat, "")
 }
 
 func (s *phpRuntimeSupervisor) stopRuntime(runtimeID string) error {
@@ -968,11 +980,11 @@ func (s *phpRuntimeSupervisor) reloadRuntime(runtimeID string) error {
 			return err
 		}
 	}
-	return s.ensureRuntime(mat)
+	return s.ensureRuntime(mat, "")
 }
 
 func (s *phpRuntimeSupervisor) start(mat PHPRuntimeMaterializedStatus, signature string, identity phpRuntimeResolvedIdentity) error {
-	if s.closed {
+	if s.closed.Load() {
 		return fmt.Errorf("php runtime supervisor is closed")
 	}
 	if strings.TrimSpace(mat.BinaryPath) == "" {
@@ -984,7 +996,7 @@ func (s *phpRuntimeSupervisor) start(mat PHPRuntimeMaterializedStatus, signature
 	binaryPath := absoluteRuntimePath(mat.BinaryPath)
 	configPath := absoluteRuntimePath(mat.ConfigFile)
 	logPath := filepath.Join(filepath.Dir(mat.ConfigFile), "php-fpm-supervisor.log")
-	logFile, err := runtimefiles.OpenAppend(filepath.Dir(logPath), logPath, 0o644)
+	logFile, err := runtimefiles.OpenAppend(filepath.Dir(logPath), logPath, 0o640)
 	if err != nil {
 		return err
 	}
@@ -1001,8 +1013,7 @@ func (s *phpRuntimeSupervisor) start(mat PHPRuntimeMaterializedStatus, signature
 		}
 	}
 	// Its own process group, so that workers cannot outlive a master that was killed.
-	procgroup.Own(cmd)
-	if err := cmd.Start(); err != nil {
+	if err := procgroup.Start(cmd); err != nil {
 		_ = logFile.Close()
 		return err
 	}
@@ -1105,7 +1116,7 @@ func (s *phpRuntimeSupervisor) handleExit(mat PHPRuntimeMaterializedStatus, proc
 		s.mu.Unlock()
 		return
 	}
-	restart := proc.desired && !proc.stopping
+	restart := proc.desired && !proc.stopping && !s.closed.Load()
 	s.updateStatusLocked(mat, nil, false, 0, "stopped", "")
 	if err != nil && !proc.stopping {
 		status := s.statuses[mat.RuntimeID]
@@ -1124,12 +1135,23 @@ func (s *phpRuntimeSupervisor) handleExit(mat PHPRuntimeMaterializedStatus, proc
 			s.statuses[mat.RuntimeID] = status
 		}
 	}
+	state := s.restarts[mat.RuntimeID]
 	s.mu.Unlock()
 
 	if restart {
 		go func() {
 			time.Sleep(delay)
-			_ = ReconcilePHPRuntimeSupervisor()
+			s.opMu.Lock()
+			defer s.opMu.Unlock()
+			s.mu.Lock()
+			pending := s.restarts[mat.RuntimeID] == state && s.processes[mat.RuntimeID] == nil && !s.manuallyStopped[mat.RuntimeID]
+			s.mu.Unlock()
+			if !pending || s.closed.Load() {
+				return
+			}
+			if current, ok := currentMaterializedRuntime(mat.RuntimeID); ok && current.RuntimeID == mat.RuntimeID {
+				_ = s.ensureRuntime(current, proc.signature)
+			}
 		}()
 	}
 }
@@ -1302,9 +1324,8 @@ type psgiRuntimeSupervisor struct {
 	statuses        map[string]PSGIRuntimeProcessStatus
 	restarts        map[string]phpRuntimeRestartState
 	manuallyStopped map[string]bool
-	// closed is set by shutdown and guarded by opMu. A start that waited for
-	// the shutdown to finish must not leave a process behind.
-	closed bool
+	// Stop starting children while existing requests drain.
+	closed atomic.Bool
 }
 
 var (
@@ -1455,7 +1476,7 @@ func (s *psgiRuntimeSupervisor) reconcile(desired []PSGIRuntimeMaterializedStatu
 	// being tried. ensureProcess has recorded in the status why it is down.
 	for _, processID := range processIDs {
 		mat := desiredMap[processID]
-		if err := s.ensureProcess(mat); err != nil {
+		if err := s.ensureProcess(mat, ""); err != nil {
 			failed = append(failed, fmt.Errorf("psgi process %q: %w", processID, err))
 		}
 	}
@@ -1465,7 +1486,7 @@ func (s *psgiRuntimeSupervisor) reconcile(desired []PSGIRuntimeMaterializedStatu
 func (s *psgiRuntimeSupervisor) shutdown() error {
 	s.opMu.Lock()
 	defer s.opMu.Unlock()
-	s.closed = true
+	s.closed.Store(true)
 	s.mu.Lock()
 	processIDs := make([]string, 0, len(s.processes))
 	for processID := range s.processes {
@@ -1482,7 +1503,7 @@ func (s *psgiRuntimeSupervisor) shutdown() error {
 	return errors.Join(failed...)
 }
 
-func (s *psgiRuntimeSupervisor) ensureProcess(mat PSGIRuntimeMaterializedStatus) error {
+func (s *psgiRuntimeSupervisor) ensureProcess(mat PSGIRuntimeMaterializedStatus, expectedSignature string) error {
 	if mat.Error != "" {
 		s.mu.Lock()
 		defer s.mu.Unlock()
@@ -1495,6 +1516,9 @@ func (s *psgiRuntimeSupervisor) ensureProcess(mat PSGIRuntimeMaterializedStatus)
 	if err != nil {
 		s.updateStatus(mat, nil, false, 0, "reconcile_error", err.Error())
 		return err
+	}
+	if expectedSignature != "" && signature != expectedSignature {
+		return nil
 	}
 	identity, err := resolvePSGIRuntimeIdentity(mat)
 	if err != nil {
@@ -1553,7 +1577,7 @@ func (s *psgiRuntimeSupervisor) startProcess(vhostName string) error {
 		s.mu.Lock()
 		delete(s.manuallyStopped, mat.ProcessID)
 		s.mu.Unlock()
-		return s.ensureProcess(mat)
+		return s.ensureProcess(mat, "")
 	}()
 	if err != nil {
 		return err
@@ -1604,7 +1628,7 @@ func (s *psgiRuntimeSupervisor) reloadProcess(vhostName string) error {
 				return err
 			}
 		}
-		return s.ensureProcess(mat)
+		return s.ensureProcess(mat, "")
 	}()
 	if err != nil {
 		return err
@@ -1640,7 +1664,7 @@ func (s *psgiRuntimeSupervisor) waitForExplicitStartup(mat PSGIRuntimeMaterializ
 }
 
 func (s *psgiRuntimeSupervisor) start(mat PSGIRuntimeMaterializedStatus, signature string, identity phpRuntimeResolvedIdentity) error {
-	if s.closed {
+	if s.closed.Load() {
 		return fmt.Errorf("psgi runtime supervisor is closed")
 	}
 	if strings.TrimSpace(mat.StarmanPath) == "" {
@@ -1651,7 +1675,7 @@ func (s *psgiRuntimeSupervisor) start(mat PSGIRuntimeMaterializedStatus, signatu
 		return err
 	}
 	logPath := filepath.Join(mat.RuntimeDir, "starman-supervisor.log")
-	logFile, err := runtimefiles.OpenAppend(mat.RuntimeDir, logPath, 0o644)
+	logFile, err := runtimefiles.OpenAppend(mat.RuntimeDir, logPath, 0o640)
 	if err != nil {
 		return err
 	}
@@ -1669,8 +1693,7 @@ func (s *psgiRuntimeSupervisor) start(mat PSGIRuntimeMaterializedStatus, signatu
 		}
 	}
 	// Its own process group, so that workers cannot outlive a master that was killed.
-	procgroup.Own(cmd)
-	if err := cmd.Start(); err != nil {
+	if err := procgroup.Start(cmd); err != nil {
 		_ = logFile.Close()
 		return err
 	}
@@ -1835,7 +1858,7 @@ func (s *psgiRuntimeSupervisor) handleExit(mat PSGIRuntimeMaterializedStatus, pr
 		return
 	}
 	startupFailure := !proc.stopping && !proc.ready
-	restart := proc.desired && !proc.stopping && !startupFailure
+	restart := proc.desired && !proc.stopping && !s.closed.Load() && !startupFailure
 	s.updateStatusLocked(mat, nil, false, 0, "stopped", "")
 	if startupFailure {
 		status := s.statuses[mat.ProcessID]
@@ -1863,12 +1886,23 @@ func (s *psgiRuntimeSupervisor) handleExit(mat PSGIRuntimeMaterializedStatus, pr
 			s.statuses[mat.ProcessID] = status
 		}
 	}
+	state := s.restarts[mat.ProcessID]
 	s.mu.Unlock()
 
 	if restart {
 		go func() {
 			time.Sleep(delay)
-			_ = ReconcilePSGIRuntimeSupervisor()
+			s.opMu.Lock()
+			defer s.opMu.Unlock()
+			s.mu.Lock()
+			pending := s.restarts[mat.ProcessID] == state && s.processes[mat.ProcessID] == nil && !s.manuallyStopped[mat.ProcessID]
+			s.mu.Unlock()
+			if !pending || s.closed.Load() {
+				return
+			}
+			if current, ok := currentMaterializedPSGIProcess(mat.ProcessID); ok && current.ProcessID == mat.ProcessID {
+				_ = s.ensureProcess(current, proc.signature)
+			}
 		}()
 	}
 }
@@ -1948,7 +1982,12 @@ func sanitizeRuntimeStatusError(value string) string {
 	})
 	for _, prefix := range prefixes {
 		replacement := replacements[prefix]
-		value = strings.ReplaceAll(value, prefix+"/", replacement)
+		if rest, ok := strings.CutPrefix(value, prefix+"/"); ok {
+			value = replacement + rest
+		}
+		for _, sep := range []string{" ", "\t", "\n", "\r", "'", `"`, "(", "=", ":"} {
+			value = strings.ReplaceAll(value, sep+prefix+"/", sep+replacement)
+		}
 	}
 	return value
 }

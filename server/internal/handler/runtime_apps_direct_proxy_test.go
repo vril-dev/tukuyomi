@@ -2038,6 +2038,14 @@ func (b *directProxyFailingBody) Close() error { return nil }
 // A Runtime App body that fails after the status is written marks the
 // response as aborted, so the server does not finish it as complete.
 func TestWriteDirectProxyResponseMarksAbortedBody(t *testing.T) {
+	// Compression reads the body before the status is written.
+	proxyCfgPath := filepath.Join(t.TempDir(), "proxy.json")
+	if err := os.WriteFile(proxyCfgPath, []byte(`{"upstreams":[{"name":"primary","url":"http://127.0.0.1:1","enabled":true}],"default_route":{"name":"default","action":{"upstream":"primary"}}}`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := InitProxyRuntime(proxyCfgPath, 8); err != nil {
+		t.Fatal(err)
+	}
 	for _, failing := range []bool{false, true} {
 		req := httptest.NewRequest(http.MethodGet, "http://app.example.com/", nil)
 		ctx, _ := withNewProxyRequestContextState(req.Context())
@@ -2890,5 +2898,22 @@ func TestFastCGIRequestEndsWhenClientLeaves(t *testing.T) {
 	case <-closed:
 	case <-time.After(5 * time.Second):
 		t.Fatal("the connection to the app is still open")
+	}
+}
+
+func TestStaticIfModifiedSinceSecondBoundary(t *testing.T) {
+	mod := time.Date(2026, 1, 2, 3, 4, 5, 0, time.UTC)
+	for _, method := range []string{http.MethodGet, http.MethodHead} {
+		r := httptest.NewRequest(method, "/a", nil)
+		for _, delta := range []time.Duration{-time.Second, 0, time.Second} {
+			r.Header.Set("If-Modified-Since", mod.Add(delta).Format(http.TimeFormat))
+			if got := shouldReturnNotModifiedForStatic(r, `"tag"`, mod); got != (delta >= 0) {
+				t.Errorf("%s delta=%v not modified=%t", method, delta, got)
+			}
+		}
+		r.Header.Set("If-None-Match", `"different"`)
+		if shouldReturnNotModifiedForStatic(r, `"tag"`, mod) {
+			t.Error("date overrode an ETag mismatch")
+		}
 	}
 }

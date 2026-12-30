@@ -121,6 +121,13 @@ can map package `app/` and `static/` to separate runtime fields under the same
 blocks deploy and rollback if the Runtime App no longer points at the expected
 managed paths, so Center cannot replace an arbitrary path.
 
+A separate `run_user` can enter a newly deployed release directory.
+The Gateway sets mode `0755` on that directory and on the top-level
+directory of each PHP-FPM or PSGI bundle it installs from Center.
+This includes a release that an earlier version left closed and that is
+deployed again. The directories above it keep their mode, so check that
+`run_user` can enter them.
+
 After baseline adoption or the first successful Center-managed deploy, Gateway
 rewrites the matching Runtime Apps binding to the managed path. For PHP-FPM,
 that usually means `document_root` changes from the original source under

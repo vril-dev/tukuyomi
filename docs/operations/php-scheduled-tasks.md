@@ -69,6 +69,11 @@ date
 
 Stdout and stderr are captured automatically into `data/scheduled-tasks/logs/`.
 
+The runner creates task logs with mode `0640` and sets existing `0644`
+logs to `0640` when it opens them on the next run. It leaves `0600` logs
+unchanged. If a separate account collects logs, check group ownership and
+read permissions.
+
 This keeps the scheduled-task model simple:
 
 - no bundled-runtime selector

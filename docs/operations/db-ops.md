@@ -21,6 +21,15 @@ startup, applies embedded SQL migrations for the configured driver through
 golang-migrate, records the current schema version and dirty flag in
 `schema_migrations`, and exits without starting listeners or runtime sync loops.
 
+MySQL distinguishes case and accents in the names below. For example,
+you can save `PATH` and `Path` as separate environment variables.
+At startup and during `make db-migrate`, tukuyomi checks the columns for
+site, Runtime App and scheduled task names, PHP setting names and environment
+variable names. It sets their collation to `utf8mb4_bin` where needed.
+The change requires permission to run `ALTER TABLE`. The schema version
+stays at 47. The Gateway converts task names to lower case. Two PSGI
+apps or two daemons cannot have names differing only in case.
+
 Install or refresh CRS after migrations so WAF rule assets can be imported into
 the DB:
 
@@ -67,6 +76,11 @@ production seed before compatibility defaults are used. Runtime domains such as
 `sites`, `vhosts`, `scheduled_tasks`, `upstream_runtime`, and PHP-FPM/PSGI
 runtime inventory are imported into their own feature tables. After import,
 those DB rows are authoritative.
+
+Check `vhosts` before importing. Set `mode` wherever you set `runtime_id`.
+If two PSGI apps or two daemons have names differing only in case, rename
+one of them. If validation of `vhosts` fails, settings already imported
+remain in the DB.
 
 If the import command runs outside the bundle root, set
 `WAF_DB_IMPORT_SEED_BUNDLE_FILE` to the config bundle path.

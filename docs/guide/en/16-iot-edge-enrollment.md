@@ -214,6 +214,13 @@ cannot replace an arbitrary document root or app root. Rollback is
 manual: choose an older saved package, review the diff, and confirm the
 rollback request.
 
+A separate `run_user` can enter a newly deployed release directory.
+The Gateway sets mode `0755` on that directory and on the top-level
+directory of each PHP-FPM or PSGI bundle it installs from Center.
+This includes a release that an earlier version left closed and that is
+deployed again. The directories above it keep their mode, so check that
+`run_user` can enter them.
+
 Once baseline adoption or the first Center-managed deploy succeeds, the
 Gateway rewrites the matching Runtime Apps binding to the managed path.
 For PHP-FPM, `document_root` typically moves from the original source
@@ -236,7 +243,9 @@ management.
 
 For `daemon` Runtime Apps, Gateway also owns the supervisor log lifecycle.
 The active log remains local at
-`data/daemon-apps/<app-id>/daemon-supervisor.log`. Gateway rotates it into
+`data/daemon-apps/<log-directory>/daemon-supervisor.log`. The directory name
+includes a hash for app names containing spaces, for example. Check the
+path on the Gateway's `/runtime-apps` page. Gateway rotates the log into
 compressed archives before it can grow without bound. Standalone Gateways keep
 those archives locally. Center-approved Gateways upload closed archives during
 the signed status polling flow, and Center exposes them from the device's

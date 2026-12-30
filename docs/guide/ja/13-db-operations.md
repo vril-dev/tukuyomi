@@ -30,6 +30,14 @@ make db-migrate
 を行います。現在の schema version と dirty flag は `schema_migrations` に
 記録され、この時点では listener や runtime sync loop は **起動しません**。
 
+MySQL でも名前の大文字と小文字やアクセント記号の有無を区別できます。たとえば
+環境変数の `PATH` と `Path` を別々に保存できます。
+起動時と `make db-migrate` の実行時に、サイト、Runtime App、定期タスクの名前、
+PHP の設定名、環境変数名の列を確認し、必要なら照合順序を `utf8mb4_bin` に
+変更します。この変更には `ALTER TABLE` を実行できる権限が必要です。
+スキーマのバージョンは 47 のままです。定期タスクの名前は小文字に統一します。
+PSGI 同士、daemon 同士では大文字と小文字だけが違う名前は使えません。
+
 migration 後に、CRS を install / refresh して WAF rule asset を DB に
 import します。
 
@@ -83,6 +91,11 @@ make db-import
 - `sites`、`vhosts`、`scheduled_tasks`、`upstream_runtime`、PHP-FPM runtime
   inventory などの runtime file は、各 feature table に import される
 - import 後は **DB row が正**
+
+取り込む前に `vhosts` を確認してください。`runtime_id` を指定する場合は
+`mode` も必要です。PSGI 同士、daemon 同士で、大文字と小文字だけが違う
+名前があれば、一方の名前を変えてください。`vhosts` の検証で止まっても、
+それまでに取り込んだ設定は DB に残ります。
 
 bundle root 以外から import command を実行する場合は、
 `WAF_DB_IMPORT_SEED_BUNDLE_FILE` に config bundle のパスを指定してください。

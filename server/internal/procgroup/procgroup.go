@@ -25,7 +25,13 @@ func Own(cmd *exec.Cmd) {
 	cmd.SysProcAttr.Setpgid = true
 }
 
-// Wait is cmd.Wait for a command that was started after Own. When the leader
+// Start gives each supervised process its own group. Call Wait on success.
+func Start(cmd *exec.Cmd) error {
+	Own(cmd)
+	return start(cmd)
+}
+
+// Wait is cmd.Wait for a command with its own process group. When the leader
 // has exited it kills the processes still in its group, so that a worker that
 // outlives its master cannot keep a listening socket, and returns once they
 // are gone.

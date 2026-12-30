@@ -290,6 +290,13 @@ routing runs.
 - Changing the password ends the user's other sessions and revokes all of the
   user's personal access tokens. A user can have 20 active tokens. Revoked and
   expired ones leave the list 30 days later, when the user creates another one.
+- Check `admin_auth_audit` for sign-ins (`signed_in` for password only or
+  `mfa_verified` for MFA), password changes (`password_changed`) and API token
+  creation and revocation (`api_token_created`, `api_token_revoked`). Only a
+  lock after ten consecutive wrong passwords adds a `password_locked` row, at
+  most one in 15 minutes for each account. The log names every address that
+  caused a lock. Unknown account names are not recorded. Sign-in still works if the audit write fails.
+  Rows stay until you delete them from the DB.
 - After 10 consecutive wrong passwords for one user name from one client
   address (one /64 for IPv6), that name is refused from that address for
   15 minutes with `429` and `Retry-After`. The sign-in and the password checks
@@ -364,6 +371,7 @@ Main screens:
 | `/proxy-rules` | Structured direct upstream/backend-pool/route editor for traffic not owned by Runtime Apps, with validate/probe/dry-run/apply/rollback |
 | `/backends` | Direct upstream backend inventory. Direct named upstreams support runtime enable/drain/disable and weight override; Runtime App-generated targets stay on the Runtime Apps surface |
 | `/sites` | Hostname ownership and generated fallback routing with a required default upstream |
+| `GET /sites/audit` | Read site changes and rollbacks, newest first. Each entry shows the actor, settings (excluding TLS) and ETags before and after the change, and the version restored on rollback. Set `limit` to 1–100 entries (default 20). API only. |
 | `/tls` | Host/SNI TLS bindings, ACME certificate mode, and certificate files independent of routing |
 | `/options` | Runtime inventory, optional artifacts, GeoIP/Country DB management |
 | `/runtime-apps` | Static / `php-fpm` / `psgi` application listener, docroot, runtime, and generated-backend ownership |
@@ -961,6 +969,7 @@ Key ideas:
 ### Admin Surface Hardening
 
 - `admin.external_mode`: `deny_external`, `api_only_external`, `full_external`
+  An empty string selects `api_only_external`.
 - `admin.trusted_cidrs` controls trusted peers
 - `admin.trust_forwarded_for=true` is honored only when the direct peer is already trusted. `X-Forwarded-For` is read from the right as for public requests, with `admin.trusted_cidrs` as the trusted proxies; `X-Real-IP` is not used, so the proxy must append to or overwrite `X-Forwarded-For`
 - By default, loopback and all private addresses are trusted, so every host and container of the same private network can open the admin UI and its sign-in. To narrow it, list only the addresses that operators use and keep loopback, for example `["127.0.0.1/32", "::1/128", "192.168.10.5/32"]`

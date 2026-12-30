@@ -1055,7 +1055,7 @@ func buildSettingsListenerAdminRuntimeStatus() settingsListenerAdminRuntimeStatu
 		EdgeEnabled:                        config.EdgeEnabled,
 		EdgeDeviceAuthEnabled:              config.EdgeDeviceAuthEnabled,
 		EdgeDeviceStatusRefreshIntervalSec: int(config.EdgeDeviceStatusRefreshInterval / time.Second),
-		RemoteSSHCenterEnabled:             config.RemoteSSHCenterEnabled,
+		RemoteSSHCenterEnabled:             config.CurrentCenterSessionSettings().RemoteSSHCenterEnabled,
 		RemoteSSHGatewayEnabled:            config.RemoteSSHGatewayEnabled,
 		RemoteSSHGatewayEmbeddedEnabled:    config.RemoteSSHGatewayEmbeddedEnabled,
 		StorageDBDriver:                    config.DBDriver,

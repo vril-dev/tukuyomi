@@ -2,6 +2,7 @@ package handler
 
 import (
 	"bytes"
+	"encoding/json"
 	"log"
 	"mime/multipart"
 	"net/http"
@@ -454,4 +455,41 @@ func TestRuntimeAndSettingsVersionsRecordTheSignedInUser(t *testing.T) {
 			runAdminWriteForTest(t, w, "")
 		}
 	})
+}
+
+func TestGetSitesAuditReadsDBApplyAndRollback(t *testing.T) {
+	restore := setSiteTLSGlobalsForTest(t)
+	defer restore()
+	reset := resetPHPProxyFoundationForTest(t)
+	defer reset()
+	t.Chdir(t.TempDir())
+	site := `{"sites":[{"name":"test","hosts":["test.example.com"],"default_upstream":"http://127.0.0.1:8081","tls":{"mode":"legacy"}}]}`
+	etag, _, _ := initSiteAndProxyRuntimeForTest(t, site)
+	runAdminWriteForTest(t, adminWriteForTest{domain: siteConfigDomain, user: "operator", handler: PutSites, method: http.MethodPut, target: "/sites", body: mustJSON(map[string]string{"raw": strings.Replace(site, "8081", "8082", 1)})}, etag)
+	runAdminWriteForTest(t, adminWriteForTest{domain: siteConfigDomain, user: "owner", handler: RollbackSites, method: http.MethodPost, target: "/sites/rollback"}, "")
+	for _, tc := range []struct {
+		limit string
+		want  int
+	}{{"20", 2}, {"0", 1}} {
+		rec := httptest.NewRecorder()
+		c, _ := gin.CreateTestContext(rec)
+		c.Request = httptest.NewRequest(http.MethodGet, "/sites/audit?limit="+tc.limit, nil)
+		GetSitesAudit(c)
+		var body struct {
+			Entries []proxyRulesAuditEntry `json:"entries"`
+		}
+		if err := json.Unmarshal(rec.Body.Bytes(), &body); err != nil || rec.Code != http.StatusOK || len(body.Entries) != tc.want {
+			t.Fatalf("audit: %s", rec.Body)
+		}
+		rollback := body.Entries[0]
+		if rollback.Event != "sites_rollback" || rollback.Actor != "owner" || rollback.RestoredFrom == nil || rollback.RestoredFrom.ETag != etag || !strings.Contains(rollback.AfterRaw, "8081") || !strings.Contains(rollback.BeforeRaw, "8082") || strings.Contains(rollback.AfterRaw, "tls") {
+			t.Fatalf("rollback: %+v", rollback)
+		}
+		if tc.want == 2 {
+			apply := body.Entries[1]
+			if apply.Event != "sites_apply" || apply.Actor != "operator" || apply.PrevETag != etag || apply.NextETag != rollback.PrevETag || apply.AfterRaw != rollback.BeforeRaw {
+				t.Fatalf("apply: %+v", apply)
+			}
+		}
+	}
 }

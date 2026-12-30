@@ -259,6 +259,9 @@ func DeleteWAFRuleBundle(ctx context.Context, deviceID, revision string) error {
 // DeleteAppDeployPackage deletes a package and its file. A package that a device
 // was asked to deploy, or runs, stays. The deployment history keeps its text.
 func DeleteAppDeployPackage(ctx context.Context, deviceID, revision string) error {
+	appDeployPackageStoreMu.Lock()
+	defer appDeployPackageStoreMu.Unlock()
+
 	err := deleteStoredItem(ctx, func(driver string) storedItem {
 		owner := ` WHERE device_id = ` + placeholder(driver, 1)
 		return storedItem{
@@ -284,6 +287,9 @@ DELETE FROM center_app_deploy_package_files
 // DeleteRuntimeArtifact deletes a runtime artifact and its file. An artifact that
 // is assigned to a device stays. A device that has installed it keeps it.
 func DeleteRuntimeArtifact(ctx context.Context, revision string) error {
+	runtimeArtifactStoreMu.Lock()
+	defer runtimeArtifactStoreMu.Unlock()
+
 	err := deleteStoredItem(ctx, func(driver string) storedItem {
 		return storedItem{
 			args:    []any{revision},

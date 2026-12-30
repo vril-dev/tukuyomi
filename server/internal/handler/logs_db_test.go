@@ -7,6 +7,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"io"
+	"log"
 	"net/http"
 	"net/http/httptest"
 	"net/url"
@@ -1937,5 +1938,75 @@ func TestLogsStatsPostgresStoreKeepsBatchWithNUL(t *testing.T) {
 	}
 	if n != 2 {
 		t.Fatalf("stored %d of 2 events", n)
+	}
+}
+
+func TestWAFLogArchiveWarnsOnBacklog(t *testing.T) {
+	old := config.LogArchiveEnabled
+	config.LogArchiveEnabled = true
+	defer func() { config.LogArchiveEnabled = old }()
+	store := initConfigDBStoreForTest(t)
+	var buf bytes.Buffer
+	defer log.SetOutput(log.Writer())
+	log.SetOutput(&buf)
+	now := time.Now().UTC()
+	add := func(ts time.Time) {
+		t.Helper()
+		line := []byte(fmt.Sprintf(`{"event":"proxy_access","ts":%q,"status":200,"path":"/"}`, ts.Format(time.RFC3339Nano)))
+		if err := store.AppendWAFEventLines([][]byte{line}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	add(now.AddDate(0, 0, -33))
+	add(now)
+	if n := strings.Count(buf.String(), "tukuyomi-waf-log-archive"); n != 1 {
+		t.Errorf("warnings=%d want 1: %s", n, buf.String())
+	}
+	if n, err := store.queryCount("SELECT COUNT(*) FROM waf_events"); err != nil || n != 2 {
+		t.Fatalf("rows=%d err=%v", n, err)
+	}
+	store.warnIfWAFArchiveBehind(store.lastWAFArchiveCheck.Add(time.Minute - time.Nanosecond))
+	if n := strings.Count(buf.String(), "tukuyomi-waf-log-archive"); n != 1 {
+		t.Fatalf("throttled warnings=%d", n)
+	}
+	store.warnIfWAFArchiveBehind(store.lastWAFArchiveCheck.Add(time.Minute))
+	if n := strings.Count(buf.String(), "tukuyomi-waf-log-archive"); n != 2 {
+		t.Fatalf("repeated warnings=%d", n)
+	}
+	store.lastWAFArchiveCheck = time.Time{}
+	if _, err := store.StatusSnapshot(filepath.Join(t.TempDir(), "missing.ndjson")); err != nil {
+		t.Fatal(err)
+	}
+	if n := strings.Count(buf.String(), "tukuyomi-waf-log-archive"); n != 3 {
+		t.Fatalf("warnings without a log file=%d", n)
+	}
+	config.LogArchiveEnabled = false
+	add(now.Add(time.Minute))
+	if n, err := store.queryCount("SELECT COUNT(*) FROM waf_events"); err != nil || n != 2 {
+		t.Fatalf("direct pruning: rows=%d err=%v", n, err)
+	}
+}
+
+func TestWAFLogArchiveAllowsTimeForScheduledTask(t *testing.T) {
+	old := config.LogArchiveEnabled
+	config.LogArchiveEnabled = true
+	defer func() { config.LogArchiveEnabled = old }()
+	store := initConfigDBStoreForTest(t)
+	var buf bytes.Buffer
+	defer log.SetOutput(log.Writer())
+	log.SetOutput(&buf)
+	ts := time.Now().UTC().AddDate(0, 0, -31)
+	line := []byte(fmt.Sprintf(`{"event":"waf_block","ts":%q,"rule_id":942100,"status":403}`, ts.Format(time.RFC3339Nano)))
+	if err := store.AppendWAFEventLines([][]byte{line}); err != nil {
+		t.Fatal(err)
+	}
+	boundary := ts.AddDate(0, 0, store.retentionDays+2)
+	store.warnIfWAFArchiveBehind(boundary)
+	if strings.Contains(buf.String(), "tukuyomi-waf-log-archive") {
+		t.Fatalf("early warning: %s", buf.String())
+	}
+	store.warnIfWAFArchiveBehind(boundary.Add(time.Minute))
+	if !strings.Contains(buf.String(), "tukuyomi-waf-log-archive") {
+		t.Fatal("missing warning after grace period")
 	}
 }

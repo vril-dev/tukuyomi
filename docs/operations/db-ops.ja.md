@@ -58,7 +58,7 @@ make db-import
 
 Gateway Status の `Download config` は、この seed／restore 用 bundle format を出力します。この export は、署名付きステータスポーリングで Center へ送る config snapshot とは意図的に分けています。Center snapshot は fleet status payload であり、import seed ではありません。
 
-このファイルでは、秘密の値は `[redacted]` になります。対象は、[通知](operator-reference.ja.md#通知)に挙げた値、ボット防御の `challenge_secret`、プロキシの URL・ヘッダー・クエリ書き換えに含まれる認証情報、IP レピュテーションのフィード URL に含まれる認証情報、Runtime App とスケジュールタスクの `env` の値、アプリ設定の秘密の値です。コマンド、引数、PHP の値、Basic 認証のハッシュは、復元に要るため残ります。ファイルは機密として扱ってください。インポートする前に、`[redacted]` をすべて実際の値に置き換えます。残っていると `make db-import` は取り込まず、残っている場所を一覧で示します。
+このファイルでは、秘密の値は `[redacted]` になります。対象は、[通知](operator-reference.ja.md#通知)に挙げた値、ボット防御の `challenge_secret`、プロキシとサイトの URL・ヘッダー・クエリ書き換えに含まれる認証情報、IP レピュテーションのフィード URL に含まれる認証情報、Runtime App とスケジュールタスクの `env` の値、アプリ設定の秘密の値です。コマンド、引数、PHP の値、Basic 認証のハッシュは、復元に要るため残ります。ファイルは機密として扱ってください。インポートする前に、`[redacted]` をすべて実際の値に置き換えます。残っていると `make db-import` は取り込まず、残っている場所を一覧で示します。
 
 ## ドライバの選択
 
@@ -202,6 +202,11 @@ data/persistent/log-archives/waf/yyyy=<YYYY>/mm=<MM>/dd=<DD>/part-000001.ndjson.
 アーカイブが有効なとき、期限を過ぎた row を DB から削除するのは
 `tukuyomi-waf-log-archive` タスクだけです。Scheduled Tasks を動かしていない
 環境では、期限を過ぎた row は削除されません。
+
+`[WAF_EVENT][WARN]` に `tukuyomi-waf-log-archive` が出たら、タスクの実行状況と
+保存先の空き容量を確認してください。保持期間の終了から 2 日を超えてイベントが
+DB に残っていると、ログの取り込みや同期の際に、警告を 1 分に 1 回まで出します。
+アーカイブが完了するまで、イベントは DB に残ります。
 
 `storage.log_archive.enabled=false` の場合は、従来どおり DB row を直接削除
 します。

@@ -115,8 +115,8 @@ the Center config snapshot sent during signed status polling; the Center
 snapshot is a fleet status payload, not an import seed.
 
 In that file, secrets are `[redacted]`: the values listed under notifications in
-Appendix A, the bot defense `challenge_secret`, credentials in proxy URLs,
-headers and query rewrites, credentials in IP reputation feed URLs, the `env`
+Appendix A, the bot defense `challenge_secret`, credentials in proxy and site
+URLs, headers and query rewrites, credentials in IP reputation feed URLs, the `env`
 values of Runtime Apps and scheduled tasks, and the secrets of the app config.
 Commands, arguments, PHP values and Basic authentication hashes stay, because a
 restore needs them, so treat the file as confidential. Before you import it,
@@ -355,6 +355,11 @@ later installs leave that choice alone.
 While the archive is enabled, only the `tukuyomi-waf-log-archive` task
 deletes expired rows. If you do not run Scheduled Tasks, expired rows are
 not deleted.
+
+If a `[WAF_EVENT][WARN]` message names `tukuyomi-waf-log-archive`, check the
+task's last run and the space available at the archive destination. During
+log ingestion or sync, events more than two days past retention trigger a
+warning at most once per minute. They stay in the DB until archived.
 
 With `storage.log_archive.enabled=false`, retention falls back to
 direct DB pruning.

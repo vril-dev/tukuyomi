@@ -65,6 +65,16 @@ Gateway を信用するかどうか**」を決める、という分担です。
 12. Center の `Device Approvals` へ戻る
 13. pending device を **承認または拒否** する
 
+承認する前に、承認待ちの一覧を確認してください。**登録済みのデバイスの
+公開鍵が置き換わる**場合は、その `Device ID` と警告が表示されます。
+Gateway の管理者とフィンガープリントを照合し、予定していた鍵の変更である
+ことを確かめてから承認します。
+
+同じデバイスを再登録するときは、登録済みの ID と表記をそろえます。
+`Edge-1` と `EDGE-1` のように、表記が異なる ID を MySQL が同じとみなす場合、
+Center は承認を拒否して HTTP `409` を返します。別のデバイスには異なる ID を
+使ってください。
+
 申請送信後、Gateway の status は Center で承認されるまで **`pending`** に
 なります。
 
@@ -72,6 +82,10 @@ Gateway を信用するかどうか**」を決める、という分担です。
 
 `edge.enabled=true` かつ device approval が必須の場合、**Gateway の public
 proxy は local Center status が `approved` のときだけ開きます**。
+
+Gateway 自身がローカル DB に書き込んだ承認状態は、すぐにプロキシに反映されます。
+別のプロセスが同じ DB を更新した場合は、反映まで最大 1 秒かかります。
+Center への問い合わせ間隔は別に設定します。
 
 具体的には、次のいずれかの状態では proxy の request path は **`503` を返し
 ます**。
@@ -121,7 +135,9 @@ Gateway は、スナップショットを送る前に、シークレットを `[
 `Runtime` では、Gateway から報告されたプラットフォームターゲットに対応するランタイム配布物を管理します。Center は、そのターゲット向けに PHP-FPM または PSGI のランタイム配布物をビルドし、圧縮済み artifact として保存したうえで Gateway に割り当てることができます。ビルドのたびに公式ベースイメージの最新版を取得するため、Center のホストからコンテナーレジストリ（既定では Docker Hub）へ接続できる必要があります。
 同じプラットフォームターゲット向けの artifact がすでに作成済みであれば、再ビルドせずに既存の artifact を選択して割り当てることもできます。
 
-Center は、artifact のアーカイブを DB のレコードとは別のファイルとして保持します（既定では `data/persistent/center/runtime-artifacts/` の下）。このファイルが無い artifact はインストールできないので、DB と一緒にバックアップしてください。ファイルが失われても、保存したときと同じアーカイブが手元にあれば、`POST /center-api/runtime-artifacts/import`（JSON の `artifact_b64` にアーカイブを入れる）でもう一度 import すると、Center がファイルを書き直します。レコードは残っているため、応答の status は `duplicate` になります。ビルドし直したアーカイブはハッシュが異なるため、代わりには使えません。Center UI には import がなく、Center 自身がビルドした artifact をダウンロードする機能もないため、その artifact を元に戻す方法はバックアップだけです。
+ランタイムのアーカイブは DB と一緒にバックアップしてください。ファイルが失われたり壊れたりすると、Gateway はそのランタイムをインストールできません。Center は既定で `data/persistent/center/runtime-artifacts/` の下にファイルを保存します。
+
+ファイルを復元するには、保存したときと同じアーカイブを `POST /center-api/runtime-artifacts/import` でもう一度取り込みます。JSON の `artifact_b64` にアーカイブを指定してください。Center はサイズとハッシュを確かめてファイルを復元します。DB にレコードが残っているため、応答の status は `duplicate` です。ビルドし直したアーカイブは、リビジョンが同じでもハッシュが違えば復元には使えません。Center の画面ではアーカイブを取り込めません。Center 自身がビルドしたアーカイブは画面からダウンロードできないため、バックアップから復元してください。
 
 Runtime の変更は、Center UI/API の操作だけでは Gateway に即時反映されません。Center には **pending runtime requests** として登録され、Gateway が署名付きステータスのポーリングで取得したタイミングで処理されます。
 Gateway は、受け取った変更要求の artifact metadata とプラットフォームターゲットを検証し、圧縮済み artifact をダウンロードしたうえで、Gateway ローカルの runtime をインストールまたは削除します。pending request は、Gateway が取得する前であれば Center から取り消せます。
@@ -130,6 +146,8 @@ runtime の削除は、Center と Gateway の両側で安全確認を行いま�
 runtime が稼働中のとき、Gateway はインストールのために一度停止し、完了後に起動し直します。停止後にインストールが失敗した場合も runtime を起動し直し、失敗は apply status として報告します。
 
 `Runtime App Deploy` は、`php-fpm`、`psgi`、`daemon` の Runtime Apps へ小さなアプリケーションパッケージを配信する試験的なデバイス画面です。運用者は deployment root（配備ルート）を定義し、ZIP package を Center へアップロードし、package 間の差分を確認してから、1 回限りの deploy または rollback request を作成します。必要に応じて、切り替え前後に Gateway 上でシェルスクリプトを実行できます。ただし、root で動作している Gateway は、スクリプトを含む request を拒否します。各スクリプトは専用のプロセスグループでタイムアウト付き（既定は 60 秒、最大 900 秒）で実行され、タイムアウトになると Gateway は子プロセスを含むグループ全体を停止します。スクリプトが終了した後に Gateway が出力を読む時間は最大 5 秒です。スクリプトが残した子プロセスがステータス更新を止めることはありませんが、常駐サービスの起動にスクリプトは使わないでください。
+
+アプリのパッケージが失われたり壊れたりしたときは、同じデバイスの同じアプリに元の ZIP をもう一度アップロードしてください。Center はリビジョンを変えずにファイルを復元します。ハッシュが異なる ZIP は別のリビジョンになります。
 
 この画面は Center 管理を前提にしています。package 履歴、deployment profile、差分 preview、手動 rollback の選択は Center に残り、Gateway は検証済み request を実行します。baseline adoption（初回採用）は明示的な操作です。デバイスが登録された、または Runtime App を報告しただけで、Center が Gateway のソースを黙って取得することはありません。
 
@@ -152,6 +170,10 @@ Gateway とは別の `run_user` でも、Center から新たに配布したア�
 
 baseline adoption または最初の Center 管理 deploy が成功すると、Gateway は対象 Runtime Apps の参照先を書き換えます。PHP-FPM では、`document_root` が元の `data/runtime-sites/<app-id>/...` 配下から、通常は `data/app-deployments/<app-id>/current/public` へ変わります。PSGI では、`app_root` や `document_root` が対応する `current/<runtime-subpath>` へ変わります。daemon app では、`app_root` が `data/app-deployments/<app-id>/current/app` へ変わり、設定済みの `persistent_paths` は `data/app-deployments/<app-id>/persistent/` 配下の安定ディレクトリへ symlink されます。切り替え後の元 `data/runtime-sites/<app-id>/...` ディレクトリは、初回採用時のソースであり、以後の反映先ではありません。以後の変更は Center へ新しい package をアップロードして配備します。ローカル管理へ戻す場合は、Runtime Apps の参照先を意図的にローカルパスへ戻してください。
 
+daemon の `command` には、シンボリックリンクをたどった先も `app_root` 内にある
+通常ファイルを指定してください。永続化先など `app_root` の外を指す場合は、
+Gateway がリリースの切り替えを中止します。
+
 baseline adoption が読み取る採用元は、Gateway ローカルの相対パス `data/runtime-sites/` 配下だけです。Center 管理へ採用する前に、対象アプリのソースツリーを `data/runtime-sites/<app-id>/` 配下へ配置してください。
 
 `daemon` Runtime App では、Gateway が supervisor log のライフサイクルも管理します。書き込み中のログは `data/daemon-apps/<ログのディレクトリ>/daemon-supervisor.log` です。アプリ名に空白などを含むとディレクトリ名にハッシュが付くので、実際のパスは Gateway の `/runtime-apps` で確認してください。Gateway はログを圧縮済みアーカイブへローテーションします。Center と連携していない Gateway は、そのアーカイブをローカルに保持するだけです。Center に承認済みの Gateway は、署名付きステータスポーリングの中で閉じたアーカイブをアップロードします。Center 側では対象デバイスの `Runtime App Deploy` 画面からダウンロードまたは削除できます。書き込み中のログ本体はアップロードしません。
@@ -165,6 +187,10 @@ Center がルールファイルとリクエストボディ用の JSON Schema を
 1.7.0 で生成したルールは、1.7.1 以降の Gateway では宣言したパスに合わず、enforce ではスコープの下が `404` になります。
 Center を先に更新し、ルールを生成し直して配布してから Gateway を更新してください（同じ文書の「1.7.0 からの更新」）。
 1.7.3〜1.7.5 で生成したルールも、同じ順に更新してください。1.7.6 以降の Gateway では、パスの中のエンコードされたスラッシュとバックスラッシュを拒否しなくなるためです（同じ文書の「1.7.6 への更新」）。
+
+同じデバイスに続けて配布するときは、先の要求が適用されるまで待ってください。
+先の要求が待機中の間、次の配布には HTTP `409` が返ります。
+ルールセットを削除するときは、先にすべてのデバイスから取り外してください。
 
 1.7.3 以降で生成したルールでは、`requestBody` の無い操作に届いたボディを検出できます。
 既定の `policy.undeclared_body: deny` では、enforce で `400` を返します。

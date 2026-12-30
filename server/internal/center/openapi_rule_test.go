@@ -462,3 +462,81 @@ func TestUnifiedLineDiff(t *testing.T) {
 		t.Fatal("equal texts must give no diff")
 	}
 }
+
+func TestOpenAPIDeployExcludesDelete(t *testing.T) {
+	s := newOpenAPITestServer(t)
+	spec, err := os.ReadFile("../openapirules/testdata/device-api.yaml")
+	if err != nil {
+		t.Fatal(err)
+	}
+	s.reportBundle([]edgeartifactbundle.RuleFile{
+		{Path: "tukuyomi.conf", Kind: "base", Body: []byte("SecRequestBodyAccess On\n")},
+	}, 1000)
+	detail := decodeOpenAPIDetail(t, s.importSpec("set-a", map[string]string{"a.yaml": string(spec)}, []string{"a.yaml"}))
+	ctx := context.Background()
+	id := detail.RuleSet.RuleSetID
+	var deployErr error
+	deployed := make(chan struct{})
+	go func() {
+		_, deployErr = DeployOpenAPIRuleSet(ctx, OpenAPIRuleSetDeploy{DeviceID: s.deviceID, RuleSetID: id, Actor: "test"})
+		close(deployed)
+	}()
+	// Once the new bundle is stored, deployment has already read the rule set.
+waitForBundle:
+	for countRowsForTest(t, "SELECT COUNT(*) FROM center_rule_artifact_bundles") < 2 {
+		select {
+		case <-deployed:
+			break waitForBundle
+		default:
+		}
+	}
+	deleteErr := DeleteOpenAPIRuleSet(ctx, id)
+	<-deployed
+	if deployErr != nil {
+		t.Fatal(deployErr)
+	}
+	if !errors.Is(deleteErr, ErrOpenAPIRuleSetDeployed) {
+		t.Fatalf("delete: %v", deleteErr)
+	}
+	if n := countRowsForTest(t, "SELECT COUNT(*) FROM center_openapi_rule_set_deployments"); n != 1 {
+		t.Fatalf("deployments=%d", n)
+	}
+}
+
+func TestOpenAPIConcurrentDeploysKeepPendingAssignment(t *testing.T) {
+	s := newOpenAPITestServer(t)
+	spec, err := os.ReadFile("../openapirules/testdata/device-api.yaml")
+	if err != nil {
+		t.Fatal(err)
+	}
+	s.reportBundle([]edgeartifactbundle.RuleFile{
+		{Path: "tukuyomi.conf", Kind: "base", Body: []byte("SecRequestBodyAccess On\n")},
+	}, 1000)
+	a := decodeOpenAPIDetail(t, s.importSpec("set-a", map[string]string{"a.yaml": string(spec)}, []string{"a.yaml"}))
+	b := decodeOpenAPIDetail(t, s.importSpec("set-b", map[string]string{"b.yaml": string(spec)}, []string{"b.yaml"}))
+	ctx := context.Background()
+	start := make(chan struct{})
+	errs := make(chan error, 2)
+	for _, id := range []int64{a.RuleSet.RuleSetID, b.RuleSet.RuleSetID} {
+		go func() {
+			<-start
+			_, err := DeployOpenAPIRuleSet(ctx, OpenAPIRuleSetDeploy{DeviceID: s.deviceID, RuleSetID: id, Actor: "test"})
+			errs <- err
+		}()
+	}
+	close(start)
+	first, second := <-errs, <-errs
+	if first != nil {
+		first, second = second, first
+	}
+	if first != nil || !errors.Is(second, ErrOpenAPIRuleSetRequestPending) {
+		t.Fatalf("deployments: %v, %v", first, second)
+	}
+	view, err := WAFRulesDeploymentForDevice(ctx, s.deviceID)
+	if err != nil || view.Assignment == nil {
+		t.Fatalf("assignment: %+v, %v", view.Assignment, err)
+	}
+	if n := countRowsForTest(t, "SELECT COUNT(*) FROM center_openapi_rule_set_deployments WHERE bundle_revision = ", view.Assignment.BundleRevision); n != 1 {
+		t.Fatalf("deployments for assignment=%d", n)
+	}
+}

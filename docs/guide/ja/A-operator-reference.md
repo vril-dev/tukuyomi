@@ -282,6 +282,13 @@ MinIO integration test は通常回帰では skip されます。実行する場
 - password を変更すると、その user のほかの session が終わり、personal access
   token もすべて失効する。有効な token は 1 人 20 個まで。失効または期限切れから
   30 日たった token は、その user が次に token を作るときに一覧から消える
+- `admin_auth_audit` で、サインイン（パスワードだけなら `signed_in`、2 段階認証なら
+  `mfa_verified`）、パスワードの変更（`password_changed`）、API トークンの発行と
+  失効（`api_token_created`、`api_token_revoked`）を確認できます。
+  パスワードの誤りは、10 回連続してロックされたときだけ `password_locked` を記録します。
+  1 つのアカウントにつき 15 分に 1 件までです。ロックの原因になった接続元は、すべてログに出ます。
+  登録のないユーザー名は記録しません。記録に失敗してもサインインはできます。
+  記録は、DB から削除するまで残ります。
 - 同じ接続元の address（IPv6 は /64 単位）から、同じ user 名で password を連続
   10 回間違えると、その address からはその user 名を 15 分間受け付けず、`429` と
   `Retry-After` を返す。sign-in と、sign-in 済みの user による password の確認を
@@ -373,6 +380,7 @@ sudo sysctl --system
 | `/proxy-rules` | Runtime Apps が所有しない direct upstream / backend pool / route 編集と validate / probe / dry-run / apply / rollback |
 | `/backends` | direct upstream backend object の一覧。direct named upstream は runtime enable / drain / disable / weight override に対応。Runtime App generated target は Runtime Apps 側 |
 | `/sites` | site ownership と、必須の default upstream から生成する fallback route |
+| `GET /sites/audit` | サイト設定の適用とロールバックを新しい順に取得します。変更者、変更前後の設定（TLS を除く）と ETag、ロールバック元を確認できます。`limit` は 1～100 件で、既定は 20 件です。管理 API でのみ利用できます。 |
 | `/tls` | ルーティングから独立した Host/SNI TLS binding、ACME mode、証明書ファイル |
 | `/options` | runtime inventory / optional artifact / GeoIP / Country DB 管理 |
 | `/runtime-apps` | static / `php-fpm` / `psgi` の runtime listener / docroot / runtime / generated backend 管理 |

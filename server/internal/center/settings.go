@@ -145,8 +145,9 @@ func buildCenterSettingsResponse(runtimeCfg RuntimeConfig, cfg CenterSettingsCon
 }
 
 func displayCenterSettingsConfig(runtimeCfg RuntimeConfig, cfg CenterSettingsConfig) CenterSettingsConfig {
+	settings := config.CurrentCenterSessionSettings()
 	if cfg.AdminSessionTTLSeconds == 0 {
-		cfg.AdminSessionTTLSeconds = int64(config.AdminSessionTTL.Seconds())
+		cfg.AdminSessionTTLSeconds = int64(settings.AdminSessionTTL.Seconds())
 	}
 	cfg.ListenAddr = strings.TrimSpace(cfg.ListenAddr)
 	if cfg.ListenAddr == "" {
@@ -194,11 +195,11 @@ func displayCenterSettingsConfig(runtimeCfg RuntimeConfig, cfg CenterSettingsCon
 	if cfg.RemoteSSH == nil {
 		cfg.RemoteSSH = &CenterSettingsRemoteSSHConfig{
 			Center: CenterSettingsRemoteSSHCenterConfig{
-				Enabled:              config.RemoteSSHCenterEnabled,
-				MaxTTLSec:            centerSettingsRemoteSSHDurationSec(config.RemoteSSHMaxTTL, config.DefaultRemoteSSHMaxTTLSec),
-				IdleTimeoutSec:       centerSettingsRemoteSSHDurationSec(config.RemoteSSHIdleTimeout, config.DefaultRemoteSSHIdleTimeoutSec),
-				MaxSessionsTotal:     centerSettingsRemoteSSHInt(config.RemoteSSHMaxSessionsTotal, config.DefaultRemoteSSHMaxSessionsTotal),
-				MaxSessionsPerDevice: centerSettingsRemoteSSHInt(config.RemoteSSHMaxSessionsPerDevice, config.DefaultRemoteSSHMaxSessionsPerDevice),
+				Enabled:              settings.RemoteSSHCenterEnabled,
+				MaxTTLSec:            centerSettingsRemoteSSHDurationSec(settings.RemoteSSHMaxTTL, config.DefaultRemoteSSHMaxTTLSec),
+				IdleTimeoutSec:       centerSettingsRemoteSSHDurationSec(settings.RemoteSSHIdleTimeout, config.DefaultRemoteSSHIdleTimeoutSec),
+				MaxSessionsTotal:     centerSettingsRemoteSSHInt(settings.RemoteSSHMaxSessionsTotal, config.DefaultRemoteSSHMaxSessionsTotal),
+				MaxSessionsPerDevice: centerSettingsRemoteSSHInt(settings.RemoteSSHMaxSessionsPerDevice, config.DefaultRemoteSSHMaxSessionsPerDevice),
 			},
 		}
 	} else if remoteSSH, err := normalizeCenterSettingsRemoteSSH(*cfg.RemoteSSH); err == nil {
@@ -212,21 +213,19 @@ func applyCenterMutableSettings(cfg CenterSettingsConfig) error {
 	if err != nil {
 		return err
 	}
-	if cfg.AdminSessionTTLSeconds != 0 {
-		config.AdminSessionTTL = time.Duration(cfg.AdminSessionTTLSeconds) * time.Second
-	}
+	var ssh *config.RemoteSSHCenterSettings
 	if cfg.RemoteSSH != nil {
-		applyCenterRemoteSSHSettings(cfg.RemoteSSH.Center)
+		center := cfg.RemoteSSH.Center
+		ssh = &config.RemoteSSHCenterSettings{
+			RemoteSSHCenterEnabled:        center.Enabled,
+			RemoteSSHMaxTTL:               time.Duration(center.MaxTTLSec) * time.Second,
+			RemoteSSHIdleTimeout:          time.Duration(center.IdleTimeoutSec) * time.Second,
+			RemoteSSHMaxSessionsTotal:     center.MaxSessionsTotal,
+			RemoteSSHMaxSessionsPerDevice: center.MaxSessionsPerDevice,
+		}
 	}
+	config.SetCenterSessionSettings(time.Duration(cfg.AdminSessionTTLSeconds)*time.Second, ssh)
 	return nil
-}
-
-func applyCenterRemoteSSHSettings(center CenterSettingsRemoteSSHCenterConfig) {
-	config.RemoteSSHCenterEnabled = center.Enabled
-	config.RemoteSSHMaxTTL = time.Duration(center.MaxTTLSec) * time.Second
-	config.RemoteSSHIdleTimeout = time.Duration(center.IdleTimeoutSec) * time.Second
-	config.RemoteSSHMaxSessionsTotal = center.MaxSessionsTotal
-	config.RemoteSSHMaxSessionsPerDevice = center.MaxSessionsPerDevice
 }
 
 func centerSettingsRemoteSSHDurationSec(value time.Duration, fallback int64) int64 {

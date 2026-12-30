@@ -28,6 +28,11 @@ const (
 	maxActiveAdminAPITokens = 20
 	adminAPITokenHistoryTTL = 30 * 24 * time.Hour
 
+	adminAuthAuditEventSignedIn                    = "signed_in"
+	adminAuthAuditEventPasswordLocked              = "password_locked"
+	adminAuthAuditEventPasswordChanged             = "password_changed"
+	adminAuthAuditEventAPITokenCreated             = "api_token_created"
+	adminAuthAuditEventAPITokenRevoked             = "api_token_revoked"
 	adminAuthAuditEventMFASetupCreated             = "mfa_setup_created"
 	adminAuthAuditEventMFAEnabled                  = "mfa_enabled"
 	adminAuthAuditEventMFAVerified                 = "mfa_verified"
@@ -205,6 +210,7 @@ func PutAdminPassword(c *gin.Context) {
 		c.JSON(http.StatusInternalServerError, gin.H{"error": "failed to update admin password"})
 		return
 	}
+	recordAdminAuthAuditBestEffort(store, adminAuthAuditEventPasswordChanged, user, string(principal.AuthKind), principal.CredentialID, true, c.ClientIP(), c.Request.UserAgent(), nil, time.Now().UTC())
 	clearAdminAuthCookies(c)
 	c.JSON(http.StatusOK, gin.H{"ok": true, "reauth_required": true})
 }
@@ -264,6 +270,7 @@ func PostAdminAPIToken(c *gin.Context) {
 		c.JSON(http.StatusInternalServerError, gin.H{"error": "failed to create admin API token"})
 		return
 	}
+	recordAdminAuthAuditBestEffort(store, adminAuthAuditEventAPITokenCreated, adminUserRecord{UserID: principal.UserID, Username: principal.Username}, string(principal.AuthKind), principal.CredentialID, true, c.ClientIP(), c.Request.UserAgent(), map[string]any{"token_id": tokenID}, time.Now().UTC())
 	record, found, err := store.loadAdminPersonalAccessToken(principal.UserID, tokenID, time.Now().UTC())
 	if err != nil {
 		c.JSON(http.StatusInternalServerError, gin.H{"error": "failed to load created admin API token"})
@@ -301,6 +308,7 @@ func PostAdminAPITokenRevoke(c *gin.Context) {
 		c.JSON(http.StatusNotFound, gin.H{"error": "admin API token not found"})
 		return
 	}
+	recordAdminAuthAuditBestEffort(store, adminAuthAuditEventAPITokenRevoked, adminUserRecord{UserID: principal.UserID, Username: principal.Username}, string(principal.AuthKind), principal.CredentialID, true, c.ClientIP(), c.Request.UserAgent(), map[string]any{"token_id": tokenID}, time.Now().UTC())
 	tokens, err := store.listAdminPersonalAccessTokens(principal.UserID, time.Now().UTC())
 	if err != nil {
 		c.JSON(http.StatusInternalServerError, gin.H{"error": "failed to load admin API tokens"})
@@ -387,10 +395,18 @@ func parsePositiveInt64(raw string) (int64, error) {
 // attempt limit of the sign-in, and answers the request when it fails.
 func checkAdminCurrentPassword(c *gin.Context, store *wafEventStore, principal adminauth.Principal, password string) (adminUserRecord, bool) {
 	attemptName := adminauth.NormalizeAdminIdentifier(principal.Username)
-	if strings.TrimSpace(password) != "" && !reserveAdminPasswordAttempt(c, attemptName, time.Now().UTC()) {
-		return adminUserRecord{}, false
+	now := time.Now().UTC()
+	var last, allowed bool
+	if strings.TrimSpace(password) != "" {
+		last, allowed = reserveAdminPasswordAttempt(c, attemptName, now)
+		if !allowed {
+			return adminUserRecord{}, false
+		}
 	}
 	user, ok, err := store.verifyAdminCurrentPassword(principal.UserID, password)
+	if last && !ok && !adminguard.PasswordLockedUntil(c.Request, attemptName, now).IsZero() {
+		recordAdminPasswordLocked(c, store, adminUserRecord{UserID: principal.UserID, Username: principal.Username}, string(principal.AuthKind), principal.CredentialID, now)
+	}
 	if err != nil {
 		writeAdminCurrentPasswordCheckError(c, err)
 		return adminUserRecord{}, false
@@ -843,7 +859,7 @@ func postAdminMFAVerify(c *gin.Context, cookieNames adminauth.CookieNames) {
 		c.JSON(http.StatusUnauthorized, gin.H{"error": "invalid mfa code"})
 		return
 	}
-	sessionToken, csrfToken, expiresAt, sessionID, err := store.createAdminSession(principal, config.AdminSessionTTL, now)
+	sessionToken, csrfToken, expiresAt, sessionID, err := store.createAdminSession(principal, config.CurrentCenterSessionSettings().AdminSessionTTL, now)
 	if err != nil {
 		c.JSON(http.StatusInternalServerError, gin.H{"error": "failed to issue admin session"})
 		return
@@ -1329,7 +1345,7 @@ func (s *wafEventStore) createAdminMFAChallenge(userID int64, ip string, userAge
 		now.Unix(),
 		now.Format(time.RFC3339Nano),
 		strings.TrimSpace(ip),
-		strings.TrimSpace(userAgent),
+		strings.TrimSpace(strings.ToValidUTF8(userAgent, "?")),
 	); err != nil {
 		return "", time.Time{}, err
 	}
@@ -1778,6 +1794,23 @@ func DisableAdminMFAForUser(req AdminMFAEmergencyDisableRequest) (AdminMFAEmerge
 	return store.disableAdminMFAForUser(req)
 }
 
+// recordAdminPasswordLocked records the lock of a stored account once within the
+// time that a lock lasts. Anyone can cause locks, for any name and from many
+// addresses, and nothing prunes the table. The log names every address.
+func recordAdminPasswordLocked(c *gin.Context, store *wafEventStore, user adminUserRecord, authKind string, credentialID string, now time.Time) {
+	if store == nil || user.UserID <= 0 {
+		return
+	}
+	var recorded int
+	if err := store.queryRow(
+		`SELECT COUNT(*) FROM admin_auth_audit WHERE user_id = ? AND event_type = ? AND created_at_unix > ?`,
+		user.UserID, adminAuthAuditEventPasswordLocked, now.Add(-adminguard.PasswordLockDuration).Unix(),
+	).Scan(&recorded); err == nil && recorded > 0 {
+		return
+	}
+	recordAdminAuthAuditBestEffort(store, adminAuthAuditEventPasswordLocked, user, authKind, credentialID, false, c.ClientIP(), c.Request.UserAgent(), nil, now)
+}
+
 func recordAdminAuthAuditBestEffort(store *wafEventStore, eventType string, user adminUserRecord, authKind string, credentialID string, success bool, ip string, userAgent string, metadata map[string]any, now time.Time) {
 	if store == nil {
 		return
@@ -1897,6 +1930,7 @@ func (s *wafEventStore) recordAdminAuthAudit(eventType string, user adminUserRec
 	if len(userAgent) > 512 {
 		userAgent = userAgent[:512]
 	}
+	userAgent = strings.ToValidUTF8(userAgent, "?")
 	if metadata == nil {
 		metadata = map[string]any{}
 	}

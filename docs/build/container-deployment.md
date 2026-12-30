@@ -519,6 +519,7 @@ If `tukuyomi` itself is the direct public entrypoint and built-in HTTP/3 is enab
 make compose-up
 ```
 
+- The supplied `docker-compose.yml` rotates each container’s standard output and error logs with the `json-file` driver at 10 MiB and keeps up to three files. WAF events in the DB have separate retention settings.
 - `make compose-up` starts `scheduled-task-runner` together with `coraza`. Before it starts them, it registers the built-in archive task once (`bootstrap-scheduled-task-defaults`), so run `make db-import` first, the first time only (every run replaces the DB settings with the seed contents). The raw commands keep that order: `coraza` reads the scheduled tasks when it starts, so register the task before the services start, not while they run.
 - equivalent raw compose commands:
 

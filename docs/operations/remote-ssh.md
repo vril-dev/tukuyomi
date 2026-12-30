@@ -193,7 +193,8 @@ Gateways.
   A short delay after `Open terminal` is normal. A wait far beyond the polling
   interval should be treated as an operational fault.
 - TTL closes the session even if the terminal is still open.
-- Idle timeout closes sessions that stop sending traffic.
+- If HTTP Upgrade fails, Center closes the waiting peer too. Check that intermediaries allow HTTP Upgrade and start a new session.
+- Idle timeout closes sessions that stop sending traffic. It uses elapsed time even if the system clock changes.
 - Terminating a session from Center closes any active Web Terminal or CLI
   relay pair and releases the per-device session limit.
 - Revoking a device, or revoking the enrollment token that the device was

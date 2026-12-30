@@ -164,10 +164,13 @@ Gateway の IoT / Edge device authentication も有効化し、同じホスト�
 承認済みの device として bootstrap します。Gateway の private key は Gateway DB
 にのみ残り、Center には public key identity だけが入ります。既存 DB に異なる
 device trust がある場合は、黙って置き換えず bootstrap を失敗させます。
+再インストールするときは、デバイス ID の表記を登録済みのものとそろえてください。
+表記が異なる ID を MySQL が同じとみなす場合も、初期登録に失敗します。
 
 `center-protected` でも、Gateway の `admin.external_mode` の既定は
 `api_only_external` です。管理 UI を開けるのは、`admin.trusted_cidrs`（既定は
-loopback と private アドレス）からだけです。それ以外の場所のブラウザーで TLS /
+loopback と private アドレス）からだけです。
+`admin.external_mode` が空文字でも、初期設定ではこの既定の動作を保ちます。それ以外の場所のブラウザーで TLS /
 Let's Encrypt、リスナーポート、Gateway front の初回設定をする場合は、
 `INSTALL_CENTER_PROTECTED_GATEWAY_ADMIN_EXTERNAL_MODE=full_external` を付けて
 インストールします。設定が終わったら、Gateway Settings で `admin.external_mode` を

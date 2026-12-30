@@ -11,12 +11,14 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"log"
 	"net/url"
 	"os"
 	"path/filepath"
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	gormsqlite "github.com/glebarez/sqlite"
@@ -72,12 +74,14 @@ var (
 )
 
 type wafEventStore struct {
-	gormDB        *gorm.DB
-	db            *sql.DB
-	dbDriver      string
-	dbPath        string
-	mu            sync.Mutex
-	retentionDays int
+	gormDB              *gorm.DB
+	db                  *sql.DB
+	dbDriver            string
+	dbPath              string
+	mu                  sync.Mutex
+	retentionDays       int
+	lastWAFArchiveCheck time.Time
+	edgeProxyIdentity   atomic.Pointer[edgeProxyIdentityStatus]
 }
 
 type logIngestState struct {
@@ -1104,6 +1108,7 @@ func (s *wafEventStore) syncWAFEvents(logPath string) (logSyncResult, error) {
 	fi, err := os.Stat(logPath)
 	if err != nil {
 		if errors.Is(err, os.ErrNotExist) {
+			s.warnIfWAFArchiveBehind(time.Now())
 			return logSyncResult{ScannedLines: 0}, nil
 		}
 		return logSyncResult{}, err
@@ -1196,6 +1201,7 @@ func (s *wafEventStore) syncWAFEvents(logPath string) (logSyncResult, error) {
 		return logSyncResult{}, err
 	}
 
+	s.warnIfWAFArchiveBehind(time.Now())
 	return logSyncResult{ScannedLines: scannedLines}, nil
 }
 
@@ -1230,7 +1236,11 @@ func (s *wafEventStore) AppendWAFEventLines(raws [][]byte) error {
 		_ = tx.Rollback()
 		return err
 	}
-	return tx.Commit()
+	if err := tx.Commit(); err != nil {
+		return err
+	}
+	s.warnIfWAFArchiveBehind(time.Now())
+	return nil
 }
 
 func ingestWAFEventLine(stmt *sql.Stmt, rawLine []byte) error {
@@ -1328,6 +1338,23 @@ func (s *wafEventStore) loadIngestState(source string) (logIngestState, error) {
 		return logIngestState{}, err
 	default:
 		return st, nil
+	}
+}
+
+// Check outside the ingest transaction so a failed check cannot roll back events.
+func (s *wafEventStore) warnIfWAFArchiveBehind(now time.Time) {
+	if !config.LogArchiveEnabled || s.retentionDays <= 0 || now.Sub(s.lastWAFArchiveCheck) < time.Minute {
+		return
+	}
+	s.lastWAFArchiveCheck = now
+	cutoff := now.UTC().AddDate(0, 0, -s.retentionDays-2)
+	_, found, err := s.minWAFEventTSBefore(cutoff.Unix())
+	if err != nil {
+		log.Printf("[WAF_EVENT][WARN] cannot check the WAF log archive backlog: %v", err)
+		return
+	}
+	if found {
+		log.Printf("[WAF_EVENT][WARN] unarchived events remain more than two days past retention (%d days). Check that the tukuyomi-waf-log-archive scheduled task is running and succeeding", s.retentionDays)
 	}
 }
 

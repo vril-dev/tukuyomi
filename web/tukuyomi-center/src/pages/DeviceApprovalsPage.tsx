@@ -8,6 +8,7 @@ import { getAPIBasePath } from "@/lib/runtime";
 type EnrollmentRecord = {
   enrollment_id: number;
   device_id: string;
+  replaces_device_id?: string;
   key_id: string;
   public_key_fingerprint_sha256: string;
   enrollment_token_id?: number;
@@ -959,7 +960,14 @@ export default function DeviceApprovalsPage({ focusApprovals = false }: { focusA
             <tbody>
               {enrollments.map((enrollment) => (
                 <tr key={enrollment.enrollment_id}>
-                  <td title={enrollment.device_id}>{enrollment.device_id}</td>
+                  <td title={enrollment.device_id}>
+                    {enrollment.device_id}
+                    {enrollment.replaces_device_id ? (
+                      <p className="form-message warning">
+                        {tx("Approving this request replaces the public key for {device}.", { device: enrollment.replaces_device_id })}
+                      </p>
+                    ) : null}
+                  </td>
                   <td title={enrollment.key_id}>{enrollment.key_id}</td>
                   <td title={enrollment.public_key_fingerprint_sha256}>{enrollment.public_key_fingerprint_sha256}</td>
                   <td>{formatUnixTime(enrollment.requested_at_unix, locale)}</td>

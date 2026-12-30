@@ -29,9 +29,17 @@
 12. Center の `Device Approvals` へ戻る
 13. 保留中のデバイスを承認、または拒否する
 
+承認すると登録済みのデバイスの公開鍵が置き換わる場合は、承認待ちの一覧にその `Device ID` と警告が表示されます。承認する前に、Gateway の管理者とフィンガープリントを照合してください。どの DB でも、Center 管理 API の `GET /devices/enrollments?status=pending` で対象の ID を `replaces_device_id` から確認できます。
+
+同じデバイスを再登録するときは、登録済みの ID と表記をそろえてください。大文字と小文字やアクセントの違いなどで、表記が異なる ID を MySQL が同じとみなす場合、Center は承認を拒否して HTTP `409` を返します。登録済みのデバイスに変更はありません。別のデバイスには異なる ID を使ってください。
+
 申請送信後、Gateway のステータスは Center で承認されるまで `pending` になります。
 
 `edge.enabled=true` かつデバイス承認が必須となっている場合、Gateway の公開プロキシは、ローカルにキャッシュされた Center ステータスが `approved` のときのみ開きます。`pending`、`rejected`、`revoked`、`product_changed`、`failed`、未知、識別子が未設定の状態では、プロキシのリクエスト経路は `503` を返します。通常の Web ／ VPS 配備では `IoT / Edge Mode` を OFF のままにするため、影響は受けません。
+
+Gateway 自身がローカル DB に書き込んだ承認状態は、すぐにプロキシに反映されます。
+別のプロセスが同じ DB を更新した場合は、反映まで最大 1 秒かかります。
+Center への問い合わせ間隔は別に設定します。
 
 Center でデバイスを承認した後、Gateway は Center をポーリングしてローカルキャッシュのステータスを更新します。既定の間隔は 30 秒で、`edge.device_auth.status_refresh_interval_sec` で調整できます。`0` を指定した場合のみ手動更新になります。即座に反映したい場合は、Gateway の `Options > Center Enrollment` で `Check Center status` を実行してください。このステータス経路は、今後の承認解除や、product ID ／トークンの切り替えにも使用します。現在の認可状態は Center が所有しており、Gateway は更新後のステータスが `approved` 以外であれば、プロキシをロックします。
 
@@ -43,7 +51,9 @@ Center でデバイスを承認した後、Gateway は Center をポーリング
 
 Center runtime build は、Center host 側の builder support を前提にします。たとえば Docker を使う PHP-FPM ／ PSGI build flow です。Center deployment のために Gateway 側へ Docker は不要です。Gateway はポーリングで pending request を受け取り、artifact metadata と target を検証し、圧縮済み artifact をダウンロードして Gateway ローカルの runtime をインストールまたは削除します。
 
-Center は、artifact のアーカイブを DB のレコードとは別のファイルとして保持します（既定では `data/persistent/center/runtime-artifacts/` の下）。このファイルが無い artifact はインストールできないので、DB と一緒にバックアップしてください。ファイルが失われても、保存したときと同じアーカイブが手元にあれば、`POST /center-api/runtime-artifacts/import`（JSON の `artifact_b64` にアーカイブを入れる）でもう一度 import すると、Center がファイルを書き直します。レコードは残っているため、応答の status は `duplicate` になります。ビルドし直したアーカイブはハッシュが異なるため、代わりには使えません。Center UI には import がなく、Center 自身がビルドした artifact をダウンロードする機能もないため、その artifact を元に戻す方法はバックアップだけです。
+ランタイムのアーカイブは DB と一緒にバックアップしてください。ファイルが失われたり壊れたりすると、Gateway はそのランタイムをインストールできません。Center は既定で `data/persistent/center/runtime-artifacts/` の下にファイルを保存します。
+
+ファイルを復元するには、保存したときと同じアーカイブを `POST /center-api/runtime-artifacts/import` でもう一度取り込みます。JSON の `artifact_b64` にアーカイブを指定してください。Center はサイズとハッシュを確かめてファイルを復元します。DB にレコードが残っているため、応答の status は `duplicate` です。ビルドし直したアーカイブは、リビジョンが同じでもハッシュが違えば復元には使えません。Center の画面ではアーカイブを取り込めません。Center 自身がビルドしたアーカイブは画面からダウンロードできないため、バックアップから復元してください。
 
 使わなくなった artifact は、`POST /center-api/runtime-artifacts/<artifact の revision>/delete` で削除して容量を空けられます。Center UI には、このボタンはありません。デバイスに割り当て中の artifact には `409` を返します。その artifact をインストール済みの Gateway では、runtime がそのまま残ります。
 
@@ -52,6 +62,8 @@ runtime request は配信キューです。Gateway が取得する前であれ�
 runtime が稼働中のとき、Gateway はインストールのために一度停止し、完了後に起動し直します。停止後にインストールが失敗した場合も runtime を起動し直し、失敗は apply status として報告します。
 
 `Runtime App Deploy` は、`php-fpm`、`psgi`、`daemon` の Runtime Apps へ小さなアプリケーションパッケージを配信する試験的なデバイス画面です。Center は deployment profile、変更不可の ZIP package、file manifest、差分 preview、配備履歴を保存します。Gateway はポーリングで pending app deploy request を 1 件ずつ取得し、署名付き package をダウンロードして洗い替え用の release として展開します。その後、アプリ単位の `current` symlink を切り替え、指定に応じて runtime を reload / restart します。
+
+アプリのパッケージが失われたり壊れたりしたときは、同じデバイスの同じアプリに元の ZIP をもう一度アップロードしてください。Center はリビジョンを変えずにファイルを復元します。ハッシュが異なる ZIP は別のリビジョンになります。
 
 各 profile は複数の論理ルートを持てますが、Gateway が切り替える symlink はアプリ単位で 1 つです。
 
@@ -74,6 +86,10 @@ data/app-deployments/<app-id>/current/public
 ```
 
 PSGI では、`app_root` や `document_root` が対応する `current/<runtime-subpath>` へ変わります。daemon app では、`app_root` が `data/app-deployments/<app-id>/current/app` へ変わり、設定済みの `persistent_paths` は `data/app-deployments/<app-id>/persistent/` 配下の安定ディレクトリへ symlink されます。切り替え後の元 `data/runtime-sites/<app-id>/...` ディレクトリは、初回採用時のソースであり、以後の反映先ではありません。Center 管理を続ける場合は、Center へ新しい package をアップロードして配備します。ローカル管理へ戻す場合は、Runtime Apps の参照先を意図的にローカルパスへ戻してから運用してください。
+
+daemon の `command` には、シンボリックリンクをたどった先も `app_root` 内にある
+通常ファイルを指定してください。永続化先など `app_root` の外を指す場合は、
+Gateway がリリースの切り替えを中止します。
 
 baseline adoption が読み取る採用元は、Gateway ローカルの相対パス `data/runtime-sites/` 配下だけです。Center 管理へ採用する前に、対象アプリのソースツリーを `data/runtime-sites/<app-id>/` 配下へ移動またはコピーしてください。
 
@@ -219,6 +235,7 @@ Gateway は、スナップショットを送る前に、シークレットを `[
 
 - `app_config`: 管理画面のセッションシークレット、セキュリティ監査の鍵、FP Tuner の API キー、データベースの DSN、FP Tuner・トレーシング・S3・Azure Blob ストレージの各エンドポイントのユーザー情報とクエリ
 - `proxy`: アップストリーム URL とエラー時のリダイレクト URL のユーザー情報とクエリ。ヘルスチェックのヘッダー、ルートが設定または追加するリクエストヘッダー、ルートが設定または追加するクエリパラメーターは、名前が認証情報らしい場合にその値。名前は大文字小文字を区別せずに比較し、`auth`、`token`、`secret`、`key`、`pass`、`pwd`、`pw`、`credential`、`cookie`、`session`、`sig`、`bearer`、`jwt`、`hmac`、`code`、`otp`、`private`、`sas`、`verify` のいずれかを含むとマスクします。名前が似ているだけの値もマスクされるので、その場合は値を入力し直してください
+- `sites`: `default_upstream` のユーザー情報とクエリ
 - `notification_rules`: Webhook の URL、ヘッダーの値、SMTP のユーザー名とパスワード
 - `bot_defense_rules`: `challenge_secret`
 - `ip_reputation_rules`: フィード URL のユーザー情報とクエリ

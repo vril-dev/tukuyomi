@@ -10,6 +10,7 @@ import (
 	"database/sql"
 	"encoding/hex"
 	"errors"
+	"os"
 	"runtime"
 	"strings"
 	"testing"
@@ -286,6 +287,93 @@ func TestStoreAppDeployPackageUsesFileBackedPayload(t *testing.T) {
 	}
 	if duplicate.PackageRevision != pkg.PackageRevision {
 		t.Fatalf("duplicate package revision changed: got %q want %q", duplicate.PackageRevision, pkg.PackageRevision)
+	}
+}
+
+func TestStoreAppDeployPackageRepairsDamagedPayloadFile(t *testing.T) {
+	setupRemoteSSHStoreTest(t)
+	ctx := context.Background()
+	_, pkg := storeStoredPayloadsForTest(t)
+	target, err := centerPayloadFilePath(centerPayloadAppDeploy, pkg.PackageRevision, centerPayloadAppDeployExt)
+	if err != nil {
+		t.Fatal(err)
+	}
+	archive := testAppDeployZip(t, map[string]string{"public/index.php": "<?php echo 'missing';"})
+	in := AppDeployPackageImport{
+		DeviceID: pkg.DeviceID, AppID: pkg.AppID, RuntimeFamily: pkg.RuntimeFamily, RuntimeID: pkg.RuntimeID,
+		Roots: pkg.Roots, SourceType: pkg.SourceType, Archive: archive, UpsertProfile: true,
+	}
+	for _, damaged := range [][]byte{archive[:len(archive)/2], bytes.Repeat([]byte("x"), len(archive))} {
+		if err := os.WriteFile(target, damaged, 0o600); err != nil {
+			t.Fatal(err)
+		}
+		again, created, err := StoreAppDeployPackage(ctx, in)
+		if err != nil || created || again.PackageRevision != pkg.PackageRevision {
+			t.Errorf("re-import: created=%v revision=%q err=%v", created, again.PackageRevision, err)
+			continue
+		}
+		if _, body, err := DownloadAppDeployPackageForDevice(ctx, pkg.DeviceID, pkg.PackageRevision); err != nil || !bytes.Equal(body, archive) {
+			t.Errorf("package not restored after re-import: %v", err)
+		}
+	}
+	if err := os.Remove(target); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Mkdir(target, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if _, _, err := StoreAppDeployPackage(ctx, in); !errors.Is(err, ErrAppDeployInvalid) {
+		t.Fatalf("read error: %v, want ErrAppDeployInvalid", err)
+	}
+	if info, err := os.Stat(target); err != nil || !info.IsDir() {
+		t.Fatalf("directory replaced after read error: %v", err)
+	}
+}
+
+func TestAppDeployPackageRepairAndDeleteKeepStoredPayload(t *testing.T) {
+	setupRemoteSSHStoreTest(t)
+	ctx := context.Background()
+	_, pkg := storeStoredPayloadsForTest(t)
+	target, err := centerPayloadFilePath(centerPayloadAppDeploy, pkg.PackageRevision, centerPayloadAppDeployExt)
+	if err != nil {
+		t.Fatal(err)
+	}
+	archive := testAppDeployZip(t, map[string]string{"public/index.php": "<?php echo 'missing';"})
+	in := AppDeployPackageImport{
+		DeviceID: pkg.DeviceID, AppID: pkg.AppID, RuntimeFamily: pkg.RuntimeFamily, RuntimeID: pkg.RuntimeID,
+		Roots: pkg.Roots, SourceType: pkg.SourceType, Archive: archive, UpsertProfile: true,
+	}
+	if err := os.WriteFile(target, []byte("damaged"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	start := make(chan struct{})
+	errs := make(chan error, 2)
+	go func() {
+		<-start
+		_, _, err := StoreAppDeployPackage(ctx, in)
+		errs <- err
+	}()
+	go func() {
+		<-start
+		errs <- DeleteAppDeployPackage(ctx, pkg.DeviceID, pkg.PackageRevision)
+	}()
+	close(start)
+	for i := 0; i < 2; i++ {
+		if err := <-errs; err != nil {
+			t.Errorf("repair or delete: %v", err)
+		}
+	}
+	var found bool
+	if err := withCenterDB(ctx, func(db *sql.DB, driver string) error {
+		var err error
+		_, found, err = loadAppDeployPackageTx(ctx, db, driver, pkg.PackageRevision)
+		return err
+	}); err != nil {
+		t.Fatal(err)
+	}
+	body, err := os.ReadFile(target)
+	if found && (err != nil || !bytes.Equal(body, archive)) || !found && !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("package and file disagree: found=%v err=%v", found, err)
 	}
 }
 

@@ -134,7 +134,8 @@ Behavior:
   enables Gateway IoT / Edge device authentication and locally bootstraps the
   matching Center approval. The embedded Gateway admin UI keeps the default
   `admin.external_mode=api_only_external` and opens only from
-  `admin.trusted_cidrs` (loopback and private addresses by default). To finish
+  `admin.trusted_cidrs` (loopback and private addresses by default). An empty
+  `admin.external_mode` also keeps this default. To finish
   TLS / Let's Encrypt, listener port, and Gateway front settings in a browser
   from anywhere else, install with
   `INSTALL_CENTER_PROTECTED_GATEWAY_ADMIN_EXTERNAL_MODE=full_external`. After
@@ -142,6 +143,9 @@ Behavior:
   to `api_only_external` or `deny_external`.
   Because this role includes a local Gateway, it also installs the Gateway
   scheduled-task timer by default.
+- When reinstalling `center-protected`, use the exact registered device ID.
+  If MySQL treats a different spelling as the same ID, Center refuses the
+  bootstrap and keeps the registered device unchanged.
 - `INSTALL_CENTER_API_BASE_PATH` controls the Center UI management API path.
   It defaults to `/center-manage-api`. `INSTALL_CENTER_GATEWAY_API_BASE_PATH`
   controls the public Gateway/device API path and defaults to `/center-api`.
@@ -903,7 +907,7 @@ edits in the same way.
 ## Notes
 
 - the sample unit uses `WorkingDirectory=/opt/tukuyomi`; relative `conf/`, `audit/`, and `data/tmp/` paths stay inside the deployment root
-- `server.graceful_shutdown_timeout_sec` defaults to `30`; set it higher if you intentionally keep long-lived WebSocket sessions during deploys. With `runtime.process_model` `supervised`, the supervisor waits for the worker to drain for that time plus 5 seconds (10 seconds at least) and then kills the worker. After the worker, the supervisor stops the Runtime Apps one after another, so set `TimeoutStopSec` in the service unit to that time plus the time your Runtime Apps need to stop (for a daemon app, up to its `graceful_stop_sec`); the Gateway sample unit uses `45`, which leaves 10 seconds for them. `tukuyomi release-activate` replaces the worker and ends after 90 seconds at most, so a longer graceful shutdown time is cut to fit. It does not replace the supervisor: after an update from 1.7.3 or earlier, restart the service once, because the old supervisor waits 10 seconds whatever the setting says
+- `server.graceful_shutdown_timeout_sec` defaults to `30`; set it higher if you intentionally keep long-lived WebSocket sessions during deploys. With `runtime.process_model` `supervised`, the supervisor waits for the worker to drain for that time plus 5 seconds (10 seconds at least) and then kills the worker. After the worker, the supervisor stops the Runtime Apps one after another, so set `TimeoutStopSec` in the service unit to that time plus the time your Runtime Apps need to stop (for a daemon app, up to its `graceful_stop_sec`); the Gateway sample unit uses `90`, which leaves 55 seconds for them. It also sets `KillMode=mixed`: with the default of systemd, PHP-FPM, Starman and the daemons get the stop signal together with the Gateway, and requests that still need them fail with `502`. Add both lines to a unit of your own. `tukuyomi release-activate` replaces the worker and ends after 90 seconds at most, so a longer graceful shutdown time is cut to fit. It does not replace the supervisor: after an update from 1.7.3 or earlier, restart the service once, because the old supervisor waits 10 seconds whatever the setting says
 - the scheduled-task service uses the same working directory and env file, so `run-scheduled-tasks` sees the same `conf/` and `data/scheduled-tasks/` tree as the main service
 - the sample unit includes `CAP_NET_BIND_SERVICE`, so direct binds such as `server.listen_addr=:443` and `server.tls.http_redirect_addr=:80` work under `User=tukuyomi`
 - split-listener deployments normally keep `admin.listen_addr` on a high port

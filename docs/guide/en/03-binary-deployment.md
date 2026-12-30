@@ -171,10 +171,13 @@ IoT / Edge device authentication and bootstraps the matching Center approval
 locally. The Gateway private key stays in the Gateway DB; Center receives only
 the public key identity. If an existing DB contains conflicting device trust,
 the bootstrap fails instead of replacing it silently.
+Use the exact registered device ID on reinstall. The bootstrap also fails
+if MySQL treats a differently spelled ID as the same device.
 
 `center-protected` keeps the Gateway default of
 `admin.external_mode=api_only_external`: the admin UI opens only from
-`admin.trusted_cidrs` (loopback and private addresses by default). To finish
+`admin.trusted_cidrs` (loopback and private addresses by default). An empty
+`admin.external_mode` also keeps this default. To finish
 TLS / Let's Encrypt, listener port, and Gateway front settings in a browser
 from anywhere else, install with
 `INSTALL_CENTER_PROTECTED_GATEWAY_ADMIN_EXTERNAL_MODE=full_external`. After those

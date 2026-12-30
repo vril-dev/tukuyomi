@@ -1025,6 +1025,11 @@ button.danger {
   white-space: nowrap;
 }
 
+#device-approvals .form-message.warning {
+  white-space: normal;
+  overflow-wrap: anywhere;
+}
+
 .inline-actions {
   display: inline-flex;
   flex-wrap: wrap;

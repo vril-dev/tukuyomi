@@ -305,6 +305,13 @@ run it, prepare an existing bucket and set
 - Changing the password ends the user's other sessions and revokes all of the
   user's personal access tokens. A user can have 20 active tokens. Revoked and
   expired ones leave the list 30 days later, when the user creates another one.
+- Check `admin_auth_audit` for sign-ins (`signed_in` for password only or
+  `mfa_verified` for MFA), password changes (`password_changed`) and API token
+  creation and revocation (`api_token_created`, `api_token_revoked`). Only a
+  lock after ten consecutive wrong passwords adds a `password_locked` row, at
+  most one in 15 minutes for each account. The log names every address that
+  caused a lock. Unknown account names are not recorded. Sign-in still works if the audit write fails.
+  Rows stay until you delete them from the DB.
 - After 10 consecutive wrong passwords for one user name from one client
   address (one /64 for IPv6), that name is refused from that address for
   15 minutes with `429` and `Retry-After`. The sign-in and the password checks
@@ -404,6 +411,7 @@ main screens:
 | `/proxy-rules` | Direct upstream / backend pool / route editing for what Runtime Apps does not own; validate / probe / dry-run / apply / rollback |
 | `/backends` | List of direct upstream backend objects. Direct named upstreams support runtime enable / drain / disable / weight override; Runtime App generated targets live under Runtime Apps |
 | `/sites` | Site ownership and generated fallback routing with a required default upstream |
+| `GET /sites/audit` | Read site changes and rollbacks, newest first. Each entry shows the actor, settings (excluding TLS) and ETags before and after the change, and the version restored on rollback. Set `limit` to 1–100 entries (default 20). API only. |
 | `/tls` | Host/SNI TLS bindings, ACME mode, and certificate files independent of routing |
 | `/options` | Runtime inventory / optional artifacts / GeoIP / Country DB management |
 | `/runtime-apps` | Runtime listener / docroot / runtime / generated backend management for static / `php-fpm` / `psgi` apps |

@@ -92,6 +92,7 @@ func registerAdminAPIRoutes(r *gin.Engine) {
 			config.APIBasePath + "/bot-defense-decisions",
 			config.APIBasePath + "/semantic-rules",
 			config.APIBasePath + "/sites",
+			config.APIBasePath + "/sites/audit",
 			config.APIBasePath + "/tls-bindings",
 			config.APIBasePath + "/php-runtimes",
 			config.APIBasePath + "/psgi-runtimes",
@@ -219,6 +220,7 @@ func registerAdminAPIRoutes(r *gin.Engine) {
 	api.POST("/semantic-rules:validate", handler.ValidateSemanticRules)
 	api.PUT("/semantic-rules", adminMutate, handler.PutSemanticRules)
 	api.GET("/sites", handler.GetSites)
+	api.GET("/sites/audit", handler.GetSitesAudit)
 	api.POST("/sites/validate", handler.ValidateSites)
 	api.PUT("/sites", adminMutate, handler.PutSites)
 	api.POST("/sites/rollback", adminMutate, handler.RollbackSites)

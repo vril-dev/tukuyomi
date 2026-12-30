@@ -282,7 +282,10 @@ func AssignProxyRuleBundleToDevice(ctx context.Context, in ProxyRuleAssignmentUp
 		if err := upsertProxyRuleAssignmentTx(ctx, tx, driver, in, bundle); err != nil {
 			return err
 		}
-		assignment, found, err := loadProxyRuleAssignmentTx(ctx, tx, driver, in.DeviceID)
+		if err := tx.Commit(); err != nil {
+			return err
+		}
+		assignment, found, err := loadProxyRuleAssignmentTx(ctx, db, driver, in.DeviceID)
 		if err != nil {
 			return err
 		}
@@ -290,7 +293,7 @@ func AssignProxyRuleBundleToDevice(ctx context.Context, in ProxyRuleAssignmentUp
 			return ErrProxyRuleBundleNotFound
 		}
 		out = assignment
-		return tx.Commit()
+		return nil
 	})
 	return out, err
 }

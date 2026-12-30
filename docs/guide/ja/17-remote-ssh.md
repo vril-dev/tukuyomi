@@ -31,6 +31,8 @@ Remote SSH は、Center、Gateway、運用者セッションの境界で権限�
 | 運用者 | 接続理由と TTL が必須。Web Terminal と CLI セッションは使い捨ての運用者鍵を使う |
 | セッション | TTL、アイドルタイムアウト、デバイスごとのセッション上限、監査項目、明示的な強制終了で寿命を制限する |
 
+アイドルタイムアウトは、システム時刻を変更しても、最後の通信からの経過時間で判定します。
+
 Gateway は Center へ **アウトバウンド** 接続します。Center や運用者向けに、
 Gateway 側でインバウンド SSH リスナーを公開することはありません。
 
@@ -174,6 +176,7 @@ Web Terminal の `Scrollback rows` は、ブラウザー側のスクロールバ
 |---|---|
 | `Open terminal` 後、接続まで少し待つ | Gateway の次回 Center ステータスのポーリングまでは正常に待つ。ポーリング間隔と `Last seen` を確認する |
 | ターミナルが接続されない | Center 側の Remote SSH サービス、デバイス承認、デバイスポリシー、Gateway の Remote SSH ローカル設定、Center 署名鍵の信頼設定を確認する |
+| HTTP の切り替えに失敗する | Center は待機中の相手側の接続も閉じる。経路上で HTTP Upgrade が許可されているか確認し、新しいセッションを開始する |
 | セッションが突然閉じる | TTL、アイドルタイムアウト、明示的な強制終了、デバイスの承認解除（enrollment token の失効を含む）、Gateway ログを確認する。承認解除で閉じたセッションの理由は `device revoked` |
 | CLI が HTTP の Center URL を拒否する | HTTPS が既定。HTTP はローカル検証で、安全でない HTTP を許可するフラグを明示した場合だけ使う |
 | Gateway が root でのシェル起動を拒否する | `remote_ssh.gateway.embedded_server.run_as_user` を設定する |

@@ -106,7 +106,7 @@ config snapshot とは意図的に分けています。Center snapshot は fleet
 payload であり、import seed ではありません。
 
 このファイルでは、秘密の値は `[redacted]` になります。対象は、付録 A の通知の節に
-挙げた値、bot defense の `challenge_secret`、proxy の URL・header・query 書き換えに
+挙げた値、bot defense の `challenge_secret`、proxy と site の URL・header・query 書き換えに
 含まれる認証情報、IP reputation の feed URL に含まれる認証情報、Runtime App と
 scheduled task の `env` の値、app config の秘密の値です。command、引数、PHP の値、
 Basic 認証の hash は、復元に要るため残ります。ファイルは機密として扱ってください。
@@ -337,6 +337,11 @@ archive job は `tukuyomi-waf-log-archive` という Scheduled Task です。
 archive が有効なとき、期限を過ぎた row を DB から消すのは
 `tukuyomi-waf-log-archive` という Scheduled Task だけです。Scheduled Tasks を
 動かしていない環境では、期限を過ぎた row は削除されません。
+
+`[WAF_EVENT][WARN]` に `tukuyomi-waf-log-archive` が出たら、タスクの実行状況と
+保存先の空き容量を確認してください。保持期間の終了から 2 日を超えてイベントが
+DB に残っていると、ログの取り込みや同期の際に、警告を 1 分に 1 回まで出します。
+アーカイブが完了するまで、イベントは DB に残ります。
 
 `storage.log_archive.enabled=false` の場合は、従来どおり DB row を直接 prune
 します。

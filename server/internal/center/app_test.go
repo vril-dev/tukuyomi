@@ -1288,21 +1288,110 @@ func TestStoreRuntimeArtifactBundleRestoresMissingPayloadFile(t *testing.T) {
 	if body, err := payload(); err != nil || !bytes.Equal(body, first.Compressed) {
 		t.Fatalf("payload after re-import err=%v match=%v want restored", err, bytes.Equal(body, first.Compressed))
 	}
+}
 
-	// A file that is there is not touched, damaged or not.
+func TestStoreRuntimeArtifactBundleRepairsDamagedPayloadFile(t *testing.T) {
+	setupRemoteSSHStoreTest(t)
+	ctx := context.Background()
+	first, err := runtimeArtifactBundleForStoreTest(time.Unix(1000, 0).UTC())
+	if err != nil {
+		t.Fatal(err)
+	}
+	rebuilt, err := runtimeArtifactBundleForStoreTest(time.Unix(2000, 123456789).UTC())
+	if err != nil {
+		t.Fatal(err)
+	}
+	stored, err := StoreRuntimeArtifactBundle(ctx, first.Compressed, "test")
+	if err != nil {
+		t.Fatal(err)
+	}
 	target, err := centerPayloadFilePath(centerPayloadRuntimeArtifacts, stored.ArtifactRevision, centerPayloadRuntimeArtifactExt)
 	if err != nil {
-		t.Fatalf("payload path: %v", err)
+		t.Fatal(err)
 	}
-	damaged := bytes.Repeat([]byte("x"), len(first.Compressed))
-	if err := os.WriteFile(target, damaged, 0o600); err != nil {
-		t.Fatalf("damage payload: %v", err)
+	for _, damaged := range [][]byte{first.Compressed[:len(first.Compressed)/2], bytes.Repeat([]byte("x"), len(first.Compressed))} {
+		if err := os.WriteFile(target, damaged, 0o600); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := StoreRuntimeArtifactBundle(ctx, rebuilt.Compressed, "test"); err != nil {
+			t.Fatal(err)
+		}
+		if body, err := os.ReadFile(target); err != nil || !bytes.Equal(body, damaged) {
+			t.Fatalf("an archive with a different hash replaced the file: %v", err)
+		}
+		again, err := StoreRuntimeArtifactBundle(ctx, first.Compressed, "test")
+		if err != nil || again.Stored || again.ArtifactHash != stored.ArtifactHash {
+			t.Errorf("re-import: stored=%v hash=%q err=%v", again.Stored, again.ArtifactHash, err)
+		}
+		if body, err := os.ReadFile(target); err != nil || !bytes.Equal(body, first.Compressed) {
+			t.Errorf("payload not restored after re-import: %v", err)
+		}
 	}
-	if _, err := StoreRuntimeArtifactBundle(context.Background(), first.Compressed, "test"); err != nil {
-		t.Fatalf("re-import over a damaged payload: %v", err)
+	if entries, err := os.ReadDir(filepath.Dir(target)); err != nil || len(entries) != 1 {
+		t.Fatalf("unexpected files after repair: %v, %v", entries, err)
 	}
-	if body, err := os.ReadFile(target); err != nil || !bytes.Equal(body, damaged) {
-		t.Fatalf("damaged payload was replaced err=%v", err)
+	if err := os.Remove(target); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Mkdir(target, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := StoreRuntimeArtifactBundle(ctx, first.Compressed, "test"); !errors.Is(err, ErrRuntimeArtifactInvalid) {
+		t.Fatalf("read error: %v, want ErrRuntimeArtifactInvalid", err)
+	}
+	if info, err := os.Stat(target); err != nil || !info.IsDir() {
+		t.Fatalf("directory replaced after read error: %v", err)
+	}
+}
+
+func TestRuntimeArtifactRepairAndDeleteKeepStoredHash(t *testing.T) {
+	setupRemoteSSHStoreTest(t)
+	ctx := context.Background()
+	first, err := runtimeArtifactBundleForStoreTest(time.Unix(1000, 0).UTC())
+	if err != nil {
+		t.Fatal(err)
+	}
+	rebuilt, err := runtimeArtifactBundleForStoreTest(time.Unix(2000, 0).UTC())
+	if err != nil {
+		t.Fatal(err)
+	}
+	stored, err := StoreRuntimeArtifactBundle(ctx, first.Compressed, "test")
+	if err != nil {
+		t.Fatal(err)
+	}
+	target, err := centerPayloadFilePath(centerPayloadRuntimeArtifacts, stored.ArtifactRevision, centerPayloadRuntimeArtifactExt)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(target, bytes.Repeat([]byte("x"), 1<<20), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	start := make(chan struct{})
+	const importers = 6
+	errs := make(chan error, importers+1)
+	go func() {
+		<-start
+		errs <- DeleteRuntimeArtifact(ctx, stored.ArtifactRevision)
+	}()
+	for i := 0; i < importers; i++ {
+		go func() {
+			<-start
+			_, err := StoreRuntimeArtifactBundle(ctx, first.Compressed, "test")
+			errs <- err
+		}()
+	}
+	close(start)
+	for i := 0; i < importers+1; i++ {
+		if err := <-errs; err != nil {
+			t.Errorf("repair or delete: %v", err)
+		}
+	}
+	again, err := StoreRuntimeArtifactBundle(ctx, rebuilt.Compressed, "test")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := readCenterPayloadFile(centerPayloadRuntimeArtifacts, again.ArtifactRevision, centerPayloadRuntimeArtifactExt, again.CompressedSize, again.ArtifactHash); err != nil {
+		t.Fatalf("payload does not match stored hash: %v", err)
 	}
 }
 
@@ -4640,5 +4729,241 @@ func TestCenterDeviceStatusAcceptsApplyStatusOfUnknownBundle(t *testing.T) {
 	}
 	if proxyETag != "etag-proxy" || wafLocal != strings.Repeat("c", 64) || history != 0 {
 		t.Fatalf("the reported status was not kept, or a history of an unknown bundle was written: proxy=%q waf=%q history rows=%d", proxyETag, wafLocal, history)
+	}
+}
+
+func TestEnrollmentDeviceIDCollation(t *testing.T) {
+	setupRemoteSSHStoreTest(t)
+	ctx := context.Background()
+	if !pgtest.Enabled() && !pgtest.MySQLEnabled() {
+		// Exercise the collision path with SQLite as well as MySQL.
+		if err := withCenterDB(ctx, func(db *sql.DB, driver string) error {
+			var ddl string
+			if err := db.QueryRow("SELECT sql FROM sqlite_master WHERE type='table' AND name='center_devices'").Scan(&ddl); err != nil {
+				return err
+			}
+			if _, err := db.Exec("DROP TABLE center_devices"); err != nil {
+				return err
+			}
+			_, err := db.Exec(strings.Replace(ddl, "device_id TEXT", "device_id TEXT COLLATE NOCASE", 1))
+			return err
+		}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	owner := signedEnrollmentFixtureForTest(t, "Edge-1", "key-1", "nonce-owner-1", time.Now().UTC())
+	key, _ := base64.StdEncoding.DecodeString(owner.Request.PublicKeyPEMB64)
+	input := BootstrapApprovedDeviceInput{DeviceID: "Edge-1", KeyID: "key-1", PublicKeyPEM: string(key), PublicKeyFingerprintSHA256: owner.Fingerprint}
+	if _, err := BootstrapApprovedDevice(ctx, input); err != nil {
+		t.Fatal(err)
+	}
+	input.DeviceID = "EDGE-1"
+	if !pgtest.Enabled() {
+		if _, err := BootstrapApprovedDevice(ctx, input); !errors.Is(err, ErrDeviceIDConflict) {
+			t.Errorf("bootstrap collision: %v", err)
+		}
+	}
+	if _, err := RevokeDeviceApproval(ctx, "Edge-1", "test"); err != nil {
+		t.Fatal(err)
+	}
+	enr := pendingReplacementForTest(t, input.DeviceID)
+	if list, err := ListEnrollments(ctx, EnrollmentStatusPending, 100); err != nil || len(list) != 1 || list[0].ReplacesDeviceID != "" {
+		t.Fatalf("pending: %+v, %v", list, err)
+	}
+	w := httptest.NewRecorder()
+	c, _ := gin.CreateTestContext(w)
+	c.Request = httptest.NewRequest(http.MethodPost, "/", nil)
+	c.Params = gin.Params{{Key: "enrollment_id", Value: strconv.FormatInt(enr.EnrollmentID, 10)}}
+	postCenterDeviceEnrollmentApprove(c)
+	devices, err := ListDevices(ctx, true)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if pgtest.Enabled() {
+		if w.Code != http.StatusOK || len(devices) != 2 {
+			t.Fatalf("approval: %d, devices=%d", w.Code, len(devices))
+		}
+		return
+	}
+	if w.Code != http.StatusConflict || len(devices) != 1 || devices[0].Status != DeviceStatusRevoked || devices[0].PublicKeyFingerprintSHA256 != owner.Fingerprint {
+		t.Fatalf("approval: %d, devices=%+v", w.Code, devices)
+	}
+	if _, err := RejectEnrollment(ctx, enr.EnrollmentID, "test", "collision"); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func TestEnrollmentDeviceIDDatabaseCollation(t *testing.T) {
+	setupRemoteSSHStoreTest(t)
+	ctx := context.Background()
+	storedID := "EDGE-1"
+	if pgtest.MySQLEnabled() {
+		// Only a pre-existing row can contain an accent outside the accepted ID alphabet.
+		storedID = "Édge-1"
+	}
+	insertRemoteSSHApprovedDeviceForTest(t, storedID)
+	enr := pendingReplacementForTest(t, "Edge-1")
+	_, err := ApproveEnrollment(ctx, enr.EnrollmentID, "test")
+	if pgtest.MySQLEnabled() {
+		if !errors.Is(err, ErrDeviceIDConflict) {
+			t.Fatalf("accent collision: %v", err)
+		}
+		return
+	}
+	if err != nil {
+		t.Fatal(err)
+	}
+	if devices, err := ListDevices(ctx, true); err != nil || len(devices) != 2 {
+		t.Fatalf("devices: %+v, %v", devices, err)
+	}
+}
+
+func pendingReplacementForTest(t *testing.T, deviceID string) EnrollmentRecord {
+	t.Helper()
+	ctx := context.Background()
+	_, token, err := CreateEnrollmentToken(ctx, EnrollmentTokenCreate{Label: "test", CreatedBy: "test"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	other := signedEnrollmentFixtureForTest(t, deviceID, "key-2", "nonce-other-2", time.Now().UTC())
+	key, _ := base64.StdEncoding.DecodeString(other.Request.PublicKeyPEMB64)
+	enr, err := CreatePendingEnrollment(ctx, enrollmentInsert{DeviceID: deviceID, KeyID: "key-2", PublicKeyPEM: string(key), PublicKeyFingerprintSHA256: other.Fingerprint, LicenseKeyHash: enrollmentTokenHash(token), NonceHash: strings.Repeat("a", 64), BodyHash: strings.Repeat("b", 64), SignatureB64: "c2ln"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	return enr
+}
+
+func TestPendingEnrollmentNamesReplacedDevice(t *testing.T) {
+	setupRemoteSSHStoreTest(t)
+	ctx := context.Background()
+	const id = "Edge-1"
+	enr := pendingReplacementForTest(t, id)
+	check := func(want string) {
+		t.Helper()
+		w := httptest.NewRecorder()
+		c, _ := gin.CreateTestContext(w)
+		c.Request = httptest.NewRequest(http.MethodGet, "/?status=all", nil)
+		getCenterDeviceEnrollments(c)
+		var body struct {
+			Enrollments []struct {
+				Replaces string `json:"replaces_device_id"`
+			} `json:"enrollments"`
+		}
+		if err := json.Unmarshal(w.Body.Bytes(), &body); err != nil || len(body.Enrollments) != 1 || body.Enrollments[0].Replaces != want {
+			t.Fatalf("want replacement %q, got %s", want, w.Body)
+		}
+	}
+	check("")
+	insertRemoteSSHApprovedDeviceForTest(t, id)
+	check(id)
+	if _, err := ApproveEnrollment(ctx, enr.EnrollmentID, "test"); err != nil {
+		t.Fatal(err)
+	}
+	check("")
+}
+
+func TestCenterSettingsConcurrentSessionCreate(t *testing.T) {
+	setupRemoteSSHStoreTest(t)
+	oldTTL, oldIdle := config.AdminSessionTTL, config.RemoteSSHIdleTimeout
+	defer func() { config.AdminSessionTTL, config.RemoteSSHIdleTimeout = oldTTL, oldIdle }()
+	cfg := CenterSettingsConfig{AdminSessionTTLSeconds: 3600, RemoteSSH: &CenterSettingsRemoteSSHConfig{Center: CenterSettingsRemoteSSHCenterConfig{Enabled: true, MaxTTLSec: 900, IdleTimeoutSec: 300, MaxSessionsTotal: 16, MaxSessionsPerDevice: 1}}}
+	key := remoteSSHPublicKeyForTest(t)
+	start := make(chan struct{})
+	var wg sync.WaitGroup
+	wg.Add(1)
+	go func() {
+		defer wg.Done()
+		<-start
+		for i := 0; i < 10; i++ {
+			_ = displayCenterSettingsConfig(RuntimeConfig{}, CenterSettingsConfig{})
+			_, err := CreateRemoteSSHSession(context.Background(), RemoteSSHSessionCreate{DeviceID: "no-such-device", Reason: "test", OperatorPublicKey: key})
+			if !errors.Is(err, ErrDeviceStatusNotFound) {
+				t.Errorf("session: %v", err)
+				return
+			}
+		}
+	}()
+	close(start)
+	for i := 0; i < 10; i++ {
+		if err := applyCenterMutableSettings(cfg); err != nil {
+			t.Error(err)
+		}
+	}
+	wg.Wait()
+}
+
+// At repeatable read, an identical MySQL upsert creates no new row version.
+// Each writer must still see the first assignment.
+func TestCenterIdenticalFirstAssignmentsRunConcurrently(t *testing.T) {
+	s := newOpenAPITestServer(t)
+	ctx := context.Background()
+	if err := TouchApprovedDeviceHeartbeat(ctx, s.deviceID, 1000, DeviceRuntimeInventory{
+		OS: "linux", Arch: "amd64", DistroID: "ubuntu", DistroIDLike: "debian", DistroVersion: "24.04",
+		RuntimeDeploymentSupported: true,
+		RuntimeInventory: []DeviceRuntimeSummary{
+			{RuntimeFamily: RuntimeFamilyPHPFPM, RuntimeID: "php84", Available: true, UsageReported: true},
+		},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	proxy, err := BuildProxyRuleBundleForDevice(ctx, ProxyRuleBundleBuild{
+		DeviceID: s.deviceID, SourceProxyETag: "proxy:1:a",
+		Raw: `{"upstreams":[{"name":"a","url":"http://127.0.0.1:8080"}]}`,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	waf := s.reportBundle([]edgeartifactbundle.RuleFile{{Path: "tukuyomi.conf", Kind: "base", Body: []byte("SecRuleEngine On\n")}}, 1000)
+	build, err := runtimeArtifactBundleForStoreTest(time.Unix(1000, 0).UTC())
+	if err != nil {
+		t.Fatal(err)
+	}
+	artifact, err := StoreRuntimeArtifactBundle(ctx, build.Compressed, "test")
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, tc := range []struct {
+		name  string
+		write func() (string, error)
+		want  string
+	}{
+		{"proxy", func() (string, error) {
+			rec, err := AssignProxyRuleBundleToDevice(ctx, ProxyRuleAssignmentUpdate{DeviceID: s.deviceID, BundleRevision: proxy.BundleRevision, AssignedAtUnix: 1001})
+			return rec.BundleRevision, err
+		}, proxy.BundleRevision},
+		{"waf", func() (string, error) {
+			rec, err := AssignWAFRuleBundleToDevice(ctx, WAFRuleAssignmentUpdate{DeviceID: s.deviceID, BundleRevision: waf, AssignedAtUnix: 1001})
+			return rec.BundleRevision, err
+		}, waf},
+		{"install", func() (string, error) {
+			rec, err := AssignRuntimeArtifactToDevice(ctx, RuntimeAssignmentUpdate{DeviceID: s.deviceID, RuntimeFamily: RuntimeFamilyPHPFPM, RuntimeID: "php83", ArtifactRevision: artifact.ArtifactRevision, AssignedAtUnix: 1001})
+			return rec.DesiredArtifactRevision, err
+		}, artifact.ArtifactRevision},
+		{"remove", func() (string, error) {
+			rec, err := RequestRuntimeRemovalForDevice(ctx, RuntimeAssignmentUpdate{DeviceID: s.deviceID, RuntimeFamily: RuntimeFamilyPHPFPM, RuntimeID: "php84", AssignedAtUnix: 1001})
+			return rec.DesiredState, err
+		}, RuntimeAssignmentDesiredRemoved},
+		{"remote-ssh", func() (string, error) {
+			rec, err := UpsertRemoteSSHPolicy(ctx, RemoteSSHPolicyUpdate{DeviceID: s.deviceID, Enabled: true, MaxTTLSec: 600, RequireReason: true, UpdatedAtUnix: 1001})
+			return rec.DeviceID, err
+		}, s.deviceID},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			start := make(chan struct{})
+			var wg sync.WaitGroup
+			for i := 0; i < 6; i++ {
+				wg.Add(1)
+				go func() {
+					defer wg.Done()
+					<-start
+					if got, err := tc.write(); err != nil || got != tc.want {
+						t.Errorf("write returned %q, %v, want %q", got, err, tc.want)
+					}
+				}()
+			}
+			close(start)
+			wg.Wait()
+		})
 	}
 }

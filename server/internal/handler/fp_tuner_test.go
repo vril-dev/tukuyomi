@@ -4,14 +4,17 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
+	"log"
 	"net"
 	"net/http"
 	"net/http/httptest"
 	"os"
 	"os/exec"
 	"path/filepath"
+	"reflect"
 	"strings"
 	"testing"
 	"time"
@@ -23,6 +26,7 @@ import (
 	"tukuyomi/internal/fptunercheck"
 	"tukuyomi/internal/fptunerllm"
 	"tukuyomi/internal/waf"
+	"tukuyomi/internal/wafexclusion"
 )
 
 func containsExactString(values []string, want string) bool {
@@ -35,11 +39,7 @@ func containsExactString(values []string, want string) bool {
 }
 
 func testScopedFPTunerRuleLine(host, scheme, path string, ruleID int, variable string) string {
-	scope := buildFPTunerHostScope(host, scheme)
-	return fmt.Sprintf(
-		"SecRule REQUEST_HEADERS:Host \"@%s %s\" \"id:190123,phase:1,pass,nolog,chain,msg:'tukuyomi fp_tuner scoped exclusion'\"\nSecRule REQUEST_URI \"@beginsWith %s\" \"ctl:ruleRemoveTargetById=%d;%s\"",
-		scope.Operator, scope.Operand, path, ruleID, variable,
-	)
+	return buildFPTunerRuleLine(fpTunerEventInput{Host: host, Scheme: scheme, Path: path, RuleID: ruleID, MatchedVariable: variable})
 }
 
 func TestDecodeFPTunerProviderResponseWrapped(t *testing.T) {
@@ -122,60 +122,6 @@ func TestDecodeFPTunerProviderResponseRefusalIsNeverAProposal(t *testing.T) {
 	decision, err := decodeFPTunerProviderResponse([]byte(`{"proposal":{"decision":"proposal",` + rule + `}}`))
 	if err != nil || decision.Proposal == nil || decision.Proposal.RuleLine == "" {
 		t.Fatalf("explicit proposal: decision=%+v err=%v", decision, err)
-	}
-}
-
-func TestBuildFPTunerRuleLine(t *testing.T) {
-	line := buildFPTunerRuleLine(fpTunerEventInput{
-		Scheme:          "http",
-		Host:            "search.example.com",
-		Path:            "/search",
-		RuleID:          100004,
-		MatchedVariable: "ARGS:q",
-	})
-
-	if !strings.Contains(line, "ctl:ruleRemoveTargetById=100004;ARGS:q") {
-		t.Fatalf("rule line missing ctl fragment: %s", line)
-	}
-	if !strings.Contains(line, `SecRule REQUEST_HEADERS:Host "@rx ^search\.example\.com(:80)?$"`) {
-		t.Fatalf("unexpected rule line host scope: %s", line)
-	}
-	if !strings.Contains(line, `SecRule REQUEST_URI "@beginsWith /search"`) {
-		t.Fatalf("unexpected rule line path scope: %s", line)
-	}
-}
-
-func TestBuildFPTunerRuleLineKeepsExactHostForNonDefaultPort(t *testing.T) {
-	line := buildFPTunerRuleLine(fpTunerEventInput{
-		Scheme:          "https",
-		Host:            "search.example.com:8443",
-		Path:            "/search",
-		RuleID:          100004,
-		MatchedVariable: "ARGS:q",
-	})
-
-	if !strings.Contains(line, `SecRule REQUEST_HEADERS:Host "@streq search.example.com:8443"`) {
-		t.Fatalf("unexpected non-default host scope: %s", line)
-	}
-}
-
-func TestValidateFPTunerRuleLine(t *testing.T) {
-	good := testScopedFPTunerRuleLine("search.example.com", "https", "/search", 100004, "ARGS:q")
-	if err := validateFPTunerRuleLine(good); err != nil {
-		t.Fatalf("validateFPTunerRuleLine good returned err: %v", err)
-	}
-
-	bad := `SecAction "id:1,phase:1,pass"`
-	if err := validateFPTunerRuleLine(bad); err == nil {
-		t.Fatal("validateFPTunerRuleLine should reject unsafe line")
-	}
-}
-
-func TestValidateFPTunerRuleLineRejectsBroadHostRegex(t *testing.T) {
-	bad := "SecRule REQUEST_HEADERS:Host \"@rx ^.*example\\.com.*$\" \"id:190123,phase:1,pass,nolog,chain,msg:'tukuyomi fp_tuner scoped exclusion'\"\n" +
-		"SecRule REQUEST_URI \"@beginsWith /search\" \"ctl:ruleRemoveTargetById=100004;ARGS:q\""
-	if err := validateFPTunerRuleLine(bad); err == nil {
-		t.Fatal("validateFPTunerRuleLine should reject broad host regex")
 	}
 }
 
@@ -495,9 +441,10 @@ func TestApprovalTokenLifecycle(t *testing.T) {
 	proposal := fpTunerProposal{
 		ID:         "fp-1",
 		TargetPath: "tukuyomi.conf",
+		Reason:     "why",
 		RuleLine:   testScopedFPTunerRuleLine("search.example.com", "https", "/search", 100004, "ARGS:q"),
 	}
-	token, err := issueFPTunerApprovalToken(proposal)
+	token, err := issueFPTunerApprovalToken(proposal, fpApprovalEntry{Provider: "claude", Model: "m", CheckStatus: "passes"})
 	if err != nil {
 		t.Fatalf("issueFPTunerApprovalToken error: %v", err)
 	}
@@ -505,10 +452,11 @@ func TestApprovalTokenLifecycle(t *testing.T) {
 		t.Fatal("approval token should not be empty")
 	}
 
-	if err := consumeFPTunerApprovalToken(token, proposal); err != nil {
-		t.Fatalf("consumeFPTunerApprovalToken first call error: %v", err)
+	proposal.Reason = "changed by the client"
+	if entry, err := consumeFPTunerApprovalToken(token, proposal); err != nil || entry.Reason != "why" || entry.Provider != "claude" || entry.Model != "m" || entry.CheckStatus != "passes" {
+		t.Fatalf("consumeFPTunerApprovalToken first call: entry=%+v err=%v", entry, err)
 	}
-	if err := consumeFPTunerApprovalToken(token, proposal); err == nil {
+	if _, err := consumeFPTunerApprovalToken(token, proposal); err == nil {
 		t.Fatal("consumeFPTunerApprovalToken should reject reused token")
 	}
 }
@@ -527,18 +475,33 @@ func TestApprovalTokenProposalMismatch(t *testing.T) {
 		TargetPath: "tukuyomi.conf",
 		RuleLine:   testScopedFPTunerRuleLine("search.example.com", "https", "/search", 100004, "ARGS:q"),
 	}
-	p2 := fpTunerProposal{
-		ID:         "fp-2",
-		TargetPath: "tukuyomi.conf",
-		RuleLine:   testScopedFPTunerRuleLine("search.example.com", "https", "/users", 100004, "ARGS:q"),
+	p1.RuleLineSubtree = strings.Replace(p1.RuleLine, "/search", "/subtree", 1)
+	change := func(edit func(*fpTunerProposal)) fpTunerProposal {
+		p := p1
+		edit(&p)
+		return p
 	}
-
-	token, err := issueFPTunerApprovalToken(p1)
-	if err != nil {
-		t.Fatalf("issueFPTunerApprovalToken error: %v", err)
-	}
-	if err := consumeFPTunerApprovalToken(token, p2); err == nil {
-		t.Fatal("consumeFPTunerApprovalToken should reject proposal mismatch")
+	for name, tc := range map[string]struct {
+		proposal fpTunerProposal
+		ok       bool
+	}{
+		"same":           {p1, true},
+		"subtree":        {change(func(p *fpTunerProposal) { p.RuleLine = p.RuleLineSubtree }), true},
+		"another text":   {change(func(p *fpTunerProposal) { p.RuleLine = strings.Replace(p.RuleLine, "/search", "/users", 1) }), false},
+		"own subtree":    {change(func(p *fpTunerProposal) { p.RuleLine, p.RuleLineSubtree = "x", "x" }), false},
+		"another ID":     {change(func(p *fpTunerProposal) { p.ID = "fp-2" }), false},
+		"another target": {change(func(p *fpTunerProposal) { p.TargetPath = "other.conf" }), true},
+	} {
+		token, err := issueFPTunerApprovalToken(p1, fpApprovalEntry{})
+		if err != nil {
+			t.Fatalf("issueFPTunerApprovalToken error: %v", err)
+		}
+		if _, err := consumeFPTunerApprovalToken(token, tc.proposal); (err == nil) != tc.ok {
+			t.Errorf("%s: %v", name, err)
+		}
+		if _, err := consumeFPTunerApprovalToken(token, p1); err == nil {
+			t.Errorf("%s: the token was valid twice", name)
+		}
 	}
 }
 
@@ -705,11 +668,15 @@ func TestBuildFPTunerProposeResultScopesRuleToObservedPath(t *testing.T) {
 		if err != nil {
 			t.Fatalf("path %q: %v", path, err)
 		}
-		if err := validateFPTunerProposalBinding(parsed, event); err != nil {
-			t.Fatalf("path %q: %v", path, err)
+		if err := validateFPTunerProposalBinding(parsed, event); err != nil || parsed.PathMatch != wafexclusion.PathExact {
+			t.Fatalf("path %q: %+v %v", path, parsed, err)
+		}
+		subtree, err := parseFPTunerRuleLine(result.Proposal.RuleLineSubtree)
+		if err != nil || subtree.PathMatch != wafexclusion.PathSubtree || subtree.Path != path {
+			t.Fatalf("path %q: %+v %v", path, subtree, err)
 		}
 		// The token has to match the rule that the operator sees.
-		if err := consumeFPTunerApprovalToken(result.Approval.Token, *result.Proposal); err != nil {
+		if _, err := consumeFPTunerApprovalToken(result.Approval.Token, *result.Proposal); err != nil {
 			t.Fatalf("path %q: %v", path, err)
 		}
 
@@ -1113,6 +1080,11 @@ SecRule ARGS "@contains twice" "id:100004,phase:2,deny,status:403,log"
 	config.FPTunerTimeout = 2 * time.Second
 	config.FPTunerRequireApproval = true
 
+	assetsBefore, assetsRecBefore, _, err := getLogsStatsStore().loadActiveWAFRuleAssets()
+	if err != nil {
+		t.Fatal(err)
+	}
+
 	type request struct{ host, path, query, header, value, body string }
 	send := func(in request) int {
 		t.Helper()
@@ -1174,12 +1146,13 @@ SecRule ARGS "@contains twice" "id:100004,phase:2,deny,status:403,log"
 		{"rule that blocks by itself", request{host: "f.example", path: "/search", query: "own=blocked"}, 100777, "ARGS:own"},
 		{"host in capitals", request{host: "Shop.Example", path: "/search", query: "q=union+select+committee"}, 942190, "ARGS:q"},
 		{"two rules in one approval", request{host: "h.example", path: "/search", query: "q=twice"}, 942350, "ARGS:q,ctl:ruleRemoveTargetById=100004;ARGS:q"},
+		{"request header phase", request{host: "i.example", path: "/search", header: "User-Agent", value: "scanner"}, 913100, "REQUEST_HEADERS:User-Agent"},
 	} {
 		if got := send(tc.in); got != http.StatusForbidden {
 			t.Fatalf("%s: status=%d before the exclusion", tc.name, got)
 		}
 		event := lastBlock()
-		if anyToInt(event["matched_rule_id"]) != tc.rule || event["matched_rule_phase"] != "request_body" {
+		if anyToInt(event["matched_rule_id"]) != tc.rule {
 			t.Fatalf("%s: event=%v", tc.name, event)
 		}
 		status, proposed := call(ProposeFPTuning, map[string]any{})
@@ -1207,12 +1180,23 @@ SecRule ARGS "@contains twice" "id:100004,phase:2,deny,status:403,log"
 		for name, other := range map[string]request{
 			"other argument": {host: tc.in.host, path: tc.in.path, query: "z=" + attack},
 			"other path":     {host: tc.in.host, path: "/other", query: "q=" + attack},
+			"path below":     {host: tc.in.host, path: tc.in.path + "/below", query: "q=" + attack, header: tc.in.header, value: tc.in.value},
+			"longer path":    {host: tc.in.host, path: tc.in.path + "-internal", query: "q=" + attack},
 			"other host":     {host: "z.example", path: tc.in.path, query: "q=" + attack},
 		} {
 			if got := send(other); got != http.StatusForbidden {
 				t.Fatalf("%s: %s: status=%d", tc.name, name, got)
 			}
 		}
+	}
+
+	// The exclusions have a place of their own. Center compares the revision of the rule
+	// assets, so an exclusion must not change it.
+	if assets, rec, _, err := getLogsStatsStore().loadActiveWAFRuleAssets(); err != nil || rec.ETag != assetsRecBefore.ETag || !reflect.DeepEqual(assets, assetsBefore) {
+		t.Fatalf("the rule assets changed: %v", err)
+	}
+	if state, err := getLogsStatsStore().loadWAFExclusions(); err != nil || len(state.Document.Exclusions) != 9 || state.Document.Exclusions[0].Provider != fptunerllm.ProviderClaude {
+		t.Fatalf("exclusions: %+v %v", state, err)
 	}
 
 	// These would be applied and change nothing, so they are refused.
@@ -1222,7 +1206,6 @@ SecRule ARGS "@contains twice" "id:100004,phase:2,deny,status:403,log"
 		rule any
 		want string
 	}{
-		{"request header phase", request{host: "g.example", path: "/", header: "User-Agent", value: "scanner"}, 913100, "request header phase"},
 		{"rule on TX only", request{host: "g.example", path: "/", query: "flag=1"}, nil, "rule_id is required"},
 		{"name that a rule cannot carry", request{host: "g.example", path: "/", query: "a%22b=union+select+x"}, 942190, "matched_variable is required"},
 		{"argument without a name", request{host: "g.example", path: "/", query: "=union+select+x"}, 942190, "matched_variable is required"},
@@ -1251,13 +1234,6 @@ SecRule ARGS "@contains twice" "id:100004,phase:2,deny,status:403,log"
 		t.Fatalf("body over the limit: propose status=%d body=%s", status, body)
 	}
 
-	// The check finds the phase of an event entered by hand.
-	manual := map[string]any{"event": map[string]any{
-		"host": "g.example", "path": "/", "rule_id": 913100, "matched_variable": "REQUEST_HEADERS:User-Agent", "matched_value": "scanner",
-	}}
-	if status, body := call(ProposeFPTuning, manual); status != http.StatusUnprocessableEntity || !strings.Contains(string(body["error"]), "request header phase") {
-		t.Fatalf("manual event: status=%d body=%s", status, body)
-	}
 	prevBypass := bypassconf.GetFile()
 	t.Cleanup(func() { bypassconf.SetFile(prevBypass) })
 	bypass, err := bypassconf.Parse("/static/ extra.conf\n")
@@ -1265,7 +1241,7 @@ SecRule ARGS "@contains twice" "id:100004,phase:2,deny,status:403,log"
 		t.Fatal(err)
 	}
 	bypassconf.SetFile(bypass)
-	manual["event"] = map[string]any{"host": "g.example", "path": "/static/x", "rule_id": 942190, "matched_variable": "ARGS:q", "matched_value": "union select x"}
+	manual := map[string]any{"event": map[string]any{"host": "g.example", "path": "/static/x", "rule_id": 942190, "matched_variable": "ARGS:q", "matched_value": "union select x"}}
 	if status, body := call(ProposeFPTuning, manual); status != http.StatusUnprocessableEntity || !strings.Contains(string(body["error"]), "bypass entry") {
 		t.Fatalf("bypassed path: status=%d body=%s", status, body)
 	}
@@ -1322,7 +1298,7 @@ func TestRequestFPTunerProposalSelectsTheProvider(t *testing.T) {
 		if err != nil || gotMode != mode {
 			t.Fatalf("provider %q: mode=%q err=%v", provider, gotMode, err)
 		}
-		if p := result.Proposal; p == nil || p.Title != "t" || p.Reason != "r" || p.Confidence != 0.7 || p.RuleLine != buildFPTunerRuleLine(event) {
+		if p := result.Proposal; p == nil || p.Title != "t" || p.Reason != "r" || p.Confidence != 0.7 || p.RuleLine != newFPTunerExclusion(event, wafexclusion.PathExact, []fptunercheck.Target{{RuleID: 941110, Variable: "ARGS:q"}}).RuleText() {
 			t.Fatalf("provider %q: result=%+v", provider, result)
 		}
 		if !strings.Contains(sent, "test-model") || !strings.Contains(sent, `"effort":"high"`) || strings.Contains(sent, "a@example.com") {
@@ -1353,11 +1329,11 @@ func TestFPTunerRefusesTextThatChangesTheRule(t *testing.T) {
 		"/caf\ufffd":                    false,
 		"/" + strings.Repeat("a", 2048): false,
 	} {
-		if got := normalizeFPTunerPath(path); (got != "") != valid {
+		if got := wafexclusion.NormalizePath(path); (got != "") != valid {
 			t.Errorf("path %q: got %q", path, got)
 		}
 		line := strings.Replace(buildFPTunerRuleLine(event), "@beginsWith /s", "@beginsWith "+path, 1)
-		if err := validateFPTunerRuleLine(line); (err == nil) != valid {
+		if _, err := parseFPTunerRuleLine(line); (err == nil) != valid {
 			t.Errorf("apply with path %q: err=%v", path, err)
 		}
 	}
@@ -1365,21 +1341,18 @@ func TestFPTunerRefusesTextThatChangesTheRule(t *testing.T) {
 		"ARGS:q": true, "REQUEST_URI": true, "QUERY_STRING": true, "TX:score": true,
 		"ARGS": false, "ARGS:": false, "ARGS_GET": false, "REQUEST_COOKIES": false, "REQUEST_HEADERS": false, "TX": false, "XML": false, "REQUEST_URI:": false,
 	} {
-		if got := normalizeFPTunerVariable(variable); (got != "") != valid {
+		if got := wafexclusion.NormalizeVariable(variable); (got != "") != valid {
 			t.Errorf("variable %q: got %q", variable, got)
 		}
 		line := strings.Replace(buildFPTunerRuleLine(event), ";ARGS:q", ";"+variable, 1)
-		if err := validateFPTunerRuleLine(line); (err == nil) != valid {
+		if _, err := parseFPTunerRuleLine(line); (err == nil) != valid {
 			t.Errorf("apply with variable %q: err=%v", variable, err)
 		}
 	}
 
 	const injected = "fp-1\nSecRuleRemoveById 949110\n#"
-	if got := fillFPTunerProposalDefaults(fpTunerProposal{ID: injected}, event, "tukuyomi.conf").ID; !fpTunerProposalIDAllowed.MatchString(got) {
+	if got := fillFPTunerProposalDefaults(fpTunerProposal{ID: injected}, event, "tukuyomi.conf").ID; !wafexclusion.ProposalIDAllowed(got) {
 		t.Errorf("proposal id %q", got)
-	}
-	if got := string(appendFPTunerRule(nil, injected, "x")); strings.Contains(got, "SecRuleRemoveById") {
-		t.Errorf("rule file %q", got)
 	}
 	rec := httptest.NewRecorder()
 	c, _ := gin.CreateTestContext(rec)
@@ -1388,15 +1361,6 @@ func TestFPTunerRefusesTextThatChangesTheRule(t *testing.T) {
 	ApplyFPTuning(c)
 	if rec.Code != http.StatusBadRequest || !strings.Contains(rec.Body.String(), "proposal.id") {
 		t.Errorf("apply: status=%d body=%s", rec.Code, rec.Body.String())
-	}
-
-	// These two had the same number of the 9000 that rules could get.
-	first, second := event, event
-	first.Path, second.Path = "/page21", "/page47"
-	a, errA := parseFPTunerRuleLine(buildFPTunerRuleLine(first))
-	b, errB := parseFPTunerRuleLine(buildFPTunerRuleLine(second))
-	if errA != nil || errB != nil || a.GeneratedID == b.GeneratedID {
-		t.Errorf("ids %d %d err=%v %v", a.GeneratedID, b.GeneratedID, errA, errB)
 	}
 }
 
@@ -1491,11 +1455,11 @@ func TestProposeFPTuningLimitsAndAudit(t *testing.T) {
 
 func TestFPTunerRuleLineTargets(t *testing.T) {
 	event := normalizeFPTunerEventInput(fpTunerEventInput{Host: "a.example", Scheme: "http", Path: "/s", RuleID: 942100, MatchedVariable: "ARGS:q"})
-	extra := []fptunercheck.Target{{RuleID: 100004, Variable: "ARGS_GET:q"}, {RuleID: 942190, Variable: "ARGS:q"}}
-	line := buildFPTunerRuleLine(event, extra...)
-	parsed, err := parseFPTunerRuleLine(line)
-	if err != nil || len(parsed.Targets) != 3 || parsed.Targets[1] != extra[0] || parsed.Targets[2] != extra[1] {
-		t.Fatalf("line=%q parsed=%+v err=%v", line, parsed, err)
+	parsed, err := parseFPTunerRuleLine(newFPTunerExclusion(event, wafexclusion.PathPrefix, []fptunercheck.Target{
+		{RuleID: 942100, Variable: "ARGS:q"}, {RuleID: 100004, Variable: "ARGS_GET:q"},
+	}).RuleText())
+	if err != nil || len(parsed.Targets) != 2 {
+		t.Fatalf("parsed=%+v err=%v", parsed, err)
 	}
 	// Only the Gateway adds rules: a provider may name the observed one alone.
 	if err := validateFPTunerProposalBinding(parsed, event); err == nil {
@@ -1511,7 +1475,7 @@ func TestFPTunerRuleLineTargets(t *testing.T) {
 		"too many":        strings.Repeat("ctl:ruleRemoveTargetById=1;ARGS:q,", fptunercheck.MaxTargets) + "ctl:ruleRemoveTargetById=2;ARGS:q",
 	} {
 		bad := strings.Replace(buildFPTunerRuleLine(event), "ctl:ruleRemoveTargetById=942100;ARGS:q", actions, 1)
-		if err := validateFPTunerRuleLine(bad); err == nil {
+		if _, err := parseFPTunerRuleLine(bad); err == nil {
 			t.Errorf("%s was accepted: %q", name, bad)
 		}
 	}
@@ -1534,7 +1498,7 @@ func TestFPTunerRefusesTheAnomalyEvaluationRule(t *testing.T) {
 		t.Fatalf("err=%v", err)
 	}
 	line := testScopedFPTunerRuleLine("a.example", "http", "/", 949110, "TX:blocking_inbound_anomaly_score")
-	if err := validateFPTunerRuleLine(line); err == nil || !strings.Contains(err.Error(), "anomaly score") {
+	if _, err := parseFPTunerRuleLine(line); err == nil || !strings.Contains(err.Error(), "anomaly score") {
 		t.Fatalf("err=%v", err)
 	}
 }
@@ -2104,5 +2068,612 @@ func TestClampTextKeepsRuneBoundary(t *testing.T) {
 				t.Fatalf("clampText(%q, %d)=%q is not valid UTF-8", tc.in, tc.max, got)
 			}
 		})
+	}
+}
+
+const exclusionRulesForTest = `SecRuleEngine On
+SecRule REQUEST_METHOD "@streq PURGE" "id:100001,phase:1,deny,status:405,log"
+SecRule ARGS "@contains blocked" "id:942100,phase:2,deny,status:403,log"
+`
+
+func writeRuleAssetForTest(t *testing.T, store *wafEventStore, raw string, disabled bool) {
+	t.Helper()
+	assets := []wafRuleAssetVersion{
+		{Path: config.DefaultBaseRuleAssetPath, Kind: wafRuleAssetKindBase, Raw: []byte(exclusionRulesForTest + raw), Disabled: disabled},
+		{Path: "rules/own.conf", Kind: wafRuleAssetKindBase, Raw: []byte("SecRequestBodyAccess On\n")},
+	}
+	if _, _, err := store.writeWAFRuleAssetsVersion("", assets, configVersionSourceImport, "", "test", 0); err != nil {
+		t.Fatal(err)
+	}
+	if err := waf.ReloadBaseWAF(); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func setupExclusionsForTest(t *testing.T) *wafEventStore {
+	t.Helper()
+	gin.SetMode(gin.TestMode)
+	store := initConfigDBStoreForTest(t)
+	t.Cleanup(saveRulesFileConfigForTest())
+	t.Cleanup(saveFPTunerConfigForTest(t))
+	config.RulesFile, config.CRSEnable, config.FPTunerRequireApproval = config.DefaultBaseRuleAssetPath, false, false
+	writeRuleAssetForTest(t, store, "", false)
+	return store
+}
+
+// exclusionAPI sends requests to the routes of the exclusions as cmd/server has them.
+func exclusionAPI(t *testing.T, method, path, ifMatch string, body any) (int, map[string]any) {
+	t.Helper()
+	r := gin.New()
+	r.POST("/fp-tuner/apply", ApplyFPTuning)
+	r.GET("/fp-tuner/exclusions", GetFPTunerExclusions)
+	r.PUT("/fp-tuner/exclusions/:id", PutFPTunerExclusion)
+	r.DELETE("/fp-tuner/exclusions/:id", DeleteFPTunerExclusion)
+	r.POST("/fp-tuner/exclusions:adopt", PostFPTunerExclusionsAdopt)
+	raw, err := json.Marshal(body)
+	if err != nil {
+		t.Fatal(err)
+	}
+	req := httptest.NewRequest(method, path, bytes.NewReader(raw))
+	if ifMatch != "" {
+		req.Header.Set("If-Match", ifMatch)
+	}
+	rec := httptest.NewRecorder()
+	r.ServeHTTP(rec, req)
+	var out map[string]any
+	if err := json.Unmarshal(rec.Body.Bytes(), &out); err != nil {
+		t.Fatalf("%s %s: %d %q", method, path, rec.Code, rec.Body.String())
+	}
+	return rec.Code, out
+}
+
+func exclusionForTest(path, pathMatch string, ruleID int) wafexclusion.Exclusion {
+	return newFPTunerExclusion(fpTunerEventInput{Host: "a.example", Scheme: "http", Path: path}, pathMatch, []fptunercheck.Target{{RuleID: ruleID, Variable: "ARGS:q"}})
+}
+
+func applyExclusionForTest(t *testing.T, exclusion wafexclusion.Exclusion, extra map[string]any) (int, map[string]any) {
+	t.Helper()
+	body := map[string]any{"proposal": map[string]any{"id": "fp-1", "rule_line": exclusion.RuleText(), "reason": "why"}, "simulate": false}
+	for k, v := range extra {
+		body[k] = v
+	}
+	return exclusionAPI(t, http.MethodPost, "/fp-tuner/apply", "", body)
+}
+
+func wafBlocksForTest(t *testing.T, path string) bool {
+	t.Helper()
+	engine, err := waf.NewTrialEngine(func() waf.RuleExclusions {
+		exclusions, err := loadWAFExclusionsForWAF()
+		if err != nil {
+			t.Fatal(err)
+		}
+		return exclusions
+	}())
+	if err != nil {
+		t.Fatal(err)
+	}
+	decision, err := engine.InspectRequest(httptest.NewRequest(http.MethodGet, "http://a.example"+path+"?q=blocked", nil))
+	if err != nil {
+		t.Fatal(err)
+	}
+	return decision.Interruption != nil
+}
+
+func TestFPTunerExclusionLifecycle(t *testing.T) {
+	setupExclusionsForTest(t)
+	status, list := exclusionAPI(t, http.MethodGet, "/fp-tuner/exclusions", "", nil)
+	if status != http.StatusOK || list["etag"] != "" || len(list["exclusions"].([]any)) != 0 || len(list["in_rule_files"].([]any)) != 0 {
+		t.Fatalf("empty list: %d %v", status, list)
+	}
+
+	expiry := time.Now().Add(time.Hour).UTC().Truncate(time.Second)
+	status, applied := applyExclusionForTest(t, exclusionForTest("/search", wafexclusion.PathSubtree, 942100), map[string]any{"expires_at": expiry})
+	if status != http.StatusOK || applied["exclusion_id"] != float64(wafexclusion.MinID) || applied["etag"] == "" {
+		t.Fatalf("apply: %d %v", status, applied)
+	}
+	if wafBlocksForTest(t, "/search") || wafBlocksForTest(t, "/search/a") || !wafBlocksForTest(t, "/search-internal") {
+		t.Fatal("the exclusion covers the wrong paths")
+	}
+	// The same again keeps the expiry.
+	status, again := applyExclusionForTest(t, exclusionForTest("/search", wafexclusion.PathSubtree, 942100), nil)
+	if status != http.StatusOK || again["duplicate"] != true || again["exclusion_id"] != applied["exclusion_id"] || again["etag"] != applied["etag"] {
+		t.Fatalf("same again: %d %v", status, again)
+	}
+	_, list = exclusionAPI(t, http.MethodGet, "/fp-tuner/exclusions", "", nil)
+	entry := list["exclusions"].([]any)[0].(map[string]any)
+	if entry["status"] != "active" || entry["expires_at"] != expiry.Format(time.RFC3339) || entry["reason"] != "why" || entry["created_by"] == "" || !strings.Contains(entry["rule_line"].(string), "@rx ^/search") {
+		t.Fatalf("list: %v", entry)
+	}
+
+	path := fmt.Sprintf("/fp-tuner/exclusions/%d", wafexclusion.MinID)
+	for name, tc := range map[string]struct {
+		path, ifMatch string
+		body          any
+		status        int
+	}{
+		"old ETag":            {path, "old", map[string]any{"expires_at": nil}, http.StatusConflict},
+		"nothing to change":   {path, "", map[string]any{}, http.StatusBadRequest},
+		"unknown field":       {path, "", map[string]any{"host": "b.example"}, http.StatusBadRequest},
+		"wider scope":         {path, "", map[string]any{"path_match": "prefix"}, http.StatusUnprocessableEntity},
+		"unknown scope":       {path, "", map[string]any{"path_match": "regex"}, http.StatusUnprocessableEntity},
+		"expiry in the past":  {path, "", map[string]any{"expires_at": "2020-01-01T00:00:00Z"}, http.StatusUnprocessableEntity},
+		"expiry of no time":   {path, "", map[string]any{"expires_at": "soon"}, http.StatusUnprocessableEntity},
+		"unknown ID":          {path + "9", "", map[string]any{"expires_at": nil}, http.StatusNotFound},
+		"ID that is no digit": {"/fp-tuner/exclusions/x", "", map[string]any{"expires_at": nil}, http.StatusBadRequest},
+	} {
+		if status, body := exclusionAPI(t, http.MethodPut, tc.path, tc.ifMatch, tc.body); status != tc.status {
+			t.Errorf("%s: %d %v", name, status, body)
+		}
+	}
+
+	status, changed := exclusionAPI(t, http.MethodPut, path, applied["etag"].(string), map[string]any{"expires_at": nil, "path_match": "exact"})
+	if status != http.StatusOK {
+		t.Fatalf("change: %d %v", status, changed)
+	}
+	if view := changed["exclusion"].(map[string]any); view["expires_at"] != nil || view["path_match"] != "exact" {
+		t.Fatalf("change: %v", view)
+	}
+	if wafBlocksForTest(t, "/search") || !wafBlocksForTest(t, "/search/a") {
+		t.Fatal("the narrower scope has no effect")
+	}
+	if status, body := exclusionAPI(t, http.MethodPut, path, "", map[string]any{"path_match": "subtree"}); status != http.StatusUnprocessableEntity || !wafBlocksForTest(t, "/search/a") {
+		t.Fatalf("back to the wider scope: %d %v", status, body)
+	}
+
+	// Narrowing to the scope of another exclusion would leave two that look the same.
+	if status, second := applyExclusionForTest(t, exclusionForTest("/search", wafexclusion.PathSubtree, 942100), nil); status != http.StatusOK || second["exclusion_id"] != float64(wafexclusion.MinID+1) {
+		t.Fatalf("second: %d %v", status, second)
+	}
+	if status, body := exclusionAPI(t, http.MethodPut, fmt.Sprintf("/fp-tuner/exclusions/%d", wafexclusion.MinID+1), "", map[string]any{"path_match": "exact"}); status != http.StatusUnprocessableEntity {
+		t.Errorf("same scope twice: %d %v", status, body)
+	}
+
+	for _, id := range []int{wafexclusion.MinID, wafexclusion.MinID + 1} {
+		if status, body := exclusionAPI(t, http.MethodDelete, fmt.Sprintf("/fp-tuner/exclusions/%d", id), "", nil); status != http.StatusOK {
+			t.Fatalf("remove: %d %v", status, body)
+		}
+	}
+	if status, _ := exclusionAPI(t, http.MethodDelete, path, "", nil); status != http.StatusNotFound {
+		t.Errorf("remove again: %d", status)
+	}
+	if !wafBlocksForTest(t, "/search") {
+		t.Fatal("the removed exclusion is still in effect")
+	}
+	if _, third := applyExclusionForTest(t, exclusionForTest("/search", wafexclusion.PathExact, 942100), nil); third["exclusion_id"] != float64(wafexclusion.MinID+2) {
+		t.Errorf("an ID was used again: %v", third)
+	}
+	raw, err := os.ReadFile(config.FPTunerAuditFile)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, want := range []string{`"event":"fp_tuner_exclusion_update"`, `"event":"fp_tuner_exclusion_delete"`, `"event":"fp_tuner_apply_success"`, `"exclusion_id":199000001`, `"path_match":"subtree"`} {
+		if !strings.Contains(string(raw), want) {
+			t.Errorf("audit log has no %s", want)
+		}
+	}
+}
+
+func TestFPTunerApplyRefusesABadExpiry(t *testing.T) {
+	setupExclusionsForTest(t)
+	exclusion := exclusionForTest("/search", wafexclusion.PathExact, 942100)
+	for _, expiry := range []time.Time{time.Now().Add(-time.Minute), time.Now().AddDate(11, 0, 0)} {
+		if status, body := applyExclusionForTest(t, exclusion, map[string]any{"expires_at": expiry}); status != http.StatusUnprocessableEntity {
+			t.Errorf("%v: %d %v", expiry, status, body)
+		}
+	}
+	if status, body := applyExclusionForTest(t, exclusion, map[string]any{"simulate": true}); status != http.StatusOK || body["simulated"] != true || body["exclusion_id"] != nil {
+		t.Errorf("simulate: %d %v", status, body)
+	}
+	if !wafBlocksForTest(t, "/search") {
+		t.Error("a simulation or a refused request changed the WAF")
+	}
+}
+
+// purgeIsBlockedForTest sends a request that only rule 100001 blocks, in phase 1.
+func purgeIsBlockedForTest(t *testing.T) bool {
+	t.Helper()
+	exclusions, err := loadWAFExclusionsForWAF()
+	if err != nil {
+		t.Fatal(err)
+	}
+	engine, err := waf.NewTrialEngine(exclusions)
+	if err != nil {
+		t.Fatal(err)
+	}
+	decision, err := engine.InspectRequest(httptest.NewRequest("PURGE", "http://a.example/search", nil))
+	if err != nil {
+		t.Fatal(err)
+	}
+	return decision.Interruption != nil
+}
+
+func TestFPTunerExclusionsReachPhase1AndOldOnesDoNot(t *testing.T) {
+	setupExclusionsForTest(t)
+	for match, want := range map[string]bool{wafexclusion.PathPrefix: true, wafexclusion.PathExact: false} {
+		exclusion := exclusionForTest("/search", match, 100001)
+		exclusion.Targets[0].Variable = "REQUEST_METHOD"
+		status, body := applyExclusionForTest(t, exclusion, nil)
+		if status != http.StatusOK {
+			t.Fatalf("%s: %d %v", match, status, body)
+		}
+		if got := purgeIsBlockedForTest(t); got != want {
+			t.Errorf("%s: blocked=%v", match, got)
+		}
+		if status, body := exclusionAPI(t, http.MethodDelete, fmt.Sprintf("/fp-tuner/exclusions/%v", int(body["exclusion_id"].(float64))), "", nil); status != http.StatusOK {
+			t.Fatalf("remove: %v", body)
+		}
+	}
+}
+
+// An exclusion of a rule file never had an effect on a rule of phase 1. A narrower scope
+// must not give it one: that takes an approved exclusion.
+func TestNarrowingAnOldExclusionDoesNotReachPhase1(t *testing.T) {
+	store := setupExclusionsForTest(t)
+	old := exclusionForTest("/search", wafexclusion.PathPrefix, 100001)
+	old.Targets[0].Variable = "REQUEST_METHOD"
+	writeRuleAssetForTest(t, store, fileExclusionForTest(old, "fp-1"), false)
+	if status, body := exclusionAPI(t, http.MethodPost, "/fp-tuner/exclusions:adopt", "", nil); status != http.StatusOK || body["moved"] != float64(1) {
+		t.Fatalf("adopt: %d %v", status, body)
+	}
+	path := fmt.Sprintf("/fp-tuner/exclusions/%d", wafexclusion.MinID)
+	for _, match := range []string{wafexclusion.PathSubtree, wafexclusion.PathExact} {
+		status, body := exclusionAPI(t, http.MethodPut, path, "", map[string]any{"path_match": match})
+		if status != http.StatusOK {
+			t.Fatalf("%s: %d %v", match, status, body)
+		}
+		if view := body["exclusion"].(map[string]any); view["path_match"] != match || view["loaded_last"] != true {
+			t.Errorf("%s: %v", match, view)
+		}
+		if !purgeIsBlockedForTest(t) {
+			t.Errorf("%s: the narrower exclusion reaches phase 1", match)
+		}
+	}
+	if status, body := exclusionAPI(t, http.MethodPut, path, "", map[string]any{"path_match": wafexclusion.PathPrefix}); status != http.StatusUnprocessableEntity {
+		t.Errorf("back to the wider scope: %d %v", status, body)
+	}
+	approved := old
+	approved.PathMatch, approved.LoadedLast = wafexclusion.PathExact, false
+	if status, body := applyExclusionForTest(t, approved, nil); status != http.StatusOK || body["duplicate"] != nil {
+		t.Fatalf("apply: %d %v", status, body)
+	}
+	if purgeIsBlockedForTest(t) {
+		t.Error("the approved exclusion does not reach phase 1")
+	}
+	state, err := store.loadWAFExclusions()
+	if err != nil || len(state.Document.Exclusions) != 1 || state.Document.Exclusions[0].LoadedLast {
+		t.Errorf("list: %+v %v", state, err)
+	}
+}
+
+func TestWAFExclusionsStoreConflictAndRollback(t *testing.T) {
+	store := setupExclusionsForTest(t)
+	empty, err := store.loadWAFExclusions()
+	if err != nil {
+		t.Fatal(err)
+	}
+	add := func(state wafExclusionState, path string) wafexclusion.Document {
+		doc, _, _, err := state.Document.Add(exclusionForTest(path, wafexclusion.PathExact, 942100), time.Now())
+		if err != nil {
+			t.Fatal(err)
+		}
+		return doc
+	}
+	first, err := store.saveWAFExclusions(empty, add(empty, "/検索/😀"), configVersionSourceApply, "a", "test")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if read, err := store.loadWAFExclusions(); err != nil || !reflect.DeepEqual(read.Document, first.Document) || read.ETag != first.ETag {
+		t.Fatalf("read back: %+v %v", read, err)
+	}
+	// Both began with an empty list, or with the first one.
+	if _, err := store.saveWAFExclusions(empty, add(empty, "/b"), configVersionSourceApply, "b", "test"); !errors.Is(err, errConfigVersionConflict) {
+		t.Fatalf("second first list: %v", err)
+	}
+	second, err := store.saveWAFExclusions(first, add(first, "/c"), configVersionSourceApply, "a", "test")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := store.saveWAFExclusions(first, add(first, "/d"), configVersionSourceApply, "b", "test"); !errors.Is(err, errConfigVersionConflict) {
+		t.Fatalf("old list: %v", err)
+	}
+
+	// A rule file with the ID of the next exclusion makes the WAF refuse it.
+	clash := fmt.Sprintf("SecAction \"id:%d,phase:1,pass,nolog\"\n", second.Document.NextID)
+	writeRuleAssetForTest(t, store, clash, false)
+	if status, body := applyExclusionForTest(t, exclusionForTest("/e", wafexclusion.PathExact, 942100), nil); status != http.StatusUnprocessableEntity {
+		t.Fatalf("clash: %d %v", status, body)
+	}
+	restored, err := store.saveWAFExclusions(second, add(second, "/e"), configVersionSourceApply, "a", "test")
+	if !errors.Is(err, errWAFExclusionsReload) {
+		t.Fatalf("reload failure: %v", err)
+	}
+	read, err := store.loadWAFExclusions()
+	if err != nil || !reflect.DeepEqual(read.Document.Exclusions, second.Document.Exclusions) || read.Document.NextID != second.Document.NextID+1 || read.ETag != restored.ETag {
+		t.Fatalf("after the rollback: %+v %v", read, err)
+	}
+	if status, body := applyExclusionForTest(t, exclusionForTest("/e", wafexclusion.PathExact, 942100), nil); status != http.StatusOK {
+		t.Fatalf("with the next ID: %d %v", status, body)
+	}
+	// The other way round: a rule file cannot take the ID of an exclusion.
+	if err := waf.ValidateWithRuleOverride(config.DefaultBaseRuleAssetPath, []byte(fmt.Sprintf("SecAction \"id:%d,phase:1,pass,nolog\"\n", wafexclusion.MinID))); err == nil {
+		t.Error("a base rule with the ID of an exclusion was accepted")
+	}
+}
+
+func TestWAFExclusionsOfALaterVersionAreLeftAlone(t *testing.T) {
+	store := setupExclusionsForTest(t)
+	if status, body := applyExclusionForTest(t, exclusionForTest("/search", wafexclusion.PathExact, 942100), nil); status != http.StatusOK {
+		t.Fatal(body)
+	}
+	edit := func(raw string) {
+		t.Helper()
+		if _, err := store.exec(`UPDATE waf_rule_asset_contents SET raw_text = ? WHERE asset_path = ?`, raw, wafExclusionsAssetPath); err != nil {
+			t.Fatal(err)
+		}
+	}
+	const later = `{"schema_version":2,"next_id":199000002,"exclusions":[{"id":199000001,"method":"POST"}]}`
+	edit(later)
+	if exclusions, err := loadWAFExclusionsForWAF(); err != nil || exclusions != (waf.RuleExclusions{}) {
+		t.Fatalf("WAF: %+v %v", exclusions, err)
+	}
+	if err := waf.ReloadBaseWAF(); err != nil {
+		t.Fatal(err)
+	}
+	if status, body := exclusionAPI(t, http.MethodGet, "/fp-tuner/exclusions", "", nil); status != http.StatusInternalServerError || !strings.Contains(body["error"].(string), "later version") {
+		t.Errorf("list: %d %v", status, body)
+	}
+	if status, _ := applyExclusionForTest(t, exclusionForTest("/other", wafexclusion.PathExact, 942100), nil); status != http.StatusInternalServerError {
+		t.Errorf("apply: %d", status)
+	}
+	if status, _ := exclusionAPI(t, http.MethodDelete, "/fp-tuner/exclusions/199000001", "", nil); status != http.StatusInternalServerError {
+		t.Errorf("remove: %d", status)
+	}
+
+	edit(`{"schema_version":1`)
+	if _, err := loadWAFExclusionsForWAF(); err == nil || !strings.Contains(err.Error(), wafExclusionsConfigDomain) {
+		t.Errorf("a broken list: %v", err)
+	}
+	if err := waf.ReloadBaseWAF(); err == nil {
+		t.Error("the WAF was loaded without the broken list")
+	}
+	edit(`{"schema_version":1,"next_id":199000002,"exclusions":[]}`)
+}
+
+func fileExclusionForTest(exclusion wafexclusion.Exclusion, id string) string {
+	return "\n# fp-tuner proposal=" + id + " applied_at=2026-12-30T01:02:03Z\n" + exclusion.RuleText() + "\n"
+}
+
+func TestImportKeepsTheExclusionsOfRuleFiles(t *testing.T) {
+	store := setupExclusionsForTest(t)
+	root := t.TempDir()
+	t.Setenv("WAF_RULE_ASSET_FS_ROOT", root)
+	config.CRSSetupFile, config.CRSRulesDir = "", ""
+	seed := filepath.Join(root, filepath.FromSlash(config.DefaultBaseRuleAssetPath))
+	if err := os.MkdirAll(filepath.Dir(seed), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(seed, []byte(exclusionRulesForTest), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	old := exclusionForTest("/search", wafexclusion.PathPrefix, 942100)
+	other := exclusionForTest("/other", wafexclusion.PathPrefix, 942100)
+	edited := strings.Replace(fileExclusionForTest(exclusionForTest("/edited", wafexclusion.PathPrefix, 942100), "fp-3"), "@beginsWith", "@contains", 1)
+	writeRuleAssetForTest(t, store, fileExclusionForTest(old, "fp-1")+fileExclusionForTest(other, "fp-2")+edited, false)
+	before := map[string]bool{}
+	for _, path := range []string{"/search", "/search-internal", "/other", "/none"} {
+		before[path] = wafBlocksForTest(t, path)
+	}
+	if before["/search-internal"] || !before["/none"] {
+		t.Fatalf("before: %v", before)
+	}
+
+	for run := 1; run <= 2; run++ {
+		if err := ImportWAFRuleAssetsStorage(); err != nil {
+			t.Fatal(err)
+		}
+		state, err := store.loadWAFExclusions()
+		if err != nil || len(state.Document.Exclusions) != 2 || state.Document.NextID != wafexclusion.MinID+2 {
+			t.Fatalf("run %d: %+v %v", run, state, err)
+		}
+		if e := state.Document.Exclusions[0]; e.PathMatch != wafexclusion.PathPrefix || e.ProposalID != "fp-1" || e.CreatedAt.IsZero() || !e.ExpiresAt.IsZero() {
+			t.Fatalf("run %d: %+v", run, e)
+		}
+		raw, _, _, _, err := loadEditableWAFRuleAsset(config.DefaultBaseRuleAssetPath)
+		if err != nil || string(raw) != exclusionRulesForTest {
+			t.Fatalf("run %d: rule file %q %v", run, raw, err)
+		}
+		if err := waf.ReloadBaseWAF(); err != nil {
+			t.Fatal(err)
+		}
+		for path, want := range before {
+			if got := wafBlocksForTest(t, path); got != want {
+				t.Errorf("run %d: %s blocked=%v, before the import %v", run, path, got, want)
+			}
+		}
+	}
+
+	// A list that has the exclusion with an expiry keeps it. A disabled file has no effect.
+	state, _ := store.loadWAFExclusions()
+	withExpiry := state.Document.Exclusions[0]
+	withExpiry.ExpiresAt = time.Now().Add(time.Hour)
+	doc, err := state.Document.Replace(withExpiry)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := store.saveWAFExclusions(state, doc, configVersionSourceApply, "a", "test"); err != nil {
+		t.Fatal(err)
+	}
+	writeRuleAssetForTest(t, store, fileExclusionForTest(old, "fp-1"), false)
+	if err := ImportWAFRuleAssetsStorage(); err != nil {
+		t.Fatal(err)
+	}
+	writeRuleAssetForTest(t, store, fileExclusionForTest(exclusionForTest("/disabled", wafexclusion.PathPrefix, 942100), "fp-4"), true)
+	if err := ImportWAFRuleAssetsStorage(); err != nil {
+		t.Fatal(err)
+	}
+	state, err = store.loadWAFExclusions()
+	if err != nil || len(state.Document.Exclusions) != 2 || state.Document.Exclusions[0].ExpiresAt.IsZero() {
+		t.Fatalf("after the other imports: %+v %v", state, err)
+	}
+
+	// The text in the file has no expiry. It must not bring back what has expired.
+	expired := state.Document.Exclusions[0]
+	expired.ExpiresAt = time.Now().Add(-time.Hour)
+	if doc, err = state.Document.Replace(expired); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := store.saveWAFExclusions(state, doc, configVersionSourceApply, "a", "test"); err != nil {
+		t.Fatal(err)
+	}
+	writeRuleAssetForTest(t, store, fileExclusionForTest(old, "fp-1"), false)
+	if err := ImportWAFRuleAssetsStorage(); err != nil {
+		t.Fatal(err)
+	}
+	state, err = store.loadWAFExclusions()
+	if err != nil || len(state.Document.Exclusions) != 2 || state.Document.Exclusions[0].ID != expired.ID || !state.Document.Exclusions[0].Expired(time.Now()) || !wafBlocksForTest(t, "/search") {
+		t.Fatalf("an expired exclusion came back: %+v %v", state, err)
+	}
+}
+
+type writerFunc func([]byte)
+
+func (f writerFunc) Write(p []byte) (int, error) {
+	f(p)
+	return len(p), nil
+}
+
+// Another process changes the list while the import moves the exclusions of the file.
+func TestImportTriesAgainAfterAConflictInTheExclusions(t *testing.T) {
+	store := setupExclusionsForTest(t)
+	root := t.TempDir()
+	t.Setenv("WAF_RULE_ASSET_FS_ROOT", root)
+	config.CRSSetupFile, config.CRSRulesDir = "", ""
+	seed := filepath.Join(root, filepath.FromSlash(config.DefaultBaseRuleAssetPath))
+	if err := os.MkdirAll(filepath.Dir(seed), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(seed, []byte(exclusionRulesForTest), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if status, body := applyExclusionForTest(t, exclusionForTest("/first", wafexclusion.PathExact, 942100), nil); status != http.StatusOK {
+		t.Fatal(body)
+	}
+	state, err := store.loadWAFExclusions()
+	if err != nil {
+		t.Fatal(err)
+	}
+	setETag := func(etag string) {
+		if _, err := store.exec(`UPDATE config_domains SET current_etag = ? WHERE domain = ?`, etag, wafExclusionsConfigDomain); err != nil {
+			t.Error(err)
+		}
+	}
+	// The score rule cannot be moved, so every attempt writes a line to the log before it
+	// reads the list.
+	score := strings.Replace(fileExclusionForTest(exclusionForTest("/score", wafexclusion.PathPrefix, 942100), "fp-2"), "=942100;", "=949110;", 1)
+	writeRuleAssetForTest(t, store, fileExclusionForTest(exclusionForTest("/search", wafexclusion.PathPrefix, 942100), "fp-1")+score, false)
+	setETag("changed by another process")
+	attempts := 0
+	log.SetOutput(writerFunc(func(line []byte) {
+		if bytes.Contains(line, []byte("cannot be moved")) {
+			if attempts++; attempts == 2 {
+				setETag(state.ETag)
+			}
+		}
+	}))
+	t.Cleanup(func() { log.SetOutput(os.Stderr) })
+	if err := ImportWAFRuleAssetsStorage(); err != nil || attempts != 2 {
+		t.Fatalf("attempts=%d err=%v", attempts, err)
+	}
+	if state, err = store.loadWAFExclusions(); err != nil || len(state.Document.Exclusions) != 2 {
+		t.Fatalf("list: %+v %v", state, err)
+	}
+}
+
+// Without fp_tuner.model, the list and the audit log name the model that judged.
+func TestFPTunerRecordsTheDefaultModel(t *testing.T) {
+	store := setupExclusionsForTest(t)
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		_, _ = io.WriteString(w, `{"stop_reason":"end_turn","content":[{"type":"text","text":"{\"reason\":\"r\",\"decision\":\"proposal\",\"confidence\":0.9,\"title\":\"t\",\"summary\":\"s\"}"}]}`)
+	}))
+	defer srv.Close()
+	config.FPTunerProvider, config.FPTunerModel, config.FPTunerEndpoint = fptunerllm.ProviderClaude, "", srv.URL
+	config.FPTunerTimeout, config.FPTunerRequireApproval = 5*time.Second, true
+	propose := func(variable string) map[string]any {
+		t.Helper()
+		body, _ := json.Marshal(map[string]any{"event": map[string]any{"scheme": "http", "host": "a.example", "path": "/search", "rule_id": 942100, "matched_variable": variable, "matched_value": "blocked"}})
+		rec := httptest.NewRecorder()
+		c, _ := gin.CreateTestContext(rec)
+		c.Request = httptest.NewRequest(http.MethodPost, "/", bytes.NewReader(body))
+		ProposeFPTuning(c)
+		var out map[string]any
+		if err := json.Unmarshal(rec.Body.Bytes(), &out); err != nil || rec.Code != http.StatusOK {
+			t.Fatalf("propose: %d %s", rec.Code, rec.Body.String())
+		}
+		return out
+	}
+	proposed := propose("ARGS:q")
+	apply := map[string]any{"proposal": proposed["proposal"], "simulate": false, "approval_token": proposed["approval"].(map[string]any)["token"]}
+	if status, body := exclusionAPI(t, http.MethodPost, "/fp-tuner/apply", "", apply); status != http.StatusOK {
+		t.Fatalf("apply: %d %v", status, body)
+	}
+	state, err := store.loadWAFExclusions()
+	if err != nil || len(state.Document.Exclusions) != 1 || state.Document.Exclusions[0].Model != fptunerllm.DefaultClaudeModel {
+		t.Fatalf("list: %+v %v", state, err)
+	}
+	// No model sees the value of a credential, so none is named.
+	propose("ARGS:password")
+	raw, err := os.ReadFile(config.FPTunerAuditFile)
+	if err != nil {
+		t.Fatal(err)
+	}
+	lines := strings.Split(strings.TrimSpace(string(raw)), "\n")
+	if len(lines) != 3 {
+		t.Fatalf("audit log: %s", raw)
+	}
+	for i, want := range []bool{true, true, false} {
+		if strings.Contains(lines[i], `"model":"`+fptunerllm.DefaultClaudeModel+`"`) != want {
+			t.Errorf("line %d, model expected %v: %s", i+1, want, lines[i])
+		}
+	}
+}
+
+func TestAdoptMovesTheExclusionsOfRuleFiles(t *testing.T) {
+	store := setupExclusionsForTest(t)
+	old := exclusionForTest("/search", wafexclusion.PathPrefix, 942100)
+	writeRuleAssetForTest(t, store, fileExclusionForTest(old, "fp-1"), false)
+	_, list := exclusionAPI(t, http.MethodGet, "/fp-tuner/exclusions", "", nil)
+	found := list["in_rule_files"].([]any)
+	if len(found) != 1 || found[0].(map[string]any)["file"] != config.DefaultBaseRuleAssetPath || found[0].(map[string]any)["path"] != "/search" {
+		t.Fatalf("list: %v", list)
+	}
+	if status, body := exclusionAPI(t, http.MethodPost, "/fp-tuner/exclusions:adopt", "old", nil); status != http.StatusConflict {
+		t.Fatalf("old ETag: %d %v", status, body)
+	}
+	status, body := exclusionAPI(t, http.MethodPost, "/fp-tuner/exclusions:adopt", "", nil)
+	if status != http.StatusOK || body["moved"] != float64(1) {
+		t.Fatalf("adopt: %d %v", status, body)
+	}
+	_, list = exclusionAPI(t, http.MethodGet, "/fp-tuner/exclusions", "", nil)
+	if len(list["in_rule_files"].([]any)) != 0 || len(list["exclusions"].([]any)) != 1 || list["etag"] != body["etag"] {
+		t.Fatalf("list: %v", list)
+	}
+	if wafBlocksForTest(t, "/search-internal") || !wafBlocksForTest(t, "/other") {
+		t.Error("the scope changed")
+	}
+	if status, body := exclusionAPI(t, http.MethodPost, "/fp-tuner/exclusions:adopt", "", nil); status != http.StatusOK || body["moved"] != float64(0) {
+		t.Errorf("again: %d %v", status, body)
+	}
+
+	// The WAF refuses the exclusion: both the file and the list are as before.
+	state, _ := store.loadWAFExclusions()
+	clash := fmt.Sprintf("SecAction \"id:%d,phase:1,pass,nolog\"\n", state.Document.NextID)
+	writeRuleAssetForTest(t, store, clash+fileExclusionForTest(exclusionForTest("/new", wafexclusion.PathPrefix, 942100), "fp-2"), false)
+	if status, body := exclusionAPI(t, http.MethodPost, "/fp-tuner/exclusions:adopt", "", nil); status != http.StatusInternalServerError {
+		t.Fatalf("clash: %d %v", status, body)
+	}
+	after, err := store.loadWAFExclusions()
+	raw, _, _, _, rawErr := loadEditableWAFRuleAsset(config.DefaultBaseRuleAssetPath)
+	if err != nil || rawErr != nil || len(after.Document.Exclusions) != 1 || !strings.Contains(string(raw), "/new") {
+		t.Fatalf("after the rollback: %+v %v %q", after, err, raw)
 	}
 }

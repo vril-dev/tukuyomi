@@ -138,6 +138,21 @@ func Judge(ctx context.Context, cfg Config, event []byte) (Answer, error) {
 	}
 }
 
+// ModelOrDefault returns the model that Judge asks. It is empty for a provider that is
+// not one of this package.
+func ModelOrDefault(provider, model string) string {
+	switch {
+	case model != "":
+		return model
+	case provider == ProviderClaude:
+		return DefaultClaudeModel
+	case provider == ProviderOpenAI:
+		return DefaultOpenAIModel
+	default:
+		return ""
+	}
+}
+
 type api struct {
 	name     string
 	endpoint string
@@ -153,16 +168,13 @@ func selectAPI(cfg Config) (api, error) {
 	}
 	selected := api{endpoint: cfg.Endpoint, apiKey: cfg.APIKey, header: http.Header{}}
 	selected.header.Set("Content-Type", "application/json")
-	model := cfg.Model
+	model := ModelOrDefault(cfg.Provider, cfg.Model)
 
 	switch cfg.Provider {
 	case ProviderClaude:
 		selected.name = "Claude API"
 		if selected.endpoint == "" {
 			selected.endpoint = defaultClaudeEndpoint
-		}
-		if model == "" {
-			model = DefaultClaudeModel
 		}
 		selected.header.Set("anthropic-version", claudeAPIVersion)
 		if cfg.APIKey != "" {
@@ -174,9 +186,6 @@ func selectAPI(cfg Config) (api, error) {
 		selected.name = "OpenAI API"
 		if selected.endpoint == "" {
 			selected.endpoint = defaultOpenAIEndpoint
-		}
-		if model == "" {
-			model = DefaultOpenAIModel
 		}
 		if cfg.APIKey != "" {
 			selected.header.Set("Authorization", "Bearer "+cfg.APIKey)

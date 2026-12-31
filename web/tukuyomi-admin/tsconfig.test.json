@@ -24,6 +24,8 @@
     "src/lib/fPTunerApply.test.ts",
     "src/lib/fPTunerAudit.ts",
     "src/lib/fPTunerAudit.test.ts",
+    "src/lib/fPTunerExclusions.ts",
+    "src/lib/fPTunerExclusions.test.ts",
     "src/lib/ipReputationEditor.ts",
     "src/lib/ipReputationEditor.test.ts",
     "src/lib/jsonDiff.ts",

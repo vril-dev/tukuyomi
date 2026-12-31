@@ -1,7 +1,8 @@
 #!/usr/bin/env bash
 # Runs FP Tuner end to end on a Gateway of its own: CRS blocks a request, the
 # provider proposes an exclusion, it is approved and applied, and the request passes
-# while an attack stays blocked. A mock answers for the LLM unless
+# while an attack stays blocked. The exclusions outlive another import of the rules and
+# end with their removal. A mock answers for the LLM unless
 # FP_TUNER_SMOKE_LIVE=1. The providers claude and openai are those of the Gateway,
 # and bridge runs the Claude script behind the command bridge.
 set -euo pipefail
@@ -94,11 +95,28 @@ expect_status() {
   [[ "${got}" == "${want}" ]] || fail "${name}: status=${got} want=${want}"
 }
 
-# api <path> <body> <response file>: status of an admin POST request
+# api <path> <body> <response file> [method]: status of an admin request, POST by default
 api() {
   proxy_api_set_admin_auth_args
   curl -sS -m 120 -o "$3" -w "%{http_code}" "${PROXY_ADMIN_AUTH_ARGS[@]}" \
-    -H "Content-Type: application/json" -X POST --data "$2" "${PROXY_API_URL}$1"
+    -H "Content-Type: application/json" -X "${4:-POST}" --data "$2" "${PROXY_API_URL}$1"
+}
+
+# propose_and_apply <name> <target>: approves the exclusion of the last blocked request
+propose_and_apply() {
+  local code body simulate
+  code="$(api /fp-tuner/propose '{}' "${response}")"
+  if [[ "${code}" != "200" ]] || ! jq -e --arg target "$2" \
+    '(.proposal.rule_line | contains($target)) and (.approval.token | length > 0) and .check.status == "passes"' "${response}" >/dev/null; then
+    fail "$1: propose: status=${code} $(cat "${response}")"
+  fi
+  for simulate in true false; do
+    body="$(jq -c --argjson simulate "${simulate}" '{proposal: .proposal, simulate: $simulate, approval_token: .approval.token}' "${response}")"
+    code="$(api /fp-tuner/apply "${body}" "${response}.apply")"
+    if [[ "${code}" != "200" ]] || ! jq -e --argjson simulate "${simulate}" '.ok == true and .hot_reloaded == ($simulate | not)' "${response}.apply" >/dev/null; then
+      fail "$1: apply simulate=${simulate}: status=${code} $(cat "${response}.apply")"
+    fi
+  done
 }
 
 start_mock_llm() {
@@ -252,12 +270,16 @@ export WAF_STORAGE_DB_DRIVER="sqlite" WAF_STORAGE_DB_DSN=""
 export WAF_CONFIG_FILE="${RUNTIME_DIR}/conf/config.json"
 export TUKUYOMI_ADMIN_BOOTSTRAP_USERNAME="${ADMIN_USERNAME}" TUKUYOMI_ADMIN_BOOTSTRAP_PASSWORD="${ADMIN_PASSWORD}"
 
+import_rules() {
+  (cd "${RUNTIME_DIR}" && WAF_RULE_ASSET_FS_ROOT="${RUNTIME_DIR}/tmp/waf" "${ROOT_DIR}/bin/tukuyomi" db-import-waf-rule-assets)
+}
+
 log "importing CRS and the settings"
 (
   cd "${RUNTIME_DIR}"
   "${ROOT_DIR}/scripts/stage_waf_rule_assets.sh" "${RUNTIME_DIR}/tmp/waf"
   "${ROOT_DIR}/bin/tukuyomi" db-migrate
-  WAF_RULE_ASSET_FS_ROOT="${RUNTIME_DIR}/tmp/waf" "${ROOT_DIR}/bin/tukuyomi" db-import-waf-rule-assets
+  import_rules
   GATEWAY_PREVIEW_PUBLIC_ADDR="127.0.0.1:${FP_TUNER_SMOKE_PORT}" GATEWAY_PREVIEW_ADMIN_ADDR="" \
     "${ROOT_DIR}/bin/tukuyomi" db-import-preview
 ) >"${RUNTIME_DIR}/import.log" 2>&1
@@ -291,7 +313,6 @@ path="/api/v1/products/search/items"
 argument="search-word"
 phrase="union select committee members"
 attack="1 union select password from users"
-latest='{"target_path": "tukuyomi.conf"}'
 
 for provider in ${FP_TUNER_SMOKE_PROVIDERS}; do
   log "provider ${provider}: block, propose, approve, apply"
@@ -302,37 +323,48 @@ for provider in ${FP_TUNER_SMOKE_PROVIDERS}; do
   host="my-shop.${provider}.example.com"
 
   expect_status "attack" 403 "${host}" "${path}" "${argument}" "${attack}"
-  code="$(api /fp-tuner/propose "${latest}" "${response}")"
+  code="$(api /fp-tuner/propose '{}' "${response}")"
   if [[ "${code}" != "200" ]] || ! jq -e '.proposal == null and .no_proposal.decision == "no_proposal" and (.approval.token // "") == ""' "${response}" >/dev/null; then
     fail "propose for an attack: status=${code} $(cat "${response}")"
   fi
 
   expect_status "false positive before the exclusion" 403 "${host}" "${path}" "${argument}" "${phrase}"
-  code="$(api /fp-tuner/propose "${latest}" "${response}")"
-  if [[ "${code}" != "200" ]] || ! jq -e --arg target "ctl:ruleRemoveTargetById=942190;ARGS:${argument}" \
-    '.input.rule_id == 942190 and (.proposal.rule_line | contains($target)) and (.approval.token | length > 0) and .check.status == "passes"' "${response}" >/dev/null; then
-    fail "propose: status=${code} $(cat "${response}")"
-  fi
-  for simulate in true false; do
-    body="$(jq -c --argjson simulate "${simulate}" '{proposal: .proposal, simulate: $simulate, approval_token: .approval.token}' "${response}")"
-    code="$(api /fp-tuner/apply "${body}" "${response}.apply")"
-    if [[ "${code}" != "200" ]] || ! jq -e --argjson simulate "${simulate}" '.ok == true and .hot_reloaded == ($simulate | not)' "${response}.apply" >/dev/null; then
-      fail "apply simulate=${simulate}: status=${code} $(cat "${response}.apply")"
-    fi
-  done
+  propose_and_apply "provider ${provider}" "ctl:ruleRemoveTargetById=942190;ARGS:${argument}"
 
   expect_status "false positive after the exclusion" 200 "${host}" "${path}" "${argument}" "${phrase}"
   expect_status "attack in the same argument" 403 "${host}" "${path}" "${argument}" "1' or '1'='1' -- "
   expect_status "other argument" 403 "${host}" "${path}" "q" "${phrase}"
   expect_status "other path" 403 "${host}" "/other" "${argument}" "${phrase}"
+  expect_status "path below" 403 "${host}" "${path}/below" "${argument}" "${phrase}"
   expect_status "other host" 403 "other.example.com" "${path}" "${argument}" "${phrase}"
 done
 
-log "a rule that runs before the exclusion is refused"
-expect_status "restricted file" 403 "my-shop.example.com" "/docs/.gitignore" "v" "1"
-code="$(api /fp-tuner/propose "${latest}" "${response}")"
-if [[ "${code}" != "422" ]] || ! jq -e '.error | contains("request header phase")' "${response}" >/dev/null; then
-  fail "propose for a rule of phase 1: status=${code} $(cat "${response}")"
+want="$(wc -w <<<"${FP_TUNER_SMOKE_PROVIDERS}")"
+if [[ "${FP_TUNER_SMOKE_LIVE}" != "1" ]]; then
+  # A real LLM refuses this one, and rightly so.
+  log "a rule of the request header phase"
+  expect_status "restricted file" 403 "${host}" "/docs/.gitignore" "v" "1"
+  propose_and_apply "restricted file" "ctl:ruleRemoveTargetById=930130;REQUEST_FILENAME"
+  expect_status "restricted file after the exclusion" 200 "${host}" "/docs/.gitignore" "v" "1"
+  expect_status "restricted file on another path" 403 "${host}" "/other/.gitignore" "v" "1"
+  want="$((want + 1))"
 fi
+
+log "the exclusions stay after another import of the rules"
+import_rules >>"${RUNTIME_DIR}/import.log" 2>&1
+start_gateway
+proxy_api_login_session
+expect_status "false positive after the import" 200 "${host}" "${path}" "${argument}" "${phrase}"
+code="$(api /fp-tuner/exclusions "" "${response}" GET)"
+[[ "${code}" == "200" ]] || fail "list the exclusions: status=${code} $(cat "${response}")"
+jq -e --argjson want "${want}" '(.exclusions | length == $want) and .in_rule_files == []' "${response}" >/dev/null ||
+  fail "the list does not hold ${want} exclusions: $(cat "${response}")"
+
+log "a removed exclusion has no effect any more"
+for id in $(jq -r '.exclusions[].id' "${response}"); do
+  code="$(api "/fp-tuner/exclusions/${id}" "" "${response}" DELETE)"
+  [[ "${code}" == "200" ]] || fail "remove exclusion ${id}: status=${code} $(cat "${response}")"
+done
+expect_status "false positive after the removal" 403 "${host}" "${path}" "${argument}" "${phrase}"
 
 log "ok"

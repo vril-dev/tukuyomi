@@ -91,6 +91,14 @@ func buildWAF(files []string) (coraza.WAF, error) {
 }
 
 func buildWAFWithRoot(files []string, root fs.FS) (coraza.WAF, error) {
+	exclusions, err := loadRuleExclusions()
+	if err != nil {
+		return nil, err
+	}
+	return buildWAFWithExclusions(files, root, exclusions)
+}
+
+func buildWAFWithExclusions(files []string, root fs.FS, exclusions RuleExclusions) (coraza.WAF, error) {
 	cfg := coraza.NewWAFConfig().
 		WithDebugLogger(debuglog.Default().WithLevel(debuglog.LevelInfo)).
 		WithErrorCallback(func(m types.MatchedRule) {
@@ -99,18 +107,42 @@ func buildWAFWithRoot(files []string, root fs.FS) (coraza.WAF, error) {
 	if root != nil {
 		cfg = cfg.WithRootFS(root)
 	}
-
+	cfg = withRules(cfg, files, exclusions)
 	for _, file := range files {
-		file = strings.TrimSpace(file)
-		if file == "" {
-			continue
+		if file = strings.TrimSpace(file); file != "" {
+			log.Printf("[WAF] Loaded rules from: %s", file)
 		}
-		cfg = cfg.WithDirectivesFromFile(file)
-		log.Printf("[WAF] Loaded rules from: %s", file)
 	}
-	cfg = cfg.WithDirectives(builtinRequestBodyDirectives)
 
 	return coraza.NewWAF(cfg)
+}
+
+// withRules adds the rules in the order in which they run.
+func withRules(cfg coraza.WAFConfig, files []string, exclusions RuleExclusions) coraza.WAFConfig {
+	if exclusions.First != "" {
+		cfg = cfg.WithDirectives(exclusions.First)
+	}
+	for _, file := range files {
+		if file = strings.TrimSpace(file); file != "" {
+			cfg = cfg.WithDirectivesFromFile(file)
+		}
+	}
+	if exclusions.Last != "" {
+		cfg = cfg.WithDirectives(exclusions.Last)
+	}
+	return cfg.WithDirectives(builtinRequestBodyDirectives)
+}
+
+func loadRuleExclusions() (RuleExclusions, error) {
+	provider := currentRuleExclusionProvider()
+	if provider == nil {
+		return RuleExclusions{}, nil
+	}
+	exclusions, err := provider()
+	if err != nil {
+		return RuleExclusions{}, fmt.Errorf("failed to load the WAF exclusions: %w", err)
+	}
+	return exclusions, nil
 }
 
 func buildWAFWithDirectives(raw []byte) (coraza.WAF, error) {
@@ -484,24 +516,29 @@ func ValidateWithRuleOverride(targetPath string, raw []byte) error {
 	return err
 }
 
-// NewTrialEngine returns an engine with the base rules and raw in place of the rule
-// asset targetPath. The active rules stay as they are. A trial is no traffic, so the
-// engine writes nothing to the log.
-func NewTrialEngine(targetPath string, raw []byte) (Engine, error) {
+// ValidateWithExclusions builds the WAF with exclusions in place of the active ones.
+func ValidateWithExclusions(exclusions RuleExclusions) error {
+	files, root, err := prepareInitialRuleSet()
+	if err != nil {
+		return err
+	}
+	_, err = buildWAFWithExclusions(files, root, exclusions)
+	return err
+}
+
+// NewTrialEngine returns an engine with the active rules and exclusions in place of the
+// active ones. The active WAF stays as it is. A trial is no traffic, so the engine writes
+// nothing to the log.
+func NewTrialEngine(exclusions RuleExclusions) (Engine, error) {
 	if mode := wafengine.Normalize(config.WAFEngineMode); mode != EngineModeCoraza {
 		return nil, fmt.Errorf("WAF engine mode %q has no trial engine", mode)
 	}
-	files, root, err := ruleSetWithOverride(targetPath, raw)
+	files, root, err := prepareInitialRuleSet()
 	if err != nil {
 		return nil, err
 	}
-	cfg := coraza.NewWAFConfig().WithRootFS(root)
-	for _, file := range files {
-		if file = strings.TrimSpace(file); file != "" {
-			cfg = cfg.WithDirectivesFromFile(file)
-		}
-	}
-	w, err := coraza.NewWAF(cfg.WithDirectives(builtinRequestBodyDirectives).WithDirectives("SecAuditEngine Off"))
+	cfg := withRules(coraza.NewWAFConfig().WithRootFS(root), files, exclusions)
+	w, err := coraza.NewWAF(cfg.WithDirectives("SecAuditEngine Off"))
 	if err != nil {
 		return nil, err
 	}
@@ -550,7 +587,12 @@ func ruleSetWithOverride(targetPath string, raw []byte) ([]string, fs.FS, error)
 	return nil, nil, errors.New("DB-backed WAF rule assets are not initialized")
 }
 
+// reloadMu keeps a slow reload from putting older rules in place of newer ones.
+var reloadMu sync.Mutex
+
 func ReloadBaseWAF() error {
+	reloadMu.Lock()
+	defer reloadMu.Unlock()
 	files, root, err := prepareInitialRuleSet()
 	if err != nil {
 		return err

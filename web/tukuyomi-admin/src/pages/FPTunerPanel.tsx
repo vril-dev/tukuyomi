@@ -5,6 +5,16 @@ import { useAdminRuntime } from "@/lib/adminRuntime";
 import { getErrorMessage } from "@/lib/errors";
 import { useI18n } from "@/lib/i18n";
 import { runFPTunerApply } from "@/lib/fPTunerApply";
+import { ExpiryFields, FPTunerExclusions } from "@/components/FPTunerExclusions";
+import {
+  expiryTime,
+  formatExclusionScope,
+  formatExclusionTargets,
+  type ExclusionTarget,
+  type ExpiryChoice,
+  type FPTunerExclusionsResponse,
+  type PathMatch,
+} from "@/lib/fPTunerExclusions";
 import {
   buildFPTunerAuditDetails,
   formatFPTunerAuditAction,
@@ -19,13 +29,9 @@ type FPTunerProposal = {
   summary?: string;
   reason?: string;
   confidence?: number;
-  target_path: string;
+  target_path?: string;
   rule_line: string;
-};
-
-type ExclusionTarget = {
-  rule_id: number;
-  matched_variable: string;
+  rule_line_subtree?: string;
 };
 
 type ExclusionCheck = {
@@ -60,6 +66,7 @@ type ApplyResponse = {
   contract_version?: string;
   simulated?: boolean;
   duplicate?: boolean;
+  exclusion_id?: number;
   hot_reloaded?: boolean;
   reloaded_file?: string;
   etag?: string;
@@ -120,12 +127,9 @@ const defaultEvent: EventInput = {
   matched_value: "",
 };
 
-const defaultTargetPath = "tukuyomi.conf";
-
 export default function FPTunerPanel() {
   const { locale, tx } = useI18n();
   const { readOnly } = useAdminRuntime();
-  const [targetPath, setTargetPath] = useState(defaultTargetPath);
   const [useLatestEvent, setUseLatestEvent] = useState(false);
   const [eventInput, setEventInput] = useState<EventInput>(defaultEvent);
   const [selectedEventID, setSelectedEventID] = useState("");
@@ -143,6 +147,12 @@ export default function FPTunerPanel() {
   const [approvalRequired, setApprovalRequired] = useState(false);
   const [approvalToken, setApprovalToken] = useState("");
   const [simulate, setSimulate] = useState(true);
+  const [expiryChoice, setExpiryChoice] = useState<ExpiryChoice>("none");
+  const [expiryDate, setExpiryDate] = useState("");
+
+  const [exclusions, setExclusions] = useState<FPTunerExclusionsResponse | null>(null);
+  const [exclusionsLoading, setExclusionsLoading] = useState(false);
+  const [exclusionsError, setExclusionsError] = useState<string | null>(null);
 
   const [mode, setMode] = useState<string>("-");
   const [source, setSource] = useState<string>("-");
@@ -156,6 +166,13 @@ export default function FPTunerPanel() {
   const [error, setError] = useState<string | null>(null);
 
   const canApply = useMemo(() => proposal && proposal.rule_line.trim() !== "", [proposal]);
+  // null: the text was edited and is neither of the two that the Gateway proposed.
+  const pathScope = useMemo<PathMatch | null>(() => {
+    const proposed = proposeResult?.proposal;
+    if (!proposal || !proposed) return null;
+    if (proposal.rule_line === proposed.rule_line) return "exact";
+    return proposal.rule_line === proposed.rule_line_subtree ? "subtree" : null;
+  }, [proposal, proposeResult]);
   const showManualEventForm = !useLatestEvent && (manualEntryEnabled || selectedEventID !== "");
   const canPropose = useLatestEvent || showManualEventForm;
 
@@ -199,9 +216,26 @@ export default function FPTunerPanel() {
     }
   }, [tx]);
 
+  const loadExclusions = useCallback(async () => {
+    setExclusionsLoading(true);
+    setExclusionsError(null);
+    try {
+      setExclusions(await apiGetJson<FPTunerExclusionsResponse>("/fp-tuner/exclusions"));
+    } catch (error: unknown) {
+      setExclusions(null);
+      setExclusionsError(getErrorMessage(error, tx("Failed to load the exclusions")));
+    } finally {
+      setExclusionsLoading(false);
+    }
+  }, [tx]);
+
   useEffect(() => {
     void loadWAFBlockLines();
   }, [loadWAFBlockLines]);
+
+  useEffect(() => {
+    void loadExclusions();
+  }, [loadExclusions]);
 
   useEffect(() => {
     void loadAudit();
@@ -265,9 +299,7 @@ export default function FPTunerPanel() {
     setApprovalToken("");
     setProposing(true);
     try {
-      const payload: Record<string, unknown> = {
-        target_path: targetPath.trim(),
-      };
+      const payload: Record<string, unknown> = {};
 
       if (!useLatestEvent) {
         payload.event = {
@@ -304,17 +336,24 @@ export default function FPTunerPanel() {
   async function onApply() {
     if (!proposal) return;
     setError(null);
+    const expiresAt = expiryTime(expiryChoice, expiryDate, new Date());
+    if (expiresAt === undefined) {
+      setError(tx("Choose today or a later date."));
+      return;
+    }
     setApplying(true);
     try {
       const payload = {
         proposal,
         simulate,
         approval_token: approvalToken,
+        ...(expiresAt ? { expires_at: expiresAt } : {}),
       };
       await runFPTunerApply({
         applyRequest: () => apiPostJson<ApplyResponse>("/fp-tuner/apply", payload),
         onSuccess: async (res) => {
           setApplyResult(res);
+          await loadExclusions();
         },
         onError: async (message) => {
           setError(message);
@@ -335,7 +374,7 @@ export default function FPTunerPanel() {
           <Badge color="gray">{tx("source")}: {source}</Badge>
           <Badge color="gray">{tx("contract")}: {contractVersion}</Badge>
           {approvalRequired ? <Badge color="amber">{tx("approval required")}</Badge> : <Badge color="green">{tx("approval optional")}</Badge>}
-          <button className="border rounded px-2 py-0.5 bg-white text-xs" onClick={() => { void Promise.all([loadWAFBlockLines(), loadAudit()]); }}>
+          <button className="border rounded px-2 py-0.5 bg-white text-xs" onClick={() => { void Promise.all([loadWAFBlockLines(), loadAudit(), loadExclusions()]); }}>
             {tx("Refresh")}
           </button>
         </div>
@@ -350,16 +389,6 @@ export default function FPTunerPanel() {
       <div className="grid gap-4 lg:grid-cols-2">
         <section className="rounded-xl border bg-white p-3 space-y-3">
           <h2 className="text-xs font-semibold">{tx("Propose Input")}</h2>
-
-          <label className="text-xs text-neutral-600 block">
-            {tx("Target Path")}
-            <input
-              className="mt-1 w-full border rounded px-2 py-1"
-              value={targetPath}
-              onChange={(e) => setTargetPath(e.target.value)}
-              placeholder="tukuyomi.conf"
-            />
-          </label>
 
           <div className="flex flex-wrap items-center gap-3">
             <label className="inline-flex items-center gap-2 text-xs">
@@ -522,6 +551,39 @@ export default function FPTunerPanel() {
             {tx("Dry run only (do not write rule)")}
           </label>
 
+          {proposal && proposeResult?.proposal?.rule_line_subtree && (
+            <fieldset className="text-xs text-neutral-600 space-y-1">
+              <legend>{tx("Path scope")}</legend>
+              {(["exact", "subtree"] as const).map((scope) => (
+                <label key={scope} className="flex items-start gap-2">
+                  <input
+                    type="radio"
+                    name="fp-tuner-path-scope"
+                    checked={pathScope === scope}
+                    onChange={() =>
+                      updateProposal(
+                        "rule_line",
+                        (scope === "exact" ? proposeResult.proposal?.rule_line : proposeResult.proposal?.rule_line_subtree) ?? "",
+                      )
+                    }
+                  />
+                  <span className="break-all">
+                    {formatExclusionScope(String(proposeResult.input?.host ?? ""), String(proposeResult.input?.path ?? ""), scope)}
+                  </span>
+                </label>
+              ))}
+            </fieldset>
+          )}
+
+          <ExpiryFields
+            choice={expiryChoice}
+            date={expiryDate}
+            onChange={(choice, date) => {
+              setExpiryChoice(choice);
+              setExpiryDate(date);
+            }}
+          />
+
           {!simulate && approvalRequired && (
             <label className="text-xs text-neutral-600 block">
               {tx("Approval token")}
@@ -568,7 +630,7 @@ export default function FPTunerPanel() {
         {proposal && proposeResult?.check && (
           <ExclusionCheckResult
             check={proposeResult.check}
-            edited={proposal.rule_line !== proposeResult.proposal?.rule_line}
+            scope={pathScope}
             host={String(proposeResult.input?.host ?? "")}
             path={String(proposeResult.input?.path ?? "")}
           />
@@ -585,11 +647,6 @@ export default function FPTunerPanel() {
               value={String(proposal.confidence ?? "")}
               onChange={(v) => updateProposal("confidence", Number(v) || 0)}
             />
-            <Field
-              label="target_path"
-              value={proposal.target_path || ""}
-              onChange={(v) => updateProposal("target_path", v)}
-            />
             <label className="text-xs text-neutral-600 block">
               rule_line
               <textarea
@@ -601,6 +658,14 @@ export default function FPTunerPanel() {
           </div>
         )}
       </section>
+
+      <FPTunerExclusions
+        data={exclusions}
+        loading={exclusionsLoading}
+        loadError={exclusionsError}
+        readOnly={readOnly}
+        onReload={loadExclusions}
+      />
 
       {proposeResult && (
         <section className="rounded-xl border bg-white p-3 space-y-2">
@@ -651,7 +716,7 @@ export default function FPTunerPanel() {
                 </div>
                 <div className="mt-2 text-xs text-neutral-900">{entry.actor || tx("unknown")}</div>
                 <div className="mt-1 flex flex-wrap gap-x-3 gap-y-1 text-xs text-neutral-600">
-                  <span>{entry.target_path || "-"}</span>
+                  {entry.host && entry.path && <span className="break-all">{entry.host} {entry.path}</span>}
                   <span>{formatFPTunerProposalSummary(entry)}</span>
                 </div>
               </button>
@@ -669,25 +734,23 @@ export default function FPTunerPanel() {
 
 function ExclusionCheckResult({
   check,
-  edited,
+  scope,
   host,
   path,
 }: {
   check: ExclusionCheck;
-  edited: boolean;
+  scope: PathMatch | null;
   host: string;
   path: string;
 }) {
   const { tx } = useI18n();
-  if (edited) {
+  if (scope === null) {
     return (
       <div role="status" className="rounded border border-amber-300 bg-amber-50 p-3 text-xs text-amber-900">
         {tx("The rule was edited after the check, so its effect is unknown.")}
       </div>
     );
   }
-  const formatTarget = (target: ExclusionTarget) =>
-    target.matched_variable ? `${target.rule_id} (${target.matched_variable})` : String(target.rule_id);
   const passes = check.status === "passes";
   return (
     <div
@@ -701,7 +764,7 @@ function ExclusionCheckResult({
       {check.status === "still_blocked" && check.blocked_by && (
         <div>
           {tx("With this exclusion, rule {rule} still blocks the observed value. After you apply it, propose again from the new event.", {
-            rule: formatTarget(check.blocked_by),
+            rule: formatExclusionTargets([check.blocked_by]),
           })}
         </div>
       )}
@@ -712,13 +775,9 @@ function ExclusionCheckResult({
         <div>{tx("The effect of the exclusion could not be checked for this event.")}</div>
       )}
       <div>
-        {tx("Excluded rules")}: {check.excluded.map(formatTarget).join(", ")}
+        {tx("Excluded rules")}: {formatExclusionTargets(check.excluded)}
       </div>
-      <div>
-        {path === "/"
-          ? tx("Scope: every path of {host}", { host })
-          : tx("Scope: every path of {host} that begins with {path}", { host, path })}
-      </div>
+      <div className="break-words">{formatExclusionScope(host, path, scope)}</div>
       {!check.attacks_tried && (passes || check.status === "still_blocked") && (
         <div>{tx("No sample attacks were tried, because this variable holds the whole path or query.")}</div>
       )}
@@ -743,6 +802,9 @@ function formatTimestamp(ts?: string, locale: "en" | "ja" = "en") {
 function statusBadgeColor(status: string): "gray" | "green" | "amber" | "red" {
   switch (status) {
     case "applied":
+    case "changed":
+    case "removed":
+    case "moved":
       return "green";
     case "proposed":
     case "simulated":

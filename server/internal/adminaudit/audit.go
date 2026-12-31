@@ -42,6 +42,18 @@ type FPTunerEntry struct {
 	ApprovalToken    any    `json:"approval_token,omitempty"`
 	ApprovalError    string `json:"approval_error,omitempty"`
 	HotReloaded      *bool  `json:"hot_reloaded,omitempty"`
+	ExclusionID      int    `json:"exclusion_id,omitempty"`
+	Host             string `json:"host,omitempty"`
+	Path             string `json:"path,omitempty"`
+	PathMatch        string `json:"path_match,omitempty"`
+	Targets          any    `json:"targets,omitempty"`
+	ExpiresAt        string `json:"expires_at,omitempty"`
+	Provider         string `json:"provider,omitempty"`
+	Model            string `json:"model,omitempty"`
+	Reason           string `json:"reason,omitempty"`
+	Check            string `json:"check,omitempty"`
+	Decisions        any    `json:"decisions,omitempty"`
+	CenterRevision   string `json:"center_revision,omitempty"`
 	Error            string `json:"error,omitempty"`
 }
 

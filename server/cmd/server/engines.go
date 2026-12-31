@@ -142,6 +142,7 @@ func registerAdminAPIRoutes(r *gin.Engine) {
 			config.APIBasePath+"/fp-tuner/propose",
 			config.APIBasePath+"/fp-tuner/apply",
 			config.APIBasePath+"/fp-tuner/recent-waf-blocks",
+			config.APIBasePath+"/fp-tuner/exclusions",
 			config.APIBasePath+"/fp-tuner:audit",
 			config.APIBasePath+"/logs/read",
 			config.APIBasePath+"/logs/security-audit",
@@ -278,6 +279,10 @@ func registerAdminAPIRoutes(r *gin.Engine) {
 	api.POST("/fp-tuner/propose", handler.ProposeFPTuning)
 	api.POST("/fp-tuner/apply", adminMutate, handler.ApplyFPTuning)
 	api.GET("/fp-tuner/recent-waf-blocks", handler.GetFPTunerRecentWAFBlocks)
+	api.GET("/fp-tuner/exclusions", handler.GetFPTunerExclusions)
+	api.PUT("/fp-tuner/exclusions/:id", adminMutate, handler.PutFPTunerExclusion)
+	api.DELETE("/fp-tuner/exclusions/:id", adminMutate, handler.DeleteFPTunerExclusion)
+	api.POST("/fp-tuner/exclusions:adopt", adminMutate, handler.PostFPTunerExclusionsAdopt)
 	api.GET("/fp-tuner:audit", handler.GetFPTunerAudit)
 }
 

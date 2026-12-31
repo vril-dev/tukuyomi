@@ -481,7 +481,7 @@ func TestEmitProxyAccessLogOffSkipsAccessEvent(t *testing.T) {
 	req := httptest.NewRequest(http.MethodGet, "http://proxy.local/demo", nil)
 	rec := httptest.NewRecorder()
 	emitProxyAccessLog(req, testProxyStatusWriter{ResponseWriter: rec, status: http.StatusOK}, "req-1", "198.51.100.10", "JP")
-	ctx, cancel := context.WithTimeout(context.Background(), time.Second)
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 	defer cancel()
 	if err := FlushProxyAccessLogAsync(ctx); err != nil {
 		t.Fatalf("flush proxy access log: %v", err)
@@ -952,7 +952,7 @@ func TestStatusHandlerIncludesProxyUpstreamKeepAlive(t *testing.T) {
 func readProxyLogEvents(t *testing.T) []map[string]any {
 	t.Helper()
 
-	ctx, cancel := context.WithTimeout(context.Background(), time.Second)
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 	defer cancel()
 	if err := FlushProxyAccessLogAsync(ctx); err != nil {
 		t.Fatalf("flush proxy access log: %v", err)

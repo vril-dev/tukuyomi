@@ -2060,6 +2060,8 @@ func nativeHTTP2RefusingUpstream(t *testing.T, goAway *http2.ErrCode) (rawURL st
 					if !ok {
 						continue
 					}
+					// Counted first: the client can be done before the write returns.
+					refusals <- headers.StreamID
 					if goAway != nil {
 						err = fr.WriteGoAway(0, *goAway, nil)
 					} else {
@@ -2068,7 +2070,6 @@ func nativeHTTP2RefusingUpstream(t *testing.T, goAway *http2.ErrCode) (rawURL st
 					if err != nil {
 						return
 					}
-					refusals <- headers.StreamID
 				}
 			}()
 		}

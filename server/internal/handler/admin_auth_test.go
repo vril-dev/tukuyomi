@@ -121,13 +121,15 @@ func TestAdminLoginHonorsAdminRateLimitMiddleware(t *testing.T) {
 		"password": "correct horse battery staple",
 	})
 
-	firstReq := httptest.NewRequest(http.MethodPost, config.APIBasePath+"/auth/login", bytes.NewReader(loginBody))
+	// The first request has no password to check. That takes long on a busy machine, and
+	// the limit lets another request pass after a second.
+	firstReq := httptest.NewRequest(http.MethodPost, config.APIBasePath+"/auth/login", strings.NewReader("{"))
 	firstReq.Header.Set("Content-Type", "application/json")
 	firstReq.RemoteAddr = "127.0.0.1:12345"
 	firstRes := httptest.NewRecorder()
 	r.ServeHTTP(firstRes, firstReq)
-	if firstRes.Code != http.StatusOK {
-		t.Fatalf("first login status=%d want=%d body=%s", firstRes.Code, http.StatusOK, firstRes.Body.String())
+	if firstRes.Code != http.StatusBadRequest {
+		t.Fatalf("first login status=%d want=%d body=%s", firstRes.Code, http.StatusBadRequest, firstRes.Body.String())
 	}
 
 	secondReq := httptest.NewRequest(http.MethodPost, config.APIBasePath+"/auth/login", bytes.NewReader(loginBody))

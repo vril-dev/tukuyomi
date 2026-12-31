@@ -136,6 +136,7 @@ func registerDeviceEnrollmentRoutes(r *gin.Engine, runtimeCfg RuntimeConfig) {
 	r.POST("/v1/runtime-artifact-download", postRuntimeArtifactDownload)
 	r.POST("/v1/proxy-rules-bundle-download", postProxyRulesBundleDownload)
 	r.POST("/v1/waf-rule-artifact-download", postWAFRuleArtifactDownload)
+	r.POST("/v1/waf-exclusions-download", postWAFExclusionsDownload)
 	if runtimeCfg.ExperimentalAppDeployEnabled {
 		baselineUploadLimit := middleware.ConcurrencyGuardMiddleware(middleware.NewQueuedConcurrencyGuard(
 			MaxConcurrentAppDeployBaselineUploadBodies,
@@ -319,6 +320,7 @@ func postDeviceStatus(c *gin.Context) {
 	ruleArtifactUploadRequired := false
 	configSnapshotUploadRequired := false
 	var remoteSSHSession *RemoteSSHDeviceSession
+	var wafExclusions *WAFExclusionSet
 	// A revoked or archived device still learns its state from the response, but
 	// it no longer updates anything that Center stores about it.
 	if record.FromApprovedDevice && record.Status == DeviceStatusApproved {
@@ -373,6 +375,13 @@ func postDeviceStatus(c *gin.Context) {
 				return
 			}
 			ruleArtifactUploadRequired = required
+			// The Gateway keeps its exclusions while Center cannot read the list, and the
+			// other assignments still arrive.
+			if set, err := WAFExclusionSetForDevice(c.Request.Context(), verified.DeviceID); err != nil {
+				log.Printf("[CENTER][WAF_EXCLUSIONS][ERROR] load the set of device %s: %v", verified.DeviceID, err)
+			} else {
+				wafExclusions = &set
+			}
 		}
 		if record.Status == DeviceStatusApproved {
 			session, err := PendingRemoteSSHSessionForDevice(c.Request.Context(), verified.DeviceID, checkedAt)
@@ -414,6 +423,13 @@ func postDeviceStatus(c *gin.Context) {
 	}
 	if wafRuleAssignment != nil {
 		resp["waf_rule_assignment"] = wafRuleAssignment
+	}
+	if wafExclusions != nil {
+		resp["fp_tuner"] = gin.H{"exclusions": gin.H{
+			"revision":   wafExclusions.Revision,
+			"size_bytes": len(wafExclusions.Raw),
+			"count":      wafExclusions.Count,
+		}}
 	}
 	if ruleArtifactUploadRequired {
 		resp["rule_artifact_upload_required"] = true
@@ -734,6 +750,42 @@ func postProxyRulesBundleDownload(c *gin.Context) {
 	c.Data(http.StatusOK, "application/json", body)
 }
 
+// verifyWAFRuleDownload answers a request that does not come from an approved device, or
+// that was accepted before, and reports whether the handler may go on.
+func verifyWAFRuleDownload(c *gin.Context, req WAFRuleArtifactDownloadRequest) (verifiedWAFRuleArtifactDownloadRequest, bool) {
+	normalizedReq, _, err := normalizeWAFRuleArtifactDownloadRequest(req, time.Now().UTC())
+	if err != nil {
+		c.JSON(http.StatusUnprocessableEntity, gin.H{"error": err.Error()})
+		return verifiedWAFRuleArtifactDownloadRequest{}, false
+	}
+	req = normalizedReq
+	record, err := LookupDeviceStatus(c.Request.Context(), req.DeviceID, req.KeyID, req.PublicKeyFingerprintSHA256)
+	if err != nil {
+		switch {
+		case errors.Is(err, ErrDeviceStatusNotFound):
+			c.JSON(http.StatusNotFound, gin.H{"error": "device status not found"})
+		case errors.Is(err, ErrDeviceStatusKeyMismatch):
+			c.JSON(http.StatusForbidden, gin.H{"error": "device key mismatch"})
+		default:
+			c.JSON(http.StatusInternalServerError, gin.H{"error": "failed to load device status"})
+		}
+		return verifiedWAFRuleArtifactDownloadRequest{}, false
+	}
+	if !record.FromApprovedDevice || record.Status != DeviceStatusApproved {
+		c.JSON(http.StatusForbidden, gin.H{"error": "device is not approved"})
+		return verifiedWAFRuleArtifactDownloadRequest{}, false
+	}
+	verified, err := VerifyWAFRuleArtifactDownloadRequest(req, record.PublicKeyPEM, time.Now().UTC())
+	if err != nil {
+		c.JSON(http.StatusUnprocessableEntity, gin.H{"error": err.Error()})
+		return verifiedWAFRuleArtifactDownloadRequest{}, false
+	}
+	if !acceptDeviceRequest(c, deviceSignature{Scope: deviceSignatureScopeBody, DeviceID: req.DeviceID, KeyID: req.KeyID, Nonce: req.Nonce, Timestamp: req.Timestamp}) {
+		return verifiedWAFRuleArtifactDownloadRequest{}, false
+	}
+	return verified, true
+}
+
 func postWAFRuleArtifactDownload(c *gin.Context) {
 	c.Request.Body = http.MaxBytesReader(c.Writer, c.Request.Body, MaxWAFRuleArtifactDownloadBodyBytes)
 	decoder := json.NewDecoder(c.Request.Body)
@@ -747,34 +799,8 @@ func postWAFRuleArtifactDownload(c *gin.Context) {
 		c.JSON(http.StatusBadRequest, gin.H{"error": "invalid WAF rule artifact download payload"})
 		return
 	}
-	normalizedReq, _, err := normalizeWAFRuleArtifactDownloadRequest(req, time.Now().UTC())
-	if err != nil {
-		c.JSON(http.StatusUnprocessableEntity, gin.H{"error": err.Error()})
-		return
-	}
-	req = normalizedReq
-	record, err := LookupDeviceStatus(c.Request.Context(), req.DeviceID, req.KeyID, req.PublicKeyFingerprintSHA256)
-	if err != nil {
-		switch {
-		case errors.Is(err, ErrDeviceStatusNotFound):
-			c.JSON(http.StatusNotFound, gin.H{"error": "device status not found"})
-		case errors.Is(err, ErrDeviceStatusKeyMismatch):
-			c.JSON(http.StatusForbidden, gin.H{"error": "device key mismatch"})
-		default:
-			c.JSON(http.StatusInternalServerError, gin.H{"error": "failed to load device status"})
-		}
-		return
-	}
-	if !record.FromApprovedDevice || record.Status != DeviceStatusApproved {
-		c.JSON(http.StatusForbidden, gin.H{"error": "device is not approved"})
-		return
-	}
-	verified, err := VerifyWAFRuleArtifactDownloadRequest(req, record.PublicKeyPEM, time.Now().UTC())
-	if err != nil {
-		c.JSON(http.StatusUnprocessableEntity, gin.H{"error": err.Error()})
-		return
-	}
-	if !acceptDeviceRequest(c, deviceSignature{Scope: deviceSignatureScopeBody, DeviceID: req.DeviceID, KeyID: req.KeyID, Nonce: req.Nonce, Timestamp: req.Timestamp}) {
+	verified, ok := verifyWAFRuleDownload(c, req)
+	if !ok {
 		return
 	}
 	bundle, body, err := WAFRuleArtifactDownloadForDevice(c.Request.Context(), verified.DeviceID, verified.BundleRevision)

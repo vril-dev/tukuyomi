@@ -415,6 +415,9 @@ UPDATE center_devices
 		if err == nil && affected == 0 {
 			return ErrDeviceArchiveInvalid
 		}
+		if err := deleteWAFExclusionReportTx(ctx, tx, driver, deviceID); err != nil {
+			return err
+		}
 		if err := loadDeviceByIDTx(ctx, tx, driver, deviceID, &out); err != nil {
 			return err
 		}
@@ -945,6 +948,9 @@ func StoreDeviceConfigSnapshot(ctx context.Context, in DeviceConfigSnapshotInser
 			return err
 		}
 		if err := pruneDeviceConfigSnapshotsTx(ctx, tx, driver, in.DeviceID); err != nil {
+			return err
+		}
+		if _, err := storeWAFExclusionReportTx(ctx, tx, driver, in.DeviceID, in.Revision, in.PayloadJSON, in.ReceivedAtUnix); err != nil {
 			return err
 		}
 		result, err := tx.ExecContext(ctx, `

@@ -370,6 +370,7 @@ func registerCenterAPI(r *gin.Engine, runtimeCfg RuntimeConfig) {
 				apiBase + "/devices/enrollments",
 				apiBase + "/enrollment-tokens",
 				apiBase + "/openapi-rule-sets",
+				apiBase + "/waf-exclusions",
 			},
 		})
 	})
@@ -404,6 +405,7 @@ func registerCenterAPI(r *gin.Engine, runtimeCfg RuntimeConfig) {
 	api.POST("/auth/mfa/disable", passwordChecks, handler.PostAdminMFADisable)
 	registerCenterDeviceAdminRoutes(api, runtimeCfg)
 	registerCenterOpenAPIRuleRoutes(api)
+	registerCenterWAFExclusionRoutes(api)
 }
 
 // centerReadOnlyGuard applies admin.read_only to every request of the admin API

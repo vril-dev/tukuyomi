@@ -1,9 +1,10 @@
 # Chapter 8. FP Tuner API and AI integration
 
 Chapter 7 covered the **manual** false-positive workflow. This chapter
-covers tukuyomi's **FP Tuner (False-Positive Tuner)**. FP Tuner takes
-observed WAF block events, has an AI provider draft **safe, scoped
-Coraza exclusion rules**, and applies them under operator approval.
+covers tukuyomi's **FP Tuner (False-Positive Tuner)**. FP Tuner asks an
+AI provider whether an observed WAF block is a false positive, builds a
+**safe, scoped Coraza exclusion rule** in the Gateway, and applies it under
+operator approval.
 
 ![FP Tuner screen](../../images/ui-samples/10-fp-tuner.png)
 
@@ -24,10 +25,11 @@ the actual decision being made.
 FP Tuner compresses the flow into three steps:
 
 - Pass an observed block event as input.
-- Have an AI provider draft a **scoped exclusion rule**.
+- The AI provider judges whether it is a false positive. The Gateway builds
+  the **scoped exclusion rule** and checks its effect.
 - After **operator approval**, apply it to `tukuyomi.conf`.
 
-The AI never rewrites rules on its own, and **an unapproved apply
+The AI never writes or changes a rule, and **an unapproved apply
 cannot reach production** — that is the foundational contract.
 
 ## 8.2 Endpoints
@@ -37,8 +39,8 @@ The two endpoints offered by FP Tuner v1:
 - `POST /tukuyomi-api/fp-tuner/propose`
 - `POST /tukuyomi-api/fp-tuner/apply`
 
-`propose` has the AI provider draft a proposal; `apply` puts it into
-the live environment.
+`propose` makes a proposal from the judgment of the AI provider; `apply`
+puts it into the live environment.
 
 ## 8.3 Propose
 
@@ -406,8 +408,8 @@ chapter.
 
 ## 8.9 Recap
 
-- FP Tuner is the flow where **the AI drafts an exclusion proposal,
-  the operator approves, and the system applies**.
+- FP Tuner is the flow where **the AI judges the block, the Gateway builds
+  and tries the exclusion, and the operator approves it**.
 - The propose / apply pair is hardened by **a strict allowlist, an
   approval token, and an audit log**.
 - The Gateway connects to OpenAI and Claude itself, and a provider of your

@@ -63,8 +63,15 @@ func TestStartSendsSIGTERMWhenParentIsKilled(t *testing.T) {
 	if !lines.Scan() || lines.Text() != "terminated" {
 		t.Fatalf("child did not receive SIGTERM: %q (%v)", lines.Text(), lines.Err())
 	}
-	if lines.Scan() || lines.Err() != nil {
-		t.Fatalf("child did not close its output: %q (%v)", lines.Text(), lines.Err())
+	// The signal can come more than once while the threads of the parent die, and the
+	// trap runs again if the shell has not left it.
+	for lines.Scan() {
+		if lines.Text() != "terminated" {
+			t.Fatalf("child output after SIGTERM: %q", lines.Text())
+		}
+	}
+	if err := lines.Err(); err != nil {
+		t.Fatalf("child did not close its output: %v", err)
 	}
 }
 

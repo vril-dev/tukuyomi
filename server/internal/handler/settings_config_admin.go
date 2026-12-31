@@ -257,6 +257,7 @@ type settingsListenerAdminFPTunerConfig struct {
 	RequireApproval bool    `json:"require_approval"`
 	ApprovalTTLSec  int     `json:"approval_ttl_sec"`
 	AuditFile       string  `json:"audit_file"`
+	CenterEnabled   bool    `json:"center_enabled"`
 }
 
 type settingsListenerAdminTracingConfig struct {
@@ -854,6 +855,7 @@ func buildSettingsListenerAdminConfig(cfg config.AppConfigFile) settingsListener
 			RequireApproval: cfg.FPTuner.RequireApproval,
 			ApprovalTTLSec:  cfg.FPTuner.ApprovalTTLSec,
 			AuditFile:       cfg.FPTuner.AuditFile,
+			CenterEnabled:   cfg.FPTuner.CenterEnabled,
 		},
 		Observability: settingsListenerAdminObservabilityConfig{
 			RequestLog: settingsListenerAdminRequestLogConfig{
@@ -1025,6 +1027,7 @@ func applySettingsListenerAdminConfig(cfg *config.AppConfigFile, next settingsLi
 	cfg.FPTuner.RequireApproval = next.FPTuner.RequireApproval
 	cfg.FPTuner.ApprovalTTLSec = next.FPTuner.ApprovalTTLSec
 	cfg.FPTuner.AuditFile = next.FPTuner.AuditFile
+	cfg.FPTuner.CenterEnabled = next.FPTuner.CenterEnabled
 
 	cfg.Observability.RequestLog.QueryValues = next.Observability.RequestLog.QueryValues
 	cfg.Observability.RequestLog.MatchedValues = next.Observability.RequestLog.MatchedValues

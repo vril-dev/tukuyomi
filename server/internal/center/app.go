@@ -406,6 +406,7 @@ func registerCenterAPI(r *gin.Engine, runtimeCfg RuntimeConfig) {
 	registerCenterDeviceAdminRoutes(api, runtimeCfg)
 	registerCenterOpenAPIRuleRoutes(api)
 	registerCenterWAFExclusionRoutes(api)
+	registerCenterWAFBlockRoutes(api)
 }
 
 // centerReadOnlyGuard applies admin.read_only to every request of the admin API

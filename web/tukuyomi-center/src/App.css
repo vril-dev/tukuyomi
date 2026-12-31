@@ -2378,3 +2378,14 @@ button.danger {
   border: 1px solid var(--edge);
   border-radius: 12px;
 }
+
+.waf-block-filter {
+  box-sizing: border-box;
+  max-width: 100%;
+  margin: 8px 0;
+}
+
+.waf-block-table .waf-block-value {
+  max-width: 28rem;
+  font-family: ui-monospace, monospace;
+}

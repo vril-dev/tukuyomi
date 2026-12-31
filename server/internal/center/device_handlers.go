@@ -137,6 +137,7 @@ func registerDeviceEnrollmentRoutes(r *gin.Engine, runtimeCfg RuntimeConfig) {
 	r.POST("/v1/proxy-rules-bundle-download", postProxyRulesBundleDownload)
 	r.POST("/v1/waf-rule-artifact-download", postWAFRuleArtifactDownload)
 	r.POST("/v1/waf-exclusions-download", postWAFExclusionsDownload)
+	r.POST("/v1/waf-blocks-upload", deviceUploadSignatureMiddleware("/v1/waf-blocks-upload", true), deviceUploadLimit, postWAFBlocksUpload)
 	if runtimeCfg.ExperimentalAppDeployEnabled {
 		baselineUploadLimit := middleware.ConcurrencyGuardMiddleware(middleware.NewQueuedConcurrencyGuard(
 			MaxConcurrentAppDeployBaselineUploadBodies,
@@ -320,7 +321,7 @@ func postDeviceStatus(c *gin.Context) {
 	ruleArtifactUploadRequired := false
 	configSnapshotUploadRequired := false
 	var remoteSSHSession *RemoteSSHDeviceSession
-	var wafExclusions *WAFExclusionSet
+	fpTuner := gin.H{}
 	// A revoked or archived device still learns its state from the response, but
 	// it no longer updates anything that Center stores about it.
 	if record.FromApprovedDevice && record.Status == DeviceStatusApproved {
@@ -380,7 +381,12 @@ func postDeviceStatus(c *gin.Context) {
 			if set, err := WAFExclusionSetForDevice(c.Request.Context(), verified.DeviceID); err != nil {
 				log.Printf("[CENTER][WAF_EXCLUSIONS][ERROR] load the set of device %s: %v", verified.DeviceID, err)
 			} else {
-				wafExclusions = &set
+				fpTuner["exclusions"] = gin.H{"revision": set.Revision, "size_bytes": len(set.Raw), "count": set.Count}
+			}
+			if blocks, err := WAFBlocksStatusForDevice(c.Request.Context(), verified.DeviceID); err != nil {
+				log.Printf("[CENTER][WAF_BLOCKS][ERROR] load the state of device %s: %v", verified.DeviceID, err)
+			} else {
+				fpTuner["blocks"] = blocks
 			}
 		}
 		if record.Status == DeviceStatusApproved {
@@ -424,12 +430,8 @@ func postDeviceStatus(c *gin.Context) {
 	if wafRuleAssignment != nil {
 		resp["waf_rule_assignment"] = wafRuleAssignment
 	}
-	if wafExclusions != nil {
-		resp["fp_tuner"] = gin.H{"exclusions": gin.H{
-			"revision":   wafExclusions.Revision,
-			"size_bytes": len(wafExclusions.Raw),
-			"count":      wafExclusions.Count,
-		}}
+	if len(fpTuner) > 0 {
+		resp["fp_tuner"] = fpTuner
 	}
 	if ruleArtifactUploadRequired {
 		resp["rule_artifact_upload_required"] = true

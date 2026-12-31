@@ -494,28 +494,11 @@ func storeWAFExclusionReportTx(ctx context.Context, tx *sql.Tx, driver, deviceID
 	if err != nil {
 		return report, err
 	}
-	// Reading first keeps MySQL from locking a gap, on which the first snapshots of two
-	// devices would wait for each other.
 	_, stored, err := loadWAFExclusionReportTx(ctx, tx, driver, deviceID)
 	if err != nil {
 		return report, err
 	}
-	now := time.Now().UTC()
-	etag, updatedAt := wafexclusion.CenterSetRevision(raw), now.Format(time.RFC3339Nano)
-	if stored {
-		_, err = tx.ExecContext(ctx, `
-UPDATE config_blobs
-   SET raw_text = `+placeholder(driver, 1)+`,
-       etag = `+placeholder(driver, 2)+`,
-       updated_at_unix = `+placeholder(driver, 3)+`,
-       updated_at = `+placeholder(driver, 4)+`
- WHERE config_key = `+placeholder(driver, 5), string(raw), etag, now.Unix(), updatedAt, wafExclusionStateBlobKey(deviceID))
-		return report, err
-	}
-	_, err = tx.ExecContext(ctx, `
-INSERT INTO config_blobs (config_key, raw_text, etag, updated_at_unix, updated_at)
-VALUES (`+placeholders(driver, 5, 1)+`)`, wafExclusionStateBlobKey(deviceID), string(raw), etag, now.Unix(), updatedAt)
-	return report, err
+	return report, writeConfigBlobTx(ctx, tx, driver, wafExclusionStateBlobKey(deviceID), string(raw), wafexclusion.CenterSetRevision(raw), stored)
 }
 
 // newWAFExclusionReport reads what a Gateway wrote. A text that is not valid is an error of
@@ -538,8 +521,7 @@ func newWAFExclusionReport(payload []byte) wafExclusionDeviceReport {
 }
 
 func deleteWAFExclusionReportTx(ctx context.Context, tx *sql.Tx, driver, deviceID string) error {
-	_, err := tx.ExecContext(ctx, `DELETE FROM config_blobs WHERE config_key = `+placeholder(driver, 1), wafExclusionStateBlobKey(deviceID))
-	return err
+	return deleteConfigBlobTx(ctx, tx, driver, wafExclusionStateBlobKey(deviceID))
 }
 
 // parseWAFExclusionSnapshot reports in found whether the Gateway knows exclusions at all.

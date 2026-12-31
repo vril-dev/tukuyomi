@@ -55,6 +55,7 @@ var centerReadRedactions = adminhttp.ReadRedactions{
 	"GET /openapi-rule-sets/:rule_set_id":                nil,
 	"GET /waf-exclusions":                                nil,
 	"GET /devices/:device_id/waf-exclusions":             nil,
+	"GET /devices/:device_id/waf-blocks":                 nil,
 	"GET /devices/:device_id/config-snapshot":            configSnapshotRedactions(),
 	"GET /devices/:device_id/config-snapshots":           nil,
 	"GET /devices/:device_id/config-snapshots/:revision": configSnapshotRedactions(),

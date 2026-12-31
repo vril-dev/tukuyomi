@@ -196,6 +196,7 @@ var (
 	FPTunerRequireApproval bool
 	FPTunerApprovalTTL     time.Duration
 	FPTunerAuditFile       string
+	FPTunerCenterEnabled   bool
 
 	DBDriver                string
 	DBDSN                   string
@@ -594,6 +595,7 @@ func applyAppConfig(cfg appConfigFile) {
 	if FPTunerAuditFile == "" {
 		FPTunerAuditFile = "audit/fp-tuner-audit.ndjson"
 	}
+	FPTunerCenterEnabled = cfg.FPTuner.CenterEnabled
 
 	DBDriver = parseDBDriver(cfg.Storage.DBDriver)
 	if override := strings.TrimSpace(os.Getenv("WAF_STORAGE_DB_DRIVER")); override != "" {

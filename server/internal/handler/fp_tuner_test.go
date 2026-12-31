@@ -26,6 +26,7 @@ import (
 	"tukuyomi/internal/fptunercheck"
 	"tukuyomi/internal/fptunerllm"
 	"tukuyomi/internal/waf"
+	"tukuyomi/internal/wafblocks"
 	"tukuyomi/internal/wafexclusion"
 )
 
@@ -2088,6 +2089,129 @@ func writeRuleAssetForTest(t *testing.T, store *wafEventStore, raw string, disab
 	if err := waf.ReloadBaseWAF(); err != nil {
 		t.Fatal(err)
 	}
+}
+
+// What a client sent leaves the Gateway only in the masked form.
+func TestFPTunerBlocksForCenterAreMasked(t *testing.T) {
+	line := func(change map[string]any) logLine {
+		ln := logLine{
+			"ts": "2026-12-31T03:00:00.5Z", "event": "waf_block", "req_id": "req-7f", "ip": "198.51.100.7", "method": "post", "original_scheme": "https",
+			"original_host": "Shop.example.com", "path": "/users/taro@example.com/edit", "original_query": "q=x&session=query-secret", "status": 403,
+			"rule_id": 949110, "matched_rule_id": 942100, "matched_rule_phase": "request_body", "matched_variable": "ARGS:q",
+			"matched_value": "taro@example.com 192.0.2.1 password=hunter2 4111 1111 1111 1111",
+		}
+		for key, value := range change {
+			ln[key] = value
+		}
+		return ln
+	}
+	block := func(change map[string]any) wafblocks.Block {
+		t.Helper()
+		event, ok := fpTunerEventInputFromLogLine(line(change))
+		if !ok {
+			t.Fatal("no event")
+		}
+		return newFPTunerBlock(event)
+	}
+
+	got := block(nil)
+	want := wafblocks.Block{
+		Scheme: "https", Host: "shop.example.com", Path: "/users/[redacted-email]/edit", Method: "POST", RuleID: 942100, Variable: "ARGS:q",
+		Value: "[redacted-email] [redacted-ip] password=[redacted] [redacted-number]", Proposable: true, At: time.Date(2026, 12, 31, 3, 0, 0, 5e8, time.UTC),
+	}
+	if got != want {
+		t.Errorf("got %+v\nwant %+v", got, want)
+	}
+	for _, variable := range []string{"ARGS:password", "REQUEST_HEADERS:Authorization", "REQUEST_COOKIES:JSESSIONID", "ARGS:my password"} {
+		if got := block(map[string]any{"matched_variable": variable, "matched_value": "hunter2"}); got.Value != "" || !got.ValueWithheld {
+			t.Errorf("%s: %+v", variable, got)
+		}
+	}
+	for name, tc := range map[string]struct {
+		change   map[string]any
+		variable string
+	}{
+		"score rule":     {map[string]any{"matched_rule_id": 949110}, "ARGS:q"},
+		"no host":        {map[string]any{"original_host": "a b"}, "ARGS:q"},
+		"any text as it": {map[string]any{"matched_variable": "ARGS:taro@example.com"}, "ARGS:[redacted-email]"},
+	} {
+		if got := block(tc.change); got.Proposable || got.Variable != tc.variable {
+			t.Errorf("%s: %+v", name, got)
+		}
+	}
+	for _, change := range []map[string]any{nil, {"matched_variable": "ARGS:password"}, {"matched_rule_id": 949110}} {
+		raw, _, err := wafblocks.Summarize([]wafblocks.Block{block(change)}).Marshal()
+		if err != nil {
+			t.Fatal(err)
+		}
+		for _, secret := range []string{"taro@", "192.0.2.1", "198.51.100.7", "hunter2", "4111", "query-secret", "req-7f"} {
+			if strings.Contains(string(raw), secret) {
+				t.Errorf("%s leaves the Gateway: %s", secret, raw)
+			}
+		}
+	}
+}
+
+func TestEdgeWAFBlocksAreSentWhenTheyChanged(t *testing.T) {
+	initConfigDBStoreForTest(t)
+	file, on := config.LogFile, config.FPTunerCenterEnabled
+	t.Cleanup(func() { config.LogFile, config.FPTunerCenterEnabled = file, on })
+	config.LogFile, config.FPTunerCenterEnabled = filepath.Join(t.TempDir(), "waf.ndjson"), true
+	uploads, answer, revision := 0, http.StatusOK, ""
+	center := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		uploads++
+		body, _ := io.ReadAll(r.Body)
+		raw, err := wafblocks.DecodeUpload(body)
+		if err != nil {
+			t.Error(err)
+		}
+		if answer == http.StatusOK {
+			revision = wafblocks.Revision(raw)
+		}
+		w.WriteHeader(answer)
+	}))
+	defer center.Close()
+	identity, err := newEdgeDeviceIdentity("gateway-a", "default")
+	if err != nil {
+		t.Fatal(err)
+	}
+	identity.CenterURL = center.URL
+	push := func(age time.Duration, want int, what string) {
+		t.Helper()
+		edgeWAFBlocksUpload.lastAt = edgeWAFBlocksUpload.lastAt.Add(-age)
+		pushEdgeWAFBlocks(context.Background(), identity, &edgeWAFBlocksStatus{Revision: revision})
+		if uploads != want {
+			t.Fatalf("%s: %d uploads, want %d", what, uploads, want)
+		}
+	}
+	logBlock := func(path string) {
+		t.Helper()
+		f, err := os.OpenFile(config.LogFile, os.O_APPEND|os.O_CREATE|os.O_WRONLY, 0o600)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer f.Close()
+		_, _ = fmt.Fprintf(f, `{"ts":"2026-12-31T03:00:00Z","event":"waf_block","method":"GET","original_host":"a.example","path":%q,"rule_id":942100,"matched_variable":"ARGS:q","matched_value":"x"}`+"\n", path)
+	}
+
+	push(0, 1, "an empty log")
+	push(0, 1, "again")
+	push(edgeWAFBlocksUploadInterval, 1, "unchanged after the interval")
+	logBlock("/a")
+	push(0, 1, "changed within the interval")
+	push(edgeWAFBlocksUploadInterval, 2, "changed after the interval")
+	logBlock("/b")
+	answer = http.StatusServiceUnavailable
+	push(edgeWAFBlocksUploadInterval, 3, "Center fails")
+	push(0, 3, "right after the failure")
+	answer = http.StatusOK
+	push(edgeWAFBlocksUploadInterval, 4, "Center is back")
+
+	// Another Center has nothing yet and must not wait for the interval.
+	identity.DeviceID, revision = "gateway-b", ""
+	push(0, 5, "another enrollment")
+	config.FPTunerCenterEnabled = false
+	push(0, 6, "turned off")
 }
 
 func setupExclusionsForTest(t *testing.T) *wafEventStore {

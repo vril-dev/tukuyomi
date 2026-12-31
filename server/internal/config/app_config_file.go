@@ -325,6 +325,8 @@ type appFPTunerConfig struct {
 	RequireApproval  bool   `json:"require_approval"`
 	ApprovalTTLSec   int    `json:"approval_ttl_sec"`
 	AuditFile        string `json:"audit_file"`
+	// CenterEnabled sends the recent WAF blocks to Center, masked.
+	CenterEnabled bool `json:"center_enabled"`
 }
 
 type appStorageConfig struct {

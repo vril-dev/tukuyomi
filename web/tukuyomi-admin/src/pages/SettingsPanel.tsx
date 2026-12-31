@@ -195,6 +195,7 @@ type ListenerAdminConfig = {
     require_approval: boolean;
     approval_ttl_sec: number;
     audit_file: string;
+    center_enabled: boolean;
   };
   observability: {
     request_log: {
@@ -494,6 +495,7 @@ function createEmptyListenerAdminConfig(): ListenerAdminConfig {
       require_approval: true,
       approval_ttl_sec: 600,
       audit_file: "audit/fp-tuner-audit.ndjson",
+      center_enabled: false,
     },
     observability: {
       request_log: {
@@ -3210,6 +3212,29 @@ export default function SettingsPanel() {
                             />
                             {tx("Require FP Tuner approval")}
                           </label>
+                          <div className="space-y-1">
+                            <label className="flex items-center gap-2 text-xs text-neutral-700">
+                              <input
+                                type="checkbox"
+                                checked={
+                                  listenerAdminConfig.fp_tuner.center_enabled
+                                }
+                                onChange={(e) =>
+                                  setListenerAdminConfig((current) => ({
+                                    ...current,
+                                    fp_tuner: {
+                                      ...current.fp_tuner,
+                                      center_enabled: e.target.checked,
+                                    },
+                                  }))
+                                }
+                              />
+                              {tx("Send WAF blocks to Center")}
+                            </label>
+                            <div className="text-xs text-neutral-500">
+                              {tx("Sends host, path, method, rule, variable and one value of the recent blocks. Common forms of tokens, addresses and card numbers are masked. Center removes them when you turn this off.")}
+                            </div>
+                          </div>
                         </div>
                       </section>
                     </div>

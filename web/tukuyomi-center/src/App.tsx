@@ -7,6 +7,7 @@ import { useI18n } from "@/lib/i18n";
 import { getUIBasePath } from "@/lib/runtime";
 import AppDeployPage from "@/pages/AppDeployPage";
 import DeviceApprovalsPage from "@/pages/DeviceApprovalsPage";
+import DeviceFPTunerPage from "@/pages/DeviceFPTunerPage";
 import Login from "@/pages/Login";
 import OpenAPIRulesPage from "@/pages/OpenAPIRulesPage";
 import ProxyRulesPage from "@/pages/ProxyRulesPage";
@@ -116,6 +117,7 @@ function CenterRoutes() {
         <Route path="device-approvals/devices/:deviceID/runtime" element={<RuntimePage />} />
         <Route path="device-approvals/devices/:deviceID/proxy-rules" element={<ProxyRulesPage />} />
         <Route path="device-approvals/devices/:deviceID/waf-rules" element={<WAFRulesPage />} />
+        <Route path="device-approvals/devices/:deviceID/fp-tuner" element={<DeviceFPTunerPage />} />
         <Route path="device-approvals/devices/:deviceID/remote-ssh" element={<RemoteSSHPage />} />
         <Route path="device-approvals/devices/:deviceID/app-deploy" element={<AppDeployPage />} />
         <Route path="device-approvals/devices/:deviceID/rules" element={<LegacyRulesRedirect />} />

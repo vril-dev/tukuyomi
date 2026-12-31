@@ -418,6 +418,9 @@ UPDATE center_devices
 		if err := deleteWAFExclusionReportTx(ctx, tx, driver, deviceID); err != nil {
 			return err
 		}
+		if err := deleteWAFBlocksTx(ctx, tx, driver, deviceID); err != nil {
+			return err
+		}
 		if err := loadDeviceByIDTx(ctx, tx, driver, deviceID, &out); err != nil {
 			return err
 		}

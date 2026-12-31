@@ -38,6 +38,8 @@ const JA_STRINGS: Record<string, string> = {
     "公式の API を使う場合は空欄にします。互換サーバーを使う場合だけ、URL 全体を入力します。",
   "FP Tuner Model": "FP Tuner のモデル",
   "FP Tuner Effort": "FP Tuner の推論の深さ（effort）",
+  "Send WAF blocks to Center": "WAF のブロックの記録を Center に送る",
+  "Sends host, path, method, rule, variable and one value of the recent blocks. Common forms of tokens, addresses and card numbers are masked. Center removes them when you turn this off.": "最近のブロックのホスト、パス、メソッド、ルール、変数と、値の例を 1 つ送ります。トークン、メールアドレス、IP アドレス、カード番号の代表的な形式は伏せます。オフにすると、Center に残っている記録は消えます。",
   "How much the model reasons, such as low, medium or high. The levels differ by model. Leave blank for the default of the model.":
     "モデルの推論の深さです。low、medium、high などを指定します。使える値はモデルによって異なります。空欄の場合は、モデルの既定値になります。",
   "Cache Rules": "Cache Rules",

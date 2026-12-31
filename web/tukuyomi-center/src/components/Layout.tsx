@@ -42,7 +42,7 @@ function isActive(pathname: string, to: string) {
 
 type SelectedDeviceRoute = {
   deviceID: string;
-  page: "status" | "runtime" | "proxy-rules" | "waf-rules" | "remote-ssh" | "app-deploy";
+  page: "status" | "runtime" | "proxy-rules" | "waf-rules" | "fp-tuner" | "remote-ssh" | "app-deploy";
 };
 
 function selectedDeviceRouteFromPath(pathname: string): SelectedDeviceRoute | null {
@@ -59,6 +59,7 @@ function selectedDeviceRouteFromPath(pathname: string): SelectedDeviceRoute | nu
     match[2] === "runtime" ||
     match[2] === "proxy-rules" ||
     match[2] === "waf-rules" ||
+    match[2] === "fp-tuner" ||
     match[2] === "remote-ssh" ||
     match[2] === "app-deploy"
       ? match[2]
@@ -85,6 +86,10 @@ function deviceWAFRulesPath(deviceID: string) {
   return `/device-approvals/devices/${encodeURIComponent(deviceID)}/waf-rules`;
 }
 
+function deviceFPTunerPath(deviceID: string) {
+  return `/device-approvals/devices/${encodeURIComponent(deviceID)}/fp-tuner`;
+}
+
 function deviceRemoteSSHPath(deviceID: string) {
   return `/device-approvals/devices/${encodeURIComponent(deviceID)}/remote-ssh`;
 }
@@ -98,6 +103,7 @@ function deviceMenuItems(deviceID: string): NavItem[] {
     { to: deviceStatusPath(deviceID), label: "Device Status", hint: "Selected Gateway status and config snapshots." },
     { to: deviceProxyRulesPath(deviceID), label: "Proxy Rules", hint: "" },
     { to: deviceWAFRulesPath(deviceID), label: "WAF Rules", hint: "" },
+    { to: deviceFPTunerPath(deviceID), label: "FP Tuner", hint: "" },
     { to: deviceRemoteSSHPath(deviceID), label: "Remote SSH", hint: "" },
     { to: deviceRuntimePath(deviceID), label: "Runtime", hint: "" },
   ];

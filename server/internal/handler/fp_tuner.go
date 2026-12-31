@@ -29,6 +29,7 @@ import (
 	"tukuyomi/internal/fptunerllm"
 	"tukuyomi/internal/requestpath"
 	"tukuyomi/internal/waf"
+	"tukuyomi/internal/wafblocks"
 	"tukuyomi/internal/wafexclusion"
 	"tukuyomi/internal/wafmatch"
 )
@@ -629,6 +630,54 @@ func GetFPTunerRecentWAFBlocks(c *gin.Context) {
 	}
 
 	c.JSON(http.StatusOK, fpTunerRecentWAFBlocksResponse{Lines: lines})
+}
+
+// fpTunerBlockReport groups the recent WAF blocks for Center.
+func fpTunerBlockReport() (wafblocks.Report, error) {
+	path, ok := logFiles["waf"]
+	if !ok {
+		return wafblocks.Report{}, errors.New("waf log source is not configured")
+	}
+	lines, err := readRecentFPTunerWAFBlockLines(resolveLogPath("waf", path), wafblocks.MaxRecords)
+	if err != nil && !errors.Is(err, os.ErrNotExist) {
+		return wafblocks.Report{}, err
+	}
+	blocks := make([]wafblocks.Block, 0, len(lines))
+	for _, line := range lines {
+		if event, ok := fpTunerEventInputFromLogLine(line); ok {
+			blocks = append(blocks, newFPTunerBlock(event))
+		}
+	}
+	return wafblocks.Summarize(blocks), nil
+}
+
+// newFPTunerBlock masks the event as for the provider. It leaves out the query, and the
+// value that no provider would get.
+func newFPTunerBlock(event fpTunerEventInput) wafblocks.Block {
+	normalized := normalizeFPTunerEventInput(event)
+	proposable := validateFPTunerResolvedEventInput("event", normalized) == nil
+	if proposable {
+		event = normalized
+	} else {
+		// A name that no exclusion can hold can be any text of the client.
+		event.MatchedVariable = maskSensitiveText(event.MatchedVariable)
+	}
+	masked := maskFPTunerProviderInput(event)
+	block := wafblocks.Block{
+		Scheme:     masked.Scheme,
+		Host:       masked.Host,
+		Path:       masked.Path,
+		Method:     masked.Method,
+		RuleID:     masked.RuleID,
+		Variable:   masked.MatchedVariable,
+		Value:      masked.MatchedValue,
+		Proposable: proposable,
+	}
+	if fpTunerCredentialVariable(masked.MatchedVariable) {
+		block.Value, block.ValueWithheld = "", true
+	}
+	block.At, _ = time.Parse(time.RFC3339Nano, event.ObservedAt) // zero for an unknown time
+	return block
 }
 
 func resolveFPTunerEventInput(in *fpTunerEventInput) (fpTunerEventInput, string, error) {

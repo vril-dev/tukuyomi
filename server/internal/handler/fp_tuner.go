@@ -5,6 +5,7 @@ import (
 	"context"
 	"crypto/rand"
 	"crypto/sha256"
+	"encoding/base64"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -12,6 +13,7 @@ import (
 	"log"
 	"maps"
 	"net/http"
+	"net/netip"
 	"net/url"
 	"os"
 	"regexp"
@@ -43,12 +45,23 @@ const (
 	fpTunerMaxEvents            = 20
 )
 
+// fpTunerSecretName is the name of a field that holds a credential.
+const fpTunerSecretName = `[\w-]*(?:token|api[_-]?key|password|passwd|passphrase|secret|session|credential)[\w-]*|(?:[\w-]*[_-])?(?:pass|pwd|key|auth|sid|jwt|otp|pin)`
+
 var (
 	fpTunerMaskBearerToken = regexp.MustCompile(`(?i)\bBearer\s+[A-Za-z0-9._~+/=-]+`)
 	fpTunerMaskJWT         = regexp.MustCompile(`\b[A-Za-z0-9_-]{20,}\.[A-Za-z0-9_-]{20,}\.[A-Za-z0-9_-]{20,}\b`)
 	fpTunerMaskEmail       = regexp.MustCompile(`\b[A-Za-z0-9._%+\-]+@[A-Za-z0-9.\-]+\.[A-Za-z]{2,}\b`)
 	fpTunerMaskIPv4        = regexp.MustCompile(`\b(?:\d{1,3}\.){3}\d{1,3}\b`)
-	fpTunerMaskSecretKV    = regexp.MustCompile(`(?i)\b([\w-]*(?:token|api[_-]?key|password|passwd|passphrase|secret|session|credential)[\w-]*|(?:[\w-]*[_-])?(?:pass|pwd|key|auth|sid|jwt|otp|pin))=([^&\s]+)`)
+	fpTunerMaskSecretKV    = regexp.MustCompile(`(?i)\b(` + fpTunerSecretName + `)=([^&\s]+)`)
+	// JSON, also when it is a string within JSON or was cut off.
+	fpTunerMaskSecretJSON  = regexp.MustCompile(`(?i)(\\?["'](?:` + fpTunerSecretName + `)\\?["']\s*:\s*)(?:\\"[^"\\]*(?:\\"|$)|"(?:[^"\\]|\\.)*(?:"|$)|'(?:[^'\\]|\\.)*(?:'|$)|[^\s,}\]]+)`)
+	fpTunerMaskSecretXML   = regexp.MustCompile(`(?i)(<(?:` + fpTunerSecretName + `)(?:\s[^<>]*)?>)[^<]+`)
+	fpTunerMaskSecretColon = regexp.MustCompile(`(?i)\b([\w-]*(?:token|api[_-]?key|password|passwd|passphrase|secret|credential)[\w-]*\s*:\s*)[^\s,;"']+`)
+	fpTunerMaskURLUser     = regexp.MustCompile(`(?i)\b([a-z][a-z0-9+.-]*://)[^\s/@]+@`)
+	fpTunerMaskBasicAuth   = regexp.MustCompile(`(?i)\bBasic\s+([A-Za-z0-9+/]{4,}={0,2})`)
+	fpTunerMaskIPv6        = regexp.MustCompile(`\b[0-9A-Fa-f][0-9A-Fa-f:.]{3,}`)
+	fpTunerMaskPhone       = regexp.MustCompile(`(?:\+\d{1,3}[ -]?|\b0)\d{1,4}[ -]\d{1,4}[ -]\d{3,4}\b|\b0\d{9,10}\b`)
 	fpTunerMaskLongNumber  = regexp.MustCompile(`\b(?:\d[ -]?){11,18}\d\b`)
 	fpTunerNameWord        = regexp.MustCompile(`[A-Z]?[a-z]+|[A-Z]+|[0-9]+`)
 	fpTunerMaskLongToken   = regexp.MustCompile(`\b[A-Za-z0-9._~+/=-]{24,}\b`)
@@ -1818,12 +1831,37 @@ func maskSensitiveText(in string) string {
 	if out == "" {
 		return ""
 	}
+	out = fpTunerMaskURLUser.ReplaceAllString(out, "${1}[redacted]@")
 	out = fpTunerMaskBearerToken.ReplaceAllString(out, "Bearer [redacted-token]")
+	out = fpTunerMaskBasicAuth.ReplaceAllStringFunc(out, func(v string) string {
+		// "basic training" is ordinary text. A credential holds "user:password". The log
+		// can have cut it off, so a single character at the end is left out.
+		encoded := strings.TrimRight(v[strings.LastIndexAny(v, " \t\r\n")+1:], "=")
+		if len(encoded)%4 == 1 {
+			encoded = encoded[:len(encoded)-1]
+		}
+		if decoded, err := base64.RawStdEncoding.DecodeString(encoded); err != nil || !bytes.Contains(decoded, []byte(":")) {
+			return v
+		}
+		return "Basic [redacted-token]"
+	})
 	out = fpTunerMaskJWT.ReplaceAllString(out, "[redacted-jwt]")
 	out = fpTunerMaskEmail.ReplaceAllString(out, "[redacted-email]")
 	out = fpTunerMaskIPv4.ReplaceAllString(out, "[redacted-ip]")
+	out = fpTunerMaskIPv6.ReplaceAllStringFunc(out, func(v string) string {
+		address := strings.TrimRight(v, ":.")
+		// "a::b" is a name in many languages.
+		if parsed, err := netip.ParseAddr(address); err != nil || !parsed.Is6() || len(address) < len("fe80::") {
+			return v
+		}
+		return "[redacted-ip]" + v[len(address):]
+	})
 	out = fpTunerMaskSecretKV.ReplaceAllString(out, "$1=[redacted]")
+	out = fpTunerMaskSecretJSON.ReplaceAllString(out, `${1}"[redacted]"`)
+	out = fpTunerMaskSecretXML.ReplaceAllString(out, "${1}[redacted]")
+	out = fpTunerMaskSecretColon.ReplaceAllString(out, "${1}[redacted]")
 	out = fpTunerMaskLongNumber.ReplaceAllString(out, "[redacted-number]")
+	out = fpTunerMaskPhone.ReplaceAllString(out, "[redacted-number]")
 	out = fpTunerMaskLongToken.ReplaceAllStringFunc(out, func(v string) string {
 		if strings.Contains(v, "/") || strings.Contains(v, ".") {
 			return "[redacted-token]"

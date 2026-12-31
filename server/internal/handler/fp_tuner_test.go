@@ -140,6 +140,39 @@ func TestMaskSensitiveText(t *testing.T) {
 	}
 }
 
+func TestMaskSensitiveTextKnowsTheFormsOfASecret(t *testing.T) {
+	for in, want := range map[string]string{
+		`{"user":"taro","password":"hunter2","n":1}`:    `{"user":"taro","password":"[redacted]","n":1}`,
+		`{"Client-Secret" : "a\"b c", "x": "y"}`:        `{"Client-Secret" : "[redacted]", "x": "y"}`,
+		`{"a":"{\"api_key\":\"abc 123\",\"b\":1}"}`:     `{"a":"{\"api_key\":"[redacted]",\"b\":1}"}`,
+		`{"password":"cut off in the mid`:               `{"password":"[redacted]"`,
+		`{'token': 'abc'}`:                              `{'token': "[redacted]"}`,
+		`{"card":{"pin":1234},"ok":true}`:               `{"card":{"pin":"[redacted]"},"ok":true}`,
+		`password: hunter2, next`:                       `password: [redacted], next`,
+		`db_password=hunter2&x=1`:                       `db_password=[redacted]&x=1`,
+		`<user>taro</user><Password>hunter2</Password>`: `<user>taro</user><Password>[redacted]</Password>`,
+		`Authorization: Basic dGFybzpodW50ZXIy`:         `Authorization: Basic [redacted-token]`,
+		`Basic dGFybzpodW50ZXIyM`:                       `Basic [redacted-token]`,
+		`postgres://taro:hunter2@db/x`:                  `postgres://[redacted]@db/x`,
+		`from 2001:db8::8a2e:370:7334, or`:              `from [redacted-ip], or`,
+		`call 090-1234-5678 or +81 90-1234-5678`:        `call [redacted-number] or +[redacted-number]`,
+		`tel 0312345678`:                                `tel [redacted-number]`,
+	} {
+		if got := maskSensitiveText(in); got != want {
+			t.Errorf("%s\ngot  %s\nwant %s", in, got, want)
+		}
+	}
+	// The AI has to see ordinary text and attacks as they are.
+	for _, in := range []string{
+		`basic training for the union select committee`, `the key: of the door`, `{"monkey":"banana","keyboard":"x","author":"y"}`,
+		`std::dead_beef a::b 12:34:56`, `1' or '1'='1' --`, `<script>alert(1)</script>`, `2026-12-31 10.5 1,234`, `https://shop.example/a?b=c`, `SELECT password FROM users`,
+	} {
+		if got := maskSensitiveText(in); got != in {
+			t.Errorf("%s was changed to %s", in, got)
+		}
+	}
+}
+
 func TestMaskFPTunerProviderInputMasksPathBySegment(t *testing.T) {
 	for path, want := range map[string]string{
 		"/api/v1/products/search/items":                 "/api/v1/products/search/items",

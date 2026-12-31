@@ -306,7 +306,7 @@ With `fp_tuner.center_enabled`, you can also start a proposal in Center and appr
 - Provider may return `no_proposal` when the event is not a credible false positive or evidence is insufficient. It takes precedence over an exclusion rule in the same response. A response whose `decision` is neither `proposal` nor `no_proposal` is an error.
 - Safe proposal scope is bound to observed `scheme + host[:default-port] + path + rule_id + matched_variable`.
 - For `http:80` and `https:443`, host scope may use a narrow optional-default-port regex such as `^example\.com(:80)?$` or `^example\.com(:443)?$`.
-- Masked categories include bearer/jwt-like tokens, email, IPv4, long numbers such as card numbers, and values with a name such as `password=` or `client_secret=`. Masking covers typical forms. It does not find every secret.
+- Masked categories include bearer/jwt-like tokens, Basic credentials, the user part of a URL, email, IP addresses, card and phone numbers, and values with a name such as `password=`, `"client_secret":`, `api_key:` or `<password>`. Masking covers typical forms. It does not find every secret.
 - When the name of the argument, cookie or header stands for a credential, such as `ARGS:password`, `REQUEST_COOKIES:JSESSIONID` or `REQUEST_HEADERS:Authorization`, nothing is sent to the provider and the answer is `no_proposal`. Judge such a block by hand.
 - The path is masked segment by segment (separated by `/`), and the other segments are sent as they are. When a part of the path is masked, the returned exclusion rule is still for the observed path.
 - Only scoped exclusion format is accepted for apply.

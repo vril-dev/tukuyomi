@@ -3233,7 +3233,7 @@ export default function SettingsPanel() {
                               {tx("Send WAF blocks to Center")}
                             </label>
                             <div id="fp-tuner-center-hint" className="text-xs text-neutral-500">
-                              {tx("Sends the recent blocks with host, path, method, rule, variable and an example value. Common forms of tokens, email and IP addresses and card numbers are masked. Operators of Center can then also ask this Gateway for proposals and have it apply an exclusion that they approve. After you turn this off and restart the Gateway, it removes the blocks from Center.")}
+                              {tx("Sends the recent blocks with host, path, method, rule, variable and an example value. Common forms of passwords, tokens, email and IP addresses, card and phone numbers are masked. Operators of Center can then also ask this Gateway for proposals and have it apply an exclusion that they approve. After you turn this off and restart the Gateway, it removes the blocks from Center.")}
                             </div>
                           </div>
                         </div>

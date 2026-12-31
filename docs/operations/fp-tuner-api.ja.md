@@ -310,7 +310,7 @@ Center の「WAF の除外」画面では、同じ除外を複数の Gateway へ
 - 対象 event が誤検知と判断できない場合、または根拠が不足している場合、プロバイダーは `no_proposal` を返せます。同じ応答に除外ルールが含まれていても、`no_proposal` を優先します。`decision` が `proposal` でも `no_proposal` でもない応答はエラーになります。
 - 安全な除外案は、観測された `scheme + host[:default-port] + path + rule_id + matched_variable` に紐付けられます。
 - `http:80` / `https:443` では、host の条件に `^example\.com(:80)?$` や `^example\.com(:443)?$` のような、デフォルトポートだけを任意扱いにする正規表現を使うことがあります。
-- マスク対象には、Bearer / JWT 形式に近いトークン、email、IPv4、カード番号のような長い数字、`password=` や `client_secret=` のような名前の値が含まれます。マスクは代表的な形式が対象で、すべての機密情報を検出するものではありません。
+- マスク対象には、Bearer / JWT 形式に近いトークン、Basic 認証の値、URL に含まれるユーザー名とパスワード、email、IP アドレス、カード番号、電話番号、`password=`、`"client_secret":`、`api_key:`、`<password>` のような名前の値が含まれます。マスクは代表的な形式が対象で、すべての機密情報を検出するものではありません。
 - 引数、cookie、ヘッダーの名前が認証情報を表す場合（`ARGS:password`、`REQUEST_COOKIES:JSESSIONID`、`REQUEST_HEADERS:Authorization` など）、プロバイダーには何も送信せず、`no_proposal` を返します。このブロックは人が判断してください。
 - path は `/` で区切った部分ごとにマスクし、該当しない部分はそのまま送信します。path の一部をマスクした場合も、返される除外ルールは観測された path に対するものです。
 - apply で受け付けるのは、範囲限定の除外ルール形式のみです。

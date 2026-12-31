@@ -39,7 +39,7 @@ const JA_STRINGS: Record<string, string> = {
   "FP Tuner Model": "FP Tuner のモデル",
   "FP Tuner Effort": "FP Tuner の推論の深さ（effort）",
   "Send WAF blocks to Center": "WAF のブロックの記録を Center に送る",
-  "Sends the recent blocks with host, path, method, rule, variable and an example value. Common forms of tokens, email and IP addresses and card numbers are masked. Operators of Center can then also ask this Gateway for proposals and have it apply an exclusion that they approve. After you turn this off and restart the Gateway, it removes the blocks from Center.": "最近のブロックを、ホスト、パス、メソッド、ルール、変数、値の例とともに送ります。トークン、メールアドレス、IP アドレス、カード番号の代表的な形式は伏せます。また、Center の運用者が、この Gateway に除外の提案を依頼し、承認した除外を適用できるようになります。オフにして Gateway を再起動すると、Center に残っている記録は消えます。",
+  "Sends the recent blocks with host, path, method, rule, variable and an example value. Common forms of passwords, tokens, email and IP addresses, card and phone numbers are masked. Operators of Center can then also ask this Gateway for proposals and have it apply an exclusion that they approve. After you turn this off and restart the Gateway, it removes the blocks from Center.": "最近のブロックを、ホスト、パス、メソッド、ルール、変数、値の例とともに送ります。パスワード、トークン、メールアドレス、IP アドレス、カード番号、電話番号の代表的な形式は伏せます。また、Center の運用者が、この Gateway に除外の提案を依頼し、承認した除外を適用できるようになります。オフにして Gateway を再起動すると、Center に残っている記録は消えます。",
   "How much the model reasons, such as low, medium or high. The levels differ by model. Leave blank for the default of the model.":
     "モデルの推論の深さです。low、medium、high などを指定します。使える値はモデルによって異なります。空欄の場合は、モデルの既定値になります。",
   "Cache Rules": "Cache Rules",

@@ -312,8 +312,9 @@ FP Tuner の安全側の挙動は次のとおりです。
 - `http:80` / `https:443` のとき、host scope は `^example\.com(:80)?$` /
   `^example\.com(:443)?$` のような **narrow な optional-default-port regex**
   を使うことがある。
-- mask 対象には次が含まれる: bearer / JWT-like token、email、IPv4、カード番号の
-  ような長い数字、`password=` のような名前の値。mask は代表的な形式が対象で、
+- mask 対象には次が含まれる: bearer / JWT-like token、Basic 認証の値、URL に
+  含まれるユーザー名とパスワード、email、IP address、カード番号、電話番号、
+  `password=` や `"password":` のような名前の値。mask は代表的な形式が対象で、
   すべての機密情報を検出するものではない。
 - `ARGS:password` や `REQUEST_HEADERS:Authorization` のように、名前が認証情報を
   表す場合は、**provider に何も送らず** `no_proposal` を返す。人が判断する。

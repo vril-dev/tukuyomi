@@ -320,10 +320,10 @@ Safe-side behaviors of FP Tuner:
 - For `http:80` / `https:443`, a host scope may use a **narrow
   optional-default-port regex** like `^example\.com(:80)?$` /
   `^example\.com(:443)?$`.
-- Mask categories include bearer / JWT-like tokens, email addresses,
-  IPv4 addresses, long numbers such as card numbers, and values with a
-  name such as `password=`. Masking covers typical forms. It does not find
-  every secret.
+- Mask categories include bearer / JWT-like tokens, Basic credentials,
+  the user part of a URL, email addresses, IP addresses, card and phone
+  numbers, and values with a name such as `password=` or `"password":`.
+  Masking covers typical forms. It does not find every secret.
 - When the name stands for a credential, such as `ARGS:password` or
   `REQUEST_HEADERS:Authorization`, **nothing is sent to the provider** and
   the answer is `no_proposal`. Judge such a block by hand.

@@ -266,6 +266,20 @@ v1.9.0 へ戻すと、この一覧は読み込まれず、誤検知が再びブ�
   期限を設定してください。
 - v1.9.0 以前の Gateway は受け取れません。先に Gateway を更新してください。
 
+### 8.5.2　Center で各 Gateway のブロックを確認する
+
+各 Gateway の WAF が最近何をブロックしたかも、Center で確認できます。ホスト、パス、
+メソッド、rule、変数ごとにまとめて表示します。デバイスのメニューの `FP Tuner` を
+開いてください。
+
+記録が Gateway の外に出るため、**default では無効** です。Gateway で
+`fp_tuner.center_enabled` を有効にして再起動します。パスと値は、AI provider へ送る
+ときと同じ方法で mask し、query、client の IP address、request ID は送りません。
+mask は代表的な形式が対象で、すべての機密情報を検出するものではありません。Center の
+運用者に記録を見せてよいかを、先に確認してください。
+
+設定を無効にすると、Gateway が次に Center へ接続したときに、Center の記録は消えます。
+
 ## 8.6　Security Behavior
 
 FP Tuner の安全側の挙動は次のとおりです。
@@ -328,7 +342,7 @@ v1.8.1 以前から使っている環境には、`fp_tuner.timeout_sec` の以�
 自社の判定 system を使うときは、`http` を選び、8.9 節の bridge か独自の provider の
 URL を endpoint に設定します。
 
-承認と audit の設定は次の 3 つです。DB `app_config` の `fp_tuner` block に
+承認、audit、Center の設定は次の 4 つです。DB `app_config` の `fp_tuner` block に
 あります。
 
 | 設定 | default | 用途 |
@@ -336,6 +350,7 @@ URL を endpoint に設定します。
 | `fp_tuner.require_approval` | `true` | apply に approval token を必須にするか |
 | `fp_tuner.approval_ttl_sec` | `600` | approval token の有効期間（秒、10〜86400） |
 | `fp_tuner.audit_file` | `audit/fp-tuner-audit.ndjson` | audit 出力先 |
+| `fp_tuner.center_enabled` | `false` | 最近の WAF のブロックを、mask して Center へ送るか |
 
 approval token を切ると、operator が承認なしで apply を投げられます。本番
 運用では **`true` のまま運用するのが安全側既定** です。

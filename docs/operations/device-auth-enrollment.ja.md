@@ -47,6 +47,8 @@ Center でデバイスを承認した後、Gateway は Center をポーリング
 
 デバイス登録後は、Center の `Device Approvals > Registered devices > Manage` から対象デバイスの管理画面へ移動します。`Device Status` では、承認状態、最後のステータス確認時刻、Gateway から報告されたプラットフォーム情報、設定スナップショットの履歴を確認できます。snapshot table では、マスク済みの Gateway JSON payload を上限付きで表示またはダウンロードできます。
 
+`FP Tuner` では、Gateway の WAF が最近何をブロックしたかを確認できます。Gateway で送信を有効にした場合だけ表示されます。詳しくは `docs/operations/fp-tuner-api.ja.md` の「Center での WAF のブロックの表示」を参照してください。
+
 `Runtime` では、Gateway の runtime deployment target、runtime inventory、pending runtime requests、compatible artifacts を確認できます。Gateway は署名付きステータスポーリングの経路で platform metadata と runtime inventory を報告するため、Center はデバイスの OS、architecture、distro、distro version に合う artifact を選別できます。
 
 Center runtime build は、Center host 側の builder support を前提にします。たとえば Docker を使う PHP-FPM ／ PSGI build flow です。Center deployment のために Gateway 側へ Docker は不要です。Gateway はポーリングで pending request を受け取り、artifact metadata と target を検証し、圧縮済み artifact をダウンロードして Gateway ローカルの runtime をインストールまたは削除します。
@@ -256,6 +258,8 @@ Gateway は、Center への次の 4 つのアップロードについて、JSON 
 Center は、本文を読む前にヘッダー、デバイスの承認、署名を確かめ、その後で本文が署名済みのコンテンツハッシュと一致することを確かめます。
 ヘッダーは `X-Tukuyomi-Device-ID`、`X-Tukuyomi-Key-ID`、`X-Tukuyomi-Public-Key-Fingerprint-SHA256`、`X-Tukuyomi-Timestamp`、`X-Tukuyomi-Nonce`、`X-Tukuyomi-Content-SHA256`、`X-Tukuyomi-Body-Hash`、`X-Tukuyomi-Signature` です。
 Gateway と Center の間にリバースプロキシを置く場合は、これらのヘッダーを変更せずに通してください。同梱の `center-protected` の Gateway のルートは、そのまま通します。
+
+`/v1/waf-blocks-upload` は、`fp_tuner.center_enabled` を有効にした Gateway だけが使います。署名はリクエストヘッダーだけに付け、Center は常にこの署名を必須とします。
 
 1.6.7 より前の Gateway は、JSON の本文だけに署名します。Center はこのアップロードを、本文を読む前に `401` で拒否します。先にその Gateway を更新するか、更新が済むまで Center に `TUKUYOMI_CENTER_REQUIRE_SIGNED_DEVICE_UPLOAD_HEADERS=false` を設定してください。設定している間、Center はこのアップロードを受け付け、1 分に 1 回まで警告をログに出します。
 

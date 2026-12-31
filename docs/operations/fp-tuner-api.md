@@ -274,6 +274,17 @@ On `WAF Exclusions` in Center, you can send the same exclusion to several Gatewa
 - Center sends its whole list each time it changes. When you restore an older DB of Center, or set up a new Center under the same address, the Gateways get what that list holds, and other exclusions from Center are removed.
 - Center does not try an exclusion on the rules of a Gateway before you save it. Check it with a request, or propose and apply it on one Gateway first and then take it over.
 
+### WAF Blocks in Center
+
+Center can show what the WAF of each Gateway blocked lately. This is off by default, because the records leave the Gateway. Turn on `fp_tuner.center_enabled` on the Gateway, under `CRS, Rollback, and FP Tuner` on its `Settings` screen, and restart it. Then open `Device Approvals` > `Registered devices` > `Manage` > `FP Tuner` in Center.
+
+- The Gateway looks at its latest 1000 blocks and groups them by scheme, host, path, method, rule and variable. It sends at most 100 groups and 256 KiB, the newest first. Each has the number of blocks, the first and last time, and the value of the newest one.
+- Path and value are masked as for the provider (see `Security Behavior`). Masking covers typical forms and does not find every secret. The value is left out when the name of the variable stands for a credential. Query, client address, other headers and request ID are not sent.
+- The Gateway sends the groups when they have changed, at most every 5 minutes. `Get the current blocks` asks for them at once; the Gateway answers with its next status. A request that is not answered within 15 minutes expires.
+- Center keeps only the last report of each device. Turn the setting off and restart the Gateway to remove it from Center, or archive the device. A Gateway that never connects again after that leaves its last report in Center until the device is archived.
+- Users who can only read see the blocks too, but cannot ask for new ones.
+- A Gateway of v1.9.0 or an earlier version sends no blocks, and a newer one sends none to a Center of v1.9.0 or earlier.
+
 ## Security Behavior
 
 - Provider request payload is sanitized before external send.
@@ -305,6 +316,7 @@ These settings are in the `fp_tuner` block of DB `app_config`. Set them on the `
 - `fp_tuner.require_approval` (`true` by default)
 - `fp_tuner.approval_ttl_sec` (default `600`, 10 to 86400)
 - `fp_tuner.audit_file` (default `audit/fp-tuner-audit.ndjson`)
+- `fp_tuner.center_enabled` (`false` by default): sends the recent WAF blocks to Center, masked. See `WAF Blocks in Center`.
 
 ## Built-in Providers
 

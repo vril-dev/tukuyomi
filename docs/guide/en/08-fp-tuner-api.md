@@ -273,6 +273,20 @@ others.
   to end at a certain time.
 - A Gateway of v1.9.0 or an earlier version cannot take them. Update it first.
 
+### 8.5.2 Looking at the blocks of the Gateways in Center
+
+Center can also show what each Gateway blocked lately, grouped by host, path,
+method, rule and variable. Open `FP Tuner` in the menu of the device.
+
+**This is off by default**, because the records leave the Gateway. Turn on
+`fp_tuner.center_enabled` on the Gateway and restart it. Path and value are
+masked as they are for the AI provider, and query, client address and request
+ID are not sent. Masking covers typical forms, not every secret, so decide first
+whether the operators of Center may see such records.
+
+When you turn the setting off, the records disappear from Center once the
+Gateway has connected again.
+
 ## 8.6 Security behavior
 
 Safe-side behaviors of FP Tuner:
@@ -342,14 +356,15 @@ for an LLM. Change it to 60 seconds.
 To judge with a system of your own, choose `http` and set the URL of the bridge
 in §8.8, or of your own provider, as the endpoint.
 
-The approval and audit settings are the following three, in the `fp_tuner`
-block of DB `app_config`:
+The settings for approval, audit and Center are the following four, in the
+`fp_tuner` block of DB `app_config`:
 
 | Setting | Default | Purpose |
 |---|---|---|
 | `fp_tuner.require_approval` | `true` | Whether apply requires an approval token |
 | `fp_tuner.approval_ttl_sec` | `600` | Lifetime of an approval token (seconds, 10 to 86400) |
 | `fp_tuner.audit_file` | `audit/fp-tuner-audit.ndjson` | Audit log destination |
+| `fp_tuner.center_enabled` | `false` | Whether the recent WAF blocks are sent to Center, masked |
 
 Disabling the approval token would let an operator apply changes
 without explicit approval. Production keeps it at `true` as the

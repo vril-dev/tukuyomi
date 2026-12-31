@@ -287,6 +287,24 @@ whether the operators of Center may see such records.
 When you turn the setting off, the records disappear from Center once the
 Gateway has connected again.
 
+### 8.5.3 Proposing and approving in Center
+
+From the same page, you can go through the whole cycle without signing in to the
+Gateway:
+
+1. Press `Ask for a proposal` next to a block. The Gateway asks its own AI provider and tries
+   the exclusion on its current rules.
+2. Read the reason, the check and the rule. Choose the path scope and an expiry, and
+   press `Approve and apply`, or dismiss the proposal.
+3. The Gateway applies the exclusion and reports its ID.
+
+The Gateway gets each step with its next status, so the cycle takes a few minutes. The
+API key and the unmasked value of the block **stay on the Gateway**, and it applies **only the
+rule that it proposed itself**. Its audit log names the user of Center who approved.
+
+The exclusion belongs to that one Gateway. When it has proved itself there, take it
+over on `WAF Exclusions` for the others (§8.5.1).
+
 ## 8.6 Security behavior
 
 Safe-side behaviors of FP Tuner:
@@ -364,7 +382,7 @@ The settings for approval, audit and Center are the following four, in the
 | `fp_tuner.require_approval` | `true` | Whether apply requires an approval token |
 | `fp_tuner.approval_ttl_sec` | `600` | Lifetime of an approval token (seconds, 10 to 86400) |
 | `fp_tuner.audit_file` | `audit/fp-tuner-audit.ndjson` | Audit log destination |
-| `fp_tuner.center_enabled` | `false` | Whether the recent WAF blocks are sent to Center, masked |
+| `fp_tuner.center_enabled` | `false` | Whether the recent WAF blocks are sent to Center, masked, and proposals can be started and approved there |
 
 Disabling the approval token would let an operator apply changes
 without explicit approval. Production keeps it at `true` as the

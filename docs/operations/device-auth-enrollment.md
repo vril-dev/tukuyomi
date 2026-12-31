@@ -78,7 +78,8 @@ that snapshot table to view or download the bounded, redacted Gateway JSON
 payload.
 
 `FP Tuner` shows what the WAF of the Gateway blocked lately, when the Gateway is
-set to send it. See `WAF Blocks in Center` in `docs/operations/fp-tuner-api.md`.
+set to send it. You can start a proposal for an exclusion there and approve it. See
+`WAF Blocks in Center` in `docs/operations/fp-tuner-api.md`.
 
 `Runtime` shows the Gateway runtime deployment target, runtime inventory,
 pending runtime requests, and compatible artifacts. Gateway reports platform
@@ -453,8 +454,8 @@ headers are `X-Tukuyomi-Device-ID`, `X-Tukuyomi-Key-ID`,
 `X-Tukuyomi-Signature`. A reverse proxy between Gateway and Center must pass
 them unchanged; the bundled `center-protected` Gateway route does.
 
-`/v1/waf-blocks-upload`, which a Gateway uses only with
-`fp_tuner.center_enabled`, is signed in the request headers alone. Center always
+`/v1/waf-blocks-upload` and `/v1/fp-tuner-result-upload`, which a Gateway uses only
+with `fp_tuner.center_enabled`, are signed in the request headers alone. Center always
 requires them there.
 
 Gateways older than 1.6.7 sign only the JSON body. Center rejects their

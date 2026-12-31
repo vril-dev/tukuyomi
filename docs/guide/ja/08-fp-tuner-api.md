@@ -280,6 +280,24 @@ mask は代表的な形式が対象で、すべての機密情報を検出する
 
 設定を無効にすると、Gateway が次に Center へ接続したときに、Center の記録は消えます。
 
+### 8.5.3　Center で提案を作成して承認する
+
+同じ画面から、Gateway にサインインせずに、提案から適用までを進められます。
+
+1. ブロックの「提案を依頼」を押します。Gateway が、自分に設定された AI provider に
+   判断を依頼し、現在の rule で除外を試します。
+2. 理由、確認の結果、rule を読みます。パスの範囲と期限を選んで「承認して適用」を
+   押すか、却下します。
+3. Gateway が除外を適用し、その ID を Center に知らせます。
+
+Gateway は、次に status を送信したときにそれぞれの依頼を受け取るため、全体で数分
+かかります。API key と mask していない値は **Gateway の外に出ません**。Gateway が
+適用するのは、**自分が提案した rule だけ** です。承認した Center のユーザーは、
+Gateway の audit log に残ります。
+
+この除外は、その Gateway だけのものです。効き目を確かめてから、「WAF の除外」画面で
+取り込み、ほかの Gateway へ配布してください（8.5.1 項）。
+
 ## 8.6　Security Behavior
 
 FP Tuner の安全側の挙動は次のとおりです。
@@ -350,7 +368,7 @@ URL を endpoint に設定します。
 | `fp_tuner.require_approval` | `true` | apply に approval token を必須にするか |
 | `fp_tuner.approval_ttl_sec` | `600` | approval token の有効期間（秒、10〜86400） |
 | `fp_tuner.audit_file` | `audit/fp-tuner-audit.ndjson` | audit 出力先 |
-| `fp_tuner.center_enabled` | `false` | 最近の WAF のブロックを、mask して Center へ送るか |
+| `fp_tuner.center_enabled` | `false` | 最近の WAF のブロックを mask して Center へ送り、Center での提案と承認を受け付けるか |
 
 approval token を切ると、operator が承認なしで apply を投げられます。本番
 運用では **`true` のまま運用するのが安全側既定** です。

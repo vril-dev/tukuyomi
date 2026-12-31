@@ -279,11 +279,25 @@ On `WAF Exclusions` in Center, you can send the same exclusion to several Gatewa
 Center can show what the WAF of each Gateway blocked lately. This is off by default, because the records leave the Gateway. Turn on `fp_tuner.center_enabled` on the Gateway, under `CRS, Rollback, and FP Tuner` on its `Settings` screen, and restart it. Then open `Device Approvals` > `Registered devices` > `Manage` > `FP Tuner` in Center.
 
 - The Gateway looks at its latest 1000 blocks and groups them by scheme, host, path, method, rule and variable. It sends at most 100 groups and 256 KiB, the newest first. Each has the number of blocks, the first and last time, and the value of the newest one.
-- Path and value are masked as for the provider (see `Security Behavior`). Masking covers typical forms and does not find every secret. The value is left out when the name of the variable stands for a credential. Query, client address, other headers and request ID are not sent.
+- Path and value are masked as for the provider (see `Security Behavior`). Masking covers typical forms and does not find every secret. The value is left out for a cookie, and when the name of the variable stands for a credential. Query, client address, other headers and request ID are not sent.
 - The Gateway sends the groups when they have changed, at most every 5 minutes. `Get the current blocks` asks for them at once; the Gateway answers with its next status. A request that is not answered within 15 minutes expires.
 - Center keeps only the last report of each device. Turn the setting off and restart the Gateway to remove it from Center, or archive the device. A Gateway that never connects again after that leaves its last report in Center until the device is archived.
 - Users who can only read see the blocks too, but cannot ask for new ones.
 - A Gateway of v1.9.0 or an earlier version sends no blocks, and a newer one sends none to a Center of v1.9.0 or earlier.
+
+### Proposing and Approving in Center
+
+With `fp_tuner.center_enabled`, you can also start a proposal in Center and approve it there. Press `Ask for a proposal` next to a block on the same page.
+
+1. The Gateway gets the request with its next status (`edge.device_auth.status_refresh_interval_sec`, 30 seconds by default). It takes the newest block of the group from its own log, asks the AI provider that is set on the Gateway, and tries the exclusion on its current rules.
+2. Center shows the answer: the reason, the result of the check and the rule. Choose the path alone or the path and below, set an expiry if you want one, and press `Approve and apply`.
+3. The Gateway applies the exclusion with its next status, and Center shows its ID. It is an exclusion of that Gateway (`origin` is `local`). To send it to other Gateways too, take it over on `WAF Exclusions`.
+
+- The API key, the address of the provider and the unmasked value of the block stay on the Gateway. The rule in the proposal holds the path as it was observed, because you have to see what you approve. When a block in the list has a masked path, the proposal is for the path of the newest block of the group.
+- An approval names the rule that the Gateway proposed, and the Gateway applies only its own text. An approval is needed here also with `fp_tuner.require_approval=false`.
+- You can approve a proposal for `fp_tuner.approval_ttl_sec` after the Gateway made it. A restart of the Gateway loses it. Ask for a new one then.
+- A device works on one request at a time. When the Gateway does not answer within 15 minutes, Center stops asking, and an approval that was not picked up by then does not take effect.
+- The audit log of the Gateway has the user of Center as `center:<user>`, for the proposal and for the approval, and the ID of the request as `center_task`.
 
 ## Security Behavior
 
@@ -316,7 +330,7 @@ These settings are in the `fp_tuner` block of DB `app_config`. Set them on the `
 - `fp_tuner.require_approval` (`true` by default)
 - `fp_tuner.approval_ttl_sec` (default `600`, 10 to 86400)
 - `fp_tuner.audit_file` (default `audit/fp-tuner-audit.ndjson`)
-- `fp_tuner.center_enabled` (`false` by default): sends the recent WAF blocks to Center, masked. See `WAF Blocks in Center`.
+- `fp_tuner.center_enabled` (`false` by default): sends the recent WAF blocks to Center, masked, and lets operators of Center start and approve proposals. See `WAF Blocks in Center` and `Proposing and Approving in Center`.
 
 ## Built-in Providers
 

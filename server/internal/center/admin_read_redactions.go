@@ -56,6 +56,7 @@ var centerReadRedactions = adminhttp.ReadRedactions{
 	"GET /waf-exclusions":                                nil,
 	"GET /devices/:device_id/waf-exclusions":             nil,
 	"GET /devices/:device_id/waf-blocks":                 nil,
+	"GET /devices/:device_id/fp-tuner":                   nil,
 	"GET /devices/:device_id/config-snapshot":            configSnapshotRedactions(),
 	"GET /devices/:device_id/config-snapshots":           nil,
 	"GET /devices/:device_id/config-snapshots/:revision": configSnapshotRedactions(),

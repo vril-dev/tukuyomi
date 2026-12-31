@@ -1,6 +1,7 @@
-// Package wafblocks holds the report of recent WAF blocks that a Gateway sends to Center.
-// The Gateway masks what goes into it. The package groups the blocks, limits the size and
-// checks a report that was received. It has no access to the DB.
+// Package wafblocks holds what a Gateway and Center exchange about WAF blocks: the report of
+// the recent blocks, and the tasks of FP Tuner that an operator starts from it. The
+// Gateway masks what goes into the report. The package limits the size and checks what was
+// received. It has no access to the DB.
 package wafblocks
 
 import (
@@ -30,7 +31,7 @@ const (
 	MaxGroups = 100
 	// MaxReportBytes limits the text of a report.
 	MaxReportBytes = 256 * 1024
-	// MaxUploadBytes is enough for a report that cannot be compressed, in base64.
+	// MaxUploadBytes is enough for a text that cannot be compressed, in base64.
 	MaxUploadBytes = 360 * 1024
 
 	maxHostBytes     = 255
@@ -94,7 +95,7 @@ func Summarize(blocks []Block) Report {
 	index := map[string]int{}
 	for _, block := range blocks {
 		block = block.clamp()
-		id := block.groupID()
+		id := block.GroupID()
 		at := block.At.UTC().Truncate(time.Second)
 		if block.At.IsZero() {
 			at = time.Time{}
@@ -141,7 +142,9 @@ func clamp(text string, limit int) string {
 	return text[:limit]
 }
 
-func (b Block) groupID() string {
+// GroupID is the ID of the group that the block belongs to.
+func (b Block) GroupID() string {
+	b = b.clamp()
 	h := sha256.New()
 	for _, part := range []string{b.Scheme, b.Host, b.Path, b.Method, strconv.Itoa(b.RuleID), b.Variable, strconv.FormatBool(b.Proposable)} {
 		// The length keeps "a" and "bc" apart from "ab" and "c".
@@ -181,11 +184,11 @@ func Revision(raw []byte) string {
 }
 
 type upload struct {
-	ReportB64 string `json:"report_b64"`
+	GzipB64 string `json:"gzip_b64"`
 }
 
-// EncodeUpload packs the text of a report for the way to Center. A Gateway in front of
-// Center would take the values in it, which come from attacks, for an attack.
+// EncodeUpload packs the text of a report or a result for the way to Center. A Gateway in
+// front of Center would take the values in it, which come from attacks, for an attack.
 func EncodeUpload(raw []byte) ([]byte, error) {
 	var packed bytes.Buffer
 	writer := gzip.NewWriter(&packed)
@@ -195,10 +198,10 @@ func EncodeUpload(raw []byte) ([]byte, error) {
 	if err := writer.Close(); err != nil {
 		return nil, err
 	}
-	return json.Marshal(upload{ReportB64: base64.StdEncoding.EncodeToString(packed.Bytes())})
+	return json.Marshal(upload{GzipB64: base64.StdEncoding.EncodeToString(packed.Bytes())})
 }
 
-// DecodeUpload returns the text of the report. Parse checks it.
+// DecodeUpload returns the text. Parse or ParseResult checks it.
 func DecodeUpload(body []byte) ([]byte, error) {
 	var in upload
 	decoder := json.NewDecoder(bytes.NewReader(body))
@@ -206,7 +209,7 @@ func DecodeUpload(body []byte) ([]byte, error) {
 	if err := decoder.Decode(&in); err != nil {
 		return nil, errors.New("the upload cannot be read")
 	}
-	packed, err := base64.StdEncoding.DecodeString(in.ReportB64)
+	packed, err := base64.StdEncoding.DecodeString(in.GzipB64)
 	if err != nil {
 		return nil, errors.New("the upload cannot be read")
 	}

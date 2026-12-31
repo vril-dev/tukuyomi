@@ -137,6 +137,7 @@ func registerDeviceEnrollmentRoutes(r *gin.Engine, runtimeCfg RuntimeConfig) {
 	r.POST("/v1/proxy-rules-bundle-download", postProxyRulesBundleDownload)
 	r.POST("/v1/waf-rule-artifact-download", postWAFRuleArtifactDownload)
 	r.POST("/v1/waf-exclusions-download", postWAFExclusionsDownload)
+	r.POST("/v1/fp-tuner-result-upload", deviceUploadSignatureMiddleware("/v1/fp-tuner-result-upload", true), deviceUploadLimit, postFPTunerResultUpload)
 	r.POST("/v1/waf-blocks-upload", deviceUploadSignatureMiddleware("/v1/waf-blocks-upload", true), deviceUploadLimit, postWAFBlocksUpload)
 	if runtimeCfg.ExperimentalAppDeployEnabled {
 		baselineUploadLimit := middleware.ConcurrencyGuardMiddleware(middleware.NewQueuedConcurrencyGuard(
@@ -387,6 +388,11 @@ func postDeviceStatus(c *gin.Context) {
 				log.Printf("[CENTER][WAF_BLOCKS][ERROR] load the state of device %s: %v", verified.DeviceID, err)
 			} else {
 				fpTuner["blocks"] = blocks
+			}
+			if task, err := FPTunerTaskForDevice(c.Request.Context(), verified.DeviceID); err != nil {
+				log.Printf("[CENTER][FP_TUNER][ERROR] load the task of device %s: %v", verified.DeviceID, err)
+			} else if task != nil {
+				fpTuner["task"] = task
 			}
 		}
 		if record.Status == DeviceStatusApproved {

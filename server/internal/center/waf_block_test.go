@@ -16,6 +16,7 @@ import (
 
 	"github.com/gin-gonic/gin"
 
+	"tukuyomi/internal/adminauth"
 	"tukuyomi/internal/config"
 	"tukuyomi/internal/wafblocks"
 )
@@ -272,6 +273,10 @@ func TestCenterWAFBlocksAPI(t *testing.T) {
 	ctx := context.Background()
 	g := newWAFBlockGateway(t, true)
 	r := gin.New()
+	role := adminauth.AdminRoleOwner
+	r.Use(func(c *gin.Context) {
+		c.Set("tukuyomi.admin_principal", adminauth.Principal{Role: role, AuthKind: adminauth.AuthKindSession})
+	})
 	registerCenterWAFBlockRoutes(r.Group(""))
 	call := func(method, path string) (int, map[string]any) {
 		t.Helper()
@@ -296,7 +301,7 @@ func TestCenterWAFBlocksAPI(t *testing.T) {
 		t.Errorf("request: %d %v", status, body)
 	}
 	status, body := call(http.MethodGet, "/devices/gateway-a/waf-blocks")
-	if status != http.StatusOK || body["enabled"] != true || body["requested_at_unix"] == float64(0) || body["received_at_unix"] == float64(0) {
+	if status != http.StatusOK || body["enabled"] != true || body["can_write"] != true || body["requested_at_unix"] == float64(0) || body["received_at_unix"] == float64(0) {
 		t.Fatalf("view: %d %v", status, body)
 	}
 	group := body["groups"].([]any)[0].(map[string]any)
@@ -312,6 +317,17 @@ func TestCenterWAFBlocksAPI(t *testing.T) {
 		if status, body := call(http.MethodGet, path); status != want {
 			t.Errorf("%.40s: %d %v", path, status, body)
 		}
+	}
+
+	role = adminauth.AdminRoleViewer
+	if _, body := call(http.MethodGet, "/devices/gateway-a/waf-blocks"); body["can_write"] != false {
+		t.Errorf("viewer: %v", body)
+	}
+	readOnly := config.AdminReadOnly
+	t.Cleanup(func() { config.AdminReadOnly = readOnly })
+	role, config.AdminReadOnly = adminauth.AdminRoleOwner, true
+	if _, body := call(http.MethodGet, "/devices/gateway-a/waf-blocks"); body["can_write"] != false {
+		t.Errorf("read-only Center: %v", body)
 	}
 
 	// A Gateway that comes back later does not answer an old request.

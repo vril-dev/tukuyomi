@@ -158,7 +158,7 @@ func TestUploadIsPacked(t *testing.T) {
 	if _, err := Parse(raw); err == nil {
 		t.Error("a text that is too long was accepted")
 	}
-	for _, body := range []string{"", "x", `{"report_b64":"%"}`, `{"report_b64":"QUJD"}`, `{"report_b64":"","x":1}`} {
+	for _, body := range []string{"", "x", `{"gzip_b64":"%"}`, `{"gzip_b64":"QUJD"}`, `{"gzip_b64":"","x":1}`} {
 		if _, err := DecodeUpload([]byte(body)); err == nil {
 			t.Errorf("%q: accepted", body)
 		}

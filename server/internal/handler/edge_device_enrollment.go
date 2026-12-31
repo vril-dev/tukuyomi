@@ -431,6 +431,7 @@ type edgeDeviceCenterStatusResponse struct {
 type edgeFPTunerCenterStatus struct {
 	Exclusions *edgeWAFExclusionSet `json:"exclusions,omitempty"`
 	Blocks     *edgeWAFBlocksStatus `json:"blocks,omitempty"`
+	Task       *wafblocks.Task      `json:"task,omitempty"`
 }
 
 // edgeWAFBlocksStatus says which report of the WAF blocks Center has. Revision is empty
@@ -669,6 +670,7 @@ func StartEdgeDeviceStatusRefreshLoop(ctx context.Context, interval time.Duratio
 	edgeDeviceStatusRefreshTriggerMu.Unlock()
 	go func() {
 		defer close(done)
+		defer stopFPTunerCenterWork()
 		defer func() {
 			edgeDeviceStatusRefreshTriggerMu.Lock()
 			if edgeDeviceStatusRefreshTrigger == trigger {
@@ -1026,6 +1028,10 @@ func refreshEdgeDeviceCenterStatus(ctx context.Context) (edgeDeviceAuthStatusRes
 	identity.CenterProductID = clampEdgeText(payload.ProductID, 191)
 	identity.CenterStatusError = ""
 	if identity.EnrollmentStatus == edgeEnrollmentStatusApproved {
+		if payload.FPTuner != nil {
+			// First: an approval must not wait for the downloads below.
+			runEdgeFPTunerTask(ctx, identity, payload.FPTuner.Task)
+		}
 		importRemoteSSHGatewayCenterSigningKeyFromApprovedCenter(ctx, identity)
 		applyEdgeProxyRuleAssignment(ctx, identity, payload.ProxyRuleAssignment)
 		pruneCompletedEdgeProxyRuleApplyStatus(payload.ProxyRuleAssignment)
@@ -1730,6 +1736,7 @@ func normalizeCenterDeviceAPIBasePath(rawPath string) (string, error) {
 		"/v1/waf-rule-artifact-download",
 		"/v1/waf-exclusions-download",
 		edgeWAFBlocksUploadPath,
+		edgeFPTunerResultUploadPath,
 		"/v1/app-deploy-package-download",
 		"/v1/app-deploy-baseline-upload",
 		"/v1/daemon-log-archive-upload",
@@ -1805,10 +1812,6 @@ func centerWAFRuleArtifactDownloadURL(centerBaseURL string) (string, error) {
 
 func centerWAFExclusionsDownloadURL(centerBaseURL string) (string, error) {
 	return centerDeviceAPIURL(centerBaseURL, "/v1/waf-exclusions-download")
-}
-
-func centerWAFBlocksUploadURL(centerBaseURL string) (string, error) {
-	return centerDeviceAPIURL(centerBaseURL, edgeWAFBlocksUploadPath)
 }
 
 func centerAppDeployPackageDownloadURL(centerBaseURL string) (string, error) {
@@ -3410,6 +3413,7 @@ func edgeWAFExclusionSnapshot(doc wafexclusion.Document) map[string]any {
 
 const (
 	edgeWAFBlocksUploadPath     = "/v1/waf-blocks-upload"
+	edgeFPTunerResultUploadPath = "/v1/fp-tuner-result-upload"
 	edgeWAFBlocksUploadInterval = 5 * time.Minute
 )
 
@@ -3463,20 +3467,51 @@ func uploadEdgeWAFBlocks(ctx context.Context, identity edgeDeviceIdentityRecord,
 	if revision == status.Revision && !status.Requested {
 		return nil
 	}
+	return uploadEdgePackedText(ctx, identity, edgeWAFBlocksUploadPath, raw)
+}
+
+// runEdgeFPTunerTask works on what an operator of Center started or approved, and sends the
+// result. Center repeats the task until it has it.
+func runEdgeFPTunerTask(ctx context.Context, identity edgeDeviceIdentityRecord, task *wafblocks.Task) {
+	if task == nil || !config.FPTunerCenterEnabled {
+		return
+	}
+	if err := task.Validate(); err != nil {
+		log.Printf("[EDGE][FP_TUNER][WARN] a task of Center was ignored: %v", err)
+		return
+	}
+	result, ready := runFPTunerCenterTask(*task)
+	if !ready {
+		return
+	}
+	raw, err := result.Marshal()
+	if err != nil {
+		log.Printf("[EDGE][FP_TUNER][ERROR] the result of a task is not valid: %v", err)
+		failed := wafblocks.Result{TaskID: task.ID, Action: task.Action, Outcome: wafblocks.OutcomeFailed, Error: fpTunerInternalErrorForCenter}
+		if raw, err = failed.Marshal(); err != nil {
+			return
+		}
+	}
+	if err := uploadEdgePackedText(ctx, identity, edgeFPTunerResultUploadPath, raw); err != nil {
+		log.Printf("[EDGE][FP_TUNER][WARN] the result of a task was not sent to Center: %v", err)
+	}
+}
+
+func uploadEdgePackedText(ctx context.Context, identity edgeDeviceIdentityRecord, endpoint string, raw []byte) error {
 	upload, err := wafblocks.EncodeUpload(raw)
 	if err != nil {
 		return err
 	}
-	uploadURL, err := centerWAFBlocksUploadURL(identity.CenterURL)
+	uploadURL, err := centerDeviceAPIURL(identity.CenterURL, endpoint)
 	if err != nil {
 		return err
 	}
-	httpStatus, body, err := sendEdgeWAFBlocks(ctx, identity, uploadURL, upload)
+	httpStatus, body, err := sendEdgePackedText(ctx, identity, uploadURL, endpoint, upload)
 	if err != nil {
 		return err
 	}
 	if httpStatus < 200 || httpStatus >= 300 {
-		return fmt.Errorf("%s", centerHTTPErrorMessage("center WAF blocks upload failed", httpStatus, body))
+		return fmt.Errorf("%s", centerHTTPErrorMessage("center upload failed", httpStatus, body))
 	}
 	return nil
 }
@@ -6586,7 +6621,7 @@ func sendEdgeDaemonLogArchiveUpload(ctx context.Context, identity edgeDeviceIden
 	return res.StatusCode, resBody, nil
 }
 
-func sendEdgeWAFBlocks(ctx context.Context, identity edgeDeviceIdentityRecord, uploadURL string, body []byte) (int, []byte, error) {
+func sendEdgePackedText(ctx context.Context, identity edgeDeviceIdentityRecord, uploadURL, endpoint string, body []byte) (int, []byte, error) {
 	ctx, cancel := context.WithTimeout(ctx, edgeEnrollmentHTTPTimeout)
 	defer cancel()
 	req, err := http.NewRequestWithContext(ctx, http.MethodPost, uploadURL, bytes.NewReader(body))
@@ -6594,7 +6629,7 @@ func sendEdgeWAFBlocks(ctx context.Context, identity edgeDeviceIdentityRecord, u
 		return 0, nil, err
 	}
 	req.Header.Set("Content-Type", "application/json")
-	headers, err := signedEdgeDeviceUploadHeaders(identity, edgeWAFBlocksUploadPath, body)
+	headers, err := signedEdgeDeviceUploadHeaders(identity, endpoint, body)
 	if err != nil {
 		return 0, nil, err
 	}

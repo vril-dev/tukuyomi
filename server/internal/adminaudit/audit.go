@@ -54,6 +54,7 @@ type FPTunerEntry struct {
 	Check            string `json:"check,omitempty"`
 	Decisions        any    `json:"decisions,omitempty"`
 	CenterRevision   string `json:"center_revision,omitempty"`
+	CenterTask       string `json:"center_task,omitempty"`
 	Error            string `json:"error,omitempty"`
 }
 

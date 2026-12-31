@@ -7,6 +7,8 @@ import (
 
 	"github.com/gin-gonic/gin"
 
+	"tukuyomi/internal/config"
+	"tukuyomi/internal/middleware"
 	"tukuyomi/internal/wafblocks"
 )
 
@@ -25,6 +27,7 @@ func getCenterDeviceWAFBlocks(c *gin.Context) {
 		respondWAFBlocksError(c, err)
 		return
 	}
+	view.CanWrite = middleware.AdminMayWrite(c) && !config.AdminReadOnly
 	c.JSON(http.StatusOK, view)
 }
 
@@ -51,16 +54,19 @@ func respondWAFBlocksError(c *gin.Context, err error) {
 	}
 }
 
+func readPackedUpload(c *gin.Context) ([]byte, error) {
+	// To the end first: that is where the hash of the body is compared.
+	body, err := io.ReadAll(http.MaxBytesReader(c.Writer, c.Request.Body, wafblocks.MaxUploadBytes))
+	if err != nil {
+		return nil, err
+	}
+	return wafblocks.DecodeUpload(body)
+}
+
 // postWAFBlocksUpload stores the report of a Gateway. The signed headers name the device
 // and cover the body.
 func postWAFBlocksUpload(c *gin.Context) {
-	// Read to the end first: that is where the hash of the body is compared.
-	body, err := io.ReadAll(http.MaxBytesReader(c.Writer, c.Request.Body, wafblocks.MaxUploadBytes))
-	if err != nil {
-		c.JSON(http.StatusBadRequest, gin.H{"error": "invalid WAF blocks payload"})
-		return
-	}
-	raw, err := wafblocks.DecodeUpload(body)
+	raw, err := readPackedUpload(c)
 	if err != nil {
 		c.JSON(http.StatusBadRequest, gin.H{"error": "invalid WAF blocks payload"})
 		return

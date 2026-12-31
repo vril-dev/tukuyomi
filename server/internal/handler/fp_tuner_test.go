@@ -658,7 +658,7 @@ func TestBuildFPTunerProposeResultScopesRuleToObservedPath(t *testing.T) {
 			MatchedVariable: "ARGS:q", MatchedValue: "union select committee members",
 		})
 
-		result, _, err := buildFPTunerProposeResult(context.Background(), event, "tukuyomi.conf")
+		result, _, err := buildFPTunerProposeResult(context.Background(), event, "tukuyomi.conf", config.FPTunerRequireApproval)
 		if err != nil {
 			t.Fatalf("path %q: %v", path, err)
 		}
@@ -682,7 +682,7 @@ func TestBuildFPTunerProposeResultScopesRuleToObservedPath(t *testing.T) {
 		}
 
 		rulePath = "/"
-		if _, _, err := buildFPTunerProposeResult(context.Background(), event, "tukuyomi.conf"); err == nil {
+		if _, _, err := buildFPTunerProposeResult(context.Background(), event, "tukuyomi.conf", config.FPTunerRequireApproval); err == nil {
 			t.Fatalf("path %q: a rule for %q was accepted", path, rulePath)
 		}
 		srv.Close()
@@ -1295,7 +1295,7 @@ func TestRequestFPTunerProposalSelectsTheProvider(t *testing.T) {
 	for provider, mode := range map[string]string{"": "http", "http": "http", "openai": "openai", "claude": "claude"} {
 		config.FPTunerProvider = provider
 		answer = `{"decision":"proposal","title":"t","summary":"s","reason":"r","confidence":0.7}`
-		result, gotMode, err := buildFPTunerProposeResult(context.Background(), event, "tukuyomi.conf")
+		result, gotMode, err := buildFPTunerProposeResult(context.Background(), event, "tukuyomi.conf", config.FPTunerRequireApproval)
 		if err != nil || gotMode != mode {
 			t.Fatalf("provider %q: mode=%q err=%v", provider, gotMode, err)
 		}
@@ -1311,7 +1311,7 @@ func TestRequestFPTunerProposalSelectsTheProvider(t *testing.T) {
 		}
 
 		answer = `{"decision":"no_proposal","title":"","summary":"","reason":"attack","confidence":0.9}`
-		result, _, err = buildFPTunerProposeResult(context.Background(), event, "tukuyomi.conf")
+		result, _, err = buildFPTunerProposeResult(context.Background(), event, "tukuyomi.conf", config.FPTunerRequireApproval)
 		if err != nil || result.Proposal != nil || result.NoProposal == nil || result.NoProposal.Reason != "attack" {
 			t.Fatalf("provider %q: result=%+v err=%v", provider, result, err)
 		}
@@ -1385,7 +1385,7 @@ func TestFPTunerKeepsCredentialsFromTheProvider(t *testing.T) {
 			continue
 		}
 		event := normalizeFPTunerEventInput(fpTunerEventInput{Host: "a.example", Path: "/login", RuleID: 942190, MatchedVariable: variable, MatchedValue: "Pa55'--"})
-		result, mode, err := buildFPTunerProposeResult(context.Background(), event, "tukuyomi.conf")
+		result, mode, err := buildFPTunerProposeResult(context.Background(), event, "tukuyomi.conf", config.FPTunerRequireApproval)
 		if err != nil || mode != "local" || result.Proposal != nil || result.NoProposal == nil || result.Approval.Token != "" {
 			t.Errorf("%s: mode=%q result=%+v err=%v", variable, mode, result, err)
 		}
@@ -2122,7 +2122,7 @@ func TestFPTunerBlocksForCenterAreMasked(t *testing.T) {
 	if got != want {
 		t.Errorf("got %+v\nwant %+v", got, want)
 	}
-	for _, variable := range []string{"ARGS:password", "REQUEST_HEADERS:Authorization", "REQUEST_COOKIES:JSESSIONID", "ARGS:my password"} {
+	for _, variable := range []string{"ARGS:password", "REQUEST_HEADERS:Authorization", "REQUEST_COOKIES:JSESSIONID", "REQUEST_COOKIES:uid", "ARGS:my password"} {
 		if got := block(map[string]any{"matched_variable": variable, "matched_value": "hunter2"}); got.Value != "" || !got.ValueWithheld {
 			t.Errorf("%s: %+v", variable, got)
 		}
@@ -2212,6 +2212,151 @@ func TestEdgeWAFBlocksAreSentWhenTheyChanged(t *testing.T) {
 	push(0, 5, "another enrollment")
 	config.FPTunerCenterEnabled = false
 	push(0, 6, "turned off")
+}
+
+func TestErrorsForCenterHoldNoInternals(t *testing.T) {
+	internal := errors.New("open /srv/secret/waf.ndjson: dial tcp 10.0.0.5:3306")
+	for name, tc := range map[string]struct {
+		err  error
+		want string
+	}{
+		"internal":       {internal, fpTunerInternalErrorForCenter},
+		"token":          {&fpTunerProposeError{Status: http.StatusInternalServerError, Message: "failed", Details: internal.Error(), Err: internal}, fpTunerInternalErrorForCenter},
+		"provider":       {&fpTunerProposeError{Status: http.StatusBadGateway, Message: internal.Error(), Err: internal}, fpTunerProviderErrorForCenter},
+		"rejected":       {&fpTunerProposeError{Status: http.StatusUnprocessableEntity, Message: internal.Error(), Err: fmt.Errorf("%w: %v", fptunercheck.ErrExclusionRejected, internal)}, fptunercheck.ErrExclusionRejected.Error()},
+		"not applicable": {&fpTunerProposeError{Status: http.StatusUnprocessableEntity, Message: "a bypass entry", Details: internal.Error()}, "a bypass entry"},
+		"refusal":        {fmt.Errorf("wrapped: %w", fpTunerRefusal("ask again")), "ask again"},
+	} {
+		if got := fpTunerErrorForCenter(tc.err); got != tc.want {
+			t.Errorf("%s: %q, want %q", name, got, tc.want)
+		}
+	}
+
+	check := &fptunercheck.Result{Status: fptunercheck.StatusStillBlocked, BlockedBy: &fptunercheck.Target{RuleID: 1, Variable: "ARGS:taro@example.com"}}
+	if got := fpTunerCheckForCenter(check); got.BlockedBy.Variable != "ARGS:[redacted-email]" || check.BlockedBy.Variable != "ARGS:taro@example.com" {
+		t.Errorf("name of a variable: %+v, the original %+v", got.BlockedBy, check.BlockedBy)
+	}
+	check.BlockedBy.Variable = "ARGS:q"
+	if got := fpTunerCheckForCenter(check); got != check {
+		t.Errorf("ordinary name: %+v", got)
+	}
+}
+
+func centerProposalForTest(t *testing.T, taskID string) *fpTunerCenterProposal {
+	t.Helper()
+	kept := &fpTunerCenterProposal{
+		proposal: fpTunerProposal{ID: "fp-1", RuleLine: exclusionForTest("/search", wafexclusion.PathExact, 942100).RuleText(), RuleLineSubtree: exclusionForTest("/search", wafexclusion.PathSubtree, 942100).RuleText(), Reason: "why"},
+		result:   wafblocks.Result{TaskID: taskID, Action: wafblocks.ActionPropose, Outcome: wafblocks.OutcomeProposed},
+	}
+	var err error
+	if kept.token, err = issueFPTunerApprovalToken(kept.proposal, fpApprovalEntry{Provider: "claude", Model: "m", CheckStatus: "passes"}); err != nil {
+		t.Fatal(err)
+	}
+	return kept
+}
+
+func TestApplyForCenterOutlivesARestart(t *testing.T) {
+	store := setupExclusionsForTest(t)
+	id := strings.Repeat("a", 32)
+	kept := centerProposalForTest(t, id)
+	task := wafblocks.Task{ID: id, Action: wafblocks.ActionApply, Actor: "bob", RuleHash: wafblocks.RuleHash(kept.proposal.RuleLineSubtree)}
+	first := applyFPTunerForCenter(task, kept)
+	if first.Outcome != wafblocks.OutcomeApplied || first.ExclusionID != wafexclusion.MinID {
+		t.Fatalf("first: %+v", first)
+	}
+	// The result was lost with the process, and so was the proposal.
+	if again := applyFPTunerForCenter(task, nil); again != first {
+		t.Errorf("again: %+v", again)
+	}
+	state, err := store.loadWAFExclusions()
+	if err != nil || len(state.Document.Exclusions) != 1 || state.Document.Exclusions[0].PathMatch != wafexclusion.PathSubtree {
+		t.Fatalf("list: %+v %v", state, err)
+	}
+
+	// Another approval of the same exclusion changes nothing.
+	id = strings.Repeat("b", 32)
+	kept = centerProposalForTest(t, id)
+	if got := applyFPTunerForCenter(wafblocks.Task{ID: id, Actor: "bob", RuleHash: task.RuleHash}, kept); got.Outcome != wafblocks.OutcomeApplied || !got.Duplicate || got.ExclusionID != first.ExclusionID {
+		t.Errorf("duplicate: %+v", got)
+	}
+	for name, change := range map[string]func(task *wafblocks.Task, kept *fpTunerCenterProposal){
+		"expired": func(task *wafblocks.Task, _ *fpTunerCenterProposal) { task.ExpiresAt = time.Now().Add(-time.Minute) },
+		"too late": func(_ *wafblocks.Task, kept *fpTunerCenterProposal) {
+			fpApprovalMu.Lock()
+			defer fpApprovalMu.Unlock()
+			delete(fpApprovalStore, kept.token)
+		},
+		"other proposal": func(_ *wafblocks.Task, kept *fpTunerCenterProposal) { kept.result.TaskID = strings.Repeat("d", 32) },
+		"no proposal": func(_ *wafblocks.Task, kept *fpTunerCenterProposal) {
+			kept.result.Outcome = wafblocks.OutcomeNoProposal
+		},
+	} {
+		id = strings.Repeat("c", 32)
+		kept = centerProposalForTest(t, id)
+		task := wafblocks.Task{ID: id, Actor: "bob", RuleHash: wafblocks.RuleHash(kept.proposal.RuleLine)}
+		change(&task, kept)
+		if got := applyFPTunerForCenter(task, kept); got.Outcome != wafblocks.OutcomeFailed || got.Error == "" {
+			t.Errorf("%s: %+v", name, got)
+		}
+	}
+	if state, err := store.loadWAFExclusions(); err != nil || len(state.Document.Exclusions) != 1 {
+		t.Errorf("list: %+v %v", state, err)
+	}
+}
+
+// There is one proposal at a time. A new task ends the last one, and so does the end of
+// the process.
+func TestCenterProposalsRunOneAtATime(t *testing.T) {
+	setupExclusionsForTest(t)
+	file := config.LogFile
+	t.Cleanup(func() { config.LogFile = file })
+	config.LogFile = filepath.Join(t.TempDir(), "waf.ndjson")
+	if err := os.WriteFile(config.LogFile, []byte(`{"ts":"2026-12-31T03:00:00Z","event":"waf_block","method":"GET","original_host":"a.example","path":"/search","rule_id":942100,"matched_variable":"ARGS:q","matched_value":"blocked"}`+"\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	report, err := fpTunerBlockReport()
+	if err != nil || len(report.Groups) != 1 {
+		t.Fatalf("%+v %v", report, err)
+	}
+	asked := make(chan struct{}, 10)
+	provider := httptest.NewServer(http.HandlerFunc(func(_ http.ResponseWriter, r *http.Request) {
+		_, _ = io.Copy(io.Discard, r.Body) // the server notices the end of the client after that
+		asked <- struct{}{}
+		<-r.Context().Done()
+	}))
+	defer provider.Close()
+	config.FPTunerProvider, config.FPTunerEndpoint, config.FPTunerAPIKey, config.FPTunerTimeout = fptunerllm.ProviderClaude, provider.URL, "k", time.Minute
+	task := func(id string) wafblocks.Task {
+		return wafblocks.Task{ID: strings.Repeat(id, 32), Action: wafblocks.ActionPropose, Actor: "alice", GroupID: report.Groups[0].ID}
+	}
+	run := func(id string) bool {
+		_, ready := runFPTunerCenterTask(task(id))
+		return ready
+	}
+	if run("a") || run("a") {
+		t.Fatal("ready before the model answered")
+	}
+	<-asked
+	if run("b") {
+		t.Fatal("the second task has the result of the first")
+	}
+	for range 200 {
+		if run("b"); len(asked) > 0 {
+			break
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	select {
+	case <-asked:
+	case <-time.After(5 * time.Second):
+		t.Fatal("the second task did not start")
+	}
+	stopFPTunerCenterWork()
+	fpTunerCenterWork.mu.Lock()
+	defer fpTunerCenterWork.mu.Unlock()
+	if fpTunerCenterWork.running != "" || fpTunerCenterWork.proposal != nil {
+		t.Errorf("after the end: running %q, proposal %+v", fpTunerCenterWork.running, fpTunerCenterWork.proposal)
+	}
 }
 
 func setupExclusionsForTest(t *testing.T) *wafEventStore {

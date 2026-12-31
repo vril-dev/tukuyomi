@@ -36,6 +36,8 @@ type WAFBlocksStatus struct {
 type WAFBlocksView struct {
 	wafblocks.Report
 	DeviceID string `json:"device_id"`
+	// CanWrite is false for a user who can only read.
+	CanWrite bool `json:"can_write"`
 	// Supported is false for a Gateway that needs an update.
 	Supported       bool  `json:"supported"`
 	ReceivedAtUnix  int64 `json:"received_at_unix"`
@@ -95,20 +97,21 @@ func WAFBlocksStatusForDevice(ctx context.Context, deviceID string) (WAFBlocksSt
 
 // StoreWAFBlocks puts the report in place of the last one and closes the request.
 func StoreWAFBlocks(ctx context.Context, deviceID string, raw []byte) (string, error) {
-	if _, err := wafblocks.Parse(raw); err != nil {
+	report, err := wafblocks.Parse(raw)
+	if err != nil {
 		return "", fmt.Errorf("%w: %v", ErrWAFBlocksInvalid, err)
 	}
 	revision := wafblocks.Revision(raw)
 	reportKey, requestKey := wafBlocksKeys(deviceID)
-	err := withCenterDB(ctx, func(db *sql.DB, driver string) error {
+	err = withCenterDB(ctx, func(db *sql.DB, driver string) error {
 		tx, err := db.BeginTx(ctx, nil)
 		if err != nil {
 			return err
 		}
 		defer tx.Rollback()
-		// The device can have been archived since its request was checked.
+		// The device can have been archived since the signature was checked.
 		var device DeviceRecord
-		if err := loadDeviceByIDTx(ctx, tx, driver, deviceID, &device); err != nil {
+		if err := loadDeviceForUpdateTx(ctx, tx, driver, deviceID, &device); err != nil {
 			return err
 		}
 		if device.Status != DeviceStatusApproved {
@@ -123,6 +126,12 @@ func StoreWAFBlocks(ctx context.Context, deviceID string, raw []byte) (string, e
 		}
 		if request.found {
 			if err := deleteConfigBlobTx(ctx, tx, driver, requestKey); err != nil {
+				return err
+			}
+		}
+		if !report.Enabled {
+			// A proposal holds a block too.
+			if err := deleteConfigBlobTx(ctx, tx, driver, fpTunerTaskKey(deviceID)); err != nil {
 				return err
 			}
 		}
@@ -141,7 +150,7 @@ func RequestWAFBlocks(ctx context.Context, deviceID string) error {
 		}
 		defer tx.Rollback()
 		var device DeviceRecord
-		if err := loadDeviceByIDTx(ctx, tx, driver, deviceID, &device); err != nil {
+		if err := loadDeviceForUpdateTx(ctx, tx, driver, deviceID, &device); err != nil {
 			return err
 		}
 		if device.Status != DeviceStatusApproved {
@@ -159,6 +168,9 @@ func RequestWAFBlocks(ctx context.Context, deviceID string) error {
 			return err
 		}
 		if err := writeConfigBlobTx(ctx, tx, driver, requestKey, "{}", "", request.found); err != nil {
+			if isUniqueConstraintError(err) {
+				return nil // another operator asked at the same moment
+			}
 			return err
 		}
 		return tx.Commit()
@@ -167,7 +179,6 @@ func RequestWAFBlocks(ctx context.Context, deviceID string) error {
 
 func LoadWAFBlocks(ctx context.Context, deviceID string) (WAFBlocksView, error) {
 	view := WAFBlocksView{Report: wafblocks.Disabled(), DeviceID: deviceID}
-	reportKey, _ := wafBlocksKeys(deviceID)
 	err := withCenterDB(ctx, func(db *sql.DB, driver string) error {
 		tx, err := db.BeginTx(ctx, nil)
 		if err != nil {
@@ -191,12 +202,8 @@ func LoadWAFBlocks(ctx context.Context, deviceID string) (WAFBlocksView, error) 
 			view.RequestedAtUnix = request.updatedAt
 		}
 		if stored.found {
-			var raw string
-			if err := tx.QueryRowContext(ctx, `SELECT raw_text FROM config_blobs WHERE config_key = `+placeholder(driver, 1), reportKey).Scan(&raw); err != nil {
+			if view.Report, err = loadWAFBlocksReportTx(ctx, tx, driver, deviceID); err != nil {
 				return err
-			}
-			if view.Report, err = wafblocks.Parse([]byte(raw)); err != nil {
-				return fmt.Errorf("WAF blocks of device %s: %w", deviceID, err)
 			}
 			view.ReceivedAtUnix = stored.updatedAt
 		}
@@ -205,12 +212,33 @@ func LoadWAFBlocks(ctx context.Context, deviceID string) (WAFBlocksView, error) 
 	return view, err
 }
 
+// loadWAFBlocksReportTx returns an empty report for a device that has sent none.
+func loadWAFBlocksReportTx(ctx context.Context, tx *sql.Tx, driver, deviceID string) (wafblocks.Report, error) {
+	reportKey, _ := wafBlocksKeys(deviceID)
+	var raw string
+	err := tx.QueryRowContext(ctx, `SELECT raw_text FROM config_blobs WHERE config_key = `+placeholder(driver, 1), reportKey).Scan(&raw)
+	if errors.Is(err, sql.ErrNoRows) {
+		return wafblocks.Disabled(), nil
+	}
+	if err != nil {
+		return wafblocks.Report{}, err
+	}
+	report, err := wafblocks.Parse([]byte(raw))
+	if err != nil {
+		return wafblocks.Report{}, fmt.Errorf("WAF blocks of device %s: %w", deviceID, err)
+	}
+	return report, nil
+}
+
 func deleteWAFBlocksTx(ctx context.Context, tx *sql.Tx, driver, deviceID string) error {
 	reportKey, requestKey := wafBlocksKeys(deviceID)
 	if err := deleteConfigBlobTx(ctx, tx, driver, reportKey); err != nil {
 		return err
 	}
-	return deleteConfigBlobTx(ctx, tx, driver, requestKey)
+	if err := deleteConfigBlobTx(ctx, tx, driver, requestKey); err != nil {
+		return err
+	}
+	return deleteConfigBlobTx(ctx, tx, driver, fpTunerTaskKey(deviceID))
 }
 
 // writeConfigBlobTx stores the text. The caller has read whether there is one already:
@@ -234,7 +262,16 @@ VALUES (`+placeholders(driver, 5, 1)+`)`, key, raw, etag, now.Unix(), updatedAt)
 	return err
 }
 
+// deleteConfigBlobTx looks for the row first, for the same reason.
 func deleteConfigBlobTx(ctx context.Context, tx *sql.Tx, driver, key string) error {
-	_, err := tx.ExecContext(ctx, `DELETE FROM config_blobs WHERE config_key = `+placeholder(driver, 1), key)
+	var found int
+	err := tx.QueryRowContext(ctx, `SELECT 1 FROM config_blobs WHERE config_key = `+placeholder(driver, 1), key).Scan(&found)
+	if errors.Is(err, sql.ErrNoRows) {
+		return nil
+	}
+	if err != nil {
+		return err
+	}
+	_, err = tx.ExecContext(ctx, `DELETE FROM config_blobs WHERE config_key = `+placeholder(driver, 1), key)
 	return err
 }

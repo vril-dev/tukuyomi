@@ -1358,6 +1358,22 @@ func loadDeviceByIDTx(ctx context.Context, q queryer, driver string, deviceID st
 	return nil
 }
 
+// loadDeviceForUpdateTx also keeps the device from being archived before the end of the
+// transaction. SQLite has one writer at a time.
+func loadDeviceForUpdateTx(ctx context.Context, tx *sql.Tx, driver string, deviceID string, out *DeviceRecord) error {
+	if driver == "mysql" || driver == "pgsql" {
+		var locked string
+		err := tx.QueryRowContext(ctx, `SELECT device_id FROM center_devices WHERE device_id = `+placeholder(driver, 1)+` FOR UPDATE`, deviceID).Scan(&locked)
+		if errors.Is(err, sql.ErrNoRows) {
+			return ErrDeviceStatusNotFound
+		}
+		if err != nil {
+			return err
+		}
+	}
+	return loadDeviceByIDTx(ctx, tx, driver, deviceID, out)
+}
+
 func loadEnrollmentByIDTx(ctx context.Context, q queryer, driver string, id int64) (EnrollmentRecord, error) {
 	var rec EnrollmentRecord
 	row := q.QueryRowContext(ctx, `

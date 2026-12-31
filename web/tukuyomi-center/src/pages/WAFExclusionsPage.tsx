@@ -120,6 +120,11 @@ export default function WAFExclusionsPage() {
     if (!draft) {
       return;
     }
+    // An input that is filled in halfway has no value, and that would mean no expiry.
+    if (formRef.current?.querySelector("input[type=datetime-local]:invalid")) {
+      setFormMessage({ kind: "error", text: tx("Enter the date and the time of the expiry, or clear the field for no expiry.") });
+      return;
+    }
     setBusy(true);
     setFormMessage(null);
     const headers = draft.etag ? { "If-Match": draft.etag } : undefined;
@@ -471,7 +476,7 @@ function ExclusionForm({
         ) : null}
         <label>
           <span>{tx("Expiry (empty: none)")}</span>
-          <input type="datetime-local" value={draft.expiresAt} onChange={(event) => set("expiresAt", event.target.value)} />
+          <input type="datetime-local" max="9999-12-31T23:59" value={draft.expiresAt} onChange={(event) => set("expiresAt", event.target.value)} />
         </label>
         <label>
           <span>{tx("Reason")}</span>

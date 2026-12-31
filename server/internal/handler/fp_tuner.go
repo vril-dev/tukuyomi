@@ -207,7 +207,7 @@ func ProposeFPTuning(c *gin.Context) {
 	decisions := make([]map[string]any, 0, len(events))
 	mode := ""
 	for _, event := range events {
-		result, proposalMode, proposalErr := buildFPTunerProposeResult(c.Request.Context(), event, targetPath)
+		result, proposalMode, proposalErr := buildFPTunerProposeResult(c.Request.Context(), event, targetPath, config.FPTunerRequireApproval)
 		if proposalErr != nil {
 			appendFPTunerAudit(c, "fp_tuner_propose_error", map[string]any{
 				"mode":        config.FPTunerProvider,
@@ -226,23 +226,13 @@ func ProposeFPTuning(c *gin.Context) {
 		if mode == "" || mode == fpTunerLocalMode {
 			mode = proposalMode
 		}
-		decision := map[string]any{"event_id": event.EventID, "rule_id": event.RuleID, "decision": "no_proposal"}
-		if result.Proposal != nil {
-			decision["decision"], decision["reason"] = "proposal", clampText(result.Proposal.Reason, wafexclusion.MaxReasonBytes)
-		} else if result.NoProposal != nil {
-			decision["reason"] = clampText(result.NoProposal.Reason, wafexclusion.MaxReasonBytes)
-		}
-		decisions = append(decisions, decision)
+		decisions = append(decisions, fpTunerDecisionAudit(event, result))
 		results = append(results, result)
 	}
 
-	model := fpTunerModel()
-	if mode == fpTunerLocalMode {
-		model = "" // no event was sent to it
-	}
 	appendFPTunerAudit(c, "fp_tuner_propose", map[string]any{
 		"mode":              mode,
-		"model":             model,
+		"model":             fpTunerModelOfMode(mode),
 		"decisions":         decisions,
 		"source":            source,
 		"count":             len(results),
@@ -271,6 +261,16 @@ func ProposeFPTuning(c *gin.Context) {
 		"count":            len(results),
 		"proposals":        results,
 	})
+}
+
+func fpTunerDecisionAudit(event fpTunerEventInput, result fpTunerProposeResult) map[string]any {
+	decision := map[string]any{"event_id": event.EventID, "rule_id": event.RuleID, "decision": "no_proposal"}
+	if result.Proposal != nil {
+		decision["decision"], decision["reason"] = "proposal", clampText(result.Proposal.Reason, wafexclusion.MaxReasonBytes)
+	} else if result.NoProposal != nil {
+		decision["reason"] = clampText(result.NoProposal.Reason, wafexclusion.MaxReasonBytes)
+	}
+	return decision
 }
 
 func ApplyFPTuning(c *gin.Context) {
@@ -632,23 +632,54 @@ func GetFPTunerRecentWAFBlocks(c *gin.Context) {
 	c.JSON(http.StatusOK, fpTunerRecentWAFBlocksResponse{Lines: lines})
 }
 
-// fpTunerBlockReport groups the recent WAF blocks for Center.
-func fpTunerBlockReport() (wafblocks.Report, error) {
+// recentFPTunerBlockEvents returns the recent WAF blocks, the newest first.
+func recentFPTunerBlockEvents() ([]fpTunerEventInput, error) {
 	path, ok := logFiles["waf"]
 	if !ok {
-		return wafblocks.Report{}, errors.New("waf log source is not configured")
+		return nil, errors.New("waf log source is not configured")
 	}
 	lines, err := readRecentFPTunerWAFBlockLines(resolveLogPath("waf", path), wafblocks.MaxRecords)
 	if err != nil && !errors.Is(err, os.ErrNotExist) {
-		return wafblocks.Report{}, err
+		return nil, err
 	}
-	blocks := make([]wafblocks.Block, 0, len(lines))
+	events := make([]fpTunerEventInput, 0, len(lines))
 	for _, line := range lines {
 		if event, ok := fpTunerEventInputFromLogLine(line); ok {
-			blocks = append(blocks, newFPTunerBlock(event))
+			events = append(events, event)
 		}
 	}
+	return events, nil
+}
+
+// fpTunerBlockReport groups the recent WAF blocks for Center.
+func fpTunerBlockReport() (wafblocks.Report, error) {
+	events, err := recentFPTunerBlockEvents()
+	if err != nil {
+		return wafblocks.Report{}, err
+	}
+	blocks := make([]wafblocks.Block, 0, len(events))
+	for _, event := range events {
+		blocks = append(blocks, newFPTunerBlock(event))
+	}
 	return wafblocks.Summarize(blocks), nil
+}
+
+// newestFPTunerBlock returns the newest event of a group, as it was observed.
+func newestFPTunerBlock(groupID string) (fpTunerEventInput, error) {
+	events, err := recentFPTunerBlockEvents()
+	if err != nil {
+		return fpTunerEventInput{}, err
+	}
+	for _, event := range events {
+		if newFPTunerBlock(event).GroupID() == groupID {
+			event = normalizeFPTunerEventInput(event)
+			if err := validateFPTunerResolvedEventInput("event", event); err != nil {
+				return event, fpTunerRefusal(err.Error())
+			}
+			return event, nil
+		}
+	}
+	return fpTunerEventInput{}, fpTunerRefusal(fmt.Sprintf("the block is no longer among the latest %d of the log", wafblocks.MaxRecords))
 }
 
 // newFPTunerBlock masks the event as for the provider. It leaves out the query, and the
@@ -673,11 +704,246 @@ func newFPTunerBlock(event fpTunerEventInput) wafblocks.Block {
 		Value:      masked.MatchedValue,
 		Proposable: proposable,
 	}
-	if fpTunerCredentialVariable(masked.MatchedVariable) {
+	// The name of a cookie seldom says that it holds a session.
+	if fpTunerCredentialVariable(masked.MatchedVariable) || strings.HasPrefix(masked.MatchedVariable, "REQUEST_COOKIES:") {
 		block.Value, block.ValueWithheld = "", true
 	}
 	block.At, _ = time.Parse(time.RFC3339Nano, event.ObservedAt) // zero for an unknown time
 	return block
+}
+
+// fpTunerCenterProposal is a proposal that an operator of Center asked for. It stays on the
+// Gateway: Center gets the texts to show them, and an approval names one of them.
+type fpTunerCenterProposal struct {
+	proposal fpTunerProposal
+	token    string
+	result   wafblocks.Result
+}
+
+// fpTunerCenterWork is the work for Center. A proposal waits for the model, so it runs
+// beside the loop that reports the status. There is one at a time.
+var fpTunerCenterWork struct {
+	mu       sync.Mutex
+	running  string // ID of the task
+	cancel   context.CancelFunc
+	done     chan struct{}
+	proposal *fpTunerCenterProposal
+	applied  wafblocks.Result
+}
+
+// runFPTunerCenterTask works on the task and returns its result, or false while there is
+// none yet. Center repeats a task until it has the result, so the last ones are kept.
+func runFPTunerCenterTask(task wafblocks.Task) (wafblocks.Result, bool) {
+	work := &fpTunerCenterWork
+	work.mu.Lock()
+	defer work.mu.Unlock()
+	if task.Action == wafblocks.ActionApply {
+		if work.applied.TaskID != task.ID {
+			work.applied = applyFPTunerForCenter(task, work.proposal)
+		}
+		return work.applied, true
+	}
+	if work.proposal != nil && work.proposal.result.TaskID == task.ID {
+		return work.proposal.result, true
+	}
+	if work.running != "" {
+		if work.running != task.ID {
+			work.cancel() // the operator does not wait for that one any more
+		}
+		return wafblocks.Result{}, false
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	done := make(chan struct{})
+	work.running, work.cancel, work.done, work.proposal = task.ID, cancel, done, nil
+	go func() {
+		defer close(done)
+		defer cancel()
+		proposal := proposeFPTunerForCenter(ctx, task)
+		work.mu.Lock()
+		work.running = ""
+		if ctx.Err() == nil {
+			work.proposal = proposal
+		}
+		work.mu.Unlock()
+		TriggerEdgeDeviceStatusRefresh()
+	}()
+	return wafblocks.Result{}, false
+}
+
+// stopFPTunerCenterWork ends a proposal and waits for it: it reads the DB.
+func stopFPTunerCenterWork() {
+	fpTunerCenterWork.mu.Lock()
+	cancel, done := fpTunerCenterWork.cancel, fpTunerCenterWork.done
+	fpTunerCenterWork.mu.Unlock()
+	if done != nil {
+		cancel()
+		<-done
+	}
+}
+
+func proposeFPTunerForCenter(ctx context.Context, task wafblocks.Task) *fpTunerCenterProposal {
+	out := &fpTunerCenterProposal{result: wafblocks.Result{TaskID: task.ID, Action: wafblocks.ActionPropose}}
+	audit := map[string]any{"actor": fpTunerCenterActor(task), "center_task": task.ID, "source": "center"}
+	event, err := newestFPTunerBlock(task.GroupID)
+	var built fpTunerProposeResult
+	var mode string
+	if err == nil {
+		audit["event_id"], audit["rule_id"] = event.EventID, event.RuleID
+		built, mode, err = buildFPTunerProposeResult(ctx, event, "", true)
+	}
+	if err != nil {
+		audit["mode"], audit["model"], audit["error"] = config.FPTunerProvider, fpTunerModel(), clampText(err.Error(), fpTunerMaxMatchedValueBytes)
+		appendFPTunerAudit(nil, "fp_tuner_propose_error", audit)
+		out.result.Outcome, out.result.Error = wafblocks.OutcomeFailed, fpTunerErrorForCenter(err)
+		return out
+	}
+	audit["mode"], audit["model"] = mode, fpTunerModelOfMode(mode)
+	audit["decisions"], audit["count"], audit["approval_required"] = []map[string]any{fpTunerDecisionAudit(event, built)}, 1, true
+	appendFPTunerAudit(nil, "fp_tuner_propose", audit)
+
+	out.result.Provider, out.result.Model, out.result.Check = mode, fpTunerModelOfMode(mode), fpTunerCheckForCenter(built.Check)
+	if built.Proposal == nil {
+		out.result.Outcome, out.result.Reason, out.result.Confidence = wafblocks.OutcomeNoProposal, built.NoProposal.Reason, built.NoProposal.Confidence
+		return out
+	}
+	out.proposal, out.token = *built.Proposal, built.Approval.Token
+	out.result.Outcome = wafblocks.OutcomeProposed
+	out.result.RuleLine, out.result.RuleLineSubtree = built.Proposal.RuleLine, built.Proposal.RuleLineSubtree
+	out.result.Title, out.result.Summary, out.result.Reason = built.Proposal.Title, built.Proposal.Summary, built.Proposal.Reason
+	out.result.Confidence = built.Proposal.Confidence
+	// The operator has the usual time. Center hands an approval out for TaskWait after that.
+	out.result.KeptUntil = time.Now().UTC().Add(fpTunerApprovalTTL()).Truncate(time.Second)
+	extendFPTunerApproval(out.token, wafblocks.TaskWait)
+	return out
+}
+
+// fpTunerRefusal is an error whose text is for the operator of Center.
+type fpTunerRefusal string
+
+func (e fpTunerRefusal) Error() string { return string(e) }
+
+const (
+	fpTunerInternalErrorForCenter = "The Gateway failed to do this. Its audit log or its log has the reason."
+	fpTunerProviderErrorForCenter = "The AI provider gave no usable answer. The audit log of the Gateway has the reason."
+)
+
+// fpTunerErrorForCenter returns the text of an error only when it is meant for the operator.
+// Others can hold paths, the address of the provider or text of the DB.
+func fpTunerErrorForCenter(err error) string {
+	var refusal fpTunerRefusal
+	var proposeErr *fpTunerProposeError
+	switch {
+	case errors.As(err, &refusal):
+		return refusal.Error()
+	case errors.Is(err, fptunercheck.ErrExclusionRejected):
+		return fptunercheck.ErrExclusionRejected.Error()
+	case errors.As(err, &proposeErr) && proposeErr.Status == http.StatusBadGateway:
+		return fpTunerProviderErrorForCenter
+	case errors.As(err, &proposeErr) && proposeErr.Status == http.StatusUnprocessableEntity:
+		return proposeErr.Message
+	default:
+		return fpTunerInternalErrorForCenter
+	}
+}
+
+// fpTunerCheckForCenter masks the name of a variable that no exclusion can hold: it can be
+// any text of the client.
+func fpTunerCheckForCenter(check *fptunercheck.Result) *fptunercheck.Result {
+	if check == nil || check.BlockedBy == nil || wafexclusion.NormalizeVariable(check.BlockedBy.Variable) != "" {
+		return check
+	}
+	out, blockedBy := *check, *check.BlockedBy
+	blockedBy.Variable = maskSensitiveText(blockedBy.Variable)
+	out.BlockedBy = &blockedBy
+	return &out
+}
+
+func fpTunerCenterActor(task wafblocks.Task) string {
+	return "center:" + task.Actor
+}
+
+// applyFPTunerForCenter applies the text of the proposal that the operator approved. Center
+// names it by its hash, so it cannot put another rule in its place.
+func applyFPTunerForCenter(task wafblocks.Task, kept *fpTunerCenterProposal) wafblocks.Result {
+	result := wafblocks.Result{TaskID: task.ID, Action: wafblocks.ActionApply}
+	audit := map[string]any{"actor": fpTunerCenterActor(task), "center_task": task.ID, "source": "center"}
+	added, duplicate, err := applyFPTunerCenterProposal(task, kept, audit)
+	if err != nil {
+		audit["error"] = err.Error()
+		appendFPTunerExclusionAudit(nil, "fp_tuner_apply_error", added, audit)
+		result.Outcome, result.Error = wafblocks.OutcomeFailed, fpTunerErrorForCenter(err)
+		return result
+	}
+	event := "fp_tuner_apply_success"
+	if duplicate {
+		event = "fp_tuner_apply_duplicate"
+	}
+	appendFPTunerExclusionAudit(nil, event, added, audit)
+	result.Outcome, result.ExclusionID, result.Duplicate = wafblocks.OutcomeApplied, added.ID, duplicate
+	return result
+}
+
+func applyFPTunerCenterProposal(task wafblocks.Task, kept *fpTunerCenterProposal, audit map[string]any) (wafexclusion.Exclusion, bool, error) {
+	store := getLogsStatsStore()
+	current, err := store.loadWAFExclusions()
+	if err != nil {
+		return wafexclusion.Exclusion{}, false, err
+	}
+	proposalID := "center-" + task.ID
+	for _, exclusion := range current.Document.Exclusions {
+		if exclusion.ProposalID == proposalID {
+			return exclusion, false, nil // applied before a restart that lost the result
+		}
+	}
+	if kept == nil || kept.result.TaskID != task.ID || kept.result.Outcome != wafblocks.OutcomeProposed {
+		return wafexclusion.Exclusion{}, false, fpTunerRefusal("the Gateway no longer has this proposal; ask for a new one")
+	}
+	approved := kept.proposal
+	if wafblocks.RuleHash(approved.RuleLine) != task.RuleHash {
+		approved.RuleLine = approved.RuleLineSubtree
+	}
+	if wafblocks.RuleHash(approved.RuleLine) != task.RuleHash {
+		return wafexclusion.Exclusion{}, false, fpTunerRefusal("the approved rule is not one of the proposal")
+	}
+	exclusion, err := parseFPTunerRuleLine(approved.RuleLine)
+	if err != nil {
+		return wafexclusion.Exclusion{}, false, err
+	}
+	now := time.Now().UTC()
+	exclusion.ExpiresAt, exclusion.CreatedAt, exclusion.CreatedBy, exclusion.ProposalID = task.ExpiresAt, now, fpTunerCenterActor(task), proposalID
+	if err := wafexclusion.CheckExpiry(exclusion.ExpiresAt, now); err != nil {
+		return exclusion, false, fpTunerRefusal(err.Error())
+	}
+	approval, err := consumeFPTunerApprovalToken(kept.token, approved)
+	if err != nil {
+		return exclusion, false, fpTunerRefusal("the approval came too late; ask for a new proposal")
+	}
+	exclusion.Provider, exclusion.Model, exclusion.Reason = approval.Provider, approval.Model, approval.Reason
+	audit["check"] = approval.CheckStatus
+
+	for attempt := 0; ; attempt++ {
+		next, added, duplicate, err := current.Document.Add(exclusion, now)
+		if errors.Is(err, wafexclusion.ErrTooMany) {
+			err = fpTunerRefusal(err.Error())
+		}
+		if err != nil || duplicate {
+			return added, duplicate, err
+		}
+		if err := waf.ValidateWithExclusions(wafExclusionRules(next)); err != nil {
+			return exclusion, false, err
+		}
+		_, err = store.saveWAFExclusions(current, next, configVersionSourceApply, fpTunerCenterActor(task), "fp tuner apply from center")
+		if err == nil {
+			audit["hot_reloaded"] = true
+			return added, false, nil
+		}
+		if !errors.Is(err, errConfigVersionConflict) || attempt == 3 {
+			return exclusion, false, err
+		}
+		if current, err = store.loadWAFExclusions(); err != nil {
+			return exclusion, false, err
+		}
+	}
 }
 
 func resolveFPTunerEventInput(in *fpTunerEventInput) (fpTunerEventInput, string, error) {
@@ -739,7 +1005,7 @@ func writeFPTunerProposeError(c *gin.Context, err error) {
 	c.JSON(http.StatusBadGateway, gin.H{"ok": false, "error": err.Error()})
 }
 
-func buildFPTunerProposeResult(ctx context.Context, event fpTunerEventInput, targetPath string) (fpTunerProposeResult, string, error) {
+func buildFPTunerProposeResult(ctx context.Context, event fpTunerEventInput, targetPath string, requireApproval bool) (fpTunerProposeResult, string, error) {
 	check, err := checkFPTunerExclusion(event)
 	if err != nil {
 		return fpTunerProposeResult{}, "", &fpTunerProposeError{
@@ -837,9 +1103,9 @@ func buildFPTunerProposeResult(ctx context.Context, event fpTunerEventInput, tar
 		Input:    event,
 		Check:    &check,
 		Proposal: &proposal,
-		Approval: fpTunerApproval{Required: config.FPTunerRequireApproval},
+		Approval: fpTunerApproval{Required: requireApproval},
 	}
-	if config.FPTunerRequireApproval {
+	if requireApproval {
 		token, err := issueFPTunerApprovalToken(proposal, fpApprovalEntry{
 			Provider:    mode,
 			Model:       clampText(providerReq.Model, 255),
@@ -1216,6 +1482,14 @@ func fpTunerModel() string {
 	return fptunerllm.ModelOrDefault(config.FPTunerProvider, config.FPTunerModel)
 }
 
+// fpTunerModelOfMode is empty for an event that was not sent to a model.
+func fpTunerModelOfMode(mode string) string {
+	if mode == fpTunerLocalMode {
+		return ""
+	}
+	return fpTunerModel()
+}
+
 func requestFPTunerProposal(ctx context.Context, req fpTunerProviderRequest) (fpTunerProviderDecision, string, error) {
 	switch provider := config.FPTunerProvider; provider {
 	case fptunerllm.ProviderOpenAI, fptunerllm.ProviderClaude:
@@ -1383,12 +1657,14 @@ func proposalHash(p fpTunerProposal) string {
 	return fmt.Sprintf("%x", h[:])
 }
 
-func issueFPTunerApprovalToken(proposal fpTunerProposal, entry fpApprovalEntry) (string, error) {
-	ttl := config.FPTunerApprovalTTL
-	if ttl <= 0 {
-		ttl = 10 * time.Minute
+func fpTunerApprovalTTL() time.Duration {
+	if ttl := config.FPTunerApprovalTTL; ttl > 0 {
+		return ttl
 	}
+	return 10 * time.Minute
+}
 
+func issueFPTunerApprovalToken(proposal fpTunerProposal, entry fpApprovalEntry) (string, error) {
 	buf := make([]byte, fpTunerApprovalTokenBytes)
 	if _, err := rand.Read(buf); err != nil {
 		return "", err
@@ -1400,7 +1676,7 @@ func issueFPTunerApprovalToken(proposal fpTunerProposal, entry fpApprovalEntry) 
 		entry.RuleTexts = append(entry.RuleTexts, subtree)
 	}
 	entry.Reason = clampText(strings.TrimSpace(proposal.Reason), wafexclusion.MaxReasonBytes)
-	entry.ExpiresAt = time.Now().UTC().Add(ttl)
+	entry.ExpiresAt = time.Now().UTC().Add(fpTunerApprovalTTL())
 
 	fpApprovalMu.Lock()
 	defer fpApprovalMu.Unlock()
@@ -1408,6 +1684,15 @@ func issueFPTunerApprovalToken(proposal fpTunerProposal, entry fpApprovalEntry) 
 	fpApprovalStore[token] = entry
 
 	return token, nil
+}
+
+func extendFPTunerApproval(token string, by time.Duration) {
+	fpApprovalMu.Lock()
+	defer fpApprovalMu.Unlock()
+	if entry, ok := fpApprovalStore[token]; ok {
+		entry.ExpiresAt = entry.ExpiresAt.Add(by)
+		fpApprovalStore[token] = entry
+	}
 }
 
 func consumeFPTunerApprovalToken(token string, proposal fpTunerProposal) (fpApprovalEntry, error) {

@@ -1,4 +1,4 @@
-FROM node:24-alpine AS ui-builder
+FROM node:26-alpine AS ui-builder
 
 WORKDIR /src/web/tukuyomi-admin
 
@@ -8,7 +8,7 @@ RUN npm ci
 COPY web/tukuyomi-admin/ ./
 RUN npm run build
 
-FROM node:24-alpine AS center-ui-builder
+FROM node:26-alpine AS center-ui-builder
 
 WORKDIR /src/web/tukuyomi-center
 
@@ -18,7 +18,7 @@ RUN npm ci
 COPY web/tukuyomi-center/ ./
 RUN npm run build
 
-FROM golang:1.26.12-alpine3.24 AS builder
+FROM golang:1.27.5-alpine3.24 AS builder
 
 ARG VERSION
 

@@ -704,9 +704,8 @@ This also happens when the CRS version does not change.
 
 Replaced by the staged files:
 
-- base rules edited on the `Rules` screen, including exclusions written by FP
-  Tuner; `tukuyomi.conf` returns to the seed's content, and to enabled even if
-  you had disabled it on the `Rules` screen
+- base rules edited on the `Rules` screen; `tukuyomi.conf` returns to the seed's
+  content, and to enabled even if you had disabled it on the `Rules` screen
 - base rule files added on the `Rules` screen, with their enabled state and order
 - bypass snippets (`Rules` > Advanced > `Bypass snippets`), which are stored as
   rule assets of kind `bypass_extra_rule`
@@ -724,6 +723,10 @@ Kept:
 - bypass entries, but not their snippets: right after the import, a bypass path
   whose snippet is gone is inspected with the default rules, and the log shows
   `[BYPASS][RULE][WARN] ... (fallback=default-rules)`
+- exclusions applied with FP Tuner. Those that v1.9.0 or an earlier version wrote
+  into `tukuyomi.conf` move to the list of the exclusions during the import, with
+  the scope that they have. One that was edited by hand is not moved and is lost;
+  check `Applied exclusions` on the `FP Tuner` screen before the import
 - proxy, sites, TLS, and admin settings, admin users, and WAF events
 
 The imported base rules and CRS are in use once the service restarts.
@@ -806,8 +809,8 @@ commands. Restarting the service still needs `sudo`.
 
 ### With local rule edits
 
-Rules changed in the UI (edits to `tukuyomi.conf`, FP Tuner exclusions, added base
-rule files, and bypass snippets) exist only in the DB, so the import replaces
+Rules changed in the UI (edits to `tukuyomi.conf`, added base rule files, and
+bypass snippets) exist only in the DB, so the import replaces
 them. Before the import, save the full response of
 `GET <admin.api_base_path>/rules` (`/tukuyomi-api/rules` by default). The `files`
 array has the `path`, `kind`, `raw`, and `enabled` of each file, in order. Open

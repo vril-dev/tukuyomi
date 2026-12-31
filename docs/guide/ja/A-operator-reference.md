@@ -718,7 +718,7 @@ endpoint 群:
 | logs / evidence | `/logs/read`, `/logs/stats`, `/logs/security-audit*`, `/logs/download` |
 | rules / CRS | `/rules*`, `/crs-rule-sets*` |
 | policy files | `/bypass-rules*`, `/country-block-rules*`, `/rate-limit-rules*`, `/ip-reputation*`, `/notifications*`, `/bot-defense-rules*`, `/semantic-rules*` |
-| FP Tuner | `/fp-tuner/propose`, `/fp-tuner/apply` |
+| FP Tuner | `/fp-tuner/propose`, `/fp-tuner/apply`, `/fp-tuner/exclusions` |
 | cache | `/cache-rules*`, `/cache-store*` |
 | PHP / Runtime Apps / tasks | `/php-runtimes*`, `/runtime-apps*`, `/scheduled-tasks*` |
 | sites / proxy routing | `/sites*`, `/proxy-rules*` |

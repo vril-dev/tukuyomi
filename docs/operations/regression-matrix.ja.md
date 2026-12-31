@@ -19,7 +19,7 @@
 | `make deployment-smoke` | `docs/build` に書いた binary 配置と sample container 手順の再現（systemd の unit は起動しない） | `docs/build`、packaging、runtime layout を変更した後 |
 | `make release-binary-smoke` | 公開 tarball を build / extract し、bundle local の Docker smoke を実行 | binary artifact を公開する前 |
 | `make http3-public-entry-smoke` | built-in HTTPS + HTTP/3 listener を live runtime で確認 | TLS/HTTP/3 listener を変更した後、または direct H3 ingress を案内する前 |
-| `make fp-tuner-smoke` | CRS によるブロックから、FP Tuner の除外案の作成、承認、適用、再送までの確認（LLM はモック） | FP Tuner、CRS、WAF のログを変更した後 |
+| `make fp-tuner-smoke` | CRS によるブロックから、FP Tuner の除外案の作成、承認、適用、再送、再インポート、削除までの確認（LLM はモック） | FP Tuner、CRS、WAF のログを変更した後 |
 | `make smoke-extended` | `smoke` + `deployment-smoke` | runtime と deployment docs の両方を変更した時、または release 前 |
 | `make ci-local` | `check` + `smoke` | PR を出す前のローカル基準 |
 | `make ci-local-extended` | `check` + `smoke-extended` | release / packaging 前の強めのローカル確認 |

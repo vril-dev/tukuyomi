@@ -783,7 +783,7 @@ groups:
 | Logs / evidence | `/logs/read`, `/logs/stats`, `/logs/security-audit*`, `/logs/download` |
 | Rules / CRS | `/rules*`, `/crs-rule-sets*` |
 | Policy files | `/bypass-rules*`, `/country-block-rules*`, `/rate-limit-rules*`, `/ip-reputation*`, `/notifications*`, `/bot-defense-rules*`, `/semantic-rules*` |
-| FP Tuner | `/fp-tuner/propose`, `/fp-tuner/apply` |
+| FP Tuner | `/fp-tuner/propose`, `/fp-tuner/apply`, `/fp-tuner/exclusions` |
 | Cache | `/cache-rules*`, `/cache-store*` |
 | PHP / Runtime Apps / tasks | `/php-runtimes*`, `/runtime-apps*`, `/scheduled-tasks*` |
 | Sites / proxy routing | `/sites*`, `/proxy-rules*` |

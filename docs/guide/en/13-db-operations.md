@@ -472,9 +472,8 @@ does not change.
 
 **Replaced** by the staged files:
 
-- Base rules edited on the `Rules` screen, including exclusions written
-  by FP Tuner (Chapter 8). `tukuyomi.conf` returns to the seed's content,
-  and to enabled even if you had disabled it.
+- Base rules edited on the `Rules` screen. `tukuyomi.conf` returns to the
+  seed's content, and to enabled even if you had disabled it.
 - Base rule files added on the `Rules` screen.
 - Bypass snippets (`Rules > Advanced > Bypass snippets`).
 - Additions to `crs-setup.conf`. `WAF_RULE_SEED_CRS_SETUP_OVERRIDE=<file>`
@@ -490,6 +489,10 @@ does not change.
 - Bypass entries, but **not their snippets**. Right after the import, a
   bypass path whose snippet is gone is inspected with the default rules,
   and the log shows `[BYPASS][RULE][WARN] ... (fallback=default-rules)`.
+- Exclusions applied with FP Tuner (Chapter 8). Those that v1.9.0 or an
+  earlier version wrote into `tukuyomi.conf` move to the list of the
+  exclusions during the import, with the scope that they have. One that was
+  edited by hand is not moved and is lost.
 - Proxy, sites, TLS, and admin settings, admin users, and WAF events.
 
 ### 13.8.2 Before, during, and after the import

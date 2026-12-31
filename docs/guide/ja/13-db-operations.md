@@ -450,9 +450,8 @@ import は既存の内容と **merge しません**。stage した file だけ�
 
 stage した file で **置き換わる** もの:
 
-- `Rules` 画面で編集した base rule（FP Tuner が書き込んだ除外を含みます。
-  第8章）。`tukuyomi.conf` は seed の内容に戻り、無効にしていた場合も有効に
-  戻ります
+- `Rules` 画面で編集した base rule。`tukuyomi.conf` は seed の内容に戻り、
+  無効にしていた場合も有効に戻ります
 - `Rules` 画面で追加した base rule file
 - bypass snippet（`Rules > Advanced > Bypass snippets`）
 - `crs-setup.conf` への追記。stage 時に `WAF_RULE_SEED_CRS_SETUP_OVERRIDE=<file>`
@@ -467,6 +466,9 @@ stage した file で **置き換わる** もの:
 - bypass の entry。ただし **snippet は消えます**。import の直後から、snippet が
   無くなった path は default の rule で検査され、log に
   `[BYPASS][RULE][WARN] ... (fallback=default-rules)` が出ます
+- FP Tuner で適用した除外（第8章）。v1.9.0 以前のバージョンが `tukuyomi.conf` に
+  書き込んだ除外は、import のときに、適用範囲を変えずに除外の一覧へ移ります。
+  手で編集した除外は移らず、消えます
 - proxy、sites、TLS、admin の設定、admin user、WAF event
 
 ### 13.8.2　import の前、最中、後

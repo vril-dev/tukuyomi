@@ -253,7 +253,7 @@ password で管理者 `admin` を作ります。12 文字以上の好きな pass
 | `make deployment-smoke` | `docs/build` に書いた binary 配置と sample container 導線の再現（systemd の unit は起動しない） | `docs/build`、packaging、runtime layout を触った後 |
 | `make release-binary-smoke` | 公開 tarball を build / extract し、bundle local の Docker smoke を実行 | binary artifact を公開する前 |
 | `make http3-public-entry-smoke` | built-in HTTPS + HTTP/3 listener を live runtime で確認 | TLS / HTTP/3 listener を変えた後、または direct H3 ingress 案内前 |
-| `make fp-tuner-smoke` | CRS による block から、FP Tuner の proposal、承認、apply、再送までの確認（LLM は mock） | FP Tuner、CRS、WAF の log を触った後 |
+| `make fp-tuner-smoke` | CRS による block から、FP Tuner の proposal、承認、apply、再送、再 import、削除までの確認（LLM は mock） | FP Tuner、CRS、WAF の log を触った後 |
 | `make smoke-extended` | `smoke` + `deployment-smoke` | runtime と deployment docs の両方を触ったとき / release 前 |
 | `make ci-local` | `check` + `smoke` | PR を出す前のローカル基準 |
 | `make ci-local-extended` | `check` + `smoke-extended` | release / packaging 前の強めのローカル確認 |

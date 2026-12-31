@@ -153,7 +153,10 @@ th, td {
   overflow-wrap: anywhere;
 }
 
+/* 見出しの単語は途中で折り返さない。左の列が 1 文字の幅まで縮むのを防ぐ */
 th {
+  word-wrap: normal;
+  overflow-wrap: normal;
   font-weight: 700;
   color: #1a2940;
   background: #eaeef3;

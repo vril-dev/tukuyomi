@@ -72,9 +72,6 @@ FP Tuner v1 が提供するのは、次の 2 つの endpoint です。
   省略したときと `FP Tuner` 画面で event を選んだときは、`matched_rule_id` を
   使います。`event` を自分で書くときは、`rule_id` に `matched_rule_id` の値を
   指定してください。
-- 複数の rule が score を加算したときは、**1 回の proposal で 1 つの rule** を
-  外します。apply しても block される場合は、新しい event からもう一度
-  propose します。
 - **apply しても効果のない proposal は作らず、`422` を返します**。anomaly score を
   判定する rule、request header の phase（`phase:1`）で動く rule、名前に
   rule へ書けない文字を含む variable が該当します。条件の詳細は
@@ -127,6 +124,19 @@ FP Tuner v1 が提供するのは、次の 2 つの endpoint です。
   で **対象 rule の対象 variable だけ** を外しています。
 - `confidence` は provider が返す主観 score です。これだけで自動 apply は
   しません（承認の根拠の 1 つ）。
+
+**承認の前に、除外の効き目を確認できます。** Gateway は LLM に依頼する前に、観測
+された値を含む request を組み立て、除外を加えた rule で検査して、結果を `check` に
+入れます。`FP Tuner` 画面では proposal の上に表示されます。
+
+- 除外を適用すると **通るか、まだ block されるか** が分かります。
+- 同じ値を別の rule も block する場合は、その rule も同じ proposal に加わります。
+  **1 回の承認** でまとめて適用できます。
+- その除外で **新たに通ってしまう攻撃の例** が表示されます。例えば「SQL インジェク
+  ション（常に真の条件）」と出た場合は、その parameter を安全に扱う実装かどうかを
+  確認してから承認してください。
+
+項目の詳細は `docs/operations/fp-tuner-api.ja.md` にあります。
 
 ### 8.3.3　Response（`no_proposal`）
 
@@ -257,7 +267,7 @@ process は要りません。送るのは sanitize した event だけで、LLM 
 
 モデルは、まず既定のままで試してください。架空の request 29 件を 3 回ずつ判断させた
 試験（2026-12-31）では、OpenAI と Claude の 6 モデルとも、攻撃への除外をすべて
-拒否しました。誤検知に除外を提案した割合は、モデルによって 81〜100% です。モデル
+拒否しました。誤検知に除外を提案した割合は、モデルによって 89〜100% です。モデル
 ごとの結果は `docs/operations/fp-tuner-api.ja.md` にあります。LLM の判断は誤る
 ことがあるので、**承認の前に rule の内容を確認する** 運用は変わりません。
 

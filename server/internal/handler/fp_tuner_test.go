@@ -17,7 +17,9 @@ import (
 	"unicode/utf8"
 
 	"github.com/gin-gonic/gin"
+	"tukuyomi/internal/bypassconf"
 	"tukuyomi/internal/config"
+	"tukuyomi/internal/fptunercheck"
 	"tukuyomi/internal/fptunerllm"
 	"tukuyomi/internal/waf"
 )
@@ -1089,7 +1091,9 @@ SecRule REQUEST_HEADERS:X-Note "@contains note" "id:920350,phase:2,pass,log,seve
 SecRule ARGS:own "@streq blocked" "id:100777,phase:2,deny,status:403,log"
 SecRule ARGS:flag "@streq 1" "id:100778,phase:2,pass,nolog,setvar:tx.flag=1"
 SecRule TX:flag "@eq 1" "id:100779,phase:2,deny,status:403,log"
+SecRule ARGS "@contains twice" "id:942350,phase:2,pass,log,severity:CRITICAL,setvar:tx.score=+5"
 SecRule TX:score "@ge 5" "id:949110,phase:2,deny,status:403,log"
+SecRule ARGS "@contains twice" "id:100004,phase:2,deny,status:403,log"
 `),
 	}}, configVersionSourceImport, "", "test waf asset import", 0); err != nil {
 		t.Fatalf("write waf rule assets: %v", err)
@@ -1165,6 +1169,7 @@ SecRule TX:score "@ge 5" "id:949110,phase:2,deny,status:403,log"
 		{"cookie", request{host: "d.example", path: "/search", header: "Cookie", value: "my-pref=union select committee"}, 942190, "REQUEST_COOKIES:my-pref"},
 		{"JSON body", request{host: "e.example", path: "/search", body: `{"items":[{"search-word":"union select committee"}]}`}, 942190, "ARGS:json.items.0.search-word"},
 		{"rule that blocks by itself", request{host: "f.example", path: "/search", query: "own=blocked"}, 100777, "ARGS:own"},
+		{"two rules in one approval", request{host: "h.example", path: "/search", query: "q=twice"}, 942350, "ARGS:q,ctl:ruleRemoveTargetById=100004;ARGS:q"},
 	} {
 		if got := send(tc.in); got != http.StatusForbidden {
 			t.Fatalf("%s: status=%d before the exclusion", tc.name, got)
@@ -1179,8 +1184,12 @@ SecRule TX:score "@ge 5" "id:949110,phase:2,deny,status:403,log"
 		}
 		var proposal fpTunerProposal
 		var approval fpTunerApproval
-		if json.Unmarshal(proposed["proposal"], &proposal) != nil || json.Unmarshal(proposed["approval"], &approval) != nil {
+		var check fptunercheck.Result
+		if json.Unmarshal(proposed["proposal"], &proposal) != nil || json.Unmarshal(proposed["approval"], &approval) != nil || json.Unmarshal(proposed["check"], &check) != nil {
 			t.Fatalf("%s: propose body=%s", tc.name, proposed)
+		}
+		if check.Status != fptunercheck.StatusPasses || len(check.Targets) != strings.Count(proposal.RuleLine, "ruleRemoveTargetById") {
+			t.Fatalf("%s: check=%+v", tc.name, check)
 		}
 		if want := fmt.Sprintf(`"ctl:ruleRemoveTargetById=%d;%s"`, tc.rule, tc.variable); !strings.HasSuffix(proposal.RuleLine, want) {
 			t.Fatalf("%s: rule_line=%q want suffix %q", tc.name, proposal.RuleLine, want)
@@ -1224,6 +1233,25 @@ SecRule TX:score "@ge 5" "id:949110,phase:2,deny,status:403,log"
 			t.Fatalf("%s: propose status=%d body=%s", tc.name, status, body)
 		}
 	}
+	// The check finds the phase of an event entered by hand.
+	manual := map[string]any{"event": map[string]any{
+		"host": "g.example", "path": "/", "rule_id": 913100, "matched_variable": "REQUEST_HEADERS:User-Agent", "matched_value": "scanner",
+	}}
+	if status, body := call(ProposeFPTuning, manual); status != http.StatusUnprocessableEntity || !strings.Contains(string(body["error"]), "request header phase") {
+		t.Fatalf("manual event: status=%d body=%s", status, body)
+	}
+	prevBypass := bypassconf.GetFile()
+	t.Cleanup(func() { bypassconf.SetFile(prevBypass) })
+	bypass, err := bypassconf.Parse("/static/ extra.conf\n")
+	if err != nil {
+		t.Fatal(err)
+	}
+	bypassconf.SetFile(bypass)
+	manual["event"] = map[string]any{"host": "g.example", "path": "/static/x", "rule_id": 942190, "matched_variable": "ARGS:q", "matched_value": "union select x"}
+	if status, body := call(ProposeFPTuning, manual); status != http.StatusUnprocessableEntity || !strings.Contains(string(body["error"]), "bypass entry") {
+		t.Fatalf("bypassed path: status=%d body=%s", status, body)
+	}
+
 	rec := httptest.NewRecorder()
 	c, _ := gin.CreateTestContext(rec)
 	c.Request = httptest.NewRequest(http.MethodGet, "/?limit=3", nil)
@@ -1291,6 +1319,34 @@ func TestRequestFPTunerProposalSelectsTheProvider(t *testing.T) {
 		result, _, err = buildFPTunerProposeResult(event, "tukuyomi.conf")
 		if err != nil || result.Proposal != nil || result.NoProposal == nil || result.NoProposal.Reason != "attack" {
 			t.Fatalf("provider %q: result=%+v err=%v", provider, result, err)
+		}
+	}
+}
+
+func TestFPTunerRuleLineTargets(t *testing.T) {
+	event := normalizeFPTunerEventInput(fpTunerEventInput{Host: "a.example", Scheme: "http", Path: "/s", RuleID: 942100, MatchedVariable: "ARGS:q"})
+	extra := []fptunercheck.Target{{RuleID: 100004, Variable: "ARGS_GET:q"}, {RuleID: 942190, Variable: "ARGS:q"}}
+	line := buildFPTunerRuleLine(event, extra...)
+	parsed, err := parseFPTunerRuleLine(line)
+	if err != nil || len(parsed.Targets) != 3 || parsed.Targets[1] != extra[0] || parsed.Targets[2] != extra[1] {
+		t.Fatalf("line=%q parsed=%+v err=%v", line, parsed, err)
+	}
+	// Only the Gateway adds rules: a provider may name the observed one alone.
+	if err := validateFPTunerProposalBinding(parsed, event); err == nil {
+		t.Fatal("a provider rule with further targets was accepted")
+	}
+	for name, actions := range map[string]string{
+		"other action":    "ctl:ruleRemoveTargetById=1;ARGS:q,deny",
+		"rule removal":    "ctl:ruleRemoveById=1",
+		"engine off":      "ctl:ruleRemoveTargetById=1;ARGS:q,ctl:ruleEngine=Off",
+		"evaluation rule": "ctl:ruleRemoveTargetById=1;ARGS:q,ctl:ruleRemoveTargetById=949110;ARGS:q",
+		"space":           "ctl:ruleRemoveTargetById=1;ARGS:q, ctl:ruleRemoveTargetById=2;ARGS:q",
+		"trailing comma":  "ctl:ruleRemoveTargetById=1;ARGS:q,",
+		"too many":        strings.Repeat("ctl:ruleRemoveTargetById=1;ARGS:q,", fptunercheck.MaxTargets) + "ctl:ruleRemoveTargetById=2;ARGS:q",
+	} {
+		bad := strings.Replace(buildFPTunerRuleLine(event), "ctl:ruleRemoveTargetById=942100;ARGS:q", actions, 1)
+		if err := validateFPTunerRuleLine(bad); err == nil {
+			t.Errorf("%s was accepted: %q", name, bad)
 		}
 	}
 }

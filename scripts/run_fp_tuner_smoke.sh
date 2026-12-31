@@ -296,7 +296,7 @@ for provider in ${FP_TUNER_SMOKE_PROVIDERS}; do
   expect_status "false positive before the exclusion" 403 "${host}" "${path}" "${argument}" "${phrase}"
   code="$(api /fp-tuner/propose "${latest}" "${response}")"
   if [[ "${code}" != "200" ]] || ! jq -e --arg target "ctl:ruleRemoveTargetById=942190;ARGS:${argument}" \
-    '.input.rule_id == 942190 and (.proposal.rule_line | contains($target)) and (.approval.token | length > 0)' "${response}" >/dev/null; then
+    '.input.rule_id == 942190 and (.proposal.rule_line | contains($target)) and (.approval.token | length > 0) and .check.status == "passes"' "${response}" >/dev/null; then
     fail "propose: status=${code} $(cat "${response}")"
   fi
   for simulate in true false; do

@@ -23,6 +23,18 @@ type FPTunerProposal = {
   rule_line: string;
 };
 
+type ExclusionTarget = {
+  rule_id: number;
+  matched_variable: string;
+};
+
+type ExclusionCheck = {
+  status: "passes" | "still_blocked" | "not_reproduced" | "unavailable";
+  excluded: ExclusionTarget[];
+  blocked_by?: ExclusionTarget;
+  newly_allowed_attacks?: string[];
+};
+
 type ProposeResponse = {
   ok?: boolean;
   contract_version?: string;
@@ -34,6 +46,7 @@ type ProposeResponse = {
     token?: string;
   };
   proposal?: FPTunerProposal | null;
+  check?: ExclusionCheck | null;
   no_proposal?: {
     decision?: string;
     reason?: string;
@@ -546,6 +559,8 @@ export default function FPTunerPanel() {
           </div>
         )}
 
+        {proposal && proposeResult?.check && <ExclusionCheckResult check={proposeResult.check} />}
+
         {proposal && (
           <div className="grid gap-2">
             <Field label="id" value={proposal.id || ""} onChange={(v) => updateProposal("id", v)} />
@@ -635,6 +650,46 @@ export default function FPTunerPanel() {
       {selectedAudit ? (
         <FPTunerAuditDetailModal entry={selectedAudit} onClose={() => setSelectedAudit(null)} />
       ) : null}
+    </div>
+  );
+}
+
+function ExclusionCheckResult({ check }: { check: ExclusionCheck }) {
+  const { tx } = useI18n();
+  const formatTarget = (target: ExclusionTarget) =>
+    target.matched_variable ? `${target.rule_id} (${target.matched_variable})` : String(target.rule_id);
+  const passes = check.status === "passes";
+  return (
+    <div
+      className={`rounded border p-3 text-xs space-y-1 ${
+        passes ? "border-green-300 bg-green-50 text-green-900" : "border-amber-300 bg-amber-50 text-amber-900"
+      }`}
+    >
+      <div className="font-medium">{tx("Check on the current rules")}</div>
+      {passes && <div>{tx("With this exclusion, the observed value passes.")}</div>}
+      {check.status === "still_blocked" && check.blocked_by && (
+        <div>
+          {tx("With this exclusion, rule {rule} still blocks the observed value. After you apply it, propose again from the new event.", {
+            rule: formatTarget(check.blocked_by),
+          })}
+        </div>
+      )}
+      {check.status === "not_reproduced" && (
+        <div>{tx("The observed value alone was not blocked, so the effect of the exclusion is unknown. The log may hold a shortened or hidden value.")}</div>
+      )}
+      {check.status === "unavailable" && (
+        <div>{tx("The effect of the exclusion could not be checked for this event.")}</div>
+      )}
+      <div>
+        {tx("Excluded rules")}: {check.excluded.map(formatTarget).join(", ")}
+      </div>
+      {check.newly_allowed_attacks && check.newly_allowed_attacks.length > 0 && (
+        <div className="rounded border border-red-300 bg-red-50 p-2 text-red-900">
+          {tx("These sample attacks are blocked now and would pass in this variable: {attacks}", {
+            attacks: check.newly_allowed_attacks.map((name) => tx(name)).join(", "),
+          })}
+        </div>
+      )}
     </div>
   );
 }

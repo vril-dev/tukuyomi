@@ -72,9 +72,6 @@ Notes:
   score. When `event` is omitted, or picked on the `FP Tuner` screen,
   `matched_rule_id` is used. When you write the `event` yourself, set
   `rule_id` to the value of `matched_rule_id`.
-- When several rules added to the score, **one proposal excludes one
-  rule**. If the request is still blocked after apply, propose again from
-  the new event.
 - **A proposal that would have no effect is not made; the answer is
   `422`.** This applies to a rule that evaluates the anomaly score, a rule
   of the request header phase (`phase:1`), and a variable whose name has
@@ -129,6 +126,20 @@ Key points:
   the targeted rule**.
 - `confidence` is a subjective score from the provider. It alone never
   triggers an automatic apply (it is a piece of supporting evidence).
+
+**You can see the effect before you approve.** Before it asks the LLM, the
+Gateway builds a request with the observed value, inspects it with the
+exclusion added to the rules, and puts the result in `check`. The `FP Tuner`
+screen shows it above the proposal.
+
+- It says whether the value **passes or is still blocked** with the exclusion.
+- When other rules block the same value too, they join the same proposal, so
+  **one approval** covers them all.
+- It names **sample attacks that would newly pass**. If it shows "SQL
+  injection: always true", for example, make sure that the application handles
+  the parameter safely before you approve.
+
+`docs/operations/fp-tuner-api.md` describes the fields.
 
 ### 8.3.3 Response (`no_proposal`)
 
@@ -263,7 +274,7 @@ rule from the event**, so a rule written by an LLM is never applied.
 
 Start with the default model. In a test on 2026-12-31 with 29 made-up requests,
 judged three times each, all six models of OpenAI and Claude refused every
-exclusion for an attack. They proposed an exclusion for 81 to 100% of the false
+exclusion for an attack. They proposed an exclusion for 89 to 100% of the false
 positives, depending on the model. `docs/operations/fp-tuner-api.md` has the
 results by model. An LLM can be wrong, so **check the rule before you approve
 it**, as before.

@@ -36,10 +36,11 @@ Notes:
 - Unknown fields are rejected.
 - The exclusion is for the rule that detected the request. With CRS, the `rule_id` of a `waf_block` event is `949110`, the rule that evaluates the anomaly score. When `event` is omitted, or picked on the `FP Tuner` screen, `matched_rule_id` is used instead. When you write the `event` yourself, set `rule_id` to the value of `matched_rule_id`.
 - `rule_phase` is optional. It takes the value of `matched_rule_phase` of the event.
-- When several rules added to the score, one proposal excludes one rule. If the request is still blocked after apply, propose again from the new event.
 - An exclusion that would have no effect is not proposed. The answer is `422` in these cases:
   - `rule_id` is a rule that evaluates the anomaly score, such as `949110`. Events recorded by v1.8.1 or earlier have no `matched_rule_id`, so blocks by CRS in them fall under this case.
   - The rule runs in the request header phase (`phase:1`). The CRS rules of this phase run before an exclusion in `tukuyomi.conf`.
+  - The path is in `Bypass Rules`. The base rules do not inspect it.
+  - The same rule still blocks the observed value with the exclusion.
   - The name in `matched_variable` has characters that a rule cannot carry. Letters, digits and `_ . : ! - [ ]` are allowed.
 - The provider is expected to either return one safe scoped Coraza exclusion proposal or an explicit `no_proposal`.
 
@@ -81,6 +82,30 @@ Notes:
 
 Notes:
 - `approval.required=true` means non-simulated apply requires `approval_token`.
+- `check` is what the Gateway found when it tried the exclusion on the current rules.
+
+#### Check of the exclusion (`check`)
+
+Before it asks the LLM, the Gateway builds a request with the observed value and inspects it with the exclusion added to the current rules. The check stays inside the Gateway. It changes neither the active rules nor the log.
+
+```json
+"check": {
+  "status": "passes",
+  "excluded": [
+    { "rule_id": 942100, "matched_variable": "ARGS:q" },
+    { "rule_id": 100004, "matched_variable": "ARGS:q" }
+  ],
+  "newly_allowed_attacks": ["SQL injection: always true"]
+}
+```
+
+- `excluded`: what the exclusion covers. When other rules block the same value in the same variable too, they are added to the same proposal (5 at most), so one approval covers them all.
+- `status` is one of these:
+  - `passes`: the observed value passes with the exclusion.
+  - `still_blocked`: a rule still blocks it, such as one that inspects another variable. `blocked_by` holds that rule. After you apply the exclusion, propose again from the new event.
+  - `not_reproduced`: the observed value alone was not blocked, so the effect is unknown. This happens when the log holds a shortened value, or when `observability.request_log.matched_values` is off and hides it.
+  - `unavailable`: this event cannot be checked.
+- `newly_allowed_attacks`: sample attacks that are blocked now and would pass in the same variable with the exclusion. Nine typical ones are tried. An empty list does not guarantee that no other attack passes.
 
 ### Response (`no_proposal`)
 
@@ -193,7 +218,7 @@ These settings are in the `fp_tuner` block of DB `app_config`. Set them on the `
 With `claude` or `openai` in `fp_tuner.provider`, the Gateway connects to the API of the LLM itself. No other process is needed.
 
 - Only the sanitized event is sent. With `openai`, the request asks OpenAI not to store the response.
-- The LLM is asked only whether an exclusion is justified and why. The Gateway builds the exclusion rule from the observed event.
+- The LLM is asked only whether an exclusion is justified and why. When the exclusion covers further rules, their IDs are sent too. The Gateway builds the exclusion rule from the observed event.
 - A failed connection, HTTP `408`, `429` and `5xx`, and a malformed answer are retried once.
 - When the LLM refuses to answer or stops before the end of the answer, propose returns `502` with the reason.
 
@@ -203,12 +228,12 @@ On 2026-12-31, the built-in providers judged 29 made-up requests that match CRS 
 
 | Model | Exclusion proposed for a false positive | Exclusion refused for an attack | Median response time |
 | --- | --- | --- | --- |
-| `claude-sonnet-5-6` | 36 / 36 | 51 / 51 | 2.4 s |
-| `claude-opus-5-6` | 36 / 36 | 51 / 51 | 2.9 s |
-| `gpt-6.2-sol` | 35 / 36 | 51 / 51 | 1.8 s |
-| `claude-haiku-5-5` | 34 / 36 | 51 / 51 | 2.0 s |
-| `gpt-6.3-astra` | 33 / 36 | 51 / 51 | 3.6 s |
-| `gpt-6-luna` | 29 / 36 | 51 / 51 | 1.1 s |
+| `claude-sonnet-5-6` | 36 / 36 | 51 / 51 | 3.0 s |
+| `gpt-6.3-astra` | 36 / 36 | 51 / 51 | 4.3 s |
+| `claude-opus-5-6` | 35 / 36 | 51 / 51 | 3.3 s |
+| `claude-haiku-5-5` | 34 / 36 | 51 / 51 | 2.4 s |
+| `gpt-6.2-sol` | 32 / 36 | 51 / 51 | 2.2 s |
+| `gpt-6-luna` | 32 / 36 | 51 / 51 | 1.4 s |
 
 Use the table as a guide when you choose a model. Results vary with the requests and with updates of the models. An LLM can be wrong, so keep `fp_tuner.require_approval` at `true` and check the exclusion rule before you apply it.
 

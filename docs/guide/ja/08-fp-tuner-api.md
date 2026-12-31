@@ -2,9 +2,9 @@
 
 第7章では operator が **手で** WAF 誤検知を tune するフローを扱いました。
 本章では、tukuyomi が提供する **FP Tuner（False-Positive Tuner）** を扱います。
-FP Tuner は、観測された WAF block event に対して、**安全に scope された
-Coraza exclusion rule** を AI provider に提案させ、operator の承認のもとで
-適用する仕組みです。
+FP Tuner は、観測された WAF block event が誤検知かどうかを AI provider に
+判断させ、**安全に scope された Coraza exclusion rule** を Gateway が組み立て、
+operator の承認のもとで適用する仕組みです。
 
 ![FP Tuner 画面](../../images/ui-samples/10-fp-tuner.png)
 
@@ -24,10 +24,11 @@ OpenAI / Claude との接続の設定、独自の provider をつなぐ command 
 FP Tuner は、
 
 - 観測された block event を入力として渡す
-- AI provider に **scoped exclusion rule の draft** を作らせる
+- AI provider が誤検知かどうかを判断し、Gateway が **scoped exclusion rule** を
+  組み立てて、効き目を確かめる
 - operator が **承認** したうえで、`tukuyomi.conf` に apply する
 
-という 3 ステップに圧縮します。AI が単独で rule を書き換えることはなく、
+という 3 ステップに圧縮します。AI が rule を書いたり、書き換えたりすることはなく、
 **承認なしの apply は本番反映できない** のが基本契約です。
 
 ## 8.2　Endpoints
@@ -37,8 +38,8 @@ FP Tuner v1 が提供するのは、次の 2 つの endpoint です。
 - `POST /tukuyomi-api/fp-tuner/propose`
 - `POST /tukuyomi-api/fp-tuner/apply`
 
-`propose` は AI provider に proposal を作らせる、`apply` はそれを実環境に
-適用する、という分担です。
+`propose` は AI provider の判断をもとに proposal を作る、`apply` はそれを
+実環境に適用する、という分担です。
 
 ## 8.3　Propose
 
@@ -389,8 +390,8 @@ approval token）に従います。**FP Tuner の安全境界は provider 種別
 
 ## 8.9　ここまでの整理
 
-- FP Tuner は **AI が誤検知の exclusion 案を作り、operator が承認して
-  apply する** 仕組み。
+- FP Tuner は **AI が誤検知かどうかを判断し、Gateway が exclusion rule を
+  組み立てて試し、operator が承認して apply する** 仕組み。
 - propose / apply の 2 endpoint は **strict allow-list / approval token /
   audit ログ** で守る。
 - OpenAI と Claude には Gateway が直接つながり、独自の provider にも差し替え

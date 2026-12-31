@@ -39,6 +39,27 @@ Runtime Apps, database operations, IoT / Edge device enrollment, and more.
   - Built from the same guide and formatted for Kindle. Buying it helps support
     the project.
 
+## AI-Assisted False-Positive Tuning
+
+FP Tuner turns a request that the WAF blocked by mistake into a narrow exclusion.
+Choose OpenAI or Claude on the `Settings` screen and enter an API key, or connect a
+system of your own.
+
+- The AI judges whether the block is a false positive. It never writes a rule:
+  the Gateway builds the exclusion for one host, path and argument.
+- Before you approve, the Gateway tries the exclusion on the current rules. You see
+  whether the request passes, and which sample attacks would pass with it.
+- By default, nothing is applied without your approval. Proposals and changes are in
+  the audit log.
+- Common forms of tokens, email addresses and card numbers are masked before the event
+  is sent. The value of a field named like a credential, such as `password`, is never
+  sent.
+
+![FP Tuner](docs/images/ui-samples/10-fp-tuner.png)
+
+See [docs/operations/fp-tuner-api.md](docs/operations/fp-tuner-api.md) for the
+settings and for test results by model.
+
 ## IoT / Edge Device Enrollment
 
 The Gateway includes an optional IoT / Edge mode for deployments that need a

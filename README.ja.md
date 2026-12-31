@@ -34,6 +34,19 @@ Coraza + CRS WAF 搭載のリバースプロキシ／API Gateway
   - [Amazon の『tukuyomi 運用ガイド』](https://www.amazon.co.jp/dp/B0HVZZFMYB)
   - 同じガイドを Kindle 向けに整えたものです。ご購入いただくと、プロジェクトの応援になります。
 
+## AI を使った誤検知チューニング
+
+FP Tuner は、WAF が誤ってブロックしたリクエストから、範囲を絞った除外ルールを作ります。`Settings` 画面で OpenAI か Claude を選び、API キーを入れると使えます。自分で用意したシステムにもつなげられます。
+
+- AI は、誤検知かどうかを判断します。ルールは書きません。1 つのホスト、パス、引数に絞った除外ルールを、Gateway が組み立てます。
+- 承認の前に、Gateway が現在のルールで除外を試します。リクエストが通るかどうかと、除外によって通るようになる攻撃の例を、画面で確かめられます。
+- 既定では、承認するまで適用しません。提案も適用も、監査ログに残ります。
+- 代表的な形式のトークン、メールアドレス、カード番号は、伏せてから送ります。`password` のように認証情報を表す名前の項目は、値を送りません。
+
+![FP Tuner](docs/images/ui-samples/10-fp-tuner.png)
+
+設定の方法とモデルごとの試験結果は、[docs/operations/fp-tuner-api.ja.md](docs/operations/fp-tuner-api.ja.md) を参照してください。
+
 ## IoT／Edge デバイス登録
 
 Gateway には、Tukuyomi Center で承認されたローカルのデバイス識別子を必須とする IoT／Edge 配備向けのオプションモードがあります。Center が登録トークンを発行し、Gateway が Ed25519 のデバイス識別子を生成して署名付きの登録申請を送信し、Center 側でオペレーターが承認します。IoT／Edge モードでは、Gateway が Center から `approved` のデバイスステータスを取得するまで、公開プロキシのトラフィックはロックされたままです。承認後は、ステータス更新時にリビジョンが変化したタイミングで、Gateway がマスク済みの設定スナップショットに署名して Center へ送信します。

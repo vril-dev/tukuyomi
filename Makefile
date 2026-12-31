@@ -91,7 +91,7 @@ export PUID GUID CORAZA_PORT HOST_CORAZA_PORT WAF_LISTEN_PORT WAF_ADMIN_USERNAME
 	compose-config compose-config-mysql compose-config-scheduled-tasks compose-up compose-up-scheduled-tasks compose-down mysql-up mysql-down \
 	preset-list preset-apply preset-check preset-check-minimal \
 	migrate-proxy-config migrate-proxy-config-check \
-	smoke workspace-smoke smoke-extended binary-deployment-smoke container-deployment-smoke deployment-smoke release-binary-smoke http3-public-entry-smoke bench bench-proxy bench-waf bench-full gotestwaf workspace-gotestwaf \
+	smoke workspace-smoke smoke-extended fp-tuner-smoke binary-deployment-smoke container-deployment-smoke deployment-smoke release-binary-smoke http3-public-entry-smoke bench bench-proxy bench-waf bench-full gotestwaf workspace-gotestwaf \
 	check ci-local ci-local-extended clean
 
 help:
@@ -181,6 +181,8 @@ help:
 	@echo "  make migrate-proxy-config-check Validate proxy config file"
 	@echo "  make smoke                      Run embedded UI + proxy-rules smoke checks"
 	@echo "  make smoke-extended             Run smoke + deployment-smoke"
+	@echo "  make fp-tuner-smoke             Run FP Tuner end to end with CRS and a mock LLM"
+	@echo "    - optional: FP_TUNER_SMOKE_LIVE=1 with the provider keys uses the real LLM"
 	@echo "  make binary-deployment-smoke    Validate docs/build binary deployment flow"
 	@echo "  make container-deployment-smoke Validate docs/build container deployment flow"
 	@echo "  make deployment-smoke           Run binary + container deployment smokes"
@@ -803,6 +805,9 @@ workspace-smoke: $(if $(TUKUYOMI_TEST_WORKSPACE),db-import crs-install)
 	$(WORKSPACE_ONLY)
 	PUID="$(PUID)" GUID="$(GUID)" CORAZA_PORT="$(HOST_CORAZA_PORT)" WAF_LISTEN_PORT="$(WAF_LISTEN_PORT)" TUKUYOMI_ADMIN_BOOTSTRAP_USERNAME="$(TUKUYOMI_ADMIN_BOOTSTRAP_USERNAME)" TUKUYOMI_ADMIN_BOOTSTRAP_PASSWORD="$(TUKUYOMI_ADMIN_BOOTSTRAP_PASSWORD)" docker compose up -d --build coraza >/dev/null
 	HOST_CORAZA_PORT="$(HOST_CORAZA_PORT)" WAF_LISTEN_PORT="$(WAF_LISTEN_PORT)" WAF_ADMIN_USERNAME="$(WAF_ADMIN_USERNAME)" WAF_ADMIN_PASSWORD="$(WAF_ADMIN_PASSWORD)" PROTECTED_HOST="$(PROTECTED_HOST)" PROXY_ECHO_PORT="18080" PROXY_ECHO_URL="http://host.docker.internal:18080" ./scripts/ci_proxy_admin_smoke.sh
+
+fp-tuner-smoke:
+	./scripts/run_fp_tuner_smoke.sh
 
 binary-deployment-smoke:
 	./scripts/run_binary_deployment_smoke.sh

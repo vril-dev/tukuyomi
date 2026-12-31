@@ -26,6 +26,7 @@ export type FPTunerAuditDetail = {
 export function formatFPTunerAuditAction(event: string | undefined): string {
   switch (String(event ?? "").trim()) {
     case "fp_tuner_propose":
+    case "fp_tuner_propose_error":
       return translateCurrent("propose");
     case "fp_tuner_apply_simulate":
     case "fp_tuner_apply_success":
@@ -50,6 +51,7 @@ export function formatFPTunerAuditStatus(event: string | undefined): string {
       return translateCurrent("duplicate");
     case "fp_tuner_apply_denied":
       return translateCurrent("denied");
+    case "fp_tuner_propose_error":
     case "fp_tuner_apply_error":
       return translateCurrent("error");
     default:

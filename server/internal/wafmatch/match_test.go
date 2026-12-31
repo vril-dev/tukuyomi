@@ -170,6 +170,40 @@ func TestSelectPrimary(t *testing.T) {
 	})
 }
 
+func TestSelectPrimaryNamesTheDetectingRule(t *testing.T) {
+	match := func(ruleID int, severity, variable, key, value string) waf.Match {
+		return waf.Match{RuleID: ruleID, Severity: severity, Phase: "request_body", MatchedData: []waf.MatchData{{Variable: variable, Key: key, Value: value}}}
+	}
+	setup := match(901340, "unknown", "REQBODY_PROCESSOR", "", "JSON")
+	evaluation := match(949110, "unknown", "TX", "blocking_inbound_anomaly_score", "5")
+	filename := match(930130, "critical", "REQUEST_FILENAME", "", "/.env")
+	argument := match(942190, "critical", "ARGS", "q", "union select")
+	header := match(920350, "warning", "REQUEST_HEADERS", "Host", "127.0.0.1")
+	own := match(100004, "unknown", "REQUEST_URI", "", "/?q=1")
+
+	for _, tc := range []struct {
+		name         string
+		matches      []waf.Match
+		interruption int
+		rule         int
+		variable     string
+	}{
+		{"a rule without a severity does not detect", []waf.Match{setup, filename, evaluation}, 949110, 930130, "REQUEST_FILENAME"},
+		{"strongest signal of the scoring rules", []waf.Match{setup, header, argument, evaluation}, 949110, 942190, "ARGS:q"},
+		{"rule that blocks by itself", []waf.Match{setup, argument, own}, 100004, 100004, "REQUEST_URI"},
+		{"nothing but the state of the transaction", []waf.Match{setup, evaluation}, 949110, 0, "REQBODY_PROCESSOR"},
+		{"blocked by a rule on TX", []waf.Match{header, match(100779, "unknown", "TX", "flag", "1")}, 100779, 0, "REQUEST_HEADERS:Host"},
+	} {
+		got, ok := SelectPrimary(tc.matches, tc.interruption, 2048)
+		if !ok || got.RuleID != tc.rule || got.Variable != tc.variable {
+			t.Errorf("%s: got %+v want rule %d on %s", tc.name, got, tc.rule, tc.variable)
+		}
+		if wantPhase := map[bool]string{true: "request_body"}[tc.rule > 0]; got.RulePhase != wantPhase {
+			t.Errorf("%s: phase=%q want=%q", tc.name, got.RulePhase, wantPhase)
+		}
+	}
+}
+
 func TestSelectPrimaryClampsValue(t *testing.T) {
 	got, ok := SelectPrimary([]waf.Match{
 		{

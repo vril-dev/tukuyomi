@@ -9,7 +9,9 @@
 どちらもホストの `HOST_CORAZA_PORT`（既定 `19090`）と、試験用アップストリームの `18080` を使います。この 2 つのポートを空けておいてください。
 
 `make smoke` と `make ci-local` は、その DB に、環境変数 `WAF_ADMIN_PASSWORD` のパスワードで管理者 `admin` を作ります。12 文字以上の好きなパスワードを設定してください。
-チェックアウトの環境にサインインするスクリプト（FP tuner の試験、PHP-FPM と PSGI の実行環境の操作）には、その環境の管理者のパスワードを同じ変数で渡します。`make setup` がランダムなパスワードで作った場合は、先に `make compose-up` で起動して、管理画面でパスワードを変更してください。
+チェックアウトの環境にサインインするスクリプト（PHP-FPM と PSGI の実行環境の操作）には、その環境の管理者のパスワードを同じ変数で渡します。`make setup` がランダムなパスワードで作った場合は、先に `make compose-up` で起動して、管理画面でパスワードを変更してください。
+
+`make fp-tuner-smoke` も専用の DB を使います。`127.0.0.1` のポート `19089`、`18087`、`18088` と、試験用アップストリームの `18086` を使います。
 
 | コマンド | 主目的 | 使いどころ |
 | --- | --- | --- |
@@ -17,6 +19,7 @@
 | `make deployment-smoke` | `docs/build` に書いた binary 配置と sample container 手順の再現（systemd の unit は起動しない） | `docs/build`、packaging、runtime layout を変更した後 |
 | `make release-binary-smoke` | 公開 tarball を build / extract し、bundle local の Docker smoke を実行 | binary artifact を公開する前 |
 | `make http3-public-entry-smoke` | built-in HTTPS + HTTP/3 listener を live runtime で確認 | TLS/HTTP/3 listener を変更した後、または direct H3 ingress を案内する前 |
+| `make fp-tuner-smoke` | CRS によるブロックから、FP Tuner の除外案の作成、承認、適用、再送までの確認（LLM はモック） | FP Tuner、CRS、WAF のログを変更した後 |
 | `make smoke-extended` | `smoke` + `deployment-smoke` | runtime と deployment docs の両方を変更した時、または release 前 |
 | `make ci-local` | `check` + `smoke` | PR を出す前のローカル基準 |
 | `make ci-local-extended` | `check` + `smoke-extended` | release / packaging 前の強めのローカル確認 |

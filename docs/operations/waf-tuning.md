@@ -6,7 +6,7 @@ This document describes practical operating steps to safely reduce false positiv
 
 ## 1. Collect Evidence First
 
-1. Retrieve logs through the admin API and identify the `rule_id` and `path`.
+1. Retrieve logs through the admin API and identify the `rule_id` and `path`. With CRS, the `rule_id` of a `waf_block` event is `949110`, the rule that evaluates the anomaly score. The rule to mitigate is `matched_rule_id`, the one that detected the request.
 2. Trace the same `req_id` through `/tukuyomi-api/logs/read?src=waf&req_id=<id>` and narrow the client conditions (IP/UA/query).
 3. Always keep a reproducible HTTP request (curl or E2E).
 

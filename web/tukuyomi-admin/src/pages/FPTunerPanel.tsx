@@ -23,6 +23,19 @@ type FPTunerProposal = {
   rule_line: string;
 };
 
+type ExclusionTarget = {
+  rule_id: number;
+  matched_variable: string;
+};
+
+type ExclusionCheck = {
+  status: "passes" | "still_blocked" | "not_reproduced" | "unavailable";
+  excluded: ExclusionTarget[];
+  blocked_by?: ExclusionTarget;
+  newly_allowed_attacks?: string[];
+  attacks_tried: boolean;
+};
+
 type ProposeResponse = {
   ok?: boolean;
   contract_version?: string;
@@ -34,6 +47,7 @@ type ProposeResponse = {
     token?: string;
   };
   proposal?: FPTunerProposal | null;
+  check?: ExclusionCheck | null;
   no_proposal?: {
     decision?: string;
     reason?: string;
@@ -60,6 +74,7 @@ type EventInput = {
   path: string;
   query: string;
   rule_id: string;
+  rule_phase: string;
   status: string;
   matched_variable: string;
   matched_value: string;
@@ -76,6 +91,7 @@ type WAFLogLine = {
   original_query?: string;
   rewritten_query?: string;
   rule_id?: string | number;
+  matched_rule_phase?: string;
   status?: string | number;
   matched_variable?: string;
   matched_value?: string;
@@ -98,6 +114,7 @@ const defaultEvent: EventInput = {
   path: "",
   query: "",
   rule_id: "",
+  rule_phase: "",
   status: "403",
   matched_variable: "",
   matched_value: "",
@@ -231,6 +248,7 @@ export default function FPTunerPanel() {
       path: toStringField(line.path, ""),
       query: toStringField(line.original_query, toStringField(line.rewritten_query, "")),
       rule_id: toOptionalIntString(line.rule_id),
+      rule_phase: toStringField(line.matched_rule_phase, ""),
       status: toIntString(line.status, 403),
       matched_variable: toStringField(line.matched_variable, ""),
       matched_value: toStringField(line.matched_value, ""),
@@ -240,6 +258,11 @@ export default function FPTunerPanel() {
   async function onPropose() {
     setError(null);
     setApplyResult(null);
+    // An error must not leave the proposal of another event to approve.
+    setProposeResult(null);
+    setProposal(null);
+    setApprovalRequired(false);
+    setApprovalToken("");
     setProposing(true);
     try {
       const payload: Record<string, unknown> = {
@@ -255,6 +278,7 @@ export default function FPTunerPanel() {
           path: eventInput.path.trim(),
           query: eventInput.query.trim(),
           rule_id: parseInt(eventInput.rule_id, 10) || 0,
+          ...(eventInput.rule_phase ? { rule_phase: eventInput.rule_phase } : {}),
           status: parseInt(eventInput.status, 10) || 403,
           matched_variable: eventInput.matched_variable.trim(),
           matched_value: eventInput.matched_value,
@@ -463,7 +487,7 @@ export default function FPTunerPanel() {
               <Field label="host" value={eventInput.host} onChange={(v) => updateEvent("host", v)} />
               <Field label="path" value={eventInput.path} onChange={(v) => updateEvent("path", v)} />
               <Field label="query" value={eventInput.query} onChange={(v) => updateEvent("query", v)} />
-              <Field label="rule_id" value={eventInput.rule_id} onChange={(v) => updateEvent("rule_id", v)} />
+              <Field label="rule_id" value={eventInput.rule_id} onChange={(v) => setEventInput((prev) => ({ ...prev, rule_id: v, rule_phase: "" }))} />
               <Field label="status" value={eventInput.status} onChange={(v) => updateEvent("status", v)} />
               <Field label="matched_variable" value={eventInput.matched_variable} onChange={(v) => updateEvent("matched_variable", v)} />
               <label className="text-xs text-neutral-600 block sm:col-span-2">
@@ -539,6 +563,15 @@ export default function FPTunerPanel() {
               <div className="text-xs">{tx("Confidence")}: {String(proposeResult.no_proposal.confidence)}</div>
             )}
           </div>
+        )}
+
+        {proposal && proposeResult?.check && (
+          <ExclusionCheckResult
+            check={proposeResult.check}
+            edited={proposal.rule_line !== proposeResult.proposal?.rule_line}
+            host={String(proposeResult.input?.host ?? "")}
+            path={String(proposeResult.input?.path ?? "")}
+          />
         )}
 
         {proposal && (
@@ -630,6 +663,72 @@ export default function FPTunerPanel() {
       {selectedAudit ? (
         <FPTunerAuditDetailModal entry={selectedAudit} onClose={() => setSelectedAudit(null)} />
       ) : null}
+    </div>
+  );
+}
+
+function ExclusionCheckResult({
+  check,
+  edited,
+  host,
+  path,
+}: {
+  check: ExclusionCheck;
+  edited: boolean;
+  host: string;
+  path: string;
+}) {
+  const { tx } = useI18n();
+  if (edited) {
+    return (
+      <div role="status" className="rounded border border-amber-300 bg-amber-50 p-3 text-xs text-amber-900">
+        {tx("The rule was edited after the check, so its effect is unknown.")}
+      </div>
+    );
+  }
+  const formatTarget = (target: ExclusionTarget) =>
+    target.matched_variable ? `${target.rule_id} (${target.matched_variable})` : String(target.rule_id);
+  const passes = check.status === "passes";
+  return (
+    <div
+      role="status"
+      className={`rounded border p-3 text-xs space-y-1 ${
+        passes ? "border-green-300 bg-green-50 text-green-900" : "border-amber-300 bg-amber-50 text-amber-900"
+      }`}
+    >
+      <div className="font-medium">{tx("Check on the current rules")}</div>
+      {passes && <div>{tx("With this exclusion, the observed value passes.")}</div>}
+      {check.status === "still_blocked" && check.blocked_by && (
+        <div>
+          {tx("With this exclusion, rule {rule} still blocks the observed value. After you apply it, propose again from the new event.", {
+            rule: formatTarget(check.blocked_by),
+          })}
+        </div>
+      )}
+      {check.status === "not_reproduced" && (
+        <div>{tx("The observed value alone was not blocked, so the effect of the exclusion is unknown. The log may hold a shortened or hidden value.")}</div>
+      )}
+      {check.status === "unavailable" && (
+        <div>{tx("The effect of the exclusion could not be checked for this event.")}</div>
+      )}
+      <div>
+        {tx("Excluded rules")}: {check.excluded.map(formatTarget).join(", ")}
+      </div>
+      <div>
+        {path === "/"
+          ? tx("Scope: every path of {host}", { host })
+          : tx("Scope: every path of {host} that begins with {path}", { host, path })}
+      </div>
+      {!check.attacks_tried && (passes || check.status === "still_blocked") && (
+        <div>{tx("No sample attacks were tried, because this variable holds the whole path or query.")}</div>
+      )}
+      {check.newly_allowed_attacks && check.newly_allowed_attacks.length > 0 && (
+        <div className="rounded border border-red-300 bg-red-50 p-2 text-red-900">
+          {tx("These sample attacks are blocked now and would pass in this variable: {attacks}", {
+            attacks: check.newly_allowed_attacks.map((name) => tx(name)).join(", "),
+          })}
+        </div>
+      )}
     </div>
   );
 }

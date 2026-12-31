@@ -8,10 +8,10 @@ Coraza exclusion rule** を AI provider に提案させ、operator の承認の�
 
 ![FP Tuner 画面](../../images/ui-samples/10-fp-tuner.png)
 
-本章で扱うのは v1 の API contract です。HTTP provider 経由の Coraza
-false-positive exclusion tuning flow について、Propose と Apply の 2 つの
-endpoint、approval token、audit、関連設定、OpenAI / Claude Messages 互換の
-command provider までをまとめます。
+本章で扱うのは v1 の API contract です。Coraza の false-positive exclusion tuning
+flow について、Propose と Apply の 2 つの endpoint、approval token、audit、
+OpenAI / Claude との接続の設定、独自の provider をつなぐ command provider までを
+まとめます。
 
 ## 8.1　なぜ FP Tuner が要るのか
 
@@ -67,6 +67,15 @@ FP Tuner v1 が提供するのは、次の 2 つの endpoint です。
 - `event` は **optional** です。省略した場合、server は DB `waf_events`
   から最新の `waf_block` event を探します。
 - **unknown field は reject** されます。
+- 除外の対象は、request を **検知した rule** です。CRS を使うと、event の
+  `rule_id` は anomaly score の合計を判定する `949110` になります。`event` を
+  省略したときと `FP Tuner` 画面で event を選んだときは、`matched_rule_id` を
+  使います。`event` を自分で書くときは、`rule_id` に `matched_rule_id` の値を
+  指定してください。
+- **apply しても効果のない proposal は作らず、`422` を返します**。anomaly score を
+  判定する rule、request header の phase（`phase:1`）で動く rule、名前に
+  rule へ書けない文字を含む variable が該当します。条件の詳細は
+  `docs/operations/fp-tuner-api.ja.md` にあります。
 - provider は、安全な scoped Coraza exclusion proposal を **1 件**、または
   明示的な `no_proposal` を返す前提で動きます。
 
@@ -101,7 +110,7 @@ FP Tuner v1 が提供するのは、次の 2 つの endpoint です。
     "reason": "HTTP FP tuner flow の provider-generated response.",
     "confidence": 0.84,
     "target_path": "tukuyomi.conf",
-    "rule_line": "SecRule REQUEST_HEADERS:Host \"@rx ^search\\.example\\.com(:443)?$\" \"id:190123,phase:1,pass,nolog,chain,msg:'tukuyomi fp_tuner scoped exclusion'\"\nSecRule REQUEST_URI \"@beginsWith /search\" \"ctl:ruleRemoveTargetById=100004;ARGS:q\""
+    "rule_line": "SecRule REQUEST_HEADERS:Host \"@rx ^search\\.example\\.com(:443)?$\" \"id:190123456,phase:1,pass,nolog,t:lowercase,chain,msg:'tukuyomi fp_tuner scoped exclusion'\"\nSecRule REQUEST_URI \"@beginsWith /search\" \"ctl:ruleRemoveTargetById=100004;ARGS:q\""
   }
 }
 ```
@@ -115,6 +124,21 @@ FP Tuner v1 が提供するのは、次の 2 つの endpoint です。
   で **対象 rule の対象 variable だけ** を外しています。
 - `confidence` は provider が返す主観 score です。これだけで自動 apply は
   しません（承認の根拠の 1 つ）。
+
+**承認の前に、除外の効き目を確認できます。** Gateway は LLM に依頼する前に、観測
+された値を含む request を組み立て、除外を加えた rule で検査して、結果を `check` に
+入れます。`FP Tuner` 画面では proposal の上に表示されます。
+
+- 除外を適用すると **通るか、まだ block されるか** が分かります。
+- 同じ値を別の rule も block する場合は、その rule も同じ proposal に加わります。
+  **1 回の承認** でまとめて適用できます。
+- 除外の **適用範囲** が分かります。除外は、観測された path で始まるすべての path に
+  効きます。`/` の除外は、その host 全体に効きます。
+- その除外で **新たに通ってしまう攻撃の例** が表示されます。例えば「SQL インジェク
+  ション（常に真の条件）」と出た場合は、その parameter を安全に扱う実装かどうかを
+  確認してから承認してください。
+
+項目の詳細は `docs/operations/fp-tuner-api.ja.md` にあります。
 
 ### 8.3.3　Response（`no_proposal`）
 
@@ -150,7 +174,7 @@ proposal を返さず、`no_proposal` を返します。
   "proposal": {
     "id": "fp-http-001",
     "target_path": "tukuyomi.conf",
-    "rule_line": "SecRule REQUEST_HEADERS:Host \"@rx ^search\\.example\\.com(:443)?$\" \"id:190123,phase:1,pass,nolog,chain,msg:'tukuyomi fp_tuner scoped exclusion'\"\nSecRule REQUEST_URI \"@beginsWith /search\" \"ctl:ruleRemoveTargetById=100004;ARGS:q\""
+    "rule_line": "SecRule REQUEST_HEADERS:Host \"@rx ^search\\.example\\.com(:443)?$\" \"id:190123456,phase:1,pass,nolog,t:lowercase,chain,msg:'tukuyomi fp_tuner scoped exclusion'\"\nSecRule REQUEST_URI \"@beginsWith /search\" \"ctl:ruleRemoveTargetById=100004;ARGS:q\""
   },
   "simulate": true,
   "approval_token": "6f9d...token..."
@@ -212,8 +236,14 @@ FP Tuner の安全側の挙動は次のとおりです。
 - `http:80` / `https:443` のとき、host scope は `^example\.com(:80)?$` /
   `^example\.com(:443)?$` のような **narrow な optional-default-port regex**
   を使うことがある。
-- mask 対象には次が含まれる: bearer / JWT-like token、email、IPv4、common
-  secret query key。
+- mask 対象には次が含まれる: bearer / JWT-like token、email、IPv4、カード番号の
+  ような長い数字、`password=` のような名前の値。mask は代表的な形式が対象で、
+  すべての機密情報を検出するものではない。
+- `ARGS:password` や `REQUEST_HEADERS:Authorization` のように、名前が認証情報を
+  表す場合は、**provider に何も送らず** `no_proposal` を返す。人が判断する。
+- path は `/` で区切った部分ごとに mask し、該当しない部分は
+  そのまま送る。path の一部を mask した場合も、返される rule は観測された path に
+  対するもの。
 - **apply で受け付けるのは scoped exclusion format だけ**。任意の rule
   insertion はできない。
 - propose / apply の action は、**`fp_tuner.audit_file`**（default
@@ -223,18 +253,35 @@ FP Tuner の安全側の挙動は次のとおりです。
 
 ## 8.6　Related Settings
 
-propose を使うには、provider の URL を `Settings` 画面の `FP Tuner Endpoint`
-（`fp_tuner.endpoint`）に設定し、保存してから Gateway を再起動します。既定は
-空で、空のままだと propose は `502` を返します。provider が認証を求めるときは、
-同じ画面の `FP Tuner API Key`（`fp_tuner.api_key`。Bearer として送ります）を
-設定します。モデル名は `fp_tuner.model`、provider への timeout は
-`fp_tuner.timeout_sec`（既定 15 秒、1〜300）です。8.8 節の OpenAI / Claude 用の
-script を使うときは、`FP_TUNER_BRIDGE_MODE=command` と、その script を指す
-`FP_TUNER_BRIDGE_COMMAND` を付けて `scripts/fp_tuner_provider_bridge.py` を起動し、
-同じ環境に 8.8.1 節または 8.8.2 節の環境変数を設定します。bridge の URL（既定は
-`http://127.0.0.1:18091/propose`）を endpoint に設定してください。
-`FP_TUNER_BRIDGE_MODE=command` を付けないと、bridge は fixture mode で動き、
-script を呼びません。
+propose を使うには、判断を依頼する AI を `Settings` 画面で設定します。`Show
+advanced config` を開き、「CRS、ロールバック、FP Tuner」（英語の表示では `CRS,
+Rollback, and FP Tuner`）で次の値を入力して保存し、Gateway を再起動します。
+
+| 設定 | default | 用途 |
+|---|---|---|
+| `fp_tuner.provider` | `http` | `claude`（Claude API）、`openai`（OpenAI の API）、`http`（独自の provider） |
+| `fp_tuner.api_key` | 空 | provider の API key。`claude` と `openai` では必須（endpoint を設定した場合を除く）。保存後は `[redacted]` と表示され、そのまま保存すると維持される |
+| `fp_tuner.model` | 空 | モデル名。空の場合、`claude` は `claude-sonnet-5-6`、`openai` は `gpt-6.2-sol` |
+| `fp_tuner.effort` | 空 | モデルの推論の深さ。`low`、`medium`、`high` など。空の場合はモデルの既定値 |
+| `fp_tuner.endpoint` | 空 | `http` では provider の URL（必須）。`claude` と `openai` では、互換 server を使うときだけ URL 全体を入力する |
+| `fp_tuner.timeout_sec` | `60` | provider への timeout（秒、1〜300）。再試行の時間も含む |
+
+`claude` か `openai` を選ぶと、Gateway が LLM の API に直接つながります。ほかの
+process は要りません。送るのは sanitize した event だけで、LLM には「除外して
+よいか」の判断とその理由だけを求めます。**rule は Gateway が event から組み立てる**
+ため、LLM が書いた rule が適用されることはありません。
+
+モデルは、まず既定のままで試してください。架空の request 29 件を 3 回ずつ判断させた
+試験（2026-12-31）では、OpenAI と Claude の 6 モデルとも、攻撃への除外をすべて
+拒否しました。誤検知に除外を提案した割合は、モデルによって 89〜100% です。モデル
+ごとの結果は `docs/operations/fp-tuner-api.ja.md` にあります。LLM の判断は誤る
+ことがあるので、**承認の前に rule の内容を確認する** 運用は変わりません。
+
+v1.8.1 以前から使っている環境には、`fp_tuner.timeout_sec` の以前の既定値の 15 秒が
+保存されています。LLM の応答には足りないことがあるため、60 秒に変更してください。
+
+自社の判定 system を使うときは、`http` を選び、8.8 節の bridge か独自の provider の
+URL を endpoint に設定します。
 
 承認と audit の設定は次の 3 つです。DB `app_config` の `fp_tuner` block に
 あります。
@@ -248,37 +295,53 @@ script を呼びません。
 approval token を切ると、operator が承認なしで apply を投げられます。本番
 運用では **`true` のまま運用するのが安全側既定** です。
 
-## 8.7　Local HTTP Mode の Contract Test
+## 8.7　通しの確認
 
-HTTP provider 経由の propose / apply フロー、provider request の masking
-動作、local stub provider に対する response contract handling を、リポジトリ
-同梱のスクリプトで検証できます。
-
-```bash
-scripts/test_fp_tuner_http.sh
-```
-
-CI に組み込んで、provider 周りの contract が崩れていないかを継続的に確認
-すると安心です。
-
-## 8.8　Command Bridge Test
-
-HTTP provider に加えて、**command-based provider** との連携も検証できます。
-これは「shell command を 1 本起動して、stdin に request を渡し、stdout で
-response を受け取る」という最小契約です。
+`make fp-tuner-smoke` は、専用の DB を使う Gateway を起動し、CRS による block から
+propose、承認、apply、再送までを確認します。攻撃の request が proposal にならず、
+apply の後も block されることも確認します。通常は LLM の代わりに mock が応答する
+ため、API key は不要です。
 
 ```bash
-scripts/test_fp_tuner_bridge_command.sh
+make fp-tuner-smoke
 ```
+
+実際の LLM で確認するときは、`FP_TUNER_SMOKE_LIVE=1` と、環境変数
+`FP_TUNER_CLAUDE_API_KEY`、`FP_TUNER_OPENAI_API_KEY` を指定します。次の例のように
+`FP_TUNER_SMOKE_PROVIDERS` で対象を絞れます。送信するのは確認用の架空の request だけです。
+
+```bash
+FP_TUNER_SMOKE_LIVE=1 FP_TUNER_SMOKE_PROVIDERS=claude make fp-tuner-smoke
+```
+
+## 8.8　Command Provider
+
+`fp_tuner.provider` を `http` にすると、独自の判定 system を **command-based
+provider** としてつなげます。これは「shell command を 1 本起動して、stdin に
+request を渡し、stdout で response を受け取る」という最小契約です。
+
+`FP_TUNER_BRIDGE_MODE=command` と `FP_TUNER_BRIDGE_COMMAND` を付けて bridge を起動し、
+その URL（既定は `http://127.0.0.1:18091/propose`）を endpoint に設定してください。
+bridge と script は repository にあり、release の配布物には含まれません。
 
 主な構成要素:
 
 - Bridge server: `scripts/fp_tuner_provider_bridge.py`
 - Example command provider: `scripts/fp_tuner_provider_cmd_example.sh`
-- `BRIDGE_COMMAND=/path/to/cmd.sh` で provider command を override できる
+- `FP_TUNER_BRIDGE_COMMAND` に provider command を指定する（`FP_TUNER_BRIDGE_MODE=command`
+  のとき）
+- `FP_TUNER_BRIDGE_COMMAND_TIMEOUT_SEC`（default `50`）で command の timeout を
+  変えられる
+
+timeout は、provider の script（default 45 秒）、bridge（50 秒）、Gateway の
+`fp_tuner.timeout_sec`（60 秒）の順に長くします。順番が逆になると、失敗の理由が
+Gateway まで届きません。
 
 これにより、自社で持っている任意の AI / heuristic 判定 system を、
 FP Tuner の provider として差し込めます。
+
+次の 2 つの script は、除外してよいかの判断とその理由だけを LLM に求めます。
+exclusion rule は、観測された event から bridge が組み立てます。
 
 ### 8.8.1　OpenAI 互換の Command Provider
 
@@ -291,16 +354,12 @@ OpenAI 互換 API（OpenAI、Azure OpenAI、互換 endpoint を提供する各�
   - `FP_TUNER_OPENAI_MODEL`（または `OPENAI_MODEL`、または provider request
     の `model`）
 - Optional env:
+  - `FP_TUNER_OPENAI_EFFORT`（モデルの推論の深さ。`low`、`medium`、`high`
+    など。指定しなければ `fp_tuner.effort` を使う）
   - `FP_TUNER_OPENAI_API_TYPE`（default `responses`、または `chat`）
   - `FP_TUNER_OPENAI_BASE_URL`（default `https://api.openai.com/v1`）
   - `FP_TUNER_OPENAI_ENDPOINT`（full endpoint URL を override）
-  - `FP_TUNER_OPENAI_TIMEOUT_SEC`（default `30`）
-
-local mock validation:
-
-```bash
-scripts/test_fp_tuner_openai_command.sh
-```
+  - `FP_TUNER_OPENAI_TIMEOUT_SEC`（default `45`）
 
 ### 8.8.2　Claude Messages の Command Provider
 
@@ -311,20 +370,17 @@ Anthropic Claude Messages API を呼ぶ provider も同梱されています。
   - `FP_TUNER_CLAUDE_API_KEY`（または `ANTHROPIC_API_KEY`）
 - Optional env:
   - `FP_TUNER_CLAUDE_MODEL`（または `ANTHROPIC_MODEL`、または provider
-    request の `model`。どれも無ければ script の既定値を使う）
+    request の `model`。どれも無ければ `claude-sonnet-5-6` を使う）
+  - `FP_TUNER_CLAUDE_EFFORT`（モデルの推論の深さ。`low`、`medium`、`high`
+    など。指定しなければ `fp_tuner.effort` を使う）
   - `FP_TUNER_CLAUDE_BASE_URL`（default `https://api.anthropic.com`）
   - `FP_TUNER_CLAUDE_ENDPOINT`（full endpoint URL を override。default
     `/v1/messages`）
   - `FP_TUNER_CLAUDE_API_VERSION`（default `2023-06-01`）
   - `FP_TUNER_CLAUDE_BETA`（optional な `anthropic-beta` header value）
-  - `FP_TUNER_CLAUDE_TIMEOUT_SEC`（default `30`）
-  - `FP_TUNER_CLAUDE_MAX_TOKENS`（default `700`）
-
-local mock validation:
-
-```bash
-scripts/test_fp_tuner_claude_command.sh
-```
+  - `FP_TUNER_CLAUDE_TIMEOUT_SEC`（default `45`）
+  - `FP_TUNER_CLAUDE_MAX_TOKENS`（default `4096`。回答の前に思考する
+    モデルでは、思考の分も含む）
 
 OpenAI / Claude のどちらの場合も、provider が出力する `proposal.rule_line`
 は、本章の safety contract（scoped exclusion 形式 / strict allow-list /
@@ -337,7 +393,8 @@ approval token）に従います。**FP Tuner の安全境界は provider 種別
   apply する** 仕組み。
 - propose / apply の 2 endpoint は **strict allow-list / approval token /
   audit ログ** で守る。
-- provider は OpenAI / Claude などの command provider 形式で差し替えられる。
+- OpenAI と Claude には Gateway が直接つながり、独自の provider にも差し替え
+  られる。
 - 安全側 default は `simulate=true` と `fp_tuner.require_approval=true`。
 
 ## 8.10　次章への橋渡し

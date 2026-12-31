@@ -37,7 +37,7 @@ Main blocks:
 | `proxy` | Rollback history limits and process-wide proxy engine behavior |
 | `crs` | CRS enable flag |
 | `storage` | DB-only runtime store (`sqlite`, `mysql`, `pgsql`), retention, sync interval, log file rotation limits |
-| `fp_tuner` | External provider endpoint, approval, timeout, and audit controls |
+| `fp_tuner` | AI that judges a block (OpenAI, Claude or your own provider), approval, timeout, and audit controls |
 | `request_metadata` | Metadata resolution source such as `header` or `mmdb` for country resolution |
 | `observability` | OTLP tracing configuration |
 

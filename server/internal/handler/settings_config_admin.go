@@ -2,6 +2,7 @@ package handler
 
 import (
 	"errors"
+	"fmt"
 	"net/http"
 	"strings"
 	"time"
@@ -9,6 +10,7 @@ import (
 	"github.com/gin-gonic/gin"
 
 	"tukuyomi/internal/config"
+	"tukuyomi/internal/edgeconfigsnapshot"
 	"tukuyomi/internal/serverruntime"
 	"tukuyomi/internal/wafengine"
 )
@@ -244,12 +246,17 @@ type settingsListenerAdminCRSConfig struct {
 }
 
 type settingsListenerAdminFPTunerConfig struct {
-	Endpoint        string `json:"endpoint"`
-	Model           string `json:"model"`
-	TimeoutSec      int    `json:"timeout_sec"`
-	RequireApproval bool   `json:"require_approval"`
-	ApprovalTTLSec  int    `json:"approval_ttl_sec"`
-	AuditFile       string `json:"audit_file"`
+	Provider string `json:"provider"`
+	Endpoint string `json:"endpoint"`
+	// APIKey is read as [redacted]. A request without it, or with that value, keeps
+	// the stored key.
+	APIKey          *string `json:"api_key,omitempty"`
+	Model           string  `json:"model"`
+	Effort          string  `json:"effort"`
+	TimeoutSec      int     `json:"timeout_sec"`
+	RequireApproval bool    `json:"require_approval"`
+	ApprovalTTLSec  int     `json:"approval_ttl_sec"`
+	AuditFile       string  `json:"audit_file"`
 }
 
 type settingsListenerAdminTracingConfig struct {
@@ -437,6 +444,10 @@ func ValidateSettingsListenerAdmin(c *gin.Context) {
 		c.JSON(http.StatusUnprocessableEntity, gin.H{"ok": false, "messages": []string{err.Error()}})
 		return
 	}
+	if err := checkFPTunerAPIKeyOwner(current, in.Config.FPTuner); err != nil {
+		c.JSON(http.StatusUnprocessableEntity, gin.H{"ok": false, "messages": []string{err.Error()}})
+		return
+	}
 	applySettingsListenerAdminConfig(&current, in.Config)
 	if _, bootstrap, err := loadBootstrapAppConfig(); err == nil {
 		preserveBootstrapDBConnection(&current, bootstrap)
@@ -481,6 +492,10 @@ func PutSettingsListenerAdmin(c *gin.Context) {
 		return
 	}
 
+	if err := checkFPTunerAPIKeyOwner(current, in.Config.FPTuner); err != nil {
+		c.JSON(http.StatusUnprocessableEntity, gin.H{"ok": false, "messages": []string{err.Error()}})
+		return
+	}
 	applySettingsListenerAdminConfig(&current, in.Config)
 	if _, bootstrap, err := loadBootstrapAppConfig(); err == nil {
 		preserveBootstrapDBConnection(&current, bootstrap)
@@ -614,7 +629,27 @@ func buildRuntimePublicListeners(listeners []config.ServerPublicListener) []sett
 	return out
 }
 
+func keepsFPTunerAPIKey(next settingsListenerAdminFPTunerConfig) bool {
+	return next.APIKey == nil || strings.TrimSpace(*next.APIKey) == edgeconfigsnapshot.RedactedValue
+}
+
+// checkFPTunerAPIKeyOwner keeps the key of one provider from being sent to another.
+func checkFPTunerAPIKeyOwner(current config.AppConfigFile, next settingsListenerAdminFPTunerConfig) error {
+	provider := strings.ToLower(strings.TrimSpace(next.Provider))
+	if provider == "" {
+		provider = config.FPTunerProviderHTTP
+	}
+	if provider != current.FPTuner.Provider && current.FPTuner.APIKey != "" && keepsFPTunerAPIKey(next) {
+		return fmt.Errorf("fp_tuner.api_key belongs to the provider %q; enter the key of %q or an empty value", current.FPTuner.Provider, provider)
+	}
+	return nil
+}
+
 func buildSettingsListenerAdminConfig(cfg config.AppConfigFile) settingsListenerAdminConfig {
+	fpTunerAPIKey := ""
+	if cfg.FPTuner.APIKey != "" {
+		fpTunerAPIKey = edgeconfigsnapshot.RedactedValue
+	}
 	return settingsListenerAdminConfig{
 		Server: settingsListenerAdminServerConfig{
 			ListenAddr:                  cfg.Server.ListenAddr,
@@ -810,8 +845,11 @@ func buildSettingsListenerAdminConfig(cfg config.AppConfigFile) settingsListener
 			Enable: cfg.CRS.Enable,
 		},
 		FPTuner: settingsListenerAdminFPTunerConfig{
+			Provider:        cfg.FPTuner.Provider,
 			Endpoint:        cfg.FPTuner.Endpoint,
+			APIKey:          &fpTunerAPIKey,
 			Model:           cfg.FPTuner.Model,
+			Effort:          cfg.FPTuner.Effort,
 			TimeoutSec:      cfg.FPTuner.TimeoutSec,
 			RequireApproval: cfg.FPTuner.RequireApproval,
 			ApprovalTTLSec:  cfg.FPTuner.ApprovalTTLSec,
@@ -975,8 +1013,13 @@ func applySettingsListenerAdminConfig(cfg *config.AppConfigFile, next settingsLi
 	cfg.CRS.Enable = next.CRS.Enable
 
 	cfg.FPTuner.Mode = ""
+	cfg.FPTuner.Provider = next.FPTuner.Provider
 	cfg.FPTuner.Endpoint = next.FPTuner.Endpoint
+	if !keepsFPTunerAPIKey(next.FPTuner) {
+		cfg.FPTuner.APIKey = *next.FPTuner.APIKey
+	}
 	cfg.FPTuner.Model = next.FPTuner.Model
+	cfg.FPTuner.Effort = next.FPTuner.Effort
 	cfg.FPTuner.TimeoutSec = next.FPTuner.TimeoutSec
 	cfg.FPTuner.MockResponseFile = ""
 	cfg.FPTuner.RequireApproval = next.FPTuner.RequireApproval

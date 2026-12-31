@@ -187,9 +187,11 @@ var (
 
 	AllowInsecureDefaults bool
 
+	FPTunerProvider        string
 	FPTunerEndpoint        string
 	FPTunerAPIKey          string
 	FPTunerModel           string
+	FPTunerEffort          string
 	FPTunerTimeout         time.Duration
 	FPTunerRequireApproval bool
 	FPTunerApprovalTTL     time.Duration
@@ -572,12 +574,14 @@ func applyAppConfig(cfg appConfigFile) {
 		CRSDisabledFile = "conf/crs-disabled.conf"
 	}
 
+	FPTunerProvider = cfg.FPTuner.Provider
 	FPTunerEndpoint = strings.TrimSpace(cfg.FPTuner.Endpoint)
 	FPTunerAPIKey = strings.TrimSpace(cfg.FPTuner.APIKey)
 	FPTunerModel = strings.TrimSpace(cfg.FPTuner.Model)
+	FPTunerEffort = cfg.FPTuner.Effort
 	timeoutSec := cfg.FPTuner.TimeoutSec
 	if timeoutSec < 1 || timeoutSec > 300 {
-		timeoutSec = 15
+		timeoutSec = 60
 	}
 	FPTunerTimeout = time.Duration(timeoutSec) * time.Second
 	FPTunerRequireApproval = cfg.FPTuner.RequireApproval

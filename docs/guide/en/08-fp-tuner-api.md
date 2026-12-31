@@ -7,10 +7,10 @@ Coraza exclusion rules**, and applies them under operator approval.
 
 ![FP Tuner screen](../../images/ui-samples/10-fp-tuner.png)
 
-The contract here is v1: the HTTP-provider Coraza false-positive
-exclusion tuning flow. We cover the Propose and Apply endpoints, the
-approval token, audit trail, related settings, and the OpenAI- /
-Claude-Messages-compatible command providers.
+The contract here is v1 of the Coraza false-positive exclusion tuning flow.
+We cover the Propose and Apply endpoints, the approval token, the audit trail,
+the settings that connect to OpenAI and Claude, and the command providers for a
+system of your own.
 
 ## 8.1 Why FP Tuner exists
 
@@ -67,6 +67,16 @@ Notes:
 - `event` is **optional**. When omitted, the server looks up the most
   recent `waf_block` event from DB `waf_events`.
 - **Unknown fields are rejected.**
+- The exclusion is for the rule that **detected** the request. With CRS, the
+  `rule_id` of the event is `949110`, the rule that evaluates the anomaly
+  score. When `event` is omitted, or picked on the `FP Tuner` screen,
+  `matched_rule_id` is used. When you write the `event` yourself, set
+  `rule_id` to the value of `matched_rule_id`.
+- **A proposal that would have no effect is not made; the answer is
+  `422`.** This applies to a rule that evaluates the anomaly score, a rule
+  of the request header phase (`phase:1`), and a variable whose name has
+  characters that a rule cannot carry. `docs/operations/fp-tuner-api.md`
+  has the details.
 - The provider is expected to return either a single safe scoped Coraza
   exclusion proposal, or an explicit `no_proposal`.
 
@@ -101,7 +111,7 @@ Notes:
     "reason": "Provider-generated response from the HTTP FP tuner flow.",
     "confidence": 0.84,
     "target_path": "tukuyomi.conf",
-    "rule_line": "SecRule REQUEST_HEADERS:Host \"@rx ^search\\.example\\.com(:443)?$\" \"id:190123,phase:1,pass,nolog,chain,msg:'tukuyomi fp_tuner scoped exclusion'\"\nSecRule REQUEST_URI \"@beginsWith /search\" \"ctl:ruleRemoveTargetById=100004;ARGS:q\""
+    "rule_line": "SecRule REQUEST_HEADERS:Host \"@rx ^search\\.example\\.com(:443)?$\" \"id:190123456,phase:1,pass,nolog,t:lowercase,chain,msg:'tukuyomi fp_tuner scoped exclusion'\"\nSecRule REQUEST_URI \"@beginsWith /search\" \"ctl:ruleRemoveTargetById=100004;ARGS:q\""
   }
 }
 ```
@@ -116,6 +126,22 @@ Key points:
   the targeted rule**.
 - `confidence` is a subjective score from the provider. It alone never
   triggers an automatic apply (it is a piece of supporting evidence).
+
+**You can see the effect before you approve.** Before it asks the LLM, the
+Gateway builds a request with the observed value, inspects it with the
+exclusion added to the rules, and puts the result in `check`. The `FP Tuner`
+screen shows it above the proposal.
+
+- It says whether the value **passes or is still blocked** with the exclusion.
+- When other rules block the same value too, they join the same proposal, so
+  **one approval** covers them all.
+- It shows the **scope**. An exclusion covers every path that begins with the
+  observed one. An exclusion for `/` covers the whole host.
+- It names **sample attacks that would newly pass**. If it shows "SQL
+  injection: always true", for example, make sure that the application handles
+  the parameter safely before you approve.
+
+`docs/operations/fp-tuner-api.md` describes the fields.
 
 ### 8.3.3 Response (`no_proposal`)
 
@@ -152,7 +178,7 @@ justification** — that is the safe-side default.
   "proposal": {
     "id": "fp-http-001",
     "target_path": "tukuyomi.conf",
-    "rule_line": "SecRule REQUEST_HEADERS:Host \"@rx ^search\\.example\\.com(:443)?$\" \"id:190123,phase:1,pass,nolog,chain,msg:'tukuyomi fp_tuner scoped exclusion'\"\nSecRule REQUEST_URI \"@beginsWith /search\" \"ctl:ruleRemoveTargetById=100004;ARGS:q\""
+    "rule_line": "SecRule REQUEST_HEADERS:Host \"@rx ^search\\.example\\.com(:443)?$\" \"id:190123456,phase:1,pass,nolog,t:lowercase,chain,msg:'tukuyomi fp_tuner scoped exclusion'\"\nSecRule REQUEST_URI \"@beginsWith /search\" \"ctl:ruleRemoveTargetById=100004;ARGS:q\""
   },
   "simulate": true,
   "approval_token": "6f9d...token..."
@@ -216,7 +242,16 @@ Safe-side behaviors of FP Tuner:
   optional-default-port regex** like `^example\.com(:80)?$` /
   `^example\.com(:443)?$`.
 - Mask categories include bearer / JWT-like tokens, email addresses,
-  IPv4 addresses, and common secret query keys.
+  IPv4 addresses, long numbers such as card numbers, and values with a
+  name such as `password=`. Masking covers typical forms. It does not find
+  every secret.
+- When the name stands for a credential, such as `ARGS:password` or
+  `REQUEST_HEADERS:Authorization`, **nothing is sent to the provider** and
+  the answer is `no_proposal`. Judge such a block by hand.
+- The path is masked
+  segment by segment, and the other segments are sent as they are. When a
+  part of the path is masked, the returned rule is still for the observed
+  path.
 - **Apply only accepts the scoped exclusion form.** Arbitrary rule
   insertion is impossible.
 - Propose / apply actions are **appended to
@@ -227,19 +262,37 @@ Safe-side behaviors of FP Tuner:
 
 ## 8.6 Related settings
 
-To use propose, set the provider URL in `FP Tuner Endpoint`
-(`fp_tuner.endpoint`) on the `Settings` screen, save, and restart the Gateway.
-It is empty by default, and propose returns `502` while it is empty. If the
-provider needs authentication, set `FP Tuner API Key` (`fp_tuner.api_key`) on
-the same screen; it is sent as a Bearer token. `fp_tuner.model` is the model
-name and `fp_tuner.timeout_sec` is the timeout toward the provider (default
-15 seconds, 1 to 300). To use the OpenAI or Claude scripts in §8.8, start
-`scripts/fp_tuner_provider_bridge.py` with `FP_TUNER_BRIDGE_MODE=command` and
-`FP_TUNER_BRIDGE_COMMAND` set to the script, set the environment variables of
-§8.8.1 or §8.8.2 in the same environment, and set the bridge URL (by default
-`http://127.0.0.1:18091/propose`) as the endpoint. Without
-`FP_TUNER_BRIDGE_MODE=command` the bridge runs in its fixture mode and does not
-call the script.
+To use propose, set the AI that judges the event on the `Settings` screen. Open
+`Show advanced config`, fill in the following values under `CRS, Rollback, and
+FP Tuner`, save, and restart the Gateway.
+
+| Setting | Default | Purpose |
+|---|---|---|
+| `fp_tuner.provider` | `http` | `claude` (Claude API), `openai` (OpenAI API) or `http` (a provider of your own) |
+| `fp_tuner.api_key` | empty | API key of the provider. `claude` and `openai` need it unless the endpoint is set. It is shown as `[redacted]` after it is saved, and saving that value keeps it |
+| `fp_tuner.model` | empty | Model name. When empty, `claude` uses `claude-sonnet-5-6` and `openai` uses `gpt-6.2-sol` |
+| `fp_tuner.effort` | empty | How much the model reasons, such as `low`, `medium` or `high`. When empty, the default of the model applies |
+| `fp_tuner.endpoint` | empty | With `http`, the provider URL (required). With `claude` and `openai`, the full URL of a compatible server only |
+| `fp_tuner.timeout_sec` | `60` | Timeout toward the provider, retry included (seconds, 1 to 300) |
+
+With `claude` or `openai`, the Gateway connects to the API of the LLM itself.
+No other process is needed. Only the sanitized event is sent, and the LLM is
+asked only whether an exclusion is justified and why. **The Gateway builds the
+rule from the event**, so a rule written by an LLM is never applied.
+
+Start with the default model. In a test on 2026-12-31 with 29 made-up requests,
+judged three times each, all six models of OpenAI and Claude refused every
+exclusion for an attack. They proposed an exclusion for 89 to 100% of the false
+positives, depending on the model. `docs/operations/fp-tuner-api.md` has the
+results by model. An LLM can be wrong, so **check the rule before you approve
+it**, as before.
+
+An environment that was set up with v1.8.1 or an earlier version has the former
+default of 15 seconds stored in `fp_tuner.timeout_sec`, which can be too short
+for an LLM. Change it to 60 seconds.
+
+To judge with a system of your own, choose `http` and set the URL of the bridge
+in §8.8, or of your own provider, as the endpoint.
 
 The approval and audit settings are the following three, in the `fp_tuner`
 block of DB `app_config`:
@@ -254,37 +307,56 @@ Disabling the approval token would let an operator apply changes
 without explicit approval. Production keeps it at `true` as the
 **safe-side default**.
 
-## 8.7 Local HTTP-mode contract test
+## 8.7 End-to-end check
 
-The repository ships scripts that verify the propose / apply flow
-against the HTTP provider, including provider request masking and
-response contract handling against a local stub provider:
-
-```bash
-scripts/test_fp_tuner_http.sh
-```
-
-Wiring it into CI is a good way to make sure the provider-side contract
-does not silently break.
-
-## 8.8 Command bridge tests
-
-Beyond HTTP providers, **command-based providers** can also be wired
-in. The minimal contract is "start a single shell command, send the
-request on stdin, read the response on stdout":
+`make fp-tuner-smoke` starts a Gateway with a DB of its own and checks the
+whole flow: CRS blocks a request, an exclusion is proposed, approved and
+applied, and the request passes. It also checks that an attack gets no
+proposal and stays blocked. A mock answers for the LLM, so no API key is
+needed.
 
 ```bash
-scripts/test_fp_tuner_bridge_command.sh
+make fp-tuner-smoke
 ```
+
+To check with a real LLM, set `FP_TUNER_SMOKE_LIVE=1` and the environment
+variables `FP_TUNER_CLAUDE_API_KEY` and `FP_TUNER_OPENAI_API_KEY`.
+`FP_TUNER_SMOKE_PROVIDERS` limits the check, as in the example. Only made-up requests are sent.
+
+```bash
+FP_TUNER_SMOKE_LIVE=1 FP_TUNER_SMOKE_PROVIDERS=claude make fp-tuner-smoke
+```
+
+## 8.8 Command providers
+
+With `fp_tuner.provider` set to `http`, a system of your own can be wired in
+as a **command-based provider**. The minimal contract is "start a single
+shell command, send the request on stdin, read the response on stdout".
+
+Start the bridge with `FP_TUNER_BRIDGE_MODE=command` and
+`FP_TUNER_BRIDGE_COMMAND`, and set its URL (by default
+`http://127.0.0.1:18091/propose`) as the endpoint. The bridge and the scripts
+are in the repository. The release archives do not contain them.
 
 Components:
 
 - Bridge server: `scripts/fp_tuner_provider_bridge.py`
 - Example command provider: `scripts/fp_tuner_provider_cmd_example.sh`
-- `BRIDGE_COMMAND=/path/to/cmd.sh` overrides the provider command.
+- `FP_TUNER_BRIDGE_COMMAND` is the provider command (with
+  `FP_TUNER_BRIDGE_MODE=command`).
+- `FP_TUNER_BRIDGE_COMMAND_TIMEOUT_SEC` is the timeout of the command
+  (default `50`).
+
+Keep the timeouts in this order, from short to long: the provider script
+(default 45 seconds), the bridge (50 seconds), and `fp_tuner.timeout_sec`
+of the Gateway (60 seconds). Otherwise the reason for a failure does not
+reach the Gateway.
 
 This lets you plug in any heuristic or AI system you have in-house as
 an FP Tuner provider.
+
+The next two scripts ask the LLM only whether an exclusion is justified
+and why. The bridge builds the exclusion rule from the observed event.
 
 ### 8.8.1 OpenAI-compatible command provider
 
@@ -297,16 +369,12 @@ or any compatible LLM gateway) is shipped:
   - `FP_TUNER_OPENAI_MODEL` (or `OPENAI_MODEL`, or the request's
     `model`)
 - Optional env:
+  - `FP_TUNER_OPENAI_EFFORT` (how much the model reasons, such as `low`,
+    `medium` or `high`; without it, `fp_tuner.effort` is used)
   - `FP_TUNER_OPENAI_API_TYPE` (default `responses`, or `chat`)
   - `FP_TUNER_OPENAI_BASE_URL` (default `https://api.openai.com/v1`)
   - `FP_TUNER_OPENAI_ENDPOINT` (override the full endpoint URL)
-  - `FP_TUNER_OPENAI_TIMEOUT_SEC` (default `30`)
-
-Local mock validation:
-
-```bash
-scripts/test_fp_tuner_openai_command.sh
-```
+  - `FP_TUNER_OPENAI_TIMEOUT_SEC` (default `45`)
 
 ### 8.8.2 Claude Messages command provider
 
@@ -318,20 +386,17 @@ shipped:
   - `FP_TUNER_CLAUDE_API_KEY` (or `ANTHROPIC_API_KEY`)
 - Optional env:
   - `FP_TUNER_CLAUDE_MODEL` (or `ANTHROPIC_MODEL`, or the request's
-    `model`; without any of them, the default in the script is used)
+    `model`; without any of them, `claude-sonnet-5-6` is used)
+  - `FP_TUNER_CLAUDE_EFFORT` (how much the model reasons, such as `low`,
+    `medium` or `high`; without it, `fp_tuner.effort` is used)
   - `FP_TUNER_CLAUDE_BASE_URL` (default `https://api.anthropic.com`)
   - `FP_TUNER_CLAUDE_ENDPOINT` (override the full endpoint URL;
     default `/v1/messages`)
   - `FP_TUNER_CLAUDE_API_VERSION` (default `2023-06-01`)
   - `FP_TUNER_CLAUDE_BETA` (optional `anthropic-beta` header value)
-  - `FP_TUNER_CLAUDE_TIMEOUT_SEC` (default `30`)
-  - `FP_TUNER_CLAUDE_MAX_TOKENS` (default `700`)
-
-Local mock validation:
-
-```bash
-scripts/test_fp_tuner_claude_command.sh
-```
+  - `FP_TUNER_CLAUDE_TIMEOUT_SEC` (default `45`)
+  - `FP_TUNER_CLAUDE_MAX_TOKENS` (default `4096`; it includes the
+    thinking of models that think before they answer)
 
 In both cases, the `proposal.rule_line` emitted by the provider obeys
 the contracts we already covered (scoped exclusion shape, strict
@@ -345,8 +410,8 @@ chapter.
   the operator approves, and the system applies**.
 - The propose / apply pair is hardened by **a strict allowlist, an
   approval token, and an audit log**.
-- Providers are pluggable via a command-provider format — OpenAI,
-  Claude, and so on.
+- The Gateway connects to OpenAI and Claude itself, and a provider of your
+  own can take their place.
 - The safe-side defaults are `simulate=true` and
   `fp_tuner.require_approval=true`.
 

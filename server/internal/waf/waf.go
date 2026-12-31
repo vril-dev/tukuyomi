@@ -18,6 +18,7 @@ import (
 	"tukuyomi/internal/config"
 	"tukuyomi/internal/crsselection"
 	"tukuyomi/internal/logredact"
+	"tukuyomi/internal/wafengine"
 )
 
 var baseWAF coraza.WAF
@@ -475,13 +476,46 @@ func ValidateWithCRSSelection(enabledRuleNames []string) error {
 }
 
 func ValidateWithRuleOverride(targetPath string, raw []byte) error {
+	files, root, err := ruleSetWithOverride(targetPath, raw)
+	if err != nil {
+		return err
+	}
+	_, err = buildWAFWithRoot(files, root)
+	return err
+}
+
+// NewTrialEngine returns an engine with the base rules and raw in place of the rule
+// asset targetPath. The active rules stay as they are. A trial is no traffic, so the
+// engine writes nothing to the log.
+func NewTrialEngine(targetPath string, raw []byte) (Engine, error) {
+	if mode := wafengine.Normalize(config.WAFEngineMode); mode != EngineModeCoraza {
+		return nil, fmt.Errorf("WAF engine mode %q has no trial engine", mode)
+	}
+	files, root, err := ruleSetWithOverride(targetPath, raw)
+	if err != nil {
+		return nil, err
+	}
+	cfg := coraza.NewWAFConfig().WithRootFS(root)
+	for _, file := range files {
+		if file = strings.TrimSpace(file); file != "" {
+			cfg = cfg.WithDirectivesFromFile(file)
+		}
+	}
+	w, err := coraza.NewWAF(cfg.WithDirectives(builtinRequestBodyDirectives).WithDirectives("SecAuditEngine Off"))
+	if err != nil {
+		return nil, err
+	}
+	return corazaEngine{w: w}, nil
+}
+
+func ruleSetWithOverride(targetPath string, raw []byte) ([]string, fs.FS, error) {
 	target := filepath.Clean(strings.TrimSpace(targetPath))
 	if target == "" {
-		return errors.New("rule path is empty")
+		return nil, nil, errors.New("rule path is empty")
 	}
 
 	if bundle, found, err := loadRuleAssetBundle(); err != nil {
-		return err
+		return nil, nil, err
 	} else if found {
 		targetAsset := normalizeRuleAssetPath(target)
 		replaced := false
@@ -504,17 +538,16 @@ func ValidateWithRuleOverride(targetPath string, raw []byte) error {
 		if config.CRSEnable {
 			disabled, err = loadCRSDisabledSelection(config.CRSDisabledFile)
 			if err != nil {
-				return fmt.Errorf("failed to load CRS disabled selection: %w", err)
+				return nil, nil, fmt.Errorf("failed to load CRS disabled selection: %w", err)
 			}
 		}
 		files, err := composeInitialRuleFilesFromAssets(bundle, config.RulesFile, config.CRSEnable, config.CRSSetupFile, config.CRSRulesDir, disabled)
 		if err != nil {
-			return err
+			return nil, nil, err
 		}
-		_, err = buildWAFWithRoot(files, newMemoryRuleFS(bundle.Assets))
-		return err
+		return files, newMemoryRuleFS(bundle.Assets), nil
 	}
-	return errors.New("DB-backed WAF rule assets are not initialized")
+	return nil, nil, errors.New("DB-backed WAF rule assets are not initialized")
 }
 
 func ReloadBaseWAF() error {

@@ -60,7 +60,7 @@ build: "Chrome headless で表紙の画像、pandoc → HTML → Chrome headless
   （managed bypass）、CRS 設定の見直し、検証、変更管理。
   （source: docs/operations/waf-tuning.ja.md）
 - **第8章　FP Tuner API と AI 連携** — Propose / Apply エンドポイントの契約、
-  simulate と real apply、関連設定、OpenAI 互換 / Claude Messages の Command
+  承認前の効果の確認、OpenAI / Claude との接続、独自の判定 system をつなぐ Command
   Provider。
   （source: docs/operations/fp-tuner-api.ja.md）
 - **第9章　Request-Time Security Plugins** — metadata resolver と request-security

@@ -6,7 +6,7 @@
 
 ## 1. まず証跡を取る
 
-1. 管理 API でログを取得し、`rule_id` と `path` を確認する。
+1. 管理 API でログを取得し、`rule_id` と `path` を確認する。CRS を使うと、`waf_block` event の `rule_id` は、異常スコアの合計を判定する `949110` になる。緩和の対象は、リクエストを検知した `matched_rule_id` のルールである。
 2. 同じ `req_id` を `/tukuyomi-api/logs/read?src=waf&req_id=<id>` で追跡し、クライアント条件（IP/UA/クエリ）を絞る。
 3. 再現できる HTTP リクエスト（curl や E2E）を必ず残す。
 

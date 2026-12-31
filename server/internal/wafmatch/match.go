@@ -7,15 +7,35 @@ import (
 	"tukuyomi/internal/waf"
 )
 
+// detectionScore puts what a detecting rule found above any other match.
+const detectionScore = 1000
+
 type Primary struct {
-	Variable string
-	Value    string
+	// RuleID and RulePhase name the rule that found Value in Variable. They are
+	// empty when no rule that blocks or scores a request did.
+	RuleID    int
+	RulePhase string
+	Variable  string
+	Value     string
+}
+
+// IsAnomalyEvaluationRule reports whether the rule is one of the CRS rules that
+// compare the anomaly score with the threshold. They block a request for what
+// other rules found.
+func IsAnomalyEvaluationRule(ruleID int) bool {
+	switch ruleID / 1000 {
+	case 949, 959, 980:
+		return true
+	default:
+		return false
+	}
 }
 
 func SelectPrimary(matches []waf.Match, interruptionRuleID int, maxValueBytes int) (Primary, bool) {
 	best := Primary{}
 	bestScore := -1
 	found := false
+	evaluated := IsAnomalyEvaluationRule(interruptionRuleID)
 
 	for _, matched := range matches {
 		isInterruptionRule := interruptionRuleID > 0 && matchedRuleID(matched) == interruptionRuleID
@@ -25,6 +45,11 @@ func SelectPrimary(matches []waf.Match, interruptionRuleID int, maxValueBytes in
 				continue
 			}
 			score := scorePrimary(primary, isInterruptionRule)
+			if evaluated && scoresRequest(matched) || !evaluated && isInterruptionRule && isRequestVariable(primary.Variable) {
+				primary.RuleID = matched.RuleID
+				primary.RulePhase = matched.Phase
+				score += detectionScore
+			}
 			if score > bestScore {
 				best = primary
 				bestScore = score
@@ -55,6 +80,16 @@ func normalizePrimary(md waf.MatchData, maxValueBytes int) (Primary, bool) {
 		Variable: variable,
 		Value:    value,
 	}, true
+}
+
+// scoresRequest reports whether the rule adds to the anomaly score. The CRS rules
+// that do have a severity, and those that prepare the transaction have none.
+func scoresRequest(matched waf.Match) bool {
+	return matched.Severity != "" && matched.Severity != "unknown" && !IsAnomalyEvaluationRule(matched.RuleID)
+}
+
+func isRequestVariable(variable string) bool {
+	return variable != "" && !isTXBookkeepingVariable(variable)
 }
 
 func matchedRuleID(matched waf.Match) int {

@@ -9,8 +9,10 @@ import (
 	"net/netip"
 	"net/url"
 	"os"
+	"regexp"
 	"strings"
 
+	"tukuyomi/internal/fptunerllm"
 	"tukuyomi/internal/wafengine"
 )
 
@@ -302,11 +304,22 @@ type appCRSConfig struct {
 	Enable bool `json:"enable"`
 }
 
+// FPTunerProviderHTTP sends the event to fp_tuner.endpoint, such as the command
+// bridge. The other providers are in package fptunerllm.
+const FPTunerProviderHTTP = "http"
+
+// The levels differ by model, so the API of the provider checks the value.
+var fpTunerEffortPattern = regexp.MustCompile(`^[a-z]{0,16}$`)
+
+var fpTunerAPIKeyPattern = regexp.MustCompile(`^[!-~]{0,512}$`)
+
 type appFPTunerConfig struct {
 	Mode             string `json:"mode,omitempty"`
+	Provider         string `json:"provider"`
 	Endpoint         string `json:"endpoint"`
 	APIKey           string `json:"api_key"`
 	Model            string `json:"model"`
+	Effort           string `json:"effort"`
 	TimeoutSec       int    `json:"timeout_sec"`
 	MockResponseFile string `json:"mock_response_file,omitempty"`
 	RequireApproval  bool   `json:"require_approval"`
@@ -566,10 +579,12 @@ func defaultAppConfigFile() appConfigFile {
 			Enable: true,
 		},
 		FPTuner: appFPTunerConfig{
+			Provider:        FPTunerProviderHTTP,
 			Endpoint:        "",
 			APIKey:          "",
 			Model:           "",
-			TimeoutSec:      15,
+			Effort:          "",
+			TimeoutSec:      60,
 			RequireApproval: true,
 			ApprovalTTLSec:  600,
 			AuditFile:       "audit/fp-tuner-audit.ndjson",
@@ -674,9 +689,14 @@ func normalizeAppConfigFile(cfg *appConfigFile) {
 		cfg.Admin.ProxyProtocol.TrustedCIDRs[i] = strings.TrimSpace(cfg.Admin.ProxyProtocol.TrustedCIDRs[i])
 	}
 	cfg.FPTuner.Mode = strings.ToLower(strings.TrimSpace(cfg.FPTuner.Mode))
+	cfg.FPTuner.Provider = strings.ToLower(strings.TrimSpace(cfg.FPTuner.Provider))
+	if cfg.FPTuner.Provider == "" {
+		cfg.FPTuner.Provider = FPTunerProviderHTTP
+	}
 	cfg.FPTuner.Endpoint = strings.TrimSpace(cfg.FPTuner.Endpoint)
 	cfg.FPTuner.APIKey = strings.TrimSpace(cfg.FPTuner.APIKey)
 	cfg.FPTuner.Model = strings.TrimSpace(cfg.FPTuner.Model)
+	cfg.FPTuner.Effort = strings.ToLower(strings.TrimSpace(cfg.FPTuner.Effort))
 	cfg.Proxy.Engine.Mode = normalizeAppProxyEngineMode(cfg.Proxy.Engine.Mode)
 	cfg.WAF.Engine.Mode = normalizeAppWAFEngineMode(cfg.WAF.Engine.Mode)
 	normalizeAppWAFRequestBodyConfig(&cfg.WAF.RequestBody)
@@ -1005,6 +1025,23 @@ func validateAppConfigFile(cfg appConfigFile) error {
 	}
 	if fpMode != "" && fpMode != "http" {
 		return fmt.Errorf("fp_tuner.mode must be empty or http")
+	}
+	switch cfg.FPTuner.Provider {
+	case FPTunerProviderHTTP:
+	case fptunerllm.ProviderOpenAI, fptunerllm.ProviderClaude:
+		if cfg.FPTuner.Endpoint != "" {
+			if err := fptunerllm.ValidateEndpoint(cfg.FPTuner.Endpoint); err != nil {
+				return fmt.Errorf("fp_tuner.endpoint %w", err)
+			}
+		}
+	default:
+		return fmt.Errorf("fp_tuner.provider must be http, openai or claude")
+	}
+	if !fpTunerAPIKeyPattern.MatchString(cfg.FPTuner.APIKey) || strings.Contains(cfg.FPTuner.APIKey, "[redacted]") {
+		return fmt.Errorf("fp_tuner.api_key must be one key of at most 512 printable ASCII characters, without spaces and [redacted]")
+	}
+	if !fpTunerEffortPattern.MatchString(cfg.FPTuner.Effort) {
+		return fmt.Errorf("fp_tuner.effort must be an effort level such as low, medium or high")
 	}
 	if cfg.FPTuner.TimeoutSec < 1 || cfg.FPTuner.TimeoutSec > 300 {
 		return fmt.Errorf("fp_tuner.timeout_sec must be between 1 and 300")

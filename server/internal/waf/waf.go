@@ -501,7 +501,7 @@ func NewTrialEngine(targetPath string, raw []byte) (Engine, error) {
 			cfg = cfg.WithDirectivesFromFile(file)
 		}
 	}
-	w, err := coraza.NewWAF(cfg.WithDirectives(builtinRequestBodyDirectives))
+	w, err := coraza.NewWAF(cfg.WithDirectives(builtinRequestBodyDirectives).WithDirectives("SecAuditEngine Off"))
 	if err != nil {
 		return nil, err
 	}

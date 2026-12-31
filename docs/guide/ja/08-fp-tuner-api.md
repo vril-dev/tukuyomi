@@ -110,7 +110,7 @@ FP Tuner v1 が提供するのは、次の 2 つの endpoint です。
     "reason": "HTTP FP tuner flow の provider-generated response.",
     "confidence": 0.84,
     "target_path": "tukuyomi.conf",
-    "rule_line": "SecRule REQUEST_HEADERS:Host \"@rx ^search\\.example\\.com(:443)?$\" \"id:190123,phase:1,pass,nolog,chain,msg:'tukuyomi fp_tuner scoped exclusion'\"\nSecRule REQUEST_URI \"@beginsWith /search\" \"ctl:ruleRemoveTargetById=100004;ARGS:q\""
+    "rule_line": "SecRule REQUEST_HEADERS:Host \"@rx ^search\\.example\\.com(:443)?$\" \"id:190123456,phase:1,pass,nolog,t:lowercase,chain,msg:'tukuyomi fp_tuner scoped exclusion'\"\nSecRule REQUEST_URI \"@beginsWith /search\" \"ctl:ruleRemoveTargetById=100004;ARGS:q\""
   }
 }
 ```
@@ -132,6 +132,8 @@ FP Tuner v1 が提供するのは、次の 2 つの endpoint です。
 - 除外を適用すると **通るか、まだ block されるか** が分かります。
 - 同じ値を別の rule も block する場合は、その rule も同じ proposal に加わります。
   **1 回の承認** でまとめて適用できます。
+- 除外の **適用範囲** が分かります。除外は、観測された path で始まるすべての path に
+  効きます。`/` の除外は、その host 全体に効きます。
 - その除外で **新たに通ってしまう攻撃の例** が表示されます。例えば「SQL インジェク
   ション（常に真の条件）」と出た場合は、その parameter を安全に扱う実装かどうかを
   確認してから承認してください。
@@ -172,7 +174,7 @@ proposal を返さず、`no_proposal` を返します。
   "proposal": {
     "id": "fp-http-001",
     "target_path": "tukuyomi.conf",
-    "rule_line": "SecRule REQUEST_HEADERS:Host \"@rx ^search\\.example\\.com(:443)?$\" \"id:190123,phase:1,pass,nolog,chain,msg:'tukuyomi fp_tuner scoped exclusion'\"\nSecRule REQUEST_URI \"@beginsWith /search\" \"ctl:ruleRemoveTargetById=100004;ARGS:q\""
+    "rule_line": "SecRule REQUEST_HEADERS:Host \"@rx ^search\\.example\\.com(:443)?$\" \"id:190123456,phase:1,pass,nolog,t:lowercase,chain,msg:'tukuyomi fp_tuner scoped exclusion'\"\nSecRule REQUEST_URI \"@beginsWith /search\" \"ctl:ruleRemoveTargetById=100004;ARGS:q\""
   },
   "simulate": true,
   "approval_token": "6f9d...token..."
@@ -234,8 +236,12 @@ FP Tuner の安全側の挙動は次のとおりです。
 - `http:80` / `https:443` のとき、host scope は `^example\.com(:80)?$` /
   `^example\.com(:443)?$` のような **narrow な optional-default-port regex**
   を使うことがある。
-- mask 対象には次が含まれる: bearer / JWT-like token、email、IPv4、common
-  secret query key。path は `/` で区切った部分ごとに mask し、該当しない部分は
+- mask 対象には次が含まれる: bearer / JWT-like token、email、IPv4、カード番号の
+  ような長い数字、`password=` のような名前の値。mask は代表的な形式が対象で、
+  すべての機密情報を検出するものではない。
+- `ARGS:password` や `REQUEST_HEADERS:Authorization` のように、名前が認証情報を
+  表す場合は、**provider に何も送らず** `no_proposal` を返す。人が判断する。
+- path は `/` で区切った部分ごとに mask し、該当しない部分は
   そのまま送る。path の一部を mask した場合も、返される rule は観測された path に
   対するもの。
 - **apply で受け付けるのは scoped exclusion format だけ**。任意の rule
@@ -248,13 +254,13 @@ FP Tuner の安全側の挙動は次のとおりです。
 ## 8.6　Related Settings
 
 propose を使うには、判断を依頼する AI を `Settings` 画面で設定します。`Show
-advanced config` を開き、`CRS, Rollback, and FP Tuner` で次の値を入力して保存し、
-Gateway を再起動します。
+advanced config` を開き、「CRS、ロールバック、FP Tuner」（英語の表示では `CRS,
+Rollback, and FP Tuner`）で次の値を入力して保存し、Gateway を再起動します。
 
 | 設定 | default | 用途 |
 |---|---|---|
 | `fp_tuner.provider` | `http` | `claude`（Claude API）、`openai`（OpenAI の API）、`http`（独自の provider） |
-| `fp_tuner.api_key` | 空 | provider の API key。保存後は `[redacted]` と表示され、そのまま保存すると維持される |
+| `fp_tuner.api_key` | 空 | provider の API key。`claude` と `openai` では必須（endpoint を設定した場合を除く）。保存後は `[redacted]` と表示され、そのまま保存すると維持される |
 | `fp_tuner.model` | 空 | モデル名。空の場合、`claude` は `claude-sonnet-5-6`、`openai` は `gpt-6.2-sol` |
 | `fp_tuner.effort` | 空 | モデルの推論の深さ。`low`、`medium`、`high` など。空の場合はモデルの既定値 |
 | `fp_tuner.endpoint` | 空 | `http` では provider の URL（必須）。`claude` と `openai` では、互換 server を使うときだけ URL 全体を入力する |
@@ -301,7 +307,8 @@ make fp-tuner-smoke
 ```
 
 実際の LLM で確認するときは、`FP_TUNER_SMOKE_LIVE=1` と、環境変数
-`FP_TUNER_CLAUDE_API_KEY`、`FP_TUNER_OPENAI_API_KEY` を指定します。送信するのは確認用の架空の request だけです。
+`FP_TUNER_CLAUDE_API_KEY`、`FP_TUNER_OPENAI_API_KEY` を指定します。次の例のように
+`FP_TUNER_SMOKE_PROVIDERS` で対象を絞れます。送信するのは確認用の架空の request だけです。
 
 ```bash
 FP_TUNER_SMOKE_LIVE=1 FP_TUNER_SMOKE_PROVIDERS=claude make fp-tuner-smoke

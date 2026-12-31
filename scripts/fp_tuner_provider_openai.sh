@@ -139,12 +139,12 @@ case "${api_type}" in
     ;;
 esac
 
-# The key goes through a file descriptor to stay out of the process list.
+# Key and event stay out of the process list.
 resp="$(curl -sS -m "${timeout_sec}" -w $'\n%{http_code}' \
   -H @<(printf 'Authorization: Bearer %s\n' "${api_key}") \
   -H "Content-Type: application/json" \
   -X POST "${endpoint}" \
-  --data "${req_json}")"
+  --data-binary @- <<<"${req_json}")"
 http_code="${resp##*$'\n'}"
 resp="${resp%$'\n'*}"
 if [[ "${http_code}" != 2?? ]]; then

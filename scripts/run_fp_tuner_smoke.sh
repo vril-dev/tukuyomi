@@ -11,7 +11,7 @@ ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 FP_TUNER_SMOKE_SKIP_BUILD="${FP_TUNER_SMOKE_SKIP_BUILD:-0}"
 FP_TUNER_SMOKE_LIVE="${FP_TUNER_SMOKE_LIVE:-0}"
 FP_TUNER_SMOKE_PROVIDERS="${FP_TUNER_SMOKE_PROVIDERS:-claude openai bridge}"
-FP_TUNER_SMOKE_PORT="${FP_TUNER_SMOKE_PORT:-19096}"
+FP_TUNER_SMOKE_PORT="${FP_TUNER_SMOKE_PORT:-19089}"
 FP_TUNER_SMOKE_UPSTREAM_PORT="${FP_TUNER_SMOKE_UPSTREAM_PORT:-18086}"
 FP_TUNER_SMOKE_BRIDGE_PORT="${FP_TUNER_SMOKE_BRIDGE_PORT:-18087}"
 FP_TUNER_SMOKE_LLM_PORT="${FP_TUNER_SMOKE_LLM_PORT:-18088}"
@@ -68,9 +68,12 @@ trap 'exit 130' INT
 trap 'exit 143' TERM
 
 wait_for_http_code() {
-  local expected_code="$1" url="$2" i
-  for i in $(seq 1 "${FP_TUNER_SMOKE_WAIT_SECONDS}"); do
-    if [[ "$(curl -s -o /dev/null -w "%{http_code}" "${url}" || true)" == "${expected_code}" ]]; then
+  local expected_code="$1" url="$2" pid="$3" _
+  for _ in $(seq 1 "${FP_TUNER_SMOKE_WAIT_SECONDS}"); do
+    # Another process on the port must not stand in for the one started here.
+    kill -0 "${pid}" >/dev/null 2>&1 || return 1
+    if [[ "$(curl -s -m 5 -o /dev/null -w "%{http_code}" "${url}" || true)" == "${expected_code}" ]] &&
+      sleep 0.2 && kill -0 "${pid}" >/dev/null 2>&1; then
       return 0
     fi
     sleep 1
@@ -80,7 +83,7 @@ wait_for_http_code() {
 
 # send <host> <path> <argument> <value>: status of the request through the Gateway
 send() {
-  curl -s -o /dev/null -w "%{http_code}" -G -H "Host: $1" -A "Mozilla/5.0" \
+  curl -s -m 30 -o /dev/null -w "%{http_code}" -G -H "Host: $1" -A "Mozilla/5.0" \
     --data-urlencode "$3=$4" "http://127.0.0.1:${FP_TUNER_SMOKE_PORT}$2"
 }
 
@@ -94,7 +97,7 @@ expect_status() {
 # api <path> <body> <response file>: status of an admin POST request
 api() {
   proxy_api_set_admin_auth_args
-  curl -sS -o "$3" -w "%{http_code}" "${PROXY_ADMIN_AUTH_ARGS[@]}" \
+  curl -sS -m 120 -o "$3" -w "%{http_code}" "${PROXY_ADMIN_AUTH_ARGS[@]}" \
     -H "Content-Type: application/json" -X POST --data "$2" "${PROXY_API_URL}$1"
 }
 
@@ -145,13 +148,13 @@ class Handler(BaseHTTPRequestHandler):
 HTTPServer(("127.0.0.1", int(sys.argv[1])), Handler).serve_forever()
 PY
   LLM_PID="$!"
-  wait_for_http_code "200" "http://127.0.0.1:${FP_TUNER_SMOKE_LLM_PORT}/" || fail "the mock LLM did not start"
+  wait_for_http_code "200" "http://127.0.0.1:${FP_TUNER_SMOKE_LLM_PORT}/" "${LLM_PID}" || fail "the mock LLM did not start"
 }
 
 start_bridge() {
   (
     if [[ "${FP_TUNER_SMOKE_LIVE}" != "1" ]]; then
-      export FP_TUNER_CLAUDE_API_KEY="mock" FP_TUNER_CLAUDE_BASE_URL="http://127.0.0.1:${FP_TUNER_SMOKE_LLM_PORT}"
+      export FP_TUNER_CLAUDE_BASE_URL="http://127.0.0.1:${FP_TUNER_SMOKE_LLM_PORT}"
       unset FP_TUNER_CLAUDE_ENDPOINT
     fi
     FP_TUNER_BRIDGE_PORT="${FP_TUNER_SMOKE_BRIDGE_PORT}" \
@@ -160,14 +163,14 @@ start_bridge() {
     exec python3 "${ROOT_DIR}/scripts/fp_tuner_provider_bridge.py"
   ) >"${RUNTIME_DIR}/bridge.log" 2>&1 &
   BRIDGE_PID="$!"
-  wait_for_http_code "200" "http://127.0.0.1:${FP_TUNER_SMOKE_BRIDGE_PORT}/healthz" || fail "the bridge did not start"
+  wait_for_http_code "200" "http://127.0.0.1:${FP_TUNER_SMOKE_BRIDGE_PORT}/healthz" "${BRIDGE_PID}" || fail "the bridge did not start"
 }
 
 start_gateway() {
   stop_process "${SERVER_PID}"
   (cd "${RUNTIME_DIR}" && exec "${ROOT_DIR}/bin/tukuyomi") >>"${RUNTIME_DIR}/gateway.log" 2>&1 &
   SERVER_PID="$!"
-  wait_for_http_code "200" "http://127.0.0.1:${FP_TUNER_SMOKE_PORT}/healthz" || fail "the Gateway did not start"
+  wait_for_http_code "200" "http://127.0.0.1:${FP_TUNER_SMOKE_PORT}/healthz" "${SERVER_PID}" || fail "the Gateway did not start"
 }
 
 # select_provider <provider>: saves the settings as the Settings screen does and
@@ -177,12 +180,12 @@ select_provider() {
   export SMOKE_KEY="" SMOKE_ENDPOINT="" SMOKE_MODEL=""
   case "$1" in
     claude)
-      SMOKE_KEY="${FP_TUNER_CLAUDE_API_KEY:-mock}"
+      SMOKE_KEY="${FP_TUNER_CLAUDE_API_KEY}"
       SMOKE_ENDPOINT="http://127.0.0.1:${FP_TUNER_SMOKE_LLM_PORT}/v1/messages"
       SMOKE_MODEL="${FP_TUNER_CLAUDE_MODEL:-}"
       ;;
     openai)
-      SMOKE_KEY="${FP_TUNER_OPENAI_API_KEY:-mock}"
+      SMOKE_KEY="${FP_TUNER_OPENAI_API_KEY}"
       SMOKE_ENDPOINT="http://127.0.0.1:${FP_TUNER_SMOKE_LLM_PORT}/v1/responses"
       SMOKE_MODEL="${FP_TUNER_OPENAI_MODEL:-}"
       ;;
@@ -214,8 +217,19 @@ for name in curl jq make python3; do
   need_cmd "${name}"
 done
 for provider in ${FP_TUNER_SMOKE_PROVIDERS}; do
-  [[ "${provider}" =~ ^(claude|openai|bridge)$ ]] || fail "unknown provider: ${provider}"
+  case "${provider}" in
+    claude | bridge) key="FP_TUNER_CLAUDE_API_KEY" ;;
+    openai) key="FP_TUNER_OPENAI_API_KEY" ;;
+    *) fail "unknown provider: ${provider}" ;;
+  esac
+  if [[ "${FP_TUNER_SMOKE_LIVE}" == "1" && -z "${!key:-}" ]]; then
+    fail "${key} is required for ${provider} with FP_TUNER_SMOKE_LIVE=1"
+  fi
 done
+if [[ "${FP_TUNER_SMOKE_LIVE}" != "1" ]]; then
+  # A real key has no business with the mock.
+  export FP_TUNER_CLAUDE_API_KEY="mock" FP_TUNER_OPENAI_API_KEY="mock"
+fi
 
 if [[ "${FP_TUNER_SMOKE_SKIP_BUILD}" != "1" ]]; then
   log "building the binary"
@@ -226,7 +240,7 @@ fi
 RUNTIME_DIR="$(mktemp -d "${ROOT_DIR}/.tmp-fp-tuner-smoke.XXXXXX")"
 mkdir -p "${RUNTIME_DIR}"/{conf,db,audit,cache/response,data/tmp,data/scheduled-tasks,tmp}
 touch "${RUNTIME_DIR}/conf/crs-disabled.conf"
-jq --arg listen_addr ":${FP_TUNER_SMOKE_PORT}" \
+jq --arg listen_addr "127.0.0.1:${FP_TUNER_SMOKE_PORT}" \
   --arg session_secret "$(od -An -N32 -tx1 /dev/urandom | tr -d ' \n')" \
   '.server.listen_addr = $listen_addr
    | .admin.session_secret = $session_secret' \
@@ -244,13 +258,13 @@ log "importing CRS and the settings"
   "${ROOT_DIR}/scripts/stage_waf_rule_assets.sh" "${RUNTIME_DIR}/tmp/waf"
   "${ROOT_DIR}/bin/tukuyomi" db-migrate
   WAF_RULE_ASSET_FS_ROOT="${RUNTIME_DIR}/tmp/waf" "${ROOT_DIR}/bin/tukuyomi" db-import-waf-rule-assets
-  GATEWAY_PREVIEW_PUBLIC_ADDR=":${FP_TUNER_SMOKE_PORT}" GATEWAY_PREVIEW_ADMIN_ADDR="" \
+  GATEWAY_PREVIEW_PUBLIC_ADDR="127.0.0.1:${FP_TUNER_SMOKE_PORT}" GATEWAY_PREVIEW_ADMIN_ADDR="" \
     "${ROOT_DIR}/bin/tukuyomi" db-import-preview
 ) >"${RUNTIME_DIR}/import.log" 2>&1
 
 python3 "${ROOT_DIR}/scripts/proxy_echo_server.py" "${FP_TUNER_SMOKE_UPSTREAM_PORT}" >"${RUNTIME_DIR}/upstream.log" 2>&1 &
 UPSTREAM_PID="$!"
-wait_for_http_code "200" "http://127.0.0.1:${FP_TUNER_SMOKE_UPSTREAM_PORT}/healthz" || fail "the upstream did not start"
+wait_for_http_code "200" "http://127.0.0.1:${FP_TUNER_SMOKE_UPSTREAM_PORT}/healthz" "${UPSTREAM_PID}" || fail "the upstream did not start"
 if [[ "${FP_TUNER_SMOKE_LIVE}" != "1" ]]; then
   start_mock_llm
 fi

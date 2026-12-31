@@ -884,8 +884,9 @@ export default function SettingsPanel() {
       const next = cloneListenerAdminConfig(
         normalizeListenerAdminConfig(data.config ?? submittedConfig),
       );
+      // The response shows a key as [redacted]. A new one is not saved yet.
+      next.fp_tuner.api_key = submittedConfig.fp_tuner.api_key;
       setListenerAdminConfig(next);
-      setSecretStatus(data.secrets ?? createEmptySecretStatus());
       setConfigNotice(
         tx(
           "Validation passed. Global config changes here still require restart after save.",
@@ -3041,20 +3042,27 @@ export default function SettingsPanel() {
                           <Field label={tx("FP Tuner Provider")}>
                             <select
                               value={listenerAdminConfig.fp_tuner.provider}
-                              onChange={(e) =>
-                                // The other values belong to the previous provider.
+                              onChange={(e) => {
+                                // These values belong to one provider. The saved
+                                // one gets its own back.
+                                const provider = e.target.value;
+                                const saved = serverConfig.fp_tuner;
+                                const values =
+                                  provider === saved.provider
+                                    ? saved
+                                    : { endpoint: "", api_key: "", model: "", effort: "" };
                                 setListenerAdminConfig((current) => ({
                                   ...current,
                                   fp_tuner: {
                                     ...current.fp_tuner,
-                                    provider: e.target.value,
-                                    endpoint: "",
-                                    api_key: "",
-                                    model: "",
-                                    effort: "",
+                                    provider,
+                                    endpoint: values.endpoint,
+                                    api_key: values.api_key,
+                                    model: values.model,
+                                    effort: values.effort,
                                   },
-                                }))
-                              }
+                                }));
+                              }}
                               className="w-full rounded border border-neutral-200 bg-white"
                             >
                               <option value="http">{tx("HTTP endpoint (bridge)")}</option>
@@ -3069,6 +3077,7 @@ export default function SettingsPanel() {
                             <input
                               type="password"
                               autoComplete="new-password"
+                              onFocus={(e) => e.currentTarget.select()}
                               value={listenerAdminConfig.fp_tuner.api_key}
                               onChange={(e) =>
                                 setListenerAdminConfig((current) => ({

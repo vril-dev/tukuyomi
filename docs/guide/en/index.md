@@ -63,8 +63,8 @@ can read it from cover to cover.
   impact, narrow mitigations (managed bypass), CRS review, validation,
   change management. (source: docs/operations/waf-tuning.md)
 - **Chapter 8. FP Tuner API and AI integration** — Propose / Apply contract,
-  simulate vs. real apply, related settings, OpenAI- / Claude Messages-compatible
-  command providers. (source: docs/operations/fp-tuner-api.md)
+  the check of an exclusion before approval, connecting to OpenAI and Claude,
+  command providers for a system of your own. (source: docs/operations/fp-tuner-api.md)
 - **Chapter 9. Request-time security plugins** — The boundary between metadata
   resolvers and request-security plugins, the `SecurityEvent` contract,
   ordering, bounded shared feedback, registration, a minimal example, and

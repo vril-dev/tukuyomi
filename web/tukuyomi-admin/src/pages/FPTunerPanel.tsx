@@ -33,6 +33,7 @@ type ExclusionCheck = {
   excluded: ExclusionTarget[];
   blocked_by?: ExclusionTarget;
   newly_allowed_attacks?: string[];
+  attacks_tried: boolean;
 };
 
 type ProposeResponse = {
@@ -257,6 +258,11 @@ export default function FPTunerPanel() {
   async function onPropose() {
     setError(null);
     setApplyResult(null);
+    // An error must not leave the proposal of another event to approve.
+    setProposeResult(null);
+    setProposal(null);
+    setApprovalRequired(false);
+    setApprovalToken("");
     setProposing(true);
     try {
       const payload: Record<string, unknown> = {
@@ -559,7 +565,14 @@ export default function FPTunerPanel() {
           </div>
         )}
 
-        {proposal && proposeResult?.check && <ExclusionCheckResult check={proposeResult.check} />}
+        {proposal && proposeResult?.check && (
+          <ExclusionCheckResult
+            check={proposeResult.check}
+            edited={proposal.rule_line !== proposeResult.proposal?.rule_line}
+            host={String(proposeResult.input?.host ?? "")}
+            path={String(proposeResult.input?.path ?? "")}
+          />
+        )}
 
         {proposal && (
           <div className="grid gap-2">
@@ -654,13 +667,31 @@ export default function FPTunerPanel() {
   );
 }
 
-function ExclusionCheckResult({ check }: { check: ExclusionCheck }) {
+function ExclusionCheckResult({
+  check,
+  edited,
+  host,
+  path,
+}: {
+  check: ExclusionCheck;
+  edited: boolean;
+  host: string;
+  path: string;
+}) {
   const { tx } = useI18n();
+  if (edited) {
+    return (
+      <div role="status" className="rounded border border-amber-300 bg-amber-50 p-3 text-xs text-amber-900">
+        {tx("The rule was edited after the check, so its effect is unknown.")}
+      </div>
+    );
+  }
   const formatTarget = (target: ExclusionTarget) =>
     target.matched_variable ? `${target.rule_id} (${target.matched_variable})` : String(target.rule_id);
   const passes = check.status === "passes";
   return (
     <div
+      role="status"
       className={`rounded border p-3 text-xs space-y-1 ${
         passes ? "border-green-300 bg-green-50 text-green-900" : "border-amber-300 bg-amber-50 text-amber-900"
       }`}
@@ -683,6 +714,14 @@ function ExclusionCheckResult({ check }: { check: ExclusionCheck }) {
       <div>
         {tx("Excluded rules")}: {check.excluded.map(formatTarget).join(", ")}
       </div>
+      <div>
+        {path === "/"
+          ? tx("Scope: every path of {host}", { host })
+          : tx("Scope: every path of {host} that begins with {path}", { host, path })}
+      </div>
+      {!check.attacks_tried && (passes || check.status === "still_blocked") && (
+        <div>{tx("No sample attacks were tried, because this variable holds the whole path or query.")}</div>
+      )}
       {check.newly_allowed_attacks && check.newly_allowed_attacks.length > 0 && (
         <div className="rounded border border-red-300 bg-red-50 p-2 text-red-900">
           {tx("These sample attacks are blocked now and would pass in this variable: {attacks}", {

@@ -111,7 +111,7 @@ Notes:
     "reason": "Provider-generated response from the HTTP FP tuner flow.",
     "confidence": 0.84,
     "target_path": "tukuyomi.conf",
-    "rule_line": "SecRule REQUEST_HEADERS:Host \"@rx ^search\\.example\\.com(:443)?$\" \"id:190123,phase:1,pass,nolog,chain,msg:'tukuyomi fp_tuner scoped exclusion'\"\nSecRule REQUEST_URI \"@beginsWith /search\" \"ctl:ruleRemoveTargetById=100004;ARGS:q\""
+    "rule_line": "SecRule REQUEST_HEADERS:Host \"@rx ^search\\.example\\.com(:443)?$\" \"id:190123456,phase:1,pass,nolog,t:lowercase,chain,msg:'tukuyomi fp_tuner scoped exclusion'\"\nSecRule REQUEST_URI \"@beginsWith /search\" \"ctl:ruleRemoveTargetById=100004;ARGS:q\""
   }
 }
 ```
@@ -135,6 +135,8 @@ screen shows it above the proposal.
 - It says whether the value **passes or is still blocked** with the exclusion.
 - When other rules block the same value too, they join the same proposal, so
   **one approval** covers them all.
+- It shows the **scope**. An exclusion covers every path that begins with the
+  observed one. An exclusion for `/` covers the whole host.
 - It names **sample attacks that would newly pass**. If it shows "SQL
   injection: always true", for example, make sure that the application handles
   the parameter safely before you approve.
@@ -176,7 +178,7 @@ justification** — that is the safe-side default.
   "proposal": {
     "id": "fp-http-001",
     "target_path": "tukuyomi.conf",
-    "rule_line": "SecRule REQUEST_HEADERS:Host \"@rx ^search\\.example\\.com(:443)?$\" \"id:190123,phase:1,pass,nolog,chain,msg:'tukuyomi fp_tuner scoped exclusion'\"\nSecRule REQUEST_URI \"@beginsWith /search\" \"ctl:ruleRemoveTargetById=100004;ARGS:q\""
+    "rule_line": "SecRule REQUEST_HEADERS:Host \"@rx ^search\\.example\\.com(:443)?$\" \"id:190123456,phase:1,pass,nolog,t:lowercase,chain,msg:'tukuyomi fp_tuner scoped exclusion'\"\nSecRule REQUEST_URI \"@beginsWith /search\" \"ctl:ruleRemoveTargetById=100004;ARGS:q\""
   },
   "simulate": true,
   "approval_token": "6f9d...token..."
@@ -240,7 +242,13 @@ Safe-side behaviors of FP Tuner:
   optional-default-port regex** like `^example\.com(:80)?$` /
   `^example\.com(:443)?$`.
 - Mask categories include bearer / JWT-like tokens, email addresses,
-  IPv4 addresses, and common secret query keys. The path is masked
+  IPv4 addresses, long numbers such as card numbers, and values with a
+  name such as `password=`. Masking covers typical forms. It does not find
+  every secret.
+- When the name stands for a credential, such as `ARGS:password` or
+  `REQUEST_HEADERS:Authorization`, **nothing is sent to the provider** and
+  the answer is `no_proposal`. Judge such a block by hand.
+- The path is masked
   segment by segment, and the other segments are sent as they are. When a
   part of the path is masked, the returned rule is still for the observed
   path.
@@ -261,7 +269,7 @@ FP Tuner`, save, and restart the Gateway.
 | Setting | Default | Purpose |
 |---|---|---|
 | `fp_tuner.provider` | `http` | `claude` (Claude API), `openai` (OpenAI API) or `http` (a provider of your own) |
-| `fp_tuner.api_key` | empty | API key of the provider. It is shown as `[redacted]` after it is saved, and saving that value keeps it |
+| `fp_tuner.api_key` | empty | API key of the provider. `claude` and `openai` need it unless the endpoint is set. It is shown as `[redacted]` after it is saved, and saving that value keeps it |
 | `fp_tuner.model` | empty | Model name. When empty, `claude` uses `claude-sonnet-5-6` and `openai` uses `gpt-6.2-sol` |
 | `fp_tuner.effort` | empty | How much the model reasons, such as `low`, `medium` or `high`. When empty, the default of the model applies |
 | `fp_tuner.endpoint` | empty | With `http`, the provider URL (required). With `claude` and `openai`, the full URL of a compatible server only |
@@ -279,7 +287,7 @@ positives, depending on the model. `docs/operations/fp-tuner-api.md` has the
 results by model. An LLM can be wrong, so **check the rule before you approve
 it**, as before.
 
-An environment that has been in use since v1.8.1 or earlier has the former
+An environment that was set up with v1.8.1 or an earlier version has the former
 default of 15 seconds stored in `fp_tuner.timeout_sec`, which can be too short
 for an LLM. Change it to 60 seconds.
 
@@ -312,7 +320,8 @@ make fp-tuner-smoke
 ```
 
 To check with a real LLM, set `FP_TUNER_SMOKE_LIVE=1` and the environment
-variables `FP_TUNER_CLAUDE_API_KEY` and `FP_TUNER_OPENAI_API_KEY`. Only made-up requests are sent.
+variables `FP_TUNER_CLAUDE_API_KEY` and `FP_TUNER_OPENAI_API_KEY`.
+`FP_TUNER_SMOKE_PROVIDERS` limits the check, as in the example. Only made-up requests are sent.
 
 ```bash
 FP_TUNER_SMOKE_LIVE=1 FP_TUNER_SMOKE_PROVIDERS=claude make fp-tuner-smoke

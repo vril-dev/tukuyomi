@@ -43,7 +43,10 @@ Coraza によるブロックが誤検知と見込まれるリクエストにつ�
   - ルールがリクエストヘッダーのフェーズ（`phase:1`）で動く。CRS のこのフェーズのルールは、`tukuyomi.conf` の除外ルールより先に動きます。
   - `Bypass Rules` の対象の path である。基本のルールで検査されません。
   - 除外を適用しても、同じルールが観測された値をブロックする。
-  - `matched_variable` の名前に、ルールに書けない文字が含まれる。英数字と `_ . : ! - [ ]` を使えます。
+  - `rule_id` が、リクエストボディの検査の上限（`waf.request_body`）によるブロックを表す。
+  - `matched_variable` の名前に、ルールに書けない文字が含まれる。英数字と `_ . : ! - [ ]` を使えます。名前のない引数も対象外です。除外すると、すべての引数に効くためです。
+  - `path` に `\` か `%{` が含まれる、UTF-8 ではない、または 2048 バイトを超える。Coraza は `%{...}` を変数として展開するため、除外がほかの path にも効きます。
+- `event` の代わりに `events`（最大 20 件）を指定すると、まとめて提案を作成します。
 - プロバイダーは、適用範囲を安全に絞った Coraza 向けの除外案を 1 件返すか、明示的に `no_proposal` を返します。
 
 ### レスポンス
@@ -77,7 +80,7 @@ Coraza によるブロックが誤検知と見込まれるリクエストにつ�
     "reason": "FP Tuner の HTTP 経路向けにプロバイダーが生成したレスポンス。",
     "confidence": 0.84,
     "target_path": "tukuyomi.conf",
-    "rule_line": "SecRule REQUEST_HEADERS:Host \"@rx ^search\\.example\\.com(:443)?$\" \"id:190123,phase:1,pass,nolog,chain,msg:'tukuyomi fp_tuner scoped exclusion'\"\nSecRule REQUEST_URI \"@beginsWith /search\" \"ctl:ruleRemoveTargetById=100004;ARGS:q\""
+    "rule_line": "SecRule REQUEST_HEADERS:Host \"@rx ^search\\.example\\.com(:443)?$\" \"id:190123456,phase:1,pass,nolog,t:lowercase,chain,msg:'tukuyomi fp_tuner scoped exclusion'\"\nSecRule REQUEST_URI \"@beginsWith /search\" \"ctl:ruleRemoveTargetById=100004;ARGS:q\""
   }
 }
 ```
@@ -106,9 +109,12 @@ Gateway は、LLM に依頼する前に、観測された値を含むリクエ�
 - `status`、次のどれかです。
   - `passes`、除外を適用すると、観測された値は通ります。
   - `still_blocked`、別の変数を検査するルールなどが、引き続きブロックします。`blocked_by` にそのルールが入ります。適用した後、新しい event からもう一度提案を作成してください。
-  - `not_reproduced`、観測された値だけではブロックを再現できず、効果は分かりません。ログの値が短縮されている場合や、`observability.request_log.matched_values` を無効にして値を伏せている場合に起こります。
+  - `not_reproduced`、観測された値だけではブロックを再現できず、効果は分かりません。ログの値が短縮されている場合、`observability.request_log.matched_values` を無効にして値を伏せている場合、リクエストの複数の箇所の合計でブロックされた場合に起こります。
   - `unavailable`、この event では確認できません。
 - `newly_allowed_attacks`、現在はブロックされ、除外を適用すると同じ変数で通るようになる攻撃の例です。代表的な 9 種類を試します。空でも、ほかの攻撃が通らないことを保証するものではありません。
+- `attacks_tried`、攻撃の例を試したかどうかです。`REQUEST_URI` のように path やクエリ全体を表す変数では試さないため、`false` になります。
+
+除外は、観測された path で始まるすべての path に効きます。`/search` の除外は `/search/admin` と `/search-internal` にも、`/` の除外はそのホスト全体に効きます。
 
 ### レスポンス (`no_proposal`)
 
@@ -150,7 +156,7 @@ Gateway は、LLM に依頼する前に、観測された値を含むリクエ�
   "proposal": {
     "id": "fp-http-001",
     "target_path": "tukuyomi.conf",
-    "rule_line": "SecRule REQUEST_HEADERS:Host \"@rx ^search\\.example\\.com(:443)?$\" \"id:190123,phase:1,pass,nolog,chain,msg:'tukuyomi fp_tuner scoped exclusion'\"\nSecRule REQUEST_URI \"@beginsWith /search\" \"ctl:ruleRemoveTargetById=100004;ARGS:q\""
+    "rule_line": "SecRule REQUEST_HEADERS:Host \"@rx ^search\\.example\\.com(:443)?$\" \"id:190123456,phase:1,pass,nolog,t:lowercase,chain,msg:'tukuyomi fp_tuner scoped exclusion'\"\nSecRule REQUEST_URI \"@beginsWith /search\" \"ctl:ruleRemoveTargetById=100004;ARGS:q\""
   },
   "simulate": true,
   "approval_token": "6f9d...token..."
@@ -161,6 +167,7 @@ Gateway は、LLM に依頼する前に、観測された値を含むリクエ�
 
 - `simulate` のデフォルトは `true` です。
 - `rule_line` は厳格な許可リストで検証されます。
+- `proposal.id` は、英数字と `. _ : -` の 64 文字までです。
 - `fp_tuner.require_approval=true` かつ `simulate=false` の場合、`approval_token` が必要です。
 
 ### レスポンス (simulate)
@@ -195,23 +202,25 @@ Gateway は、LLM に依頼する前に、観測された値を含むリクエ�
 - 対象 event が誤検知と判断できない場合、または根拠が不足している場合、プロバイダーは `no_proposal` を返せます。同じ応答に除外ルールが含まれていても、`no_proposal` を優先します。`decision` が `proposal` でも `no_proposal` でもない応答はエラーになります。
 - 安全な除外案は、観測された `scheme + host[:default-port] + path + rule_id + matched_variable` に紐付けられます。
 - `http:80` / `https:443` では、host の条件に `^example\.com(:80)?$` や `^example\.com(:443)?$` のような、デフォルトポートだけを任意扱いにする正規表現を使うことがあります。
-- マスク対象には、Bearer / JWT 形式に近いトークン、email、IPv4、一般的な secret query key が含まれます。path は `/` で区切った部分ごとにマスクし、該当しない部分はそのまま送信します。path の一部をマスクした場合も、返される除外ルールは観測された path に対するものです。
+- マスク対象には、Bearer / JWT 形式に近いトークン、email、IPv4、カード番号のような長い数字、`password=` や `client_secret=` のような名前の値が含まれます。マスクは代表的な形式が対象で、すべての機密情報を検出するものではありません。
+- 引数、cookie、ヘッダーの名前が認証情報を表す場合（`ARGS:password`、`REQUEST_COOKIES:JSESSIONID`、`REQUEST_HEADERS:Authorization` など）、プロバイダーには何も送信せず、`no_proposal` を返します。このブロックは人が判断してください。
+- path は `/` で区切った部分ごとにマスクし、該当しない部分はそのまま送信します。path の一部をマスクした場合も、返される除外ルールは観測された path に対するものです。
 - apply で受け付けるのは、範囲限定の除外ルール形式のみです。
-- propose / apply の操作は `fp_tuner.audit_file` のファイルに追記されます。デフォルトは `audit/fp-tuner-audit.ndjson` です。
+- propose / apply の操作は、失敗した場合も含めて `fp_tuner.audit_file` のファイルに追記されます。デフォルトは `audit/fp-tuner-audit.ndjson` です。
 - 監査ログの出力先は、実行時 UID/GID、つまり `PUID` / `GUID`、で書き込めるようにしてください。
 
 ## 関連する設定
 
-DB `app_config` の `fp_tuner` ブロックにあります。`Settings` 画面の `Show advanced config` で表示される `CRS, Rollback, and FP Tuner` で設定して保存し、Gateway を再起動します。
+DB `app_config` の `fp_tuner` ブロックにあります。`Settings` 画面の `Show advanced config` で表示される 「CRS、ロールバック、FP Tuner」（英語の表示では `CRS, Rollback, and FP Tuner`）で設定して保存し、Gateway を再起動します。
 
 - `fp_tuner.provider`、判断を依頼する相手。デフォルトは `http`
   - `claude`、Anthropic の Claude API（Messages）
   - `openai`、OpenAI の API（Responses）
   - `http`、`fp_tuner.endpoint` に置いた独自のプロバイダー、または後述の Bridge
-- `fp_tuner.api_key`、プロバイダーの API キー。保存後は `[redacted]` と表示され、そのまま保存すると維持されます。`http` では、認証を求めるプロバイダーに Bearer トークンとして送ります
+- `fp_tuner.api_key`、プロバイダーの API キー。保存後は `[redacted]` と表示され、そのまま保存すると維持されます。空にして保存すると削除されます。`fp_tuner.provider` を変更するときは、キーも入力し直します。`claude` と `openai` では、`fp_tuner.endpoint` を設定した場合を除いて必須です。`http` では、認証を求めるプロバイダーに Bearer トークンとして送ります
 - `fp_tuner.model`、モデル名。空の場合、`claude` では `claude-sonnet-5-6`、`openai` では `gpt-6.2-sol` を使います
 - `fp_tuner.effort`、モデルの推論の深さ（`low`、`medium`、`high` など）。使える値はモデルによって異なります。空の場合は送信せず、モデルの既定値になります
-- `fp_tuner.endpoint`、`http` ではプロバイダーの URL です。空のままだと propose は `502` を返します。`claude` と `openai` では、公式の API を使う場合は空にし、互換サーバーを使う場合だけ URL 全体を設定します。`openai` で URL の path が `/chat/completions` で終わる場合は、Chat Completions の形式で送信します
+- `fp_tuner.endpoint`、`http` ではプロバイダーの URL です。空のままだと propose は `502` を返します。`claude` と `openai` では、公式の API を使う場合は空にし、互換サーバーを使う場合だけ URL 全体を設定します。キーと event を送信するため、`https` の URL を使ってください。`openai` で URL の path が `/chat/completions` で終わる場合は、Chat Completions の形式で送信します
 - `fp_tuner.timeout_sec`、プロバイダーへのタイムアウト。再試行の時間も含みます。デフォルトは `60`（1〜300）。v1.8.1 以前から使っている環境には、以前のデフォルトの `15` が保存されています。LLM の応答には足りないことがあるため、`60` に変更してください
 - `fp_tuner.require_approval`、デフォルトは `true`
 - `fp_tuner.approval_ttl_sec`、デフォルトは `600`（10〜86400）
@@ -245,7 +254,7 @@ DB `app_config` の `fp_tuner` ブロックにあります。`Settings` 画面�
 
 `make fp-tuner-smoke` を実行すると、専用の DB を使う Gateway を起動し、CRS によるブロックから除外案の作成、承認、適用、再送までを確認します。攻撃のリクエストが、除外案にならず、適用後もブロックされることも確認します。通常は LLM の代わりにモックが応答するため、API キーは不要です。
 
-実際の LLM で確認するときは、`FP_TUNER_SMOKE_LIVE=1` と、API キーを環境変数 `FP_TUNER_CLAUDE_API_KEY`、`FP_TUNER_OPENAI_API_KEY` で指定します。`FP_TUNER_SMOKE_PROVIDERS` で、対象を `claude`、`openai`、`bridge` から選べます。送信するのは確認用の架空のリクエストだけです。
+実際の LLM で確認するときは、`FP_TUNER_SMOKE_LIVE=1` と、API キーを環境変数 `FP_TUNER_CLAUDE_API_KEY`、`FP_TUNER_OPENAI_API_KEY` で指定します。`FP_TUNER_SMOKE_PROVIDERS` で、対象を `claude`、`openai`、`bridge` から選べます。指定しなければ 3 つすべてを確認します。`bridge` は Claude のキーを使います。送信するのは確認用の架空のリクエストだけです。
 
 ```bash
 FP_TUNER_SMOKE_LIVE=1 FP_TUNER_SMOKE_PROVIDERS=claude make fp-tuner-smoke

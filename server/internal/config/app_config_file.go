@@ -311,6 +311,8 @@ const FPTunerProviderHTTP = "http"
 // The levels differ by model, so the API of the provider checks the value.
 var fpTunerEffortPattern = regexp.MustCompile(`^[a-z]{0,16}$`)
 
+var fpTunerAPIKeyPattern = regexp.MustCompile(`^[!-~]{0,512}$`)
+
 type appFPTunerConfig struct {
 	Mode             string `json:"mode,omitempty"`
 	Provider         string `json:"provider"`
@@ -1034,6 +1036,9 @@ func validateAppConfigFile(cfg appConfigFile) error {
 		}
 	default:
 		return fmt.Errorf("fp_tuner.provider must be http, openai or claude")
+	}
+	if !fpTunerAPIKeyPattern.MatchString(cfg.FPTuner.APIKey) || strings.Contains(cfg.FPTuner.APIKey, "[redacted]") {
+		return fmt.Errorf("fp_tuner.api_key must be one key of at most 512 printable ASCII characters, without spaces and [redacted]")
 	}
 	if !fpTunerEffortPattern.MatchString(cfg.FPTuner.Effort) {
 		return fmt.Errorf("fp_tuner.effort must be an effort level such as low, medium or high")

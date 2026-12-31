@@ -70,6 +70,12 @@ type RequestBodyOverride struct {
 
 // WithRequestBodyOverride returns an engine that applies o on top of the
 // process-wide request body policy.
+// IsRequestBodyPolicyRule reports whether the ID stands for a decision of the request
+// body inspection, such as a body over the limit. No exclusion reaches these.
+func IsRequestBodyPolicyRule(ruleID int) bool {
+	return ruleID >= requestBodyRuleIDMin && ruleID <= requestBodyRuleIDMax
+}
+
 func WithRequestBodyOverride(e Engine, o RequestBodyOverride) Engine {
 	ce, ok := e.(corazaEngine)
 	if !ok {

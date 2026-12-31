@@ -139,8 +139,8 @@ if [[ -n "${beta_header}" ]]; then
   curl_args+=( -H "anthropic-beta: ${beta_header}" )
 fi
 
-# The key goes through a file descriptor to stay out of the process list.
-resp="$(curl "${curl_args[@]}" -H @<(printf 'x-api-key: %s\n' "${api_key}") -X POST "${endpoint}" --data "${req_json}")"
+# Key and event stay out of the process list.
+resp="$(curl "${curl_args[@]}" -H @<(printf 'x-api-key: %s\n' "${api_key}") -X POST "${endpoint}" --data-binary @- <<<"${req_json}")"
 http_code="${resp##*$'\n'}"
 resp="${resp%$'\n'*}"
 if [[ "${http_code}" != 2?? ]]; then

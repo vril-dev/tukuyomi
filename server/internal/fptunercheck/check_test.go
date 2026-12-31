@@ -4,6 +4,8 @@ import (
 	"errors"
 	"fmt"
 	"net/http"
+	"os"
+	"path/filepath"
 	"reflect"
 	"strings"
 	"testing"
@@ -97,6 +99,10 @@ func TestRun(t *testing.T) {
 			if got.BlockedBy != nil {
 				blocked = fmt.Sprintf("%d %s", got.BlockedBy.RuleID, got.BlockedBy.Variable)
 			}
+			attacksTried := (got.Status == StatusPasses || got.Status == StatusStillBlocked) && strings.Contains(tc.event.Target.Variable, ":")
+			if got.AttacksTried != attacksTried {
+				t.Errorf("attacks_tried=%v", got.AttacksTried)
+			}
 			if got.Status != tc.status || strings.Join(excluded, ", ") != tc.excluded || blocked != tc.blocked || !reflect.DeepEqual(got.NewlyAllowed, tc.allowed) {
 				t.Fatalf("status=%s excluded=%q blocked=%q allowed=%q", got.Status, strings.Join(excluded, ", "), blocked, got.NewlyAllowed)
 			}
@@ -114,8 +120,16 @@ func TestRunStopsAtTheLimit(t *testing.T) {
 	if err != nil || got.Status != StatusStillBlocked || len(got.Targets) != MaxTargets || builds != MaxTargets+1 {
 		t.Fatalf("result=%+v builds=%d err=%v", got, builds, err)
 	}
-	if _, err := Run(Event{Path: "/", Target: Target{RuleID: 1, Variable: "ARGS:q"}}, func([]Target) (waf.Engine, error) { return nil, errors.New("no rules") }); err == nil {
-		t.Fatal("a build error was dropped")
+	if _, err := Run(Event{Path: "/", Target: Target{RuleID: 1, Variable: "ARGS:q"}}, func([]Target) (waf.Engine, error) { return nil, errors.New("no rules") }); err == nil || errors.Is(err, ErrExclusionRejected) {
+		t.Fatalf("current rules that do not load: err=%v", err)
+	}
+	if _, err := Run(Event{Path: "/", Target: Target{RuleID: 1, Variable: "ARGS:q"}}, func(targets []Target) (waf.Engine, error) {
+		if len(targets) > 0 {
+			return nil, errors.New("duplicated rule id")
+		}
+		return blockingEngine{ruleID: 1}, nil
+	}); !errors.Is(err, ErrExclusionRejected) {
+		t.Fatalf("an exclusion that does not load: err=%v", err)
 	}
 }
 
@@ -128,6 +142,24 @@ func (e blockingEngine) InspectRequest(*http.Request) (waf.Decision, error) {
 		Interruption: &waf.Interruption{RuleID: e.ruleID, Status: 403},
 		Matches:      []waf.Match{{RuleID: e.ruleID, MatchedData: []waf.MatchData{{Variable: "ARGS", Key: "q", Value: "x"}}}},
 	}, nil
+}
+
+// The operator can switch on an audit log in the rules. A trial is no traffic.
+func TestTrialEngineWritesNoAuditLog(t *testing.T) {
+	build := buildForTest(t, nil)
+	_, _ = build(nil) // sets the rule source
+	logFile := filepath.Join(t.TempDir(), "audit.log")
+	engine, err := waf.NewTrialEngine(config.DefaultBaseRuleAssetPath, []byte(rulesForTest+"SecAuditEngine On\nSecAuditLogType Serial\nSecAuditLogParts ABCFHZ\nSecAuditLog "+logFile+"\n"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	request := newRequest(Event{Method: "GET", Host: "a.example", Path: "/"}, "q=union+select+x")
+	if decision, err := engine.InspectRequest(request); err != nil || decision.Interruption == nil {
+		t.Fatalf("decision=%+v err=%v", decision, err)
+	}
+	if raw, err := os.ReadFile(logFile); err == nil && len(raw) > 0 {
+		t.Fatalf("audit log: %s", raw)
+	}
 }
 
 func TestEscapeQuery(t *testing.T) {

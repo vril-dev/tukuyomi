@@ -648,6 +648,11 @@ const JA_STRINGS: Record<string, string> = {
     "観測された値だけではブロックを再現できなかったため、除外の効果は分かりません。ログの値が短縮されているか、伏せられている可能性があります。",
   "The effect of the exclusion could not be checked for this event.": "このイベントでは、除外の効果を確認できませんでした。",
   "Excluded rules": "除外するルール",
+  "Scope: every path of {host}": "適用範囲: {host} のすべてのパス",
+  "Scope: every path of {host} that begins with {path}": "適用範囲: {host} の {path} で始まるすべてのパス",
+  "No sample attacks were tried, because this variable holds the whole path or query.":
+    "この変数はパスまたはクエリ全体を表すため、攻撃の例は試していません。",
+  "The rule was edited after the check, so its effect is unknown.": "確認の後にルールが編集されたため、除外の効果は分かりません。",
   "These sample attacks are blocked now and would pass in this variable: {attacks}":
     "次の攻撃の例は、現在はブロックされますが、この変数では通るようになります: {attacks}",
   "SQL injection: always true": "SQL インジェクション（常に真の条件）",

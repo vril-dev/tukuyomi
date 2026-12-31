@@ -41,7 +41,10 @@ Notes:
   - The rule runs in the request header phase (`phase:1`). The CRS rules of this phase run before an exclusion in `tukuyomi.conf`.
   - The path is in `Bypass Rules`. The base rules do not inspect it.
   - The same rule still blocks the observed value with the exclusion.
-  - The name in `matched_variable` has characters that a rule cannot carry. Letters, digits and `_ . : ! - [ ]` are allowed.
+  - `rule_id` stands for a limit of the request body inspection (`waf.request_body`).
+  - The name in `matched_variable` has characters that a rule cannot carry. Letters, digits and `_ . : ! - [ ]` are allowed. An argument without a name is refused too, because its exclusion would cover every argument.
+  - `path` holds `\` or `%{`, is not UTF-8, or is longer than 2048 bytes. Coraza expands `%{...}`, so the exclusion would cover other paths.
+- `events` (20 at most) in place of `event` proposes for several events at once.
 - The provider is expected to either return one safe scoped Coraza exclusion proposal or an explicit `no_proposal`.
 
 ### Response
@@ -75,7 +78,7 @@ Notes:
     "reason": "Provider-generated response for HTTP FP tuner flow.",
     "confidence": 0.84,
     "target_path": "tukuyomi.conf",
-    "rule_line": "SecRule REQUEST_HEADERS:Host \"@rx ^search\\.example\\.com(:443)?$\" \"id:190123,phase:1,pass,nolog,chain,msg:'tukuyomi fp_tuner scoped exclusion'\"\nSecRule REQUEST_URI \"@beginsWith /search\" \"ctl:ruleRemoveTargetById=100004;ARGS:q\""
+    "rule_line": "SecRule REQUEST_HEADERS:Host \"@rx ^search\\.example\\.com(:443)?$\" \"id:190123456,phase:1,pass,nolog,t:lowercase,chain,msg:'tukuyomi fp_tuner scoped exclusion'\"\nSecRule REQUEST_URI \"@beginsWith /search\" \"ctl:ruleRemoveTargetById=100004;ARGS:q\""
   }
 }
 ```
@@ -103,9 +106,12 @@ Before it asks the LLM, the Gateway builds a request with the observed value and
 - `status` is one of these:
   - `passes`: the observed value passes with the exclusion.
   - `still_blocked`: a rule still blocks it, such as one that inspects another variable. `blocked_by` holds that rule. After you apply the exclusion, propose again from the new event.
-  - `not_reproduced`: the observed value alone was not blocked, so the effect is unknown. This happens when the log holds a shortened value, or when `observability.request_log.matched_values` is off and hides it.
+  - `not_reproduced`: the observed value alone was not blocked, so the effect is unknown. This happens when the log holds a shortened value, when `observability.request_log.matched_values` is off and hides it, or when several parts of the request added up to the block.
   - `unavailable`: this event cannot be checked.
 - `newly_allowed_attacks`: sample attacks that are blocked now and would pass in the same variable with the exclusion. Nine typical ones are tried. An empty list does not guarantee that no other attack passes.
+- `attacks_tried`: whether the sample attacks were tried. It is `false` for a variable that holds the whole path or query, such as `REQUEST_URI`.
+
+An exclusion covers every path that begins with the observed one. One for `/search` also covers `/search/admin` and `/search-internal`, and one for `/` covers the whole host.
 
 ### Response (`no_proposal`)
 
@@ -147,7 +153,7 @@ Before it asks the LLM, the Gateway builds a request with the observed value and
   "proposal": {
     "id": "fp-http-001",
     "target_path": "tukuyomi.conf",
-    "rule_line": "SecRule REQUEST_HEADERS:Host \"@rx ^search\\.example\\.com(:443)?$\" \"id:190123,phase:1,pass,nolog,chain,msg:'tukuyomi fp_tuner scoped exclusion'\"\nSecRule REQUEST_URI \"@beginsWith /search\" \"ctl:ruleRemoveTargetById=100004;ARGS:q\""
+    "rule_line": "SecRule REQUEST_HEADERS:Host \"@rx ^search\\.example\\.com(:443)?$\" \"id:190123456,phase:1,pass,nolog,t:lowercase,chain,msg:'tukuyomi fp_tuner scoped exclusion'\"\nSecRule REQUEST_URI \"@beginsWith /search\" \"ctl:ruleRemoveTargetById=100004;ARGS:q\""
   },
   "simulate": true,
   "approval_token": "6f9d...token..."
@@ -157,6 +163,7 @@ Before it asks the LLM, the Gateway builds a request with the observed value and
 Notes:
 - `simulate` defaults to `true`.
 - `rule_line` is validated against a strict allowlist pattern.
+- `proposal.id` holds at most 64 letters, digits and `. _ : -`.
 - When `fp_tuner.require_approval=true` and `simulate=false`, `approval_token` is required.
 
 ### Response (simulate)
@@ -191,9 +198,11 @@ Notes:
 - Provider may return `no_proposal` when the event is not a credible false positive or evidence is insufficient. It takes precedence over an exclusion rule in the same response. A response whose `decision` is neither `proposal` nor `no_proposal` is an error.
 - Safe proposal scope is bound to observed `scheme + host[:default-port] + path + rule_id + matched_variable`.
 - For `http:80` and `https:443`, host scope may use a narrow optional-default-port regex such as `^example\.com(:80)?$` or `^example\.com(:443)?$`.
-- Masked categories include bearer/jwt-like tokens, email, IPv4, and common secret query keys. The path is masked segment by segment (separated by `/`), and the other segments are sent as they are. When a part of the path is masked, the returned exclusion rule is still for the observed path.
+- Masked categories include bearer/jwt-like tokens, email, IPv4, long numbers such as card numbers, and values with a name such as `password=` or `client_secret=`. Masking covers typical forms. It does not find every secret.
+- When the name of the argument, cookie or header stands for a credential, such as `ARGS:password`, `REQUEST_COOKIES:JSESSIONID` or `REQUEST_HEADERS:Authorization`, nothing is sent to the provider and the answer is `no_proposal`. Judge such a block by hand.
+- The path is masked segment by segment (separated by `/`), and the other segments are sent as they are. When a part of the path is masked, the returned exclusion rule is still for the observed path.
 - Only scoped exclusion format is accepted for apply.
-- Propose/apply actions are appended to `fp_tuner.audit_file` (default `audit/fp-tuner-audit.ndjson`).
+- Propose/apply actions, failed ones included, are appended to `fp_tuner.audit_file` (default `audit/fp-tuner-audit.ndjson`).
 - Ensure the audit path is writable by the runtime UID/GID (`PUID`/`GUID`).
 
 ## Related Settings
@@ -204,11 +213,11 @@ These settings are in the `fp_tuner` block of DB `app_config`. Set them on the `
   - `claude`: the Claude API of Anthropic (Messages)
   - `openai`: the API of OpenAI (Responses)
   - `http`: a provider of your own at `fp_tuner.endpoint`, or the bridge described below
-- `fp_tuner.api_key`: the API key of the provider. After it is saved, it is shown as `[redacted]`, and saving that value keeps it. With `http`, it is sent as a Bearer token to a provider that needs authentication.
+- `fp_tuner.api_key`: the API key of the provider. After it is saved, it is shown as `[redacted]`, and saving that value keeps it. Saving an empty value removes it. A change of `fp_tuner.provider` needs a new key. `claude` and `openai` need a key unless `fp_tuner.endpoint` is set. With `http`, it is sent as a Bearer token to a provider that needs authentication.
 - `fp_tuner.model`: the model name. When it is empty, `claude` uses `claude-sonnet-5-6` and `openai` uses `gpt-6.2-sol`.
 - `fp_tuner.effort`: how much the model reasons, such as `low`, `medium` or `high`. The levels differ by model. When it is empty, it is not sent and the default of the model applies.
-- `fp_tuner.endpoint`: with `http`, the provider URL; propose returns `502` while it is empty. With `claude` and `openai`, leave it empty for the official API, and set the full URL only for a compatible server. With `openai`, a URL whose path ends in `/chat/completions` gets requests in the Chat Completions format.
-- `fp_tuner.timeout_sec`: the timeout toward the provider, retry included (default `60`, 1 to 300). An environment that has been in use since v1.8.1 or earlier has the former default of `15` stored, which can be too short for an LLM. Change it to `60`.
+- `fp_tuner.endpoint`: with `http`, the provider URL; propose returns `502` while it is empty. With `claude` and `openai`, leave it empty for the official API, and set the full URL only for a compatible server. Use an `https` URL, because the key and the event are sent to it. With `openai`, a URL whose path ends in `/chat/completions` gets requests in the Chat Completions format.
+- `fp_tuner.timeout_sec`: the timeout toward the provider, retry included (default `60`, 1 to 300). An environment that was set up with v1.8.1 or an earlier version has the former default of `15` stored, which can be too short for an LLM. Change it to `60`.
 - `fp_tuner.require_approval` (`true` by default)
 - `fp_tuner.approval_ttl_sec` (default `600`, 10 to 86400)
 - `fp_tuner.audit_file` (default `audit/fp-tuner-audit.ndjson`)
@@ -241,7 +250,7 @@ Use the table as a guide when you choose a model. Results vary with the requests
 
 `make fp-tuner-smoke` starts a Gateway with a DB of its own and checks the whole flow: CRS blocks a request, an exclusion is proposed, approved and applied, and the request passes. It also checks that an attack gets no exclusion and stays blocked. A mock answers for the LLM, so no API key is needed.
 
-To check with a real LLM, set `FP_TUNER_SMOKE_LIVE=1` and the API keys in the environment variables `FP_TUNER_CLAUDE_API_KEY` and `FP_TUNER_OPENAI_API_KEY`. `FP_TUNER_SMOKE_PROVIDERS` selects from `claude`, `openai` and `bridge`. Only made-up requests are sent.
+To check with a real LLM, set `FP_TUNER_SMOKE_LIVE=1` and the API keys in the environment variables `FP_TUNER_CLAUDE_API_KEY` and `FP_TUNER_OPENAI_API_KEY`. `FP_TUNER_SMOKE_PROVIDERS` selects from `claude`, `openai` and `bridge`; all three run by default, and `bridge` uses the key of Claude. Only made-up requests are sent.
 
 ```bash
 FP_TUNER_SMOKE_LIVE=1 FP_TUNER_SMOKE_PROVIDERS=claude make fp-tuner-smoke

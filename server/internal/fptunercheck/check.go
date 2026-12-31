@@ -4,6 +4,7 @@
 package fptunercheck
 
 import (
+	"errors"
 	"fmt"
 	"io"
 	"net/http"
@@ -59,7 +60,13 @@ type Result struct {
 	// NewlyAllowed names the sample attacks that the WAF blocks in this variable now
 	// and would let pass with the exclusion.
 	NewlyAllowed []string `json:"newly_allowed_attacks,omitempty"`
+	// AttacksTried is false for a variable that no attack can replace alone, such as
+	// the whole URI.
+	AttacksTried bool `json:"attacks_tried"`
 }
+
+// ErrExclusionRejected: the WAF does not load the rules with the exclusion.
+var ErrExclusionRejected = errors.New("the exclusion cannot be added to the rules")
 
 // Build returns the WAF with an exclusion for the targets, or as it is for none.
 type Build func(targets []Target) (waf.Engine, error)
@@ -107,7 +114,7 @@ func Run(event Event, build Build) (Result, error) {
 	var tried waf.Engine
 	for {
 		if tried, err = build(result.Targets); err != nil {
-			return result, err
+			return result, fmt.Errorf("%w: %v", ErrExclusionRejected, err)
 		}
 		blockedBy, err := firstBlock(tried, reproduced, event.Value)
 		if err != nil {
@@ -129,6 +136,7 @@ func Run(event Event, build Build) (Result, error) {
 		if result.NewlyAllowed, err = newlyAllowed(base, tried, reproduced); err != nil {
 			return result, err
 		}
+		result.AttacksTried = true
 	}
 	return result, nil
 }

@@ -1407,6 +1407,10 @@ paths:
           $ref: '#/components/responses/BadRequest'
         '422':
           $ref: '#/components/responses/Unprocessable'
+        '502':
+          description: >-
+            The provider failed, refused to answer or is not configured. The
+            field error holds the reason.
 
   /tukuyomi-api/fp-tuner/apply:
     post:

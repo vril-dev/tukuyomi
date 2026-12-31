@@ -151,7 +151,6 @@ func TestJudgeRetries(t *testing.T) {
 		{"unknown decision", reply{200, claude.answer(`{"decision":"reject","summary":"attack"}`)}, 2, "neither proposal nor no_proposal"},
 		{"bad request", reply{400, `{"error":{"message":"unknown model"}}`}, 1, "HTTP 400: unknown model"},
 		{"bad key", reply{401, `{"error":{"message":"wrong key ` + testKey + `"}}`}, 1, "HTTP 401: wrong key [redacted]"},
-		{"redirect", reply{307, ``}, 1, "HTTP 307"},
 		{"refusal", reply{200, `{"stop_reason":"refusal","content":[]}`}, 1, `stopped before the end of the answer: "refusal"`},
 		{"cut", reply{200, claude.cut}, 1, "max_tokens"},
 		{"other document", reply{200, `[]`}, 1, "invalid response"},
@@ -185,6 +184,21 @@ func TestJudgeRetries(t *testing.T) {
 	srv, _, _ := startAPI(t, reply{200, `{"status":"completed","output":[{"type":"message","content":[{"type":"refusal","refusal":"no"}]}]}`})
 	if _, err := Judge(context.Background(), Config{Provider: ProviderOpenAI, Endpoint: srv.URL}, []byte(testEvent)); err == nil || !strings.Contains(err.Error(), "refusal") {
 		t.Fatalf("refusal: err=%v", err)
+	}
+}
+
+func TestJudgeDoesNotFollowARedirect(t *testing.T) {
+	other := httptest.NewServer(http.HandlerFunc(func(_ http.ResponseWriter, r *http.Request) {
+		t.Errorf("the other server got the key %q", r.Header.Get("x-api-key"))
+	}))
+	defer other.Close()
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		http.Redirect(w, r, other.URL, http.StatusTemporaryRedirect)
+	}))
+	defer srv.Close()
+	_, err := Judge(context.Background(), Config{Provider: ProviderClaude, Endpoint: srv.URL, APIKey: testKey}, []byte(testEvent))
+	if err == nil || !strings.Contains(err.Error(), "HTTP 307") {
+		t.Fatalf("err=%v", err)
 	}
 }
 

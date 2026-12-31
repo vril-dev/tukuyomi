@@ -396,7 +396,8 @@ func TestSettingsListenerAdminFPTunerProvider(t *testing.T) {
 		unset   string
 		wantKey string
 	}{
-		{"redacted key is kept", map[string]any{"provider": "claude", "effort": "High"}, "", "fp-secret-token"},
+		{"redacted key is kept", map[string]any{"effort": "High"}, "", "fp-secret-token"},
+		{"redacted key with spaces is kept", map[string]any{"api_key": " [redacted] "}, "", "fp-secret-token"},
 		{"missing key is kept", map[string]any{"model": "m"}, "api_key", "fp-secret-token"},
 		{"new key", map[string]any{"provider": "openai", "api_key": " new-secret-key "}, "", "new-secret-key"},
 		{"empty key is removed", map[string]any{"api_key": ""}, "", ""},
@@ -426,13 +427,32 @@ func TestSettingsListenerAdminFPTunerProvider(t *testing.T) {
 		current = saved
 	}
 
-	for field, value := range map[string]string{"provider": "gemini", "effort": "very high", "endpoint": "llm.example/v1"} {
-		_, fresh, _ := call(GetSettingsListenerAdmin, http.MethodGet, "", nil)
-		fpTuner(fresh)[field] = value
-		code, _, raw := call(PutSettingsListenerAdmin, http.MethodPut, fresh.ETag, map[string]any{"config": fresh.Config})
-		if code != http.StatusUnprocessableEntity || !strings.Contains(raw, "fp_tuner."+field) {
-			t.Fatalf("%s=%q: status=%d body=%s", field, value, code, raw)
+	_, fresh, _ := call(GetSettingsListenerAdmin, http.MethodGet, "", nil)
+	fpTuner(fresh)["api_key"] = "openai-key"
+	if code, _, raw := call(PutSettingsListenerAdmin, http.MethodPut, fresh.ETag, map[string]any{"config": fresh.Config}); code != http.StatusOK {
+		t.Fatalf("status=%d body=%s", code, raw)
+	}
+	for _, tc := range []struct{ field, value, want string }{
+		{"provider", "gemini", "fp_tuner.api_key belongs to"},
+		{"provider", "claude", "fp_tuner.api_key belongs to"}, // the key of OpenAI would go to Claude
+		{"effort", "very high", "fp_tuner.effort"},
+		{"endpoint", "llm.example/v1", "fp_tuner.endpoint"},
+		{"api_key", "[redacted]sk-typed-behind-it", "fp_tuner.api_key"},
+		{"api_key", "two\nlines", "fp_tuner.api_key"},
+	} {
+		for _, handler := range []gin.HandlerFunc{ValidateSettingsListenerAdmin, PutSettingsListenerAdmin} {
+			_, fresh, _ := call(GetSettingsListenerAdmin, http.MethodGet, "", nil)
+			fpTuner(fresh)[tc.field] = tc.value
+			code, _, raw := call(handler, http.MethodPut, fresh.ETag, map[string]any{"config": fresh.Config})
+			if code != http.StatusUnprocessableEntity || !strings.Contains(raw, tc.want) {
+				t.Fatalf("%s=%q: status=%d body=%s", tc.field, tc.value, code, raw)
+			}
 		}
+	}
+	_, fresh, _ = call(GetSettingsListenerAdmin, http.MethodGet, "", nil)
+	fpTuner(fresh)["provider"], fpTuner(fresh)["api_key"] = "gemini", "k"
+	if code, _, raw := call(PutSettingsListenerAdmin, http.MethodPut, fresh.ETag, map[string]any{"config": fresh.Config}); code != http.StatusUnprocessableEntity || !strings.Contains(raw, "fp_tuner.provider") {
+		t.Fatalf("status=%d body=%s", code, raw)
 	}
 }
 

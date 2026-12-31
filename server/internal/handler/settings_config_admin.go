@@ -2,6 +2,7 @@ package handler
 
 import (
 	"errors"
+	"fmt"
 	"net/http"
 	"strings"
 	"time"
@@ -443,6 +444,10 @@ func ValidateSettingsListenerAdmin(c *gin.Context) {
 		c.JSON(http.StatusUnprocessableEntity, gin.H{"ok": false, "messages": []string{err.Error()}})
 		return
 	}
+	if err := checkFPTunerAPIKeyOwner(current, in.Config.FPTuner); err != nil {
+		c.JSON(http.StatusUnprocessableEntity, gin.H{"ok": false, "messages": []string{err.Error()}})
+		return
+	}
 	applySettingsListenerAdminConfig(&current, in.Config)
 	if _, bootstrap, err := loadBootstrapAppConfig(); err == nil {
 		preserveBootstrapDBConnection(&current, bootstrap)
@@ -487,6 +492,10 @@ func PutSettingsListenerAdmin(c *gin.Context) {
 		return
 	}
 
+	if err := checkFPTunerAPIKeyOwner(current, in.Config.FPTuner); err != nil {
+		c.JSON(http.StatusUnprocessableEntity, gin.H{"ok": false, "messages": []string{err.Error()}})
+		return
+	}
 	applySettingsListenerAdminConfig(&current, in.Config)
 	if _, bootstrap, err := loadBootstrapAppConfig(); err == nil {
 		preserveBootstrapDBConnection(&current, bootstrap)
@@ -618,6 +627,22 @@ func buildRuntimePublicListeners(listeners []config.ServerPublicListener) []sett
 		})
 	}
 	return out
+}
+
+func keepsFPTunerAPIKey(next settingsListenerAdminFPTunerConfig) bool {
+	return next.APIKey == nil || strings.TrimSpace(*next.APIKey) == edgeconfigsnapshot.RedactedValue
+}
+
+// checkFPTunerAPIKeyOwner keeps the key of one provider from being sent to another.
+func checkFPTunerAPIKeyOwner(current config.AppConfigFile, next settingsListenerAdminFPTunerConfig) error {
+	provider := strings.ToLower(strings.TrimSpace(next.Provider))
+	if provider == "" {
+		provider = config.FPTunerProviderHTTP
+	}
+	if provider != current.FPTuner.Provider && current.FPTuner.APIKey != "" && keepsFPTunerAPIKey(next) {
+		return fmt.Errorf("fp_tuner.api_key belongs to the provider %q; enter the key of %q or an empty value", current.FPTuner.Provider, provider)
+	}
+	return nil
 }
 
 func buildSettingsListenerAdminConfig(cfg config.AppConfigFile) settingsListenerAdminConfig {
@@ -990,8 +1015,8 @@ func applySettingsListenerAdminConfig(cfg *config.AppConfigFile, next settingsLi
 	cfg.FPTuner.Mode = ""
 	cfg.FPTuner.Provider = next.FPTuner.Provider
 	cfg.FPTuner.Endpoint = next.FPTuner.Endpoint
-	if key := next.FPTuner.APIKey; key != nil && *key != edgeconfigsnapshot.RedactedValue {
-		cfg.FPTuner.APIKey = *key
+	if !keepsFPTunerAPIKey(next.FPTuner) {
+		cfg.FPTuner.APIKey = *next.FPTuner.APIKey
 	}
 	cfg.FPTuner.Model = next.FPTuner.Model
 	cfg.FPTuner.Effort = next.FPTuner.Effort

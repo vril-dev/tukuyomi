@@ -51,6 +51,10 @@ system of your own.
   whether the request passes, and which sample attacks would pass with it.
 - By default, nothing is applied without your approval. Proposals and changes are in
   the audit log.
+- Applied exclusions stay in a list where you can give them an expiry or remove them.
+  Updates of CRS and of tukuyomi leave them in place, and Center sends the same
+  exclusion to several Gateways. When you allow it on a Gateway, you can also look at
+  its blocks in Center, and propose and approve exclusions there.
 - Common forms of tokens, email addresses and card numbers are masked before the event
   is sent. The value of a field named like a credential, such as `password`, is never
   sent.

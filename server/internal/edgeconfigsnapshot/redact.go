@@ -126,6 +126,7 @@ var domainRedactions = map[string][]redaction{
 	"crs_disabled_rules":           nil,
 	"override_rules":               nil,
 	"waf_rule_assets":              nil,
+	"waf_exclusions":               nil,
 	"request_country_geoip_config": nil,
 	"request_country_mmdb_asset":   nil,
 }

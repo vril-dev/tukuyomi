@@ -27,6 +27,15 @@ type RuleAssetProvider func() (RuleAssetBundle, bool, error)
 
 type CRSDisabledProvider func() (map[string]struct{}, bool, error)
 
+// RuleExclusions holds rules that take a variable off other rules. First is loaded
+// before all other rules, so that it also reaches those of phase 1, and Last behind them.
+type RuleExclusions struct {
+	First string
+	Last  string
+}
+
+type RuleExclusionProvider func() (RuleExclusions, error)
+
 type OverrideRuleSource struct {
 	Raw  []byte
 	ETag string
@@ -42,6 +51,9 @@ var (
 	crsDisabledProviderMu sync.RWMutex
 	crsDisabledProvider   CRSDisabledProvider
 
+	ruleExclusionProviderMu sync.RWMutex
+	ruleExclusionProvider   RuleExclusionProvider
+
 	overrideRuleLoaderMu sync.RWMutex
 	overrideRuleLoader   OverrideRuleLoader
 )
@@ -56,6 +68,12 @@ func SetCRSDisabledProvider(provider CRSDisabledProvider) {
 	crsDisabledProviderMu.Lock()
 	crsDisabledProvider = provider
 	crsDisabledProviderMu.Unlock()
+}
+
+func SetRuleExclusionProvider(provider RuleExclusionProvider) {
+	ruleExclusionProviderMu.Lock()
+	ruleExclusionProvider = provider
+	ruleExclusionProviderMu.Unlock()
 }
 
 func SetOverrideRuleLoader(loader OverrideRuleLoader) {
@@ -75,6 +93,13 @@ func currentCRSDisabledProvider() CRSDisabledProvider {
 	crsDisabledProviderMu.RLock()
 	provider := crsDisabledProvider
 	crsDisabledProviderMu.RUnlock()
+	return provider
+}
+
+func currentRuleExclusionProvider() RuleExclusionProvider {
+	ruleExclusionProviderMu.RLock()
+	provider := ruleExclusionProvider
+	ruleExclusionProviderMu.RUnlock()
 	return provider
 }
 

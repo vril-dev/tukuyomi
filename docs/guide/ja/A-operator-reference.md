@@ -39,7 +39,7 @@ config は bootstrap / import 後、DB `app_config` に保存します。
 | `proxy` | rollback 履歴と process-wide proxy engine 制御 |
 | `crs` | CRS enable flag |
 | `storage` | DB-only runtime store（`sqlite` / `mysql` / `pgsql`）、retention、sync interval、log file rotation limit |
-| `fp_tuner` | 判断を依頼する AI（OpenAI、Claude、独自の provider）、approval、timeout、audit |
+| `fp_tuner` | 判断を依頼する AI（OpenAI、Claude、独自の provider）、approval、timeout、audit、Center へのブロックの記録の送信 |
 | `request_metadata` | `header` / `mmdb` などの country 解決方法 |
 | `observability` | OTLP tracing 設定 |
 
@@ -718,7 +718,7 @@ endpoint 群:
 | logs / evidence | `/logs/read`, `/logs/stats`, `/logs/security-audit*`, `/logs/download` |
 | rules / CRS | `/rules*`, `/crs-rule-sets*` |
 | policy files | `/bypass-rules*`, `/country-block-rules*`, `/rate-limit-rules*`, `/ip-reputation*`, `/notifications*`, `/bot-defense-rules*`, `/semantic-rules*` |
-| FP Tuner | `/fp-tuner/propose`, `/fp-tuner/apply` |
+| FP Tuner | `/fp-tuner/propose`, `/fp-tuner/apply`, `/fp-tuner/exclusions` |
 | cache | `/cache-rules*`, `/cache-store*` |
 | PHP / Runtime Apps / tasks | `/php-runtimes*`, `/runtime-apps*`, `/scheduled-tasks*` |
 | sites / proxy routing | `/sites*`, `/proxy-rules*` |

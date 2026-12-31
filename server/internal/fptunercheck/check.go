@@ -30,16 +30,13 @@ const (
 	// MaxTargets limits the rules of one exclusion.
 	MaxTargets = 5
 
-	requestHeadersPhase = "request_headers"
-	maxMatchedBytes     = 2048
+	maxMatchedBytes = 2048
 )
 
 // Target is a rule that stops inspecting a variable.
 type Target struct {
 	RuleID   int    `json:"rule_id"`
 	Variable string `json:"matched_variable"`
-	// Phase is known only for a rule that the check found.
-	Phase string `json:"-"`
 }
 
 type Event struct {
@@ -141,10 +138,9 @@ func Run(event Event, build Build) (Result, error) {
 	return result, nil
 }
 
-// canExtend keeps the exclusion on the variable of the event, and off rules that run
-// before it.
+// canExtend keeps the exclusion on the variable of the event.
 func canExtend(targets []Target, next Target) bool {
-	if next.RuleID <= 0 || next.Phase == requestHeadersPhase || len(targets) >= MaxTargets || !sameVariable(targets[0].Variable, next.Variable) {
+	if next.RuleID <= 0 || len(targets) >= MaxTargets || !sameVariable(targets[0].Variable, next.Variable) {
 		return false
 	}
 	for _, target := range targets {
@@ -192,7 +188,7 @@ func firstBlock(engine waf.Engine, requests []requestFunc, value string) (*Targe
 		if primary.RuleID == 0 {
 			return &Target{RuleID: decision.Interruption.RuleID}, nil
 		}
-		return &Target{RuleID: primary.RuleID, Variable: primary.Variable, Phase: primary.RulePhase}, nil
+		return &Target{RuleID: primary.RuleID, Variable: primary.Variable}, nil
 	}
 	return nil, nil
 }
@@ -262,6 +258,12 @@ func observedRequests(event Event) (requests []requestFunc, replaceable bool) {
 			req.Header.Set(key, value)
 			return req
 		}}, true
+	case name == "REQUEST_METHOD" && event.Value != "" && !strings.ContainsAny(event.Value, " \t\r\n"):
+		return []requestFunc{func(string) *http.Request {
+			req := newRequest(event, "")
+			req.Method = event.Value
+			return req
+		}}, false
 	case name == "REQUEST_FILENAME" || name == "REQUEST_BASENAME":
 		return []requestFunc{func(string) *http.Request { return newRequest(event, "") }}, false
 	case name == "QUERY_STRING" || name == "REQUEST_URI" || name == "REQUEST_URI_RAW":

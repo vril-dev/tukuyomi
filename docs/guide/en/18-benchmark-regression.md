@@ -275,7 +275,7 @@ any password of 12 characters or more.
 | `make deployment-smoke` | Reproduces the binary-placement and sample-container flows from `docs/build` (does not start systemd units) | After touching `docs/build`, packaging, or runtime layout |
 | `make release-binary-smoke` | Builds / extracts the public tarball and runs bundle-local Docker smoke | Before publishing binary artifacts |
 | `make http3-public-entry-smoke` | Verifies the built-in HTTPS + HTTP/3 listener on a live runtime | After TLS / HTTP/3 listener changes, or before announcing direct H3 ingress |
-| `make fp-tuner-smoke` | FP Tuner end to end with CRS: block, propose, approve, apply, resend (a mock answers for the LLM) | After touching FP Tuner, CRS, or the WAF log |
+| `make fp-tuner-smoke` | FP Tuner end to end with CRS: block, propose, approve, apply, resend, import again, remove (a mock answers for the LLM) | After touching FP Tuner, CRS, or the WAF log |
 | `make smoke-extended` | `smoke` + `deployment-smoke` | When both runtime and deployment docs are touched, or before a release |
 | `make ci-local` | `check` + `smoke` | A local baseline before opening a PR |
 | `make ci-local-extended` | `check` + `smoke-extended` | A stronger local pass before release / packaging |

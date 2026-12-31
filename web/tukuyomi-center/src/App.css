@@ -2344,3 +2344,80 @@ button.danger {
   white-space: normal;
   overflow-wrap: anywhere;
 }
+
+.waf-exclusion-table table {
+  min-width: 860px;
+  table-layout: auto;
+}
+
+.waf-exclusion-table th:nth-child(n),
+.waf-exclusion-table td.actions-cell {
+  width: auto;
+  min-width: 0;
+}
+
+.waf-exclusion-table td {
+  overflow-wrap: anywhere;
+  white-space: normal;
+}
+
+.waf-exclusion-target {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: flex-end;
+  gap: 8px;
+}
+
+.waf-exclusion-target label {
+  flex: 1 1 120px;
+}
+
+.waf-exclusion-devices {
+  margin: 12px 0;
+  padding: 12px;
+  border: 1px solid var(--edge);
+  border-radius: 12px;
+}
+
+.waf-block-top:focus {
+  outline: none;
+}
+
+.waf-block-filter {
+  box-sizing: border-box;
+  max-width: 100%;
+  margin: 8px 0;
+}
+
+.waf-block-table .waf-block-value {
+  max-width: 28rem;
+  font-family: ui-monospace, monospace;
+}
+
+.waf-block-wrap {
+  overflow-wrap: anywhere;
+}
+
+.waf-block-check {
+  margin: 8px 0;
+  padding: 12px;
+  border: 1px solid #fcd34d;
+  border-radius: 12px;
+  background: #fffbeb;
+  font-size: 12px;
+  overflow-wrap: anywhere;
+}
+
+.waf-block-check.passes {
+  border-color: #86efac;
+  background: #f0fdf4;
+}
+
+.waf-block-rule {
+  margin: 8px 0;
+  padding: 12px;
+  overflow-x: auto;
+  border: 1px solid var(--edge);
+  border-radius: 12px;
+  font-size: 12px;
+}

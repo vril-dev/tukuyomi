@@ -1,8 +1,10 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { Link } from "react-router-dom";
 import { apiDeleteJson, apiGetJson, apiPostJson, apiPutJson } from "@/lib/api";
 import { useAdminRuntime } from "@/lib/adminRuntime";
 import { ActionResultNotice } from "@/components/EditorChrome";
 import { getErrorMessage } from "@/lib/errors";
+import { countInEffect, type FPTunerExclusionsResponse } from "@/lib/fPTunerExclusions";
 import { useI18n } from "@/lib/i18n";
 import { parseSavedAt } from "@/lib/savedAt";
 import { revisionTagParts } from "@/lib/revision";
@@ -100,6 +102,7 @@ export default function Rules() {
     const [loading, setLoading] = useState(true);
     const [saving, setSaving] = useState(false);
     const [error, setError] = useState<string | null>(null);
+    const [exclusionCount, setExclusionCount] = useState(0);
     const [selectedKey, setSelectedKey] = useState<string>("");
     const [editors, setEditors] = useState<Record<string, RuleEditor>>({});
     const [crsEtag, setCrsEtag] = useState<string | null>(null);
@@ -193,6 +196,12 @@ export default function Rules() {
     useEffect(() => {
         void load();
     }, [load]);
+
+    useEffect(() => {
+        apiGetJson<FPTunerExclusionsResponse>("/fp-tuner/exclusions")
+            .then((res) => setExclusionCount(countInEffect(res.exclusions)))
+            .catch(() => setExclusionCount(0)); // FP Tuner shows the error
+    }, []);
 
     const editorList = useMemo(() => Object.values(editors).sort(compareEditors), [editors]);
     const corazaEditors = useMemo(() => editorList.filter((editor) => editor.kind === "crs_setup" || editor.kind === "crs_asset"), [editorList]);
@@ -610,6 +619,12 @@ export default function Rules() {
                     <div>
                         <h1 className="text-xl font-semibold">{tx("Rules")}</h1>
                         <p className="text-xs text-neutral-500">{tx("Manage Coraza CRS and base WAF rule assets in runtime load order.")}</p>
+                        {exclusionCount > 0 && (
+                            <p className="text-xs text-neutral-500">
+                                {tx("{count} exclusions of FP Tuner are loaded with these rules.", { count: exclusionCount })}{" "}
+                                <Link className="underline" to="/fp-tuner">{tx("FP Tuner")}</Link>
+                            </p>
+                        )}
                     </div>
                     <div className="flex flex-wrap items-center gap-2">
                         {activeRuleStatus}

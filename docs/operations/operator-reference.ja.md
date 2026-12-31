@@ -32,7 +32,7 @@
 | `proxy` | ロールバック履歴と、プロセス全体のプロキシエンジン制御 |
 | `crs` | CRS 有効化フラグ |
 | `storage` | DB のみのランタイムストア（`sqlite`、`mysql`、`pgsql`）、保持期間、同期間隔、ログファイルローテーションの上限 |
-| `fp_tuner` | 判断を依頼する AI（OpenAI、Claude、独自のプロバイダー）、承認、タイムアウト、監査 |
+| `fp_tuner` | 判断を依頼する AI（OpenAI、Claude、独自のプロバイダー）、承認、タイムアウト、監査、Center へのブロックの記録の送信 |
 | `request_metadata` | `header` ／ `mmdb` など接続元国の解決方法 |
 | `observability` | OTLP トレーシング設定 |
 
@@ -660,7 +660,7 @@ curl -sS \
 | ログ ／エビデンス | `/logs/read`、`/logs/stats`、`/logs/security-audit*`、`/logs/download` |
 | ルール ／ CRS | `/rules*`、`/crs-rule-sets*` |
 | ポリシーファイル | `/bypass-rules*`、`/country-block-rules*`、`/rate-limit-rules*`、`/ip-reputation*`、`/notifications*`、`/bot-defense-rules*`、`/semantic-rules*` |
-| 誤検知チューナー | `/fp-tuner/propose`、`/fp-tuner/apply` |
+| 誤検知チューナー | `/fp-tuner/propose`、`/fp-tuner/apply`、`/fp-tuner/exclusions` |
 | キャッシュ | `/cache-rules*`、`/cache-store*` |
 | PHP ／ Runtime Apps ／タスク | `/php-runtimes*`、`/runtime-apps*`、`/scheduled-tasks*` |
 | サイト ／プロキシルーティング | `/sites*`、`/proxy-rules*` |

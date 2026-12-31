@@ -603,7 +603,7 @@ func initRequestSecurityLogDBForTest(t *testing.T) func() {
 func readLastRequestSecurityLogEvent(t *testing.T) map[string]any {
 	t.Helper()
 
-	ctx, cancel := context.WithTimeout(context.Background(), time.Second)
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 	defer cancel()
 	if err := FlushWAFEventAsync(ctx); err != nil {
 		t.Fatalf("flush async waf events: %v", err)

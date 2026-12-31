@@ -26,20 +26,22 @@ FP Tuner は、
 - 観測された block event を入力として渡す
 - AI provider が誤検知かどうかを判断し、Gateway が **scoped exclusion rule** を
   組み立てて、効き目を確かめる
-- operator が **承認** したうえで、`tukuyomi.conf` に apply する
+- operator が **承認** したうえで apply する。適用した除外は一覧で管理し、期限を
+  付けたり、削除したりできる
 
 という 3 ステップに圧縮します。AI が rule を書いたり、書き換えたりすることはなく、
 **承認なしの apply は本番反映できない** のが基本契約です。
 
 ## 8.2　Endpoints
 
-FP Tuner v1 が提供するのは、次の 2 つの endpoint です。
+FP Tuner v1 の中心になるのは、次の 2 つの endpoint です。
 
 - `POST /tukuyomi-api/fp-tuner/propose`
 - `POST /tukuyomi-api/fp-tuner/apply`
 
 `propose` は AI provider の判断をもとに proposal を作る、`apply` はそれを
-実環境に適用する、という分担です。
+実環境に適用する、という分担です。適用した除外は
+`/tukuyomi-api/fp-tuner/exclusions` で一覧、変更、削除できます（8.5 節）。
 
 ## 8.3　Propose
 
@@ -47,7 +49,6 @@ FP Tuner v1 が提供するのは、次の 2 つの endpoint です。
 
 ```json
 {
-  "target_path": "tukuyomi.conf",
   "event": {
     "event_id": "manual-test-001",
     "method": "GET",
@@ -74,9 +75,8 @@ FP Tuner v1 が提供するのは、次の 2 つの endpoint です。
   使います。`event` を自分で書くときは、`rule_id` に `matched_rule_id` の値を
   指定してください。
 - **apply しても効果のない proposal は作らず、`422` を返します**。anomaly score を
-  判定する rule、request header の phase（`phase:1`）で動く rule、名前に
-  rule へ書けない文字を含む variable が該当します。条件の詳細は
-  `docs/operations/fp-tuner-api.ja.md` にあります。
+  判定する rule と、名前に rule へ書けない文字を含む variable が該当します。
+  条件の詳細は `docs/operations/fp-tuner-api.ja.md` にあります。
 - provider は、安全な scoped Coraza exclusion proposal を **1 件**、または
   明示的な `no_proposal` を返す前提で動きます。
 
@@ -110,8 +110,8 @@ FP Tuner v1 が提供するのは、次の 2 つの endpoint です。
     "summary": "Scoped false-positive tuning suggestion.",
     "reason": "HTTP FP tuner flow の provider-generated response.",
     "confidence": 0.84,
-    "target_path": "tukuyomi.conf",
-    "rule_line": "SecRule REQUEST_HEADERS:Host \"@rx ^search\\.example\\.com(:443)?$\" \"id:190123456,phase:1,pass,nolog,t:lowercase,chain,msg:'tukuyomi fp_tuner scoped exclusion'\"\nSecRule REQUEST_URI \"@beginsWith /search\" \"ctl:ruleRemoveTargetById=100004;ARGS:q\""
+    "rule_line": "SecRule REQUEST_HEADERS:Host \"@rx ^search\\.example\\.com(:443)?$\" \"id:190123456,phase:1,pass,nolog,t:lowercase,chain,msg:'tukuyomi fp_tuner scoped exclusion'\"\nSecRule REQUEST_FILENAME \"@streq /search\" \"ctl:ruleRemoveTargetById=100004;ARGS:q\"",
+    "rule_line_subtree": "SecRule REQUEST_HEADERS:Host \"@rx ^search\\.example\\.com(:443)?$\" \"id:190654321,phase:1,pass,nolog,t:lowercase,chain,msg:'tukuyomi fp_tuner scoped exclusion'\"\nSecRule REQUEST_FILENAME \"@rx ^/search(?:/|$)\" \"ctl:ruleRemoveTargetById=100004;ARGS:q\""
   }
 }
 ```
@@ -121,8 +121,11 @@ FP Tuner v1 が提供するのは、次の 2 つの endpoint です。
 - `approval.required=true` の場合、**simulate しない apply には
   `approval_token` が必要** です。
 - `proposal.rule_line` は `SecRule` の chain です。host を narrow に
-  match させ、`@beginsWith /search` で path を絞り、`ctl:ruleRemoveTargetById`
+  match させ、`@streq /search` で path を絞り、`ctl:ruleRemoveTargetById`
   で **対象 rule の対象 variable だけ** を外しています。
+- `proposal.rule_line` は観測された path **だけ**、`proposal.rule_line_subtree` は
+  その path と **配下のすべての path** に効きます。画面では、承認の前にどちらかを
+  選びます。どちらも、`/search-internal` のように名前が似た path には効きません。
 - `confidence` は provider が返す主観 score です。これだけで自動 apply は
   しません（承認の根拠の 1 つ）。
 
@@ -133,8 +136,8 @@ FP Tuner v1 が提供するのは、次の 2 つの endpoint です。
 - 除外を適用すると **通るか、まだ block されるか** が分かります。
 - 同じ値を別の rule も block する場合は、その rule も同じ proposal に加わります。
   **1 回の承認** でまとめて適用できます。
-- 除外の **適用範囲** が分かります。除外は、観測された path で始まるすべての path に
-  効きます。`/` の除外は、その host 全体に効きます。
+- 除外の **適用範囲** が分かります。配下も含めて `/` を除外すると、その host 全体に
+  効きます。
 - その除外で **新たに通ってしまう攻撃の例** が表示されます。例えば「SQL インジェク
   ション（常に真の条件）」と出た場合は、その parameter を安全に扱う実装かどうかを
   確認してから承認してください。
@@ -174,8 +177,7 @@ proposal を返さず、`no_proposal` を返します。
 {
   "proposal": {
     "id": "fp-http-001",
-    "target_path": "tukuyomi.conf",
-    "rule_line": "SecRule REQUEST_HEADERS:Host \"@rx ^search\\.example\\.com(:443)?$\" \"id:190123456,phase:1,pass,nolog,t:lowercase,chain,msg:'tukuyomi fp_tuner scoped exclusion'\"\nSecRule REQUEST_URI \"@beginsWith /search\" \"ctl:ruleRemoveTargetById=100004;ARGS:q\""
+    "rule_line": "SecRule REQUEST_HEADERS:Host \"@rx ^search\\.example\\.com(:443)?$\" \"id:190123456,phase:1,pass,nolog,t:lowercase,chain,msg:'tukuyomi fp_tuner scoped exclusion'\"\nSecRule REQUEST_FILENAME \"@streq /search\" \"ctl:ruleRemoveTargetById=100004;ARGS:q\""
   },
   "simulate": true,
   "approval_token": "6f9d...token..."
@@ -191,6 +193,8 @@ proposal を返さず、`no_proposal` を返します。
   ような使い方はできません。
 - `fp_tuner.require_approval=true` かつ `simulate=false` の場合は、
   **`approval_token` が必須** です。
+- `expires_at` に時刻（RFC 3339）を指定すると、除外に **期限** を付けられます。
+  省略した場合は期限なしです。
 
 ### 8.4.2　Response（simulate）
 
@@ -205,8 +209,9 @@ proposal を返さず、`no_proposal` を返します。
 }
 ```
 
-simulate では実 file は書き換えられません。`preview_etag` は、その diff が
-何に対するものかを区別するための弱 etag です。
+simulate では何も保存されません。`preview_etag` は、適用した場合の内容を
+区別するための弱 etag です。real apply で返る `etag` とは別の値なので、
+`If-Match` には使えません。
 
 ### 8.4.3　Response（real apply）
 
@@ -214,16 +219,86 @@ simulate では実 file は書き換えられません。`preview_etag` は、�
 {
   "ok": true,
   "contract_version": "fp_tuner.v1",
-  "etag": "W/\"sha256:...\"",
+  "etag": "waf_exclusions:3:...",
+  "exclusion_id": 199000003,
   "hot_reloaded": true,
   "reloaded_file": "tukuyomi.conf"
 }
 ```
 
-`hot_reloaded=true` は、`tukuyomi.conf` 側の rule asset が hot reload された
-ことを表します。
+`hot_reloaded=true` は、WAF が除外を読み込み直したことを表します。
+`exclusion_id` は、適用した除外の ID です。`target_path` と `reloaded_file` は
+v1.9.0 以前の client のために残してある項目で、除外の保存先には影響しません。
 
-## 8.5　Security Behavior
+## 8.5　適用した除外の管理
+
+適用した除外は、rule file ではなく **専用の一覧** として DB に保存されます。
+`FP Tuner` 画面の「適用した除外」で、適用範囲、対象の rule、期限、適用した人と
+日時、AI provider が返した理由を確認できます。
+
+- **`make install` や CRS の更新でも消えません。** Center から rule を割り当てた
+  場合も残ります。
+- **期限の変更と削除** ができます。パスの範囲は狭くする変更だけができます。広げる
+  ときは、もう一度 propose から始めます。
+- WAF は除外を CRS より先に読み込むため、request header の phase（`phase:1`）で
+  動く rule も除外できます。ただし、v1.9.0 以前の除外を移したものは、この phase の
+  rule には効きません。範囲を狭めても同じです。
+- 期限が切れた除外は、その時刻から効かなくなります。再起動や再読み込みは要りません。
+
+v1.9.0 以前に適用した除外は、`tukuyomi.conf` に書き込まれています。更新のときに
+`make install` を実行すると、**適用範囲を変えずに** この一覧へ移ります。v1.9.0 以前の
+除外は、`/search` なら `/search-internal` にも効く形です。移した後に、画面で範囲を
+狭めることを勧めます。
+
+v1.9.0 へ戻すと、この一覧は読み込まれず、誤検知が再びブロックされます。戻す場合の
+手順は `docs/operations/fp-tuner-api.ja.md` にあります。
+
+### 8.5.1　Center から複数の Gateway へ配布する
+
+同じ application を複数の Gateway で公開しているときは、Center の「WAF の除外」
+画面から、同じ除外をまとめて配布できます。1 台の Gateway で propose と apply を
+済ませ、効き目を確かめてから、その除外を Center に **取り込んで** ほかの Gateway へ
+配布する流れを勧めます。
+
+- 配布した除外は Center が管理します。Gateway の画面では変更も削除もできません。
+- Gateway は、次に status を送信したときに変更を適用します。**offline の Gateway では、
+  online に戻るまで除外が有効なまま残ります。** 決まった時刻に終わらせたい除外には、
+  期限を設定してください。
+- v1.9.0 以前の Gateway は受け取れません。先に Gateway を更新してください。
+
+### 8.5.2　Center で各 Gateway のブロックを確認する
+
+各 Gateway の WAF が最近何をブロックしたかも、Center で確認できます。ホスト、パス、
+メソッド、rule、変数ごとにまとめて表示します。デバイスのメニューの `FP Tuner` を
+開いてください。
+
+記録が Gateway の外に出るため、**default では無効** です。Gateway で
+`fp_tuner.center_enabled` を有効にして再起動します。パスと値は、AI provider へ送る
+ときと同じ方法で mask し、query、client の IP address、request ID は送りません。
+mask は代表的な形式が対象で、すべての機密情報を検出するものではありません。Center の
+運用者に記録を見せてよいかを、先に確認してください。
+
+設定を無効にすると、Gateway が次に Center へ接続したときに、Center の記録は消えます。
+
+### 8.5.3　Center で提案を作成して承認する
+
+同じ画面から、Gateway にサインインせずに、提案から適用までを進められます。
+
+1. ブロックの「提案を依頼」を押します。Gateway が、自分に設定された AI provider に
+   判断を依頼し、現在の rule で除外を試します。
+2. 理由、確認の結果、rule を読みます。パスの範囲と期限を選んで「承認して適用」を
+   押すか、却下します。
+3. Gateway が除外を適用し、その ID を Center に知らせます。
+
+Gateway は、次に status を送信したときにそれぞれの依頼を受け取るため、全体で数分
+かかります。API key と mask していない値は **Gateway の外に出ません**。Gateway が
+適用するのは、**自分が提案した rule だけ** です。承認した Center のユーザーは、
+Gateway の audit log に残ります。
+
+この除外は、その Gateway だけのものです。効き目を確かめてから、「WAF の除外」画面で
+取り込み、ほかの Gateway へ配布してください（8.5.1 項）。
+
+## 8.6　Security Behavior
 
 FP Tuner の安全側の挙動は次のとおりです。
 
@@ -237,8 +312,9 @@ FP Tuner の安全側の挙動は次のとおりです。
 - `http:80` / `https:443` のとき、host scope は `^example\.com(:80)?$` /
   `^example\.com(:443)?$` のような **narrow な optional-default-port regex**
   を使うことがある。
-- mask 対象には次が含まれる: bearer / JWT-like token、email、IPv4、カード番号の
-  ような長い数字、`password=` のような名前の値。mask は代表的な形式が対象で、
+- mask 対象には次が含まれる: bearer / JWT-like token、Basic 認証の値、URL に
+  含まれるユーザー名とパスワード、email、IP address、カード番号、電話番号、
+  `password=` や `"password":` のような名前の値。mask は代表的な形式が対象で、
   すべての機密情報を検出するものではない。
 - `ARGS:password` や `REQUEST_HEADERS:Authorization` のように、名前が認証情報を
   表す場合は、**provider に何も送らず** `no_proposal` を返す。人が判断する。
@@ -247,12 +323,13 @@ FP Tuner の安全側の挙動は次のとおりです。
   対するもの。
 - **apply で受け付けるのは scoped exclusion format だけ**。任意の rule
   insertion はできない。
-- propose / apply の action は、**`fp_tuner.audit_file`**（default
-  `audit/fp-tuner-audit.ndjson`）へ追記される。
+- propose / apply の action と、除外の変更、削除、Center からの適用は、
+  **`fp_tuner.audit_file`**（default `audit/fp-tuner-audit.ndjson`）へ追記される。
+  provider が返した理由も残る。
 - audit path は runtime UID / GID（`PUID` / `GUID`）で書き込めるよう設定
   すること。
 
-## 8.6　Related Settings
+## 8.7　Related Settings
 
 propose を使うには、判断を依頼する AI を `Settings` 画面で設定します。`Show
 advanced config` を開き、「CRS、ロールバック、FP Tuner」（英語の表示では `CRS,
@@ -281,10 +358,10 @@ process は要りません。送るのは sanitize した event だけで、LLM 
 v1.8.1 以前から使っている環境には、`fp_tuner.timeout_sec` の以前の既定値の 15 秒が
 保存されています。LLM の応答には足りないことがあるため、60 秒に変更してください。
 
-自社の判定 system を使うときは、`http` を選び、8.8 節の bridge か独自の provider の
+自社の判定 system を使うときは、`http` を選び、8.9 節の bridge か独自の provider の
 URL を endpoint に設定します。
 
-承認と audit の設定は次の 3 つです。DB `app_config` の `fp_tuner` block に
+承認、audit、Center の設定は次の 4 つです。DB `app_config` の `fp_tuner` block に
 あります。
 
 | 設定 | default | 用途 |
@@ -292,16 +369,18 @@ URL を endpoint に設定します。
 | `fp_tuner.require_approval` | `true` | apply に approval token を必須にするか |
 | `fp_tuner.approval_ttl_sec` | `600` | approval token の有効期間（秒、10〜86400） |
 | `fp_tuner.audit_file` | `audit/fp-tuner-audit.ndjson` | audit 出力先 |
+| `fp_tuner.center_enabled` | `false` | 最近の WAF のブロックを mask して Center へ送り、Center での提案と承認を受け付けるか |
 
 approval token を切ると、operator が承認なしで apply を投げられます。本番
 運用では **`true` のまま運用するのが安全側既定** です。
 
-## 8.7　通しの確認
+## 8.8　通しの確認
 
 `make fp-tuner-smoke` は、専用の DB を使う Gateway を起動し、CRS による block から
 propose、承認、apply、再送までを確認します。攻撃の request が proposal にならず、
-apply の後も block されることも確認します。通常は LLM の代わりに mock が応答する
-ため、API key は不要です。
+apply の後も block されること、rule をもう一度 import しても除外が残ること、削除した
+除外が効かなくなることも確認します。通常は LLM の代わりに mock が応答するため、
+API key は不要です。
 
 ```bash
 make fp-tuner-smoke
@@ -315,7 +394,7 @@ make fp-tuner-smoke
 FP_TUNER_SMOKE_LIVE=1 FP_TUNER_SMOKE_PROVIDERS=claude make fp-tuner-smoke
 ```
 
-## 8.8　Command Provider
+## 8.9　Command Provider
 
 `fp_tuner.provider` を `http` にすると、独自の判定 system を **command-based
 provider** としてつなげます。これは「shell command を 1 本起動して、stdin に
@@ -344,7 +423,7 @@ FP Tuner の provider として差し込めます。
 次の 2 つの script は、除外してよいかの判断とその理由だけを LLM に求めます。
 exclusion rule は、観測された event から bridge が組み立てます。
 
-### 8.8.1　OpenAI 互換の Command Provider
+### 8.9.1　OpenAI 互換の Command Provider
 
 OpenAI 互換 API（OpenAI、Azure OpenAI、互換 endpoint を提供する各種 LLM
 ゲートウェイ）を呼ぶ provider が同梱されています。
@@ -362,7 +441,7 @@ OpenAI 互換 API（OpenAI、Azure OpenAI、互換 endpoint を提供する各�
   - `FP_TUNER_OPENAI_ENDPOINT`（full endpoint URL を override）
   - `FP_TUNER_OPENAI_TIMEOUT_SEC`（default `45`）
 
-### 8.8.2　Claude Messages の Command Provider
+### 8.9.2　Claude Messages の Command Provider
 
 Anthropic Claude Messages API を呼ぶ provider も同梱されています。
 
@@ -388,7 +467,7 @@ OpenAI / Claude のどちらの場合も、provider が出力する `proposal.ru
 approval token）に従います。**FP Tuner の安全境界は provider 種別に関係なく
 同じ** という点が、本章で押さえておきたい設計ポイントです。
 
-## 8.9　ここまでの整理
+## 8.10　ここまでの整理
 
 - FP Tuner は **AI が誤検知かどうかを判断し、Gateway が exclusion rule を
   組み立てて試し、operator が承認して apply する** 仕組み。
@@ -396,9 +475,11 @@ approval token）に従います。**FP Tuner の安全境界は provider 種別
   audit ログ** で守る。
 - OpenAI と Claude には Gateway が直接つながり、独自の provider にも差し替え
   られる。
+- 適用した除外は専用の一覧に残り、期限の設定と削除ができる。Center からは複数の
+  Gateway へ配布できる。
 - 安全側 default は `simulate=true` と `fp_tuner.require_approval=true`。
 
-## 8.10　次章への橋渡し
+## 8.11　次章への橋渡し
 
 第7章・第8章で扱ったのは、Coraza WAF の検査結果に対する後処理（誤検知への
 緩和）でした。次の第9章では、tukuyomi が **WAF とは別軸で持っている

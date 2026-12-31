@@ -27,20 +27,22 @@ FP Tuner compresses the flow into three steps:
 - Pass an observed block event as input.
 - The AI provider judges whether it is a false positive. The Gateway builds
   the **scoped exclusion rule** and checks its effect.
-- After **operator approval**, apply it to `tukuyomi.conf`.
+- After **operator approval**, apply it. The applied exclusions are in a list,
+  where you can give them an expiry or remove them.
 
 The AI never writes or changes a rule, and **an unapproved apply
 cannot reach production** — that is the foundational contract.
 
 ## 8.2 Endpoints
 
-The two endpoints offered by FP Tuner v1:
+The two endpoints at the center of FP Tuner v1:
 
 - `POST /tukuyomi-api/fp-tuner/propose`
 - `POST /tukuyomi-api/fp-tuner/apply`
 
 `propose` makes a proposal from the judgment of the AI provider; `apply`
-puts it into the live environment.
+puts it into the live environment. `/tukuyomi-api/fp-tuner/exclusions` lists,
+changes and removes the applied exclusions (section 8.5).
 
 ## 8.3 Propose
 
@@ -48,7 +50,6 @@ puts it into the live environment.
 
 ```json
 {
-  "target_path": "tukuyomi.conf",
   "event": {
     "event_id": "manual-test-001",
     "method": "GET",
@@ -75,10 +76,9 @@ Notes:
   `matched_rule_id` is used. When you write the `event` yourself, set
   `rule_id` to the value of `matched_rule_id`.
 - **A proposal that would have no effect is not made; the answer is
-  `422`.** This applies to a rule that evaluates the anomaly score, a rule
-  of the request header phase (`phase:1`), and a variable whose name has
-  characters that a rule cannot carry. `docs/operations/fp-tuner-api.md`
-  has the details.
+  `422`.** This applies to a rule that evaluates the anomaly score and to a
+  variable whose name has characters that a rule cannot carry.
+  `docs/operations/fp-tuner-api.md` has the details.
 - The provider is expected to return either a single safe scoped Coraza
   exclusion proposal, or an explicit `no_proposal`.
 
@@ -112,8 +112,8 @@ Notes:
     "summary": "Scoped false-positive tuning suggestion.",
     "reason": "Provider-generated response from the HTTP FP tuner flow.",
     "confidence": 0.84,
-    "target_path": "tukuyomi.conf",
-    "rule_line": "SecRule REQUEST_HEADERS:Host \"@rx ^search\\.example\\.com(:443)?$\" \"id:190123456,phase:1,pass,nolog,t:lowercase,chain,msg:'tukuyomi fp_tuner scoped exclusion'\"\nSecRule REQUEST_URI \"@beginsWith /search\" \"ctl:ruleRemoveTargetById=100004;ARGS:q\""
+    "rule_line": "SecRule REQUEST_HEADERS:Host \"@rx ^search\\.example\\.com(:443)?$\" \"id:190123456,phase:1,pass,nolog,t:lowercase,chain,msg:'tukuyomi fp_tuner scoped exclusion'\"\nSecRule REQUEST_FILENAME \"@streq /search\" \"ctl:ruleRemoveTargetById=100004;ARGS:q\"",
+    "rule_line_subtree": "SecRule REQUEST_HEADERS:Host \"@rx ^search\\.example\\.com(:443)?$\" \"id:190654321,phase:1,pass,nolog,t:lowercase,chain,msg:'tukuyomi fp_tuner scoped exclusion'\"\nSecRule REQUEST_FILENAME \"@rx ^/search(?:/|$)\" \"ctl:ruleRemoveTargetById=100004;ARGS:q\""
   }
 }
 ```
@@ -123,9 +123,13 @@ Key points:
 - When `approval.required=true`, **a non-simulate apply requires an
   `approval_token`**.
 - `proposal.rule_line` is a `SecRule` chain. It narrows the host with
-  a regex, narrows the path with `@beginsWith /search`, and uses
+  a regex, narrows the path with `@streq /search`, and uses
   `ctl:ruleRemoveTargetById` to **remove only the targeted variable on
   the targeted rule**.
+- `proposal.rule_line` covers the observed path **alone**, and
+  `proposal.rule_line_subtree` the path and **everything below it**. On the
+  screen, you choose one before you approve. Neither covers a path with a
+  similar name, such as `/search-internal`.
 - `confidence` is a subjective score from the provider. It alone never
   triggers an automatic apply (it is a piece of supporting evidence).
 
@@ -137,8 +141,8 @@ screen shows it above the proposal.
 - It says whether the value **passes or is still blocked** with the exclusion.
 - When other rules block the same value too, they join the same proposal, so
   **one approval** covers them all.
-- It shows the **scope**. An exclusion covers every path that begins with the
-  observed one. An exclusion for `/` covers the whole host.
+- It shows the **scope**. An exclusion for `/` and everything below it covers
+  the whole host.
 - It names **sample attacks that would newly pass**. If it shows "SQL
   injection: always true", for example, make sure that the application handles
   the parameter safely before you approve.
@@ -179,8 +183,7 @@ justification** — that is the safe-side default.
 {
   "proposal": {
     "id": "fp-http-001",
-    "target_path": "tukuyomi.conf",
-    "rule_line": "SecRule REQUEST_HEADERS:Host \"@rx ^search\\.example\\.com(:443)?$\" \"id:190123456,phase:1,pass,nolog,t:lowercase,chain,msg:'tukuyomi fp_tuner scoped exclusion'\"\nSecRule REQUEST_URI \"@beginsWith /search\" \"ctl:ruleRemoveTargetById=100004;ARGS:q\""
+    "rule_line": "SecRule REQUEST_HEADERS:Host \"@rx ^search\\.example\\.com(:443)?$\" \"id:190123456,phase:1,pass,nolog,t:lowercase,chain,msg:'tukuyomi fp_tuner scoped exclusion'\"\nSecRule REQUEST_FILENAME \"@streq /search\" \"ctl:ruleRemoveTargetById=100004;ARGS:q\""
   },
   "simulate": true,
   "approval_token": "6f9d...token..."
@@ -210,8 +213,9 @@ Notes:
 }
 ```
 
-Simulation does not write the file. `preview_etag` is a weak etag used
-to identify the diff.
+Simulation stores nothing. `preview_etag` is a weak etag used to identify
+what an apply would store. It is not the `etag` that the real apply returns, so
+do not send it in `If-Match`.
 
 ### 8.4.3 Response (real apply)
 
@@ -219,16 +223,89 @@ to identify the diff.
 {
   "ok": true,
   "contract_version": "fp_tuner.v1",
-  "etag": "W/\"sha256:...\"",
+  "etag": "waf_exclusions:3:...",
+  "exclusion_id": 199000003,
   "hot_reloaded": true,
   "reloaded_file": "tukuyomi.conf"
 }
 ```
 
-`hot_reloaded=true` means the rule asset behind `tukuyomi.conf` was
-reloaded live.
+`hot_reloaded=true` means that the WAF has loaded the exclusion.
+`exclusion_id` is its ID. `target_path` and `reloaded_file` remain for clients
+of v1.9.0 and earlier, and have no influence on where the exclusion is stored.
 
-## 8.5 Security behavior
+## 8.5 Managing the applied exclusions
+
+Applied exclusions are stored in the DB as **a list of their own**, not in a
+rule file. `Applied exclusions` on the `FP Tuner` screen shows the scope, the
+rules, the expiry, who applied each one and when, and the reason that the AI
+provider gave.
+
+- **They stay after `make install` and after an update of CRS**, and also when
+  Center assigns rules.
+- You can **change the expiry and remove** an exclusion. Its path scope can
+  only become narrower. For a wider one, start again with a proposal.
+- The WAF loads the exclusions before CRS, so they also reach the rules of the
+  request header phase (`phase:1`). Those that moved here from v1.9.0 or an
+  earlier version do not, also after you narrowed their scope.
+- An expired exclusion has no effect from that time on. No restart and no reload
+  is needed.
+
+Exclusions that v1.9.0 or an earlier version applied are in `tukuyomi.conf`.
+When you run `make install` for the update, they move to this list **with the
+scope that they have**. An old exclusion for `/search` also covers
+`/search-internal`, so we recommend that you narrow it on the screen afterwards.
+
+If you go back to v1.9.0, it does not load this list, and the false positives are
+blocked again. `docs/operations/fp-tuner-api.md` describes what to do in that case.
+
+### 8.5.1 Sending exclusions to several Gateways from Center
+
+When several Gateways publish the same application, `WAF Exclusions` in Center
+sends the same exclusion to all of them. We recommend that you propose and apply
+it on one Gateway, check its effect, and then **take it over** in Center for the
+others.
+
+- Center manages the exclusions that it sent. They cannot be changed or removed
+  on the screen of a Gateway.
+- A Gateway applies a change with its next status. **A Gateway that is offline
+  keeps its exclusions until it is back.** Set an expiry for an exclusion that has
+  to end at a certain time.
+- A Gateway of v1.9.0 or an earlier version cannot take them. Update it first.
+
+### 8.5.2 Looking at the blocks of the Gateways in Center
+
+Center can also show what each Gateway blocked lately, grouped by host, path,
+method, rule and variable. Open `FP Tuner` in the menu of the device.
+
+**This is off by default**, because the records leave the Gateway. Turn on
+`fp_tuner.center_enabled` on the Gateway and restart it. Path and value are
+masked as they are for the AI provider, and query, client address and request
+ID are not sent. Masking covers typical forms, not every secret, so decide first
+whether the operators of Center may see such records.
+
+When you turn the setting off, the records disappear from Center once the
+Gateway has connected again.
+
+### 8.5.3 Proposing and approving in Center
+
+From the same page, you can go through the whole cycle without signing in to the
+Gateway:
+
+1. Press `Ask for a proposal` next to a block. The Gateway asks its own AI provider and tries
+   the exclusion on its current rules.
+2. Read the reason, the check and the rule. Choose the path scope and an expiry, and
+   press `Approve and apply`, or dismiss the proposal.
+3. The Gateway applies the exclusion and reports its ID.
+
+The Gateway gets each step with its next status, so the cycle takes a few minutes. The
+API key and the unmasked value of the block **stay on the Gateway**, and it applies **only the
+rule that it proposed itself**. Its audit log names the user of Center who approved.
+
+The exclusion belongs to that one Gateway. When it has proved itself there, take it
+over on `WAF Exclusions` for the others (§8.5.1).
+
+## 8.6 Security behavior
 
 Safe-side behaviors of FP Tuner:
 
@@ -243,10 +320,10 @@ Safe-side behaviors of FP Tuner:
 - For `http:80` / `https:443`, a host scope may use a **narrow
   optional-default-port regex** like `^example\.com(:80)?$` /
   `^example\.com(:443)?$`.
-- Mask categories include bearer / JWT-like tokens, email addresses,
-  IPv4 addresses, long numbers such as card numbers, and values with a
-  name such as `password=`. Masking covers typical forms. It does not find
-  every secret.
+- Mask categories include bearer / JWT-like tokens, Basic credentials,
+  the user part of a URL, email addresses, IP addresses, card and phone
+  numbers, and values with a name such as `password=` or `"password":`.
+  Masking covers typical forms. It does not find every secret.
 - When the name stands for a credential, such as `ARGS:password` or
   `REQUEST_HEADERS:Authorization`, **nothing is sent to the provider** and
   the answer is `no_proposal`. Judge such a block by hand.
@@ -256,13 +333,14 @@ Safe-side behaviors of FP Tuner:
   path.
 - **Apply only accepts the scoped exclusion form.** Arbitrary rule
   insertion is impossible.
-- Propose / apply actions are **appended to
-  `fp_tuner.audit_file`** (default
-  `audit/fp-tuner-audit.ndjson`).
+- Propose / apply actions, changes and removals of exclusions, and
+  exclusions from Center are **appended to `fp_tuner.audit_file`**
+  (default `audit/fp-tuner-audit.ndjson`), with the reason that the
+  provider gave.
 - The audit path must be writable by the runtime UID / GID
   (`PUID` / `GUID`).
 
-## 8.6 Related settings
+## 8.7 Related settings
 
 To use propose, set the AI that judges the event on the `Settings` screen. Open
 `Show advanced config`, fill in the following values under `CRS, Rollback, and
@@ -296,26 +374,28 @@ for an LLM. Change it to 60 seconds.
 To judge with a system of your own, choose `http` and set the URL of the bridge
 in §8.8, or of your own provider, as the endpoint.
 
-The approval and audit settings are the following three, in the `fp_tuner`
-block of DB `app_config`:
+The settings for approval, audit and Center are the following four, in the
+`fp_tuner` block of DB `app_config`:
 
 | Setting | Default | Purpose |
 |---|---|---|
 | `fp_tuner.require_approval` | `true` | Whether apply requires an approval token |
 | `fp_tuner.approval_ttl_sec` | `600` | Lifetime of an approval token (seconds, 10 to 86400) |
 | `fp_tuner.audit_file` | `audit/fp-tuner-audit.ndjson` | Audit log destination |
+| `fp_tuner.center_enabled` | `false` | Whether the recent WAF blocks are sent to Center, masked, and proposals can be started and approved there |
 
 Disabling the approval token would let an operator apply changes
 without explicit approval. Production keeps it at `true` as the
 **safe-side default**.
 
-## 8.7 End-to-end check
+## 8.8 End-to-end check
 
 `make fp-tuner-smoke` starts a Gateway with a DB of its own and checks the
 whole flow: CRS blocks a request, an exclusion is proposed, approved and
 applied, and the request passes. It also checks that an attack gets no
-proposal and stays blocked. A mock answers for the LLM, so no API key is
-needed.
+proposal and stays blocked, that the exclusions stay after another import of
+the rules, and that a removed one has no effect any more. A mock answers for
+the LLM, so no API key is needed.
 
 ```bash
 make fp-tuner-smoke
@@ -329,7 +409,7 @@ variables `FP_TUNER_CLAUDE_API_KEY` and `FP_TUNER_OPENAI_API_KEY`.
 FP_TUNER_SMOKE_LIVE=1 FP_TUNER_SMOKE_PROVIDERS=claude make fp-tuner-smoke
 ```
 
-## 8.8 Command providers
+## 8.9 Command providers
 
 With `fp_tuner.provider` set to `http`, a system of your own can be wired in
 as a **command-based provider**. The minimal contract is "start a single
@@ -360,7 +440,7 @@ an FP Tuner provider.
 The next two scripts ask the LLM only whether an exclusion is justified
 and why. The bridge builds the exclusion rule from the observed event.
 
-### 8.8.1 OpenAI-compatible command provider
+### 8.9.1 OpenAI-compatible command provider
 
 A provider that calls an OpenAI-compatible API (OpenAI, Azure OpenAI,
 or any compatible LLM gateway) is shipped:
@@ -378,7 +458,7 @@ or any compatible LLM gateway) is shipped:
   - `FP_TUNER_OPENAI_ENDPOINT` (override the full endpoint URL)
   - `FP_TUNER_OPENAI_TIMEOUT_SEC` (default `45`)
 
-### 8.8.2 Claude Messages command provider
+### 8.9.2 Claude Messages command provider
 
 A provider that calls the Anthropic Claude Messages API is also
 shipped:
@@ -406,7 +486,7 @@ allowlist, approval token). **The safety boundary of FP Tuner is the
 same regardless of provider type** — that is the design point of this
 chapter.
 
-## 8.9 Recap
+## 8.10 Recap
 
 - FP Tuner is the flow where **the AI judges the block, the Gateway builds
   and tries the exclusion, and the operator approves it**.
@@ -414,10 +494,12 @@ chapter.
   approval token, and an audit log**.
 - The Gateway connects to OpenAI and Claude itself, and a provider of your
   own can take their place.
+- Applied exclusions stay in a list of their own, with an expiry and
+  removal. Center sends them to several Gateways.
 - The safe-side defaults are `simulate=true` and
   `fp_tuner.require_approval=true`.
 
-## 8.10 Bridge to the next chapter
+## 8.11 Bridge to the next chapter
 
 Chapters 7 and 8 dealt with post-hoc handling of the Coraza WAF's
 inspection result. Chapter 9 covers the separate axis tukuyomi

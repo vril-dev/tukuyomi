@@ -1,3 +1,6 @@
+import { formatExclusionTargets, type ExclusionTarget } from "./fPTunerExclusions.js";
+import { translateCurrent } from "./i18n.js";
+
 export type FPTunerAuditEntry = {
   ts?: string;
   service?: string;
@@ -15,6 +18,18 @@ export type FPTunerAuditEntry = {
   approval_token?: unknown;
   approval_error?: string;
   hot_reloaded?: boolean;
+  exclusion_id?: number;
+  host?: string;
+  path?: string;
+  path_match?: string;
+  targets?: ExclusionTarget[];
+  expires_at?: string;
+  provider?: string;
+  model?: string;
+  reason?: string;
+  check?: string;
+  decisions?: { event_id?: string; rule_id?: number; decision?: string; reason?: string }[];
+  center_revision?: string;
   error?: string;
 };
 
@@ -34,6 +49,18 @@ export function formatFPTunerAuditAction(event: string | undefined): string {
     case "fp_tuner_apply_denied":
     case "fp_tuner_apply_error":
       return translateCurrent("apply");
+    case "fp_tuner_exclusion_update":
+    case "fp_tuner_exclusion_update_error":
+      return translateCurrent("change an exclusion");
+    case "fp_tuner_exclusion_delete":
+    case "fp_tuner_exclusion_delete_error":
+      return translateCurrent("remove an exclusion");
+    case "fp_tuner_exclusion_adopt":
+    case "fp_tuner_exclusion_adopt_error":
+      return translateCurrent("move exclusions from rule files");
+    case "fp_tuner_center_exclusions":
+    case "fp_tuner_center_exclusions_error":
+      return translateCurrent("exclusions of Center");
     default:
       return translateCurrent("action");
   }
@@ -46,13 +73,24 @@ export function formatFPTunerAuditStatus(event: string | undefined): string {
     case "fp_tuner_apply_simulate":
       return translateCurrent("simulated");
     case "fp_tuner_apply_success":
+    case "fp_tuner_center_exclusions":
       return translateCurrent("applied");
+    case "fp_tuner_exclusion_update":
+      return translateCurrent("changed");
+    case "fp_tuner_exclusion_delete":
+      return translateCurrent("removed");
+    case "fp_tuner_exclusion_adopt":
+      return translateCurrent("moved");
     case "fp_tuner_apply_duplicate":
       return translateCurrent("duplicate");
     case "fp_tuner_apply_denied":
       return translateCurrent("denied");
     case "fp_tuner_propose_error":
     case "fp_tuner_apply_error":
+    case "fp_tuner_exclusion_update_error":
+    case "fp_tuner_exclusion_delete_error":
+    case "fp_tuner_exclusion_adopt_error":
+    case "fp_tuner_center_exclusions_error":
       return translateCurrent("error");
     default:
       return translateCurrent("unknown");
@@ -82,6 +120,23 @@ export function buildFPTunerAuditDetails(entry: FPTunerAuditEntry): FPTunerAudit
   pushDetail(details, translateCurrent("IP"), entry.ip);
   pushDetail(details, translateCurrent("Target Path"), entry.target_path);
   pushDetail(details, translateCurrent("Proposal"), formatFPTunerProposalSummary(entry), formatFPTunerProposalSummary(entry) !== "-");
+  pushDetail(details, translateCurrent("Exclusion ID"), entry.exclusion_id ? String(entry.exclusion_id) : "");
+  pushDetail(details, translateCurrent("Host"), entry.host);
+  pushDetail(details, translateCurrent("Path"), entry.path);
+  pushDetail(details, translateCurrent("Path scope"), entry.path_match);
+  pushDetail(details, translateCurrent("Excluded rules"), Array.isArray(entry.targets) ? formatExclusionTargets(entry.targets) : "");
+  pushDetail(details, translateCurrent("Expiry"), entry.expires_at);
+  pushDetail(details, translateCurrent("Reason"), entry.reason);
+  pushDetail(details, translateCurrent("Provider"), entry.provider);
+  pushDetail(details, translateCurrent("Model"), entry.model);
+  pushDetail(details, translateCurrent("Check on the current rules"), entry.check);
+  for (const decision of entry.decisions ?? []) {
+    pushDetail(
+      details,
+      translateCurrent("Decision"),
+      [decision.event_id, decision.rule_id, decision.decision, decision.reason].filter(Boolean).join(" / "),
+    );
+  }
   pushDetail(details, translateCurrent("Mode"), entry.mode);
   pushDetail(details, translateCurrent("Source"), entry.source);
   pushDetail(details, translateCurrent("Count"), typeof entry.count === "number" ? String(entry.count) : "");
@@ -111,4 +166,3 @@ function stringifyUnknown(value: unknown): string {
   }
   return JSON.stringify(value);
 }
-import { translateCurrent } from "./i18n.js";

@@ -27,7 +27,7 @@ and change the password in the admin UI first.
 | `make deployment-smoke` | Replay the documented binary-placement and sample-container guides (does not start systemd units) | Before changing `docs/build`, packaging, or runtime layout |
 | `make release-binary-smoke` | Build/extract the public tarball and validate the bundle-local Docker smoke | Before publishing binary artifacts |
 | `make http3-public-entry-smoke` | Validate the built-in HTTPS + HTTP/3 listener with a live runtime | After changing TLS/HTTP/3 listener behavior or before recommending direct H3 ingress |
-| `make fp-tuner-smoke` | FP Tuner end to end with CRS: block, propose, approve, apply, resend (a mock answers for the LLM) | After changes to FP Tuner, CRS or the WAF log |
+| `make fp-tuner-smoke` | FP Tuner end to end with CRS: block, propose, approve, apply, resend, import again, remove (a mock answers for the LLM) | After changes to FP Tuner, CRS or the WAF log |
 | `make smoke-extended` | `smoke` + `deployment-smoke` | Before releases or when you changed both runtime and deployment docs |
 | `make ci-local` | `check` + `smoke` | Local CI baseline before opening a PR |
 | `make ci-local-extended` | `check` + `smoke-extended` | Local release/readiness sweep |

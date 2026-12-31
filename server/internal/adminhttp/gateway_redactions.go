@@ -141,6 +141,7 @@ var GatewayReadRedactions = ReadRedactions{
 	},
 	"GET /verify-manifest":            nil,
 	"GET /fp-tuner/recent-waf-blocks": nil,
+	"GET /fp-tuner/exclusions":        nil,
 	"GET /fp-tuner:audit":             nil,
 
 	"POST /proxy-rules/dry-run": {

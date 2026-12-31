@@ -2,15 +2,21 @@ package handler
 
 import (
 	"database/sql"
+	"errors"
 	"fmt"
+	"log"
+	"net/http"
 	"os"
 	"path/filepath"
 	"strings"
+	"time"
 
+	"github.com/gin-gonic/gin"
 	"tukuyomi/internal/bypassconf"
 	"tukuyomi/internal/config"
 	"tukuyomi/internal/runtimefiles"
 	"tukuyomi/internal/waf"
+	"tukuyomi/internal/wafexclusion"
 )
 
 const (
@@ -20,6 +26,12 @@ const (
 	wafRuleAssetKindCRSSetup    = "crs_setup"
 	wafRuleAssetKindCRSAsset    = "crs_asset"
 	wafRuleAssetKindBypassExtra = "bypass_extra_rule"
+
+	// The exclusions of FP Tuner are a config domain of their own in the tables of the
+	// rule assets. An import and Center replace the rule assets and leave them alone.
+	wafExclusionsConfigDomain = "waf_exclusions"
+	wafExclusionsAssetPath    = "waf-exclusions.json"
+	wafExclusionsAssetKind    = "exclusions"
 )
 
 type wafRuleAssetVersion struct {
@@ -32,6 +44,7 @@ type wafRuleAssetVersion struct {
 
 func init() {
 	waf.SetRuleAssetProvider(loadWAFRuleAssetsForWAF)
+	waf.SetRuleExclusionProvider(loadWAFExclusionsForWAF)
 }
 
 func (s *wafEventStore) loadActiveWAFRuleAssets() ([]wafRuleAssetVersion, configVersionRecord, bool, error) {
@@ -127,10 +140,27 @@ func ImportWAFRuleAssetsStorage() error {
 	if len(assets) == 0 {
 		return nil
 	}
-	if _, _, err := store.writeWAFRuleAssetsVersion("", assets, configVersionSourceImport, "", "waf rule assets seed import", 0); err != nil {
-		return fmt.Errorf("import waf rule assets: %w", err)
+	const reason = "waf rule assets seed import"
+	for attempt := 0; ; attempt++ {
+		// The import replaces every rule file, and v1.9.0 and earlier versions kept the
+		// exclusions of FP Tuner in one.
+		current, rec, _, err := store.loadActiveWAFRuleAssets()
+		if err != nil {
+			return fmt.Errorf("import waf rule assets: %w", err)
+		}
+		if _, err = store.moveExclusionsFromRuleFiles(current, configVersionSourceImport, "", reason); err != nil {
+			err = fmt.Errorf("keep the exclusions of the rule files: %w", err)
+		} else {
+			_, _, err = store.writeWAFRuleAssetsVersion(rec.ETag, assets, configVersionSourceImport, "", reason, 0)
+		}
+		if errors.Is(err, errConfigVersionConflict) && attempt < 3 {
+			continue // the running Gateway changed the rules or the exclusions in between
+		}
+		if err != nil {
+			return fmt.Errorf("import waf rule assets: %w", err)
+		}
+		return nil
 	}
-	return nil
 }
 
 func SyncRuleFilesStorage() error {
@@ -784,4 +814,253 @@ func wafRuleAssetsStatus() (int, string) {
 		return 0, ""
 	}
 	return len(assets), rec.ETag
+}
+
+// wafExclusionState is the active list of exclusions. ETag is empty while none has ever
+// been stored.
+type wafExclusionState struct {
+	Document  wafexclusion.Document
+	ETag      string
+	SavedAt   string
+	versionID int64
+}
+
+// errWAFExclusionsReload is the error of a change that the WAF did not load. The previous
+// list is active again.
+var errWAFExclusionsReload = errors.New("reload failed and rollback applied")
+
+func (s *wafEventStore) loadWAFExclusions() (wafExclusionState, error) {
+	if s == nil {
+		return wafExclusionState{}, errConfigDBStoreRequired
+	}
+	state := wafExclusionState{Document: wafexclusion.NewDocument()}
+	rec, found, err := s.loadActiveConfigVersion(wafExclusionsConfigDomain)
+	if err != nil {
+		return state, fmt.Errorf("config domain %s: %w", wafExclusionsConfigDomain, err)
+	}
+	if !found {
+		return state, nil
+	}
+	state.ETag, state.SavedAt, state.versionID = rec.ETag, configVersionSavedAt(rec), rec.VersionID
+	var raw string
+	row := s.queryRow(`SELECT raw_text FROM waf_rule_asset_contents WHERE version_id = ? AND asset_path = ?`, rec.VersionID, wafExclusionsAssetPath)
+	if err := row.Scan(&raw); err != nil {
+		return state, fmt.Errorf("config domain %s: %w", wafExclusionsConfigDomain, err)
+	}
+	doc, err := wafexclusion.ParseDocument([]byte(raw))
+	if err != nil {
+		return state, fmt.Errorf("config domain %s: %w", wafExclusionsConfigDomain, err)
+	}
+	state.Document = doc
+	return state, nil
+}
+
+func (s *wafEventStore) writeWAFExclusions(current wafExclusionState, next wafexclusion.Document, source, actor, reason string, restoredFromVersionID int64) (wafExclusionState, error) {
+	raw, err := next.Marshal()
+	if err != nil {
+		return current, err
+	}
+	contentHash := configContentHash(string(raw))
+	rec, err := s.writeConfigVersion(
+		wafExclusionsConfigDomain,
+		wafexclusion.SchemaVersion,
+		current.ETag,
+		source,
+		actor,
+		reason,
+		contentHash,
+		restoredFromVersionID,
+		func(tx *sql.Tx, versionID int64) error {
+			if current.ETag == "" {
+				// writeConfigVersion compares no empty ETag, and another process can
+				// have stored the first list since.
+				var parent int64
+				if err := tx.QueryRow(s.bindSQL(`SELECT COALESCE(parent_version_id, 0) FROM config_versions WHERE version_id = ?`), versionID).Scan(&parent); err != nil {
+					return err
+				}
+				if parent != 0 {
+					return errConfigVersionConflict
+				}
+			}
+			if _, err := s.txExec(tx, `INSERT INTO waf_rule_assets (version_id, position, asset_path, asset_kind, content_hash, size_bytes, enabled) VALUES (?, ?, ?, ?, ?, ?, ?)`, versionID, 0, wafExclusionsAssetPath, wafExclusionsAssetKind, contentHash, len(raw), 1); err != nil {
+				return err
+			}
+			_, err := s.txExec(tx, `INSERT INTO waf_rule_asset_contents (version_id, asset_path, raw_text, etag) VALUES (?, ?, ?, ?)`, versionID, wafExclusionsAssetPath, string(raw), bypassconf.ComputeETag(raw))
+			return err
+		},
+	)
+	if err != nil {
+		return current, err
+	}
+	return wafExclusionState{Document: next, ETag: rec.ETag, SavedAt: configVersionSavedAt(rec), versionID: rec.VersionID}, nil
+}
+
+// saveWAFExclusions stores the list and loads it into the WAF. The caller has checked
+// that the WAF accepts it.
+func (s *wafEventStore) saveWAFExclusions(current wafExclusionState, next wafexclusion.Document, source, actor, reason string) (wafExclusionState, error) {
+	saved, err := s.writeWAFExclusions(current, next, source, actor, reason, 0)
+	if err != nil {
+		return current, err
+	}
+	if err := waf.ReloadBaseWAF(); err != nil {
+		restored, restoreErr := s.restoreWAFExclusions(saved, current, actor, reason+": rollback after reload failure")
+		_ = waf.ReloadBaseWAF()
+		if restoreErr != nil {
+			return saved, fmt.Errorf("reload failed: %w; rollback failed: %v", err, restoreErr)
+		}
+		return restored, fmt.Errorf("%w: %v", errWAFExclusionsReload, err)
+	}
+	return saved, nil
+}
+
+// restoreWAFExclusions makes a previous list the active one. The IDs of the later list are
+// not given again: an ID in the log means one exclusion.
+func (s *wafEventStore) restoreWAFExclusions(current, previous wafExclusionState, actor, reason string) (wafExclusionState, error) {
+	doc := previous.Document
+	doc.NextID = current.Document.NextID
+	return s.writeWAFExclusions(current, doc, configVersionSourceRollback, actor, reason, previous.versionID)
+}
+
+func wafExclusionRules(doc wafexclusion.Document) waf.RuleExclusions {
+	first, last := doc.Directives()
+	return waf.RuleExclusions{First: first, Last: last}
+}
+
+func loadWAFExclusionsForWAF() (waf.RuleExclusions, error) {
+	store := getLogsStatsStore()
+	if store == nil {
+		return waf.RuleExclusions{}, nil
+	}
+	state, err := store.loadWAFExclusions()
+	if errors.Is(err, wafexclusion.ErrUnknownSchema) {
+		// The WAF is stricter without them. An exclusion with a condition that this
+		// version does not know would be too wide.
+		log.Printf("[WAF][WARN] no exclusion is loaded: %v", err)
+		return waf.RuleExclusions{}, nil
+	}
+	if err != nil {
+		return waf.RuleExclusions{}, err
+	}
+	return wafExclusionRules(state.Document), nil
+}
+
+func respondWAFExclusionError(c *gin.Context, store *wafEventStore, err error) {
+	switch {
+	case errors.Is(err, errConfigVersionConflict):
+		current, _ := store.loadWAFExclusions()
+		c.JSON(http.StatusConflict, gin.H{"error": "conflict", "currentETag": current.ETag})
+	case errors.Is(err, wafexclusion.ErrNotFound):
+		c.JSON(http.StatusNotFound, gin.H{"error": err.Error()})
+	default:
+		c.JSON(http.StatusInternalServerError, gin.H{"error": err.Error()})
+	}
+}
+
+type ruleFileExclusion struct {
+	File string `json:"file"`
+	wafexclusion.Exclusion
+}
+
+type ruleFileExclusions struct {
+	Exclusions []ruleFileExclusion
+	Rest       []wafRuleAssetVersion
+	Warnings   []string
+}
+
+// findExclusionsInRuleFiles takes the exclusions out of the base rule files that are in
+// effect. One in a disabled file has no effect and stays.
+func findExclusionsInRuleFiles(assets []wafRuleAssetVersion) ruleFileExclusions {
+	found := ruleFileExclusions{Rest: make([]wafRuleAssetVersion, 0, len(assets))}
+	for _, asset := range assets {
+		if asset.Kind == wafRuleAssetKindBase && !asset.Disabled {
+			result := wafexclusion.FromRuleFile(asset.Raw)
+			for _, exclusion := range result.Exclusions {
+				found.Exclusions = append(found.Exclusions, ruleFileExclusion{File: asset.Path, Exclusion: exclusion})
+			}
+			for _, warning := range result.Warnings {
+				found.Warnings = append(found.Warnings, asset.Path+", "+warning.String())
+			}
+			if len(result.Exclusions) > 0 {
+				asset.Raw, asset.ETag = result.Rest, bypassconf.ComputeETag(result.Rest)
+			}
+		}
+		found.Rest = append(found.Rest, asset)
+	}
+	return found
+}
+
+type movedExclusions struct {
+	Count    int
+	Previous wafExclusionState
+	Current  wafExclusionState
+	Rest     []wafRuleAssetVersion
+}
+
+// moveExclusionsFromRuleFiles adds the exclusions of the rule files to the list. The
+// caller writes the rule files without them. A stop in between leaves both, which has the
+// same effect as one, and the next run removes the text.
+func (s *wafEventStore) moveExclusionsFromRuleFiles(assets []wafRuleAssetVersion, source, actor, reason string) (movedExclusions, error) {
+	found := findExclusionsInRuleFiles(assets)
+	for _, warning := range found.Warnings {
+		log.Printf("[WAF][WARN] an exclusion of a rule file cannot be moved to the list of FP Tuner: %s", warning)
+	}
+	moved := movedExclusions{Count: len(found.Exclusions), Rest: found.Rest}
+	if moved.Count == 0 {
+		return moved, nil
+	}
+	var err error
+	if moved.Previous, err = s.loadWAFExclusions(); err != nil {
+		return moved, err
+	}
+	next, now := moved.Previous.Document, time.Now().UTC()
+	known := 0
+	for _, exclusion := range found.Exclusions {
+		// An exclusion that is in the list stays as it is there. The text in the file has
+		// no expiry and would bring one back that has expired.
+		if next.HasSameEffect(exclusion.Exclusion) {
+			known++
+			continue
+		}
+		if next, _, _, err = next.Add(exclusion.Exclusion, now); err != nil {
+			return moved, fmt.Errorf("%s: %w", exclusion.File, err)
+		}
+	}
+	moved.Current = moved.Previous
+	if next.NextID != moved.Previous.Document.NextID {
+		if moved.Current, err = s.writeWAFExclusions(moved.Previous, next, source, actor, reason, 0); err != nil {
+			return moved, err
+		}
+	}
+	log.Printf("[WAF] took %d exclusions out of the rule files; the list of FP Tuner had %d of them already", moved.Count, known)
+	return moved, nil
+}
+
+func (s *wafEventStore) writeRuleFilesWithoutExclusions(before []wafRuleAssetVersion, rec configVersionRecord, moved movedExclusions, actor, reason string) error {
+	written, _, err := s.writeWAFRuleAssetsVersion(rec.ETag, moved.Rest, configVersionSourceApply, actor, reason, 0)
+	if err != nil {
+		return err
+	}
+	if err := waf.ReloadBaseWAF(); err != nil {
+		const rollback = ": rollback after reload failure"
+		_, _, restoreErr := s.writeWAFRuleAssetsVersion(written.ETag, before, configVersionSourceRollback, actor, reason+rollback, rec.VersionID)
+		if restoreErr == nil && moved.Current.ETag != moved.Previous.ETag {
+			_, restoreErr = s.restoreWAFExclusions(moved.Current, moved.Previous, actor, reason+rollback)
+		}
+		_ = waf.ReloadBaseWAF()
+		if restoreErr != nil {
+			return fmt.Errorf("reload failed: %w; rollback failed: %v", err, restoreErr)
+		}
+		return fmt.Errorf("%w: %v", errWAFExclusionsReload, err)
+	}
+	return nil
+}
+
+// centerManagesWAFExclusions reports whether a change to an exclusion of Center would be
+// undone with the next status.
+func centerManagesWAFExclusions() bool {
+	if !config.EdgeEnabled || !config.EdgeDeviceAuthEnabled {
+		return false
+	}
+	identity, found, err := loadEdgeDeviceIdentity(getLogsStatsStore())
+	return err != nil || found && identity.EnrollmentStatus == edgeEnrollmentStatusApproved
 }

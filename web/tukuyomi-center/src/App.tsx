@@ -7,6 +7,7 @@ import { useI18n } from "@/lib/i18n";
 import { getUIBasePath } from "@/lib/runtime";
 import AppDeployPage from "@/pages/AppDeployPage";
 import DeviceApprovalsPage from "@/pages/DeviceApprovalsPage";
+import DeviceFPTunerPage from "@/pages/DeviceFPTunerPage";
 import Login from "@/pages/Login";
 import OpenAPIRulesPage from "@/pages/OpenAPIRulesPage";
 import ProxyRulesPage from "@/pages/ProxyRulesPage";
@@ -15,6 +16,7 @@ import RuntimePage from "@/pages/RuntimePage";
 import SettingsPage from "@/pages/SettingsPage";
 import StatusPage from "@/pages/StatusPage";
 import UserPage from "@/pages/UserPage";
+import WAFExclusionsPage from "@/pages/WAFExclusionsPage";
 import WAFRulesPage from "@/pages/WAFRulesPage";
 
 function ProtectedLayout() {
@@ -115,11 +117,13 @@ function CenterRoutes() {
         <Route path="device-approvals/devices/:deviceID/runtime" element={<RuntimePage />} />
         <Route path="device-approvals/devices/:deviceID/proxy-rules" element={<ProxyRulesPage />} />
         <Route path="device-approvals/devices/:deviceID/waf-rules" element={<WAFRulesPage />} />
+        <Route path="device-approvals/devices/:deviceID/fp-tuner" element={<DeviceFPTunerPage />} />
         <Route path="device-approvals/devices/:deviceID/remote-ssh" element={<RemoteSSHPage />} />
         <Route path="device-approvals/devices/:deviceID/app-deploy" element={<AppDeployPage />} />
         <Route path="device-approvals/devices/:deviceID/rules" element={<LegacyRulesRedirect />} />
         <Route path="openapi-rules" element={<OpenAPIRulesPage />} />
         <Route path="openapi-rules/:ruleSetID" element={<OpenAPIRulesPage />} />
+        <Route path="waf-exclusions" element={<WAFExclusionsPage />} />
         <Route path="settings" element={<SettingsPage />} />
         <Route path="runtimes" element={<Navigate to="/device-approvals" replace />} />
         <Route path="runtimes/devices/:deviceID" element={<LegacyRuntimeRedirect />} />

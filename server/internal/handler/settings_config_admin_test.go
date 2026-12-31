@@ -386,7 +386,7 @@ func TestSettingsListenerAdminFPTunerProvider(t *testing.T) {
 	fpTuner := func(r response) map[string]any { return r.Config["fp_tuner"].(map[string]any) }
 
 	_, current, raw := call(GetSettingsListenerAdmin, http.MethodGet, "", nil)
-	if got := fpTuner(current); got["provider"] != "http" || got["api_key"] != "[redacted]" || strings.Contains(raw, "fp-secret-token") {
+	if got := fpTuner(current); got["provider"] != "http" || got["center_enabled"] != false || got["api_key"] != "[redacted]" || strings.Contains(raw, "fp-secret-token") {
 		t.Fatalf("fp_tuner=%v", got)
 	}
 
@@ -396,7 +396,7 @@ func TestSettingsListenerAdminFPTunerProvider(t *testing.T) {
 		unset   string
 		wantKey string
 	}{
-		{"redacted key is kept", map[string]any{"effort": "High"}, "", "fp-secret-token"},
+		{"redacted key is kept", map[string]any{"effort": "High", "center_enabled": true}, "", "fp-secret-token"},
 		{"redacted key with spaces is kept", map[string]any{"api_key": " [redacted] "}, "", "fp-secret-token"},
 		{"missing key is kept", map[string]any{"model": "m"}, "api_key", "fp-secret-token"},
 		{"new key", map[string]any{"provider": "openai", "api_key": " new-secret-key "}, "", "new-secret-key"},
@@ -421,7 +421,7 @@ func TestSettingsListenerAdminFPTunerProvider(t *testing.T) {
 		if step.wantKey != "" && strings.Contains(raw, step.wantKey) {
 			t.Fatalf("%s: the response holds the key", step.name)
 		}
-		if stored.FPTuner.Provider != values["provider"] || stored.FPTuner.Effort != "high" {
+		if stored.FPTuner.Provider != values["provider"] || stored.FPTuner.Effort != "high" || !stored.FPTuner.CenterEnabled || fpTuner(saved)["center_enabled"] != true {
 			t.Fatalf("%s: stored=%+v", step.name, stored.FPTuner)
 		}
 		current = saved

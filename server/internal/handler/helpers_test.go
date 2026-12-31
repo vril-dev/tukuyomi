@@ -149,7 +149,15 @@ func initConfigDBStoreForTest(t *testing.T) *wafEventStore {
 		ctx, cancel := context.WithTimeout(context.Background(), time.Second)
 		defer cancel()
 		_ = FlushWAFEventAsync(ctx)
-		_ = InitLogsStatsStore(false, "", 0)
+		// It gives up while events are still being written, and a store that stays open
+		// is the one that the next test reads.
+		var err error
+		for range 30 {
+			if err = InitLogsStatsStore(false, "", 0); err == nil {
+				return
+			}
+		}
+		t.Errorf("close the store: %v", err)
 	})
 	store := getLogsStatsStore()
 	if store == nil {

@@ -195,6 +195,7 @@ type ListenerAdminConfig = {
     require_approval: boolean;
     approval_ttl_sec: number;
     audit_file: string;
+    center_enabled: boolean;
   };
   observability: {
     request_log: {
@@ -494,6 +495,7 @@ function createEmptyListenerAdminConfig(): ListenerAdminConfig {
       require_approval: true,
       approval_ttl_sec: 600,
       audit_file: "audit/fp-tuner-audit.ndjson",
+      center_enabled: false,
     },
     observability: {
       request_log: {
@@ -3210,6 +3212,30 @@ export default function SettingsPanel() {
                             />
                             {tx("Require FP Tuner approval")}
                           </label>
+                          <div className="space-y-1">
+                            <label className="flex items-center gap-2 text-xs text-neutral-700">
+                              <input
+                                type="checkbox"
+                                aria-describedby="fp-tuner-center-hint"
+                                checked={
+                                  listenerAdminConfig.fp_tuner.center_enabled
+                                }
+                                onChange={(e) =>
+                                  setListenerAdminConfig((current) => ({
+                                    ...current,
+                                    fp_tuner: {
+                                      ...current.fp_tuner,
+                                      center_enabled: e.target.checked,
+                                    },
+                                  }))
+                                }
+                              />
+                              {tx("Send WAF blocks to Center")}
+                            </label>
+                            <div id="fp-tuner-center-hint" className="text-xs text-neutral-500">
+                              {tx("Sends the recent blocks with host, path, method, rule, variable and an example value. Common forms of passwords, tokens, email and IP addresses, card and phone numbers are masked. Operators of Center can then also ask this Gateway for proposals and have it apply an exclusion that they approve. After you turn this off and restart the Gateway, it removes the blocks from Center.")}
+                            </div>
+                          </div>
                         </div>
                       </section>
                     </div>

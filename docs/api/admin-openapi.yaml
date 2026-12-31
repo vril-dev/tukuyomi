@@ -1440,6 +1440,105 @@ paths:
           $ref: '#/components/responses/Unprocessable'
         '500':
           $ref: '#/components/responses/InternalError'
+
+  /tukuyomi-api/fp-tuner/exclusions:
+    get:
+      tags: [fp-tuner]
+      summary: List the applied exclusions
+      description: >-
+        Also lists the exclusions that v1.9.0 and earlier versions left in a
+        rule file (in_rule_files), and those that cannot be moved to the list,
+        with the reason (unmovable_in_rule_files). An exclusion with
+        loaded_last came from a rule file and does not reach rules of phase 1.
+      security: *AdminReadSecurity
+      responses:
+        '200':
+          description: Applied exclusions with their state
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/AdditionalPropertiesObject'
+        '500':
+          $ref: '#/components/responses/InternalError'
+
+  /tukuyomi-api/fp-tuner/exclusions/{id}:
+    parameters:
+      - name: id
+        in: path
+        required: true
+        description: ID of the exclusion, which is its rule ID in the WAF.
+        schema:
+          type: integer
+    put:
+      tags: [fp-tuner]
+      summary: Change the expiry of an exclusion or narrow its path
+      security: *AdminWriteSecurity
+      parameters:
+        - $ref: '#/components/parameters/IfMatchHeader'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/FPTunerExclusionUpdateRequest'
+      responses:
+        '200':
+          description: Exclusion changed and loaded
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/AdditionalPropertiesObject'
+        '400':
+          $ref: '#/components/responses/BadRequest'
+        '404':
+          description: No exclusion with this ID
+        '409':
+          description: The list was changed in the meantime, or Center manages the exclusion
+        '422':
+          $ref: '#/components/responses/Unprocessable'
+        '500':
+          $ref: '#/components/responses/InternalError'
+    delete:
+      tags: [fp-tuner]
+      summary: Remove an exclusion
+      security: *AdminWriteSecurity
+      parameters:
+        - $ref: '#/components/parameters/IfMatchHeader'
+      responses:
+        '200':
+          description: Exclusion removed
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/AdditionalPropertiesObject'
+        '404':
+          description: No exclusion with this ID
+        '409':
+          description: The list was changed in the meantime, or Center manages the exclusion
+        '500':
+          $ref: '#/components/responses/InternalError'
+
+  /tukuyomi-api/fp-tuner/exclusions:adopt:
+    post:
+      tags: [fp-tuner]
+      summary: Move the exclusions of the rule files to the list
+      description: >-
+        Moves the exclusions that v1.9.0 and earlier versions wrote into a rule
+        file, with the scope that they have.
+      security: *AdminWriteSecurity
+      parameters:
+        - $ref: '#/components/parameters/IfMatchHeader'
+      responses:
+        '200':
+          description: Number of moved exclusions
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/AdditionalPropertiesObject'
+        '409':
+          $ref: '#/components/responses/Conflict'
+        '500':
+          $ref: '#/components/responses/InternalError'
 components:
   securitySchemes:
     AdminBearerAuth:
@@ -2224,6 +2323,9 @@ components:
           type: string
         rule_line:
           type: string
+        rule_line_subtree:
+          type: string
+          description: Also covers the paths below the observed one.
       additionalProperties: false
     FPTunerProposeRequest:
       type: object
@@ -2247,4 +2349,24 @@ components:
           type: boolean
         approval_token:
           type: string
+        expires_at:
+          type: string
+          format: date-time
+          description: >-
+            The exclusion has no effect from this time on. At most 10 years
+            ahead. Absent for no expiry.
+      additionalProperties: false
+    FPTunerExclusionUpdateRequest:
+      type: object
+      minProperties: 1
+      properties:
+        expires_at:
+          type: string
+          format: date-time
+          nullable: true
+          description: Null for no expiry. Absent for no change.
+        path_match:
+          type: string
+          enum: [exact, subtree]
+          description: Can only become narrower than it is.
       additionalProperties: false

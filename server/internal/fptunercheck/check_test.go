@@ -19,6 +19,7 @@ import (
 const rulesForTest = `SecRuleEngine On
 SecRequestBodyAccess On
 SecRule REQUEST_FILENAME "@rx ." "id:901340,phase:1,pass,nolog,setvar:tx.score=0"
+SecRule REQUEST_METHOD "!@within GET HEAD POST" "id:911100,phase:1,pass,log,severity:CRITICAL,setvar:tx.score=+5"
 SecRule REQUEST_HEADERS:User-Agent "@contains scanner" "id:913100,phase:1,pass,log,severity:CRITICAL,setvar:tx.score=+5"
 SecRule ARGS|REQUEST_COOKIES|REQUEST_HEADERS:X-Note "@contains union select" "id:942190,phase:2,pass,log,severity:CRITICAL,setvar:tx.score=+5"
 SecRule ARGS "@contains always true" "id:942100,phase:2,pass,log,severity:CRITICAL,setvar:tx.score=+5"
@@ -27,6 +28,7 @@ SecRule ARGS_GET|ARGS_POST "@contains three rules" "id:942110,phase:2,pass,log,s
 SecRule ARGS "@contains three rules" "id:942120,phase:2,pass,log,severity:CRITICAL,setvar:tx.score=+5"
 SecRule REQUEST_BASENAME "@streq backup.sql" "id:930130,phase:2,pass,log,severity:CRITICAL,setvar:tx.score=+5"
 SecRule TX:score "@ge 5" "id:949110,phase:2,deny,status:403,log"
+SecRule REQUEST_METHOD "!@rx ^(?:GET|HEAD|POST)$" "id:100001,phase:1,deny,status:405,log"
 SecRule ARGS "@contains three rules" "id:100004,phase:2,deny,status:403,log"
 SecRule REQUEST_URI "@contains in the uri" "id:100005,phase:2,deny,status:403,log"
 SecRule ARGS "@contains both" "id:100006,phase:2,deny,status:403,log"
@@ -39,7 +41,7 @@ func buildForTest(t *testing.T, builds *int) Build {
 	t.Helper()
 	oldRules, oldCRS, oldMode := config.RulesFile, config.CRSEnable, config.WAFEngineMode
 	config.RulesFile, config.CRSEnable, config.WAFEngineMode = config.DefaultBaseRuleAssetPath, false, waf.EngineModeCoraza
-	waf.SetRuleAssetProvider(func() (waf.RuleAssetBundle, bool, error) { return waf.RuleAssetBundle{}, true, nil })
+	setRules(rulesForTest)
 	t.Cleanup(func() {
 		config.RulesFile, config.CRSEnable, config.WAFEngineMode = oldRules, oldCRS, oldMode
 		waf.SetRuleAssetProvider(nil)
@@ -48,16 +50,22 @@ func buildForTest(t *testing.T, builds *int) Build {
 		if builds != nil {
 			*builds++
 		}
-		rules := rulesForTest
+		exclusions := waf.RuleExclusions{}
 		if len(targets) > 0 {
 			var actions []string
 			for _, target := range targets {
 				actions = append(actions, fmt.Sprintf("ctl:ruleRemoveTargetById=%d;%s", target.RuleID, target.Variable))
 			}
-			rules += `SecRule REQUEST_URI "@beginsWith /form" "id:190001,phase:1,pass,nolog,` + strings.Join(actions, ",") + "\"\n"
+			exclusions.First = `SecRule REQUEST_URI "@beginsWith /form" "id:190001,phase:1,pass,nolog,` + strings.Join(actions, ",") + "\"\n"
 		}
-		return waf.NewTrialEngine(config.DefaultBaseRuleAssetPath, []byte(rules))
+		return waf.NewTrialEngine(exclusions)
 	}
+}
+
+func setRules(rules string) {
+	waf.SetRuleAssetProvider(func() (waf.RuleAssetBundle, bool, error) {
+		return waf.RuleAssetBundle{Assets: []waf.RuleAsset{{Path: config.DefaultBaseRuleAssetPath, Raw: []byte(rules)}}}, true, nil
+	})
 }
 
 func TestRun(t *testing.T) {
@@ -81,7 +89,9 @@ func TestRun(t *testing.T) {
 		{"further rules on the same argument", event("GET", "", "ARGS_GET:q", 942110, "three rules"), StatusPasses, "942110 ARGS_GET:q, 942120 ARGS:q, 100004 ARGS:q", "", nil},
 		{"another variable blocks too", event("GET", "", "ARGS:q", 100006, "both"), StatusStillBlocked, "100006 ARGS:q", "100007 REQUEST_URI", nil},
 		{"request target", event("GET", "", "REQUEST_URI", 100005, "/form?x=in the uri"), StatusPasses, "100005 REQUEST_URI", "", nil},
-		{"request header phase", event("GET", "", "REQUEST_HEADERS:User-Agent", 913100, "scanner"), StatusStillBlocked, "913100 REQUEST_HEADERS:User-Agent", "913100 REQUEST_HEADERS:User-Agent", nil},
+		{"request header phase", event("GET", "", "REQUEST_HEADERS:User-Agent", 913100, "scanner"), StatusPasses, "913100 REQUEST_HEADERS:User-Agent", "", nil},
+		{"method, two rules", event("PROPFIND", "", "REQUEST_METHOD", 911100, "PROPFIND"), StatusPasses, "911100 REQUEST_METHOD, 100001 REQUEST_METHOD", "", nil},
+		{"method that cannot be sent", event("GET", "", "REQUEST_METHOD", 911100, "A B"), StatusUnavailable, "911100 REQUEST_METHOD", "", nil},
 		{"value that is not blocked", event("GET", "", "ARGS:q", 942190, "[redacted]"), StatusNotReproduced, "942190 ARGS:q", "", nil},
 		{"blocked by another rule only", event("GET", "", "ARGS:q", 942999, "union select x"), StatusNotReproduced, "942999 ARGS:q", "", nil},
 		{"variable that cannot be placed", event("GET", "", "TX:flag", 100779, "1"), StatusUnavailable, "100779 TX:flag", "", nil},
@@ -146,10 +156,10 @@ func (e blockingEngine) InspectRequest(*http.Request) (waf.Decision, error) {
 
 // The operator can switch on an audit log in the rules. A trial is no traffic.
 func TestTrialEngineWritesNoAuditLog(t *testing.T) {
-	build := buildForTest(t, nil)
-	_, _ = build(nil) // sets the rule source
+	buildForTest(t, nil) // sets the rule source
 	logFile := filepath.Join(t.TempDir(), "audit.log")
-	engine, err := waf.NewTrialEngine(config.DefaultBaseRuleAssetPath, []byte(rulesForTest+"SecAuditEngine On\nSecAuditLogType Serial\nSecAuditLogParts ABCFHZ\nSecAuditLog "+logFile+"\n"))
+	setRules(rulesForTest + "SecAuditEngine On\nSecAuditLogType Serial\nSecAuditLogParts ABCFHZ\nSecAuditLog " + logFile + "\n")
+	engine, err := waf.NewTrialEngine(waf.RuleExclusions{})
 	if err != nil {
 		t.Fatal(err)
 	}

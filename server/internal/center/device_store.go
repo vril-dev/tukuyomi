@@ -415,6 +415,12 @@ UPDATE center_devices
 		if err == nil && affected == 0 {
 			return ErrDeviceArchiveInvalid
 		}
+		if err := deleteWAFExclusionReportTx(ctx, tx, driver, deviceID); err != nil {
+			return err
+		}
+		if err := deleteWAFBlocksTx(ctx, tx, driver, deviceID); err != nil {
+			return err
+		}
 		if err := loadDeviceByIDTx(ctx, tx, driver, deviceID, &out); err != nil {
 			return err
 		}
@@ -947,6 +953,9 @@ func StoreDeviceConfigSnapshot(ctx context.Context, in DeviceConfigSnapshotInser
 		if err := pruneDeviceConfigSnapshotsTx(ctx, tx, driver, in.DeviceID); err != nil {
 			return err
 		}
+		if _, err := storeWAFExclusionReportTx(ctx, tx, driver, in.DeviceID, in.Revision, in.PayloadJSON, in.ReceivedAtUnix); err != nil {
+			return err
+		}
 		result, err := tx.ExecContext(ctx, `
 UPDATE center_devices
    SET config_snapshot_revision = `+placeholder(driver, 1)+`,
@@ -1347,6 +1356,22 @@ func loadDeviceByIDTx(ctx context.Context, q queryer, driver string, deviceID st
 	}
 	*out = rec
 	return nil
+}
+
+// loadDeviceForUpdateTx also keeps the device from being archived before the end of the
+// transaction. SQLite has one writer at a time.
+func loadDeviceForUpdateTx(ctx context.Context, tx *sql.Tx, driver string, deviceID string, out *DeviceRecord) error {
+	if driver == "mysql" || driver == "pgsql" {
+		var locked string
+		err := tx.QueryRowContext(ctx, `SELECT device_id FROM center_devices WHERE device_id = `+placeholder(driver, 1)+` FOR UPDATE`, deviceID).Scan(&locked)
+		if errors.Is(err, sql.ErrNoRows) {
+			return ErrDeviceStatusNotFound
+		}
+		if err != nil {
+			return err
+		}
+	}
+	return loadDeviceByIDTx(ctx, tx, driver, deviceID, out)
 }
 
 func loadEnrollmentByIDTx(ctx context.Context, q queryer, driver string, id int64) (EnrollmentRecord, error) {

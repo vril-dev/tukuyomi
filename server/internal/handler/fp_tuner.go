@@ -5,16 +5,19 @@ import (
 	"context"
 	"crypto/rand"
 	"crypto/sha256"
+	"encoding/base64"
 	"encoding/json"
 	"errors"
 	"fmt"
-	"hash/fnv"
 	"io"
 	"log"
+	"maps"
 	"net/http"
+	"net/netip"
 	"net/url"
 	"os"
 	"regexp"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -28,43 +31,53 @@ import (
 	"tukuyomi/internal/fptunerllm"
 	"tukuyomi/internal/requestpath"
 	"tukuyomi/internal/waf"
+	"tukuyomi/internal/wafblocks"
+	"tukuyomi/internal/wafexclusion"
 	"tukuyomi/internal/wafmatch"
 )
 
 const (
 	fpTunerLocalMode            = "local"
-	fpTunerDefaultRuleID        = 100004
 	fpTunerDefaultConfidence    = 0.82
 	fpTunerMaxMatchedValueBytes = 512
 	fpTunerMaxBodyBytes         = int64(1 * 1024 * 1024)
 	fpTunerApprovalTokenBytes   = 24
-	fpTunerRequestHeadersPhase  = "request_headers"
-	fpTunerMaxPathBytes         = 2048
-	fpTunerMaxNameBytes         = 255
 	fpTunerMaxEvents            = 20
 )
 
+// fpTunerSecretName is the name of a field that holds a credential.
+const fpTunerSecretName = `[\w-]*(?:token|api[_-]?key|password|passwd|passphrase|secret|session|credential)[\w-]*|(?:[\w-]*[_-])?(?:pass|pwd|key|auth|sid|jwt|otp|pin)`
+
 var (
-	fpTunerVariableAllowed     = regexp.MustCompile(`^[A-Za-z0-9_.:!\[\]-]+$`)
-	fpTunerHostRuleLinePattern = regexp.MustCompile(`^SecRule REQUEST_HEADERS:Host "@(streq|rx) [^"\r\n]+" "id:[0-9]{6,},phase:1,pass,nolog,(?:t:lowercase,)?chain,msg:'[^'\r\n]*'"$`)
-	fpTunerHostRuleLineParts   = regexp.MustCompile(`^SecRule REQUEST_HEADERS:Host "@(streq|rx) ([^"\r\n]+)" "id:([0-9]{6,}),phase:1,pass,nolog,(?:t:lowercase,)?chain,msg:'([^'\r\n]*)'"$`)
-	fpTunerPathRuleLinePattern = regexp.MustCompile(`^SecRule REQUEST_URI "@beginsWith [^"\r\n]+" "[^"\r\n]+"$`)
-	fpTunerPathRuleLineParts   = regexp.MustCompile(`^SecRule REQUEST_URI "@beginsWith ([^"\r\n]+)" "([^"\r\n]+)"$`)
-	fpTunerTargetParts         = regexp.MustCompile(`^ctl:ruleRemoveTargetById=([0-9]{1,9});([A-Za-z0-9_.:!\[\]-]+)$`)
-	fpTunerMaskBearerToken     = regexp.MustCompile(`(?i)\bBearer\s+[A-Za-z0-9._~+/=-]+`)
-	fpTunerMaskJWT             = regexp.MustCompile(`\b[A-Za-z0-9_-]{20,}\.[A-Za-z0-9_-]{20,}\.[A-Za-z0-9_-]{20,}\b`)
-	fpTunerMaskEmail           = regexp.MustCompile(`\b[A-Za-z0-9._%+\-]+@[A-Za-z0-9.\-]+\.[A-Za-z]{2,}\b`)
-	fpTunerMaskIPv4            = regexp.MustCompile(`\b(?:\d{1,3}\.){3}\d{1,3}\b`)
-	fpTunerMaskSecretKV        = regexp.MustCompile(`(?i)\b([\w-]*(?:token|api[_-]?key|password|passwd|passphrase|secret|session|credential)[\w-]*|(?:[\w-]*[_-])?(?:pass|pwd|key|auth|sid|jwt|otp|pin))=([^&\s]+)`)
-	fpTunerMaskLongNumber      = regexp.MustCompile(`\b(?:\d[ -]?){11,18}\d\b`)
-	fpTunerNameWord            = regexp.MustCompile(`[A-Z]?[a-z]+|[A-Z]+|[0-9]+`)
-	fpTunerProposalIDAllowed   = regexp.MustCompile(`^[A-Za-z0-9._:-]{1,64}$`)
-	fpTunerMaskLongToken       = regexp.MustCompile(`\b[A-Za-z0-9._~+/=-]{24,}\b`)
+	fpTunerMaskBearerToken = regexp.MustCompile(`(?i)\bBearer\s+[A-Za-z0-9._~+/=-]+`)
+	fpTunerMaskJWT         = regexp.MustCompile(`\b[A-Za-z0-9_-]{20,}\.[A-Za-z0-9_-]{20,}\.[A-Za-z0-9_-]{20,}\b`)
+	fpTunerMaskEmail       = regexp.MustCompile(`\b[A-Za-z0-9._%+\-]+@[A-Za-z0-9.\-]+\.[A-Za-z]{2,}\b`)
+	fpTunerMaskIPv4        = regexp.MustCompile(`\b(?:\d{1,3}\.){3}\d{1,3}\b`)
+	fpTunerMaskSecretKV    = regexp.MustCompile(`(?i)\b(` + fpTunerSecretName + `)=([^&\s]+)`)
+	// JSON, also when it is a string within JSON or was cut off.
+	fpTunerMaskSecretJSON  = regexp.MustCompile(`(?i)(\\?["'](?:` + fpTunerSecretName + `)\\?["']\s*:\s*)(?:\\"[^"\\]*(?:\\"|$)|"(?:[^"\\]|\\.)*(?:"|$)|'(?:[^'\\]|\\.)*(?:'|$)|[^\s,}\]]+)`)
+	fpTunerMaskSecretXML   = regexp.MustCompile(`(?i)(<(?:` + fpTunerSecretName + `)(?:\s[^<>]*)?>)[^<]+`)
+	fpTunerMaskSecretColon = regexp.MustCompile(`(?i)\b([\w-]*(?:token|api[_-]?key|password|passwd|passphrase|secret|credential)[\w-]*\s*:\s*)[^\s,;"']+`)
+	fpTunerMaskURLUser     = regexp.MustCompile(`(?i)\b([a-z][a-z0-9+.-]*://)[^\s/@]+@`)
+	fpTunerMaskBasicAuth   = regexp.MustCompile(`(?i)\bBasic\s+([A-Za-z0-9+/]{4,}={0,2})`)
+	fpTunerMaskIPv6        = regexp.MustCompile(`\b[0-9A-Fa-f][0-9A-Fa-f:.]{3,}`)
+	fpTunerMaskPhone       = regexp.MustCompile(`(?:\+\d{1,3}[ -]?|\b0)\d{1,4}[ -]\d{1,4}[ -]\d{3,4}\b|\b0\d{9,10}\b`)
+	fpTunerMaskLongNumber  = regexp.MustCompile(`\b(?:\d[ -]?){11,18}\d\b`)
+	fpTunerNameWord        = regexp.MustCompile(`[A-Z]?[a-z]+|[A-Z]+|[0-9]+`)
+	fpTunerMaskLongToken   = regexp.MustCompile(`\b[A-Za-z0-9._~+/=-]{24,}\b`)
 )
 
+// fpApprovalEntry is a proposal that waits for its approval. What is kept with the
+// exclusion comes from here and not from the request that applies it.
 type fpApprovalEntry struct {
-	ProposalHash string
-	ExpiresAt    time.Time
+	ProposalID string
+	// RuleTexts holds one text for each scope that the operator can choose.
+	RuleTexts   []string
+	Provider    string
+	Model       string
+	Reason      string
+	CheckStatus string
+	ExpiresAt   time.Time
 }
 
 var (
@@ -154,6 +167,9 @@ type fpTunerProposal struct {
 	Confidence float64 `json:"confidence"`
 	TargetPath string  `json:"target_path"`
 	RuleLine   string  `json:"rule_line"`
+	// RuleLineSubtree also covers the paths below the observed one. The approval token
+	// is valid for either text.
+	RuleLineSubtree string `json:"rule_line_subtree,omitempty"`
 }
 
 type fpTunerProviderRequest struct {
@@ -170,16 +186,6 @@ type fpTunerProviderDecision struct {
 	NoProposal *fpTunerNoProposal
 }
 
-type fpTunerParsedRuleLine struct {
-	Targets      []fptunercheck.Target
-	HostOperator string
-	HostOperand  string
-	Host         string
-	Path         string
-	GeneratedID  int
-	Message      string
-}
-
 type fpTunerRecentWAFBlocksResponse struct {
 	Lines []logLine `json:"lines"`
 }
@@ -188,6 +194,7 @@ type fpTunerApplyBody struct {
 	Proposal      fpTunerProposal `json:"proposal"`
 	Simulate      *bool           `json:"simulate,omitempty"`
 	ApprovalToken string          `json:"approval_token,omitempty"`
+	ExpiresAt     *time.Time      `json:"expires_at,omitempty"`
 }
 
 func ProposeFPTuning(c *gin.Context) {
@@ -213,11 +220,11 @@ func ProposeFPTuning(c *gin.Context) {
 	decisions := make([]map[string]any, 0, len(events))
 	mode := ""
 	for _, event := range events {
-		result, proposalMode, proposalErr := buildFPTunerProposeResult(c.Request.Context(), event, targetPath)
+		result, proposalMode, proposalErr := buildFPTunerProposeResult(c.Request.Context(), event, targetPath, config.FPTunerRequireApproval)
 		if proposalErr != nil {
 			appendFPTunerAudit(c, "fp_tuner_propose_error", map[string]any{
 				"mode":        config.FPTunerProvider,
-				"model":       config.FPTunerModel,
+				"model":       fpTunerModel(),
 				"source":      source,
 				"count":       len(results),
 				"decisions":   decisions,
@@ -229,20 +236,16 @@ func ProposeFPTuning(c *gin.Context) {
 			writeFPTunerProposeError(c, proposalErr)
 			return
 		}
-		if mode == "" {
+		if mode == "" || mode == fpTunerLocalMode {
 			mode = proposalMode
 		}
-		decision := "proposal"
-		if result.Proposal == nil {
-			decision = "no_proposal"
-		}
-		decisions = append(decisions, map[string]any{"event_id": event.EventID, "rule_id": event.RuleID, "decision": decision})
+		decisions = append(decisions, fpTunerDecisionAudit(event, result))
 		results = append(results, result)
 	}
 
 	appendFPTunerAudit(c, "fp_tuner_propose", map[string]any{
 		"mode":              mode,
-		"model":             config.FPTunerModel,
+		"model":             fpTunerModelOfMode(mode),
 		"decisions":         decisions,
 		"source":            source,
 		"count":             len(results),
@@ -273,6 +276,16 @@ func ProposeFPTuning(c *gin.Context) {
 	})
 }
 
+func fpTunerDecisionAudit(event fpTunerEventInput, result fpTunerProposeResult) map[string]any {
+	decision := map[string]any{"event_id": event.EventID, "rule_id": event.RuleID, "decision": "no_proposal"}
+	if result.Proposal != nil {
+		decision["decision"], decision["reason"] = "proposal", clampText(result.Proposal.Reason, wafexclusion.MaxReasonBytes)
+	} else if result.NoProposal != nil {
+		decision["reason"] = clampText(result.NoProposal.Reason, wafexclusion.MaxReasonBytes)
+	}
+	return decision
+}
+
 func ApplyFPTuning(c *gin.Context) {
 	var in fpTunerApplyBody
 	if err := decodeJSONBodyStrict(c, &in); err != nil {
@@ -280,76 +293,89 @@ func ApplyFPTuning(c *gin.Context) {
 		return
 	}
 
-	// The ID goes into a comment of the rule file.
-	if in.Proposal.ID != "" && !fpTunerProposalIDAllowed.MatchString(in.Proposal.ID) {
+	if in.Proposal.ID != "" && !wafexclusion.ProposalIDAllowed(in.Proposal.ID) {
 		c.JSON(http.StatusBadRequest, gin.H{"error": "proposal.id must be 1 to 64 letters, digits or . _ : -"})
 		return
 	}
-	line := strings.TrimSpace(in.Proposal.RuleLine)
-	if line == "" {
+	if strings.TrimSpace(in.Proposal.RuleLine) == "" {
 		c.JSON(http.StatusBadRequest, gin.H{"error": "proposal.rule_line is required"})
 		return
 	}
-	if err := validateFPTunerRuleLine(line); err != nil {
+	exclusion, err := parseFPTunerRuleLine(in.Proposal.RuleLine)
+	if err != nil {
 		c.JSON(http.StatusUnprocessableEntity, gin.H{"ok": false, "error": err.Error()})
 		return
 	}
-
+	now := time.Now().UTC()
+	if in.ExpiresAt != nil {
+		if err := wafexclusion.CheckExpiry(*in.ExpiresAt, now); err != nil {
+			c.JSON(http.StatusUnprocessableEntity, gin.H{"ok": false, "error": err.Error()})
+			return
+		}
+		exclusion.ExpiresAt = *in.ExpiresAt
+	}
 	targetPath, err := selectFPTunerTargetPath(in.Proposal.TargetPath)
 	if err != nil {
 		c.JSON(http.StatusBadRequest, gin.H{"ok": false, "error": err.Error()})
 		return
 	}
 
-	simulate := true
-	if in.Simulate != nil {
-		simulate = *in.Simulate
+	simulate := in.Simulate == nil || *in.Simulate
+	audit := map[string]any{
+		"proposal_id":    in.Proposal.ID,
+		"proposal_hash":  proposalHash(in.Proposal),
+		"simulate":       simulate,
+		"approval_token": in.ApprovalToken != "",
 	}
 
-	curRaw, curETag, domainETag, dbBacked, err := loadEditableWAFRuleAsset(targetPath)
+	store, err := requireConfigDBStore()
+	if err != nil {
+		respondConfigDBStoreRequired(c)
+		return
+	}
+	current, err := store.loadWAFExclusions()
 	if err != nil {
 		c.JSON(http.StatusInternalServerError, gin.H{"error": err.Error()})
 		return
 	}
-	if ifMatch := c.GetHeader("If-Match"); ifMatch != "" && ifMatch != curETag {
-		c.JSON(http.StatusConflict, gin.H{"error": "conflict", "currentETag": curETag})
+	if ifMatch := c.GetHeader("If-Match"); ifMatch != "" && ifMatch != current.ETag {
+		c.JSON(http.StatusConflict, gin.H{"error": "conflict", "currentETag": current.ETag})
 		return
 	}
 
-	if strings.Contains(string(curRaw), line) {
-		appendFPTunerAudit(c, "fp_tuner_apply_duplicate", map[string]any{
-			"proposal_id":    in.Proposal.ID,
-			"proposal_hash":  proposalHash(in.Proposal),
-			"target_path":    targetPath,
-			"simulate":       simulate,
-			"approval_token": in.ApprovalToken != "",
-		})
+	exclusion.CreatedAt = now
+	exclusion.CreatedBy = clampText(fpTunerActor(c), 255)
+	exclusion.ProposalID = in.Proposal.ID
+	exclusion.Reason = clampText(strings.TrimSpace(in.Proposal.Reason), wafexclusion.MaxReasonBytes)
+	next, added, duplicate, err := current.Document.Add(exclusion, now)
+	if err != nil {
+		c.JSON(http.StatusUnprocessableEntity, gin.H{"ok": false, "error": err.Error()})
+		return
+	}
+	if duplicate {
+		appendFPTunerExclusionAudit(c, "fp_tuner_apply_duplicate", added, audit)
 		c.JSON(http.StatusOK, gin.H{
 			"ok":               true,
 			"contract_version": "fp_tuner.v1",
 			"duplicate":        true,
-			"etag":             curETag,
+			"etag":             current.ETag,
+			"exclusion_id":     added.ID,
 			"hot_reloaded":     false,
 			"reloaded_file":    targetPath,
 		})
 		return
 	}
 
-	nextRaw := appendFPTunerRule(curRaw, in.Proposal.ID, line)
-	if err := waf.ValidateWithRuleOverride(targetPath, nextRaw); err != nil {
+	if err := waf.ValidateWithExclusions(wafExclusionRules(next)); err != nil {
 		c.JSON(http.StatusUnprocessableEntity, gin.H{"ok": false, "error": err.Error()})
 		return
 	}
 
 	if !simulate && config.FPTunerRequireApproval {
-		if err := consumeFPTunerApprovalToken(in.ApprovalToken, in.Proposal); err != nil {
-			appendFPTunerAudit(c, "fp_tuner_apply_denied", map[string]any{
-				"proposal_id":    in.Proposal.ID,
-				"proposal_hash":  proposalHash(in.Proposal),
-				"target_path":    targetPath,
-				"simulate":       false,
-				"approval_error": err.Error(),
-			})
+		approval, err := consumeFPTunerApprovalToken(in.ApprovalToken, in.Proposal)
+		if err != nil {
+			audit["approval_error"] = err.Error()
+			appendFPTunerExclusionAudit(c, "fp_tuner_apply_denied", exclusion, audit)
 			c.JSON(http.StatusForbidden, gin.H{
 				"ok":               false,
 				"contract_version": "fp_tuner.v1",
@@ -357,81 +383,244 @@ func ApplyFPTuning(c *gin.Context) {
 			})
 			return
 		}
+		exclusion.Provider, exclusion.Model, exclusion.Reason = approval.Provider, approval.Model, approval.Reason
+		audit["check"] = approval.CheckStatus
+		if next, added, _, err = current.Document.Add(exclusion, now); err != nil {
+			c.JSON(http.StatusUnprocessableEntity, gin.H{"ok": false, "error": err.Error()})
+			return
+		}
 	}
 
 	if simulate {
-		appendFPTunerAudit(c, "fp_tuner_apply_simulate", map[string]any{
-			"proposal_id":    in.Proposal.ID,
-			"proposal_hash":  proposalHash(in.Proposal),
-			"target_path":    targetPath,
-			"simulate":       true,
-			"approval_token": in.ApprovalToken != "",
-		})
+		raw, err := next.Marshal()
+		if err != nil {
+			c.JSON(http.StatusInternalServerError, gin.H{"error": err.Error()})
+			return
+		}
+		exclusion.ID = 0
+		appendFPTunerExclusionAudit(c, "fp_tuner_apply_simulate", exclusion, audit)
 		c.JSON(http.StatusOK, gin.H{
 			"ok":               true,
 			"contract_version": "fp_tuner.v1",
 			"simulated":        true,
 			"hot_reloaded":     false,
 			"reloaded_file":    targetPath,
-			"preview_etag":     bypassconf.ComputeETag(nextRaw),
+			"preview_etag":     bypassconf.ComputeETag(raw),
 		})
 		return
 	}
 
-	if !dbBacked {
-		appendFPTunerAudit(c, "fp_tuner_apply_error", map[string]any{
-			"proposal_id":   in.Proposal.ID,
-			"proposal_hash": proposalHash(in.Proposal),
-			"target_path":   targetPath,
-			"simulate":      false,
-			"error":         errConfigDBStoreRequired.Error(),
-		})
-		respondConfigDBStoreRequired(c)
-		return
-	}
-	rec, asset, err := writeWAFRuleAssetUpdate(targetPath, nextRaw, domainETag, fpTunerActor(c), "fp tuner apply")
+	saved, err := store.saveWAFExclusions(current, next, configVersionSourceApply, fpTunerActor(c), "fp tuner apply")
 	if err != nil {
-		appendFPTunerAudit(c, "fp_tuner_apply_error", map[string]any{
-			"proposal_id":   in.Proposal.ID,
-			"proposal_hash": proposalHash(in.Proposal),
-			"target_path":   targetPath,
-			"simulate":      false,
-			"error":         err.Error(),
-		})
-		c.JSON(http.StatusInternalServerError, gin.H{"error": err.Error()})
-		return
-	}
-	if err := waf.ReloadBaseWAF(); err != nil {
-		_, _, _ = writeWAFRuleAssetUpdate(targetPath, curRaw, rec.ETag, fpTunerActor(c), "fp tuner rollback after reload failure")
-		_ = waf.ReloadBaseWAF()
-		appendFPTunerAudit(c, "fp_tuner_apply_error", map[string]any{
-			"proposal_id":   in.Proposal.ID,
-			"proposal_hash": proposalHash(in.Proposal),
-			"target_path":   targetPath,
-			"simulate":      false,
-			"error":         fmt.Sprintf("reload failed and rollback applied: %v", err),
-		})
-		c.JSON(http.StatusInternalServerError, gin.H{
-			"error": fmt.Sprintf("reload failed and rollback applied: %v", err),
-		})
+		audit["error"] = err.Error()
+		appendFPTunerExclusionAudit(c, "fp_tuner_apply_error", added, audit)
+		respondWAFExclusionError(c, store, err)
 		return
 	}
 
-	appendFPTunerAudit(c, "fp_tuner_apply_success", map[string]any{
-		"proposal_id":   in.Proposal.ID,
-		"proposal_hash": proposalHash(in.Proposal),
-		"target_path":   targetPath,
-		"simulate":      false,
-		"hot_reloaded":  true,
-	})
+	audit["hot_reloaded"] = true
+	appendFPTunerExclusionAudit(c, "fp_tuner_apply_success", added, audit)
 	c.JSON(http.StatusOK, gin.H{
 		"ok":               true,
 		"contract_version": "fp_tuner.v1",
-		"etag":             asset.ETag,
+		"etag":             saved.ETag,
+		"exclusion_id":     added.ID,
 		"hot_reloaded":     true,
 		"reloaded_file":    targetPath,
-		"saved_at":         configVersionSavedAt(rec),
+		"saved_at":         saved.SavedAt,
 	})
+}
+
+type fpTunerExclusionView struct {
+	wafexclusion.Exclusion
+	Status string `json:"status"`
+	// RuleLine can be added to a rule file, for a version that has no list.
+	RuleLine string `json:"rule_line"`
+}
+
+func newFPTunerExclusionView(exclusion wafexclusion.Exclusion) fpTunerExclusionView {
+	status := "active"
+	if exclusion.Expired(time.Now()) {
+		status = "expired"
+	}
+	return fpTunerExclusionView{Exclusion: exclusion, Status: status, RuleLine: exclusion.RuleText()}
+}
+
+// GetFPTunerExclusions lists the applied exclusions, and those that an earlier version
+// left in a rule file.
+func GetFPTunerExclusions(c *gin.Context) {
+	store, err := requireConfigDBStore()
+	if err != nil {
+		respondConfigDBStoreRequired(c)
+		return
+	}
+	state, err := store.loadWAFExclusions()
+	if err != nil {
+		c.JSON(http.StatusInternalServerError, gin.H{"error": err.Error(), "etag": state.ETag})
+		return
+	}
+	assets, _, _, err := store.loadActiveWAFRuleAssets()
+	if err != nil {
+		c.JSON(http.StatusInternalServerError, gin.H{"error": err.Error()})
+		return
+	}
+	exclusions := make([]fpTunerExclusionView, 0, len(state.Document.Exclusions))
+	for _, exclusion := range state.Document.Exclusions {
+		exclusions = append(exclusions, newFPTunerExclusionView(exclusion))
+	}
+	found := findExclusionsInRuleFiles(assets)
+	inRuleFiles := found.Exclusions
+	if inRuleFiles == nil {
+		inRuleFiles = []ruleFileExclusion{}
+	}
+	c.JSON(http.StatusOK, gin.H{
+		"etag":                     state.ETag,
+		"saved_at":                 state.SavedAt,
+		"exclusions":               exclusions,
+		"max_exclusions":           wafexclusion.MaxExclusions,
+		"in_rule_files":            inRuleFiles,
+		"unmovable_in_rule_files":  append([]string{}, found.Warnings...),
+		"center_exclusions_locked": centerManagesWAFExclusions(),
+	})
+}
+
+type fpTunerExclusionPutBody struct {
+	// ExpiresAt is absent for no change and null for no expiry.
+	ExpiresAt json.RawMessage `json:"expires_at"`
+	PathMatch string          `json:"path_match"`
+}
+
+// PutFPTunerExclusion changes the expiry or makes the scope narrower. A wider scope needs
+// a proposal and its approval.
+func PutFPTunerExclusion(c *gin.Context) {
+	var in fpTunerExclusionPutBody
+	if err := decodeJSONBodyStrict(c, &in); err != nil {
+		c.JSON(http.StatusBadRequest, gin.H{"error": err.Error()})
+		return
+	}
+	if len(in.ExpiresAt) == 0 && in.PathMatch == "" {
+		c.JSON(http.StatusBadRequest, gin.H{"error": "expires_at or path_match is required"})
+		return
+	}
+	changeFPTunerExclusion(c, "fp_tuner_exclusion_update", func(doc wafexclusion.Document, exclusion *wafexclusion.Exclusion) (wafexclusion.Document, error) {
+		if len(in.ExpiresAt) > 0 {
+			var expiresAt *time.Time
+			if err := json.Unmarshal(in.ExpiresAt, &expiresAt); err != nil {
+				return doc, errors.New("expires_at must be a time as in RFC 3339, or null")
+			}
+			exclusion.ExpiresAt = time.Time{}
+			if expiresAt != nil {
+				exclusion.ExpiresAt = *expiresAt
+			}
+			if err := wafexclusion.CheckExpiry(exclusion.ExpiresAt, time.Now()); err != nil {
+				return doc, err
+			}
+		}
+		if in.PathMatch != "" && in.PathMatch != exclusion.PathMatch {
+			if !wafexclusion.NarrowerPathMatch(exclusion.PathMatch, in.PathMatch) {
+				return doc, fmt.Errorf("path_match can only become narrower than %s", exclusion.PathMatch)
+			}
+			exclusion.PathMatch = in.PathMatch
+			for _, other := range doc.Exclusions {
+				if other.ID != exclusion.ID && other.Origin == exclusion.Origin && other.SameEffect(*exclusion) {
+					return doc, fmt.Errorf("exclusion %d has this scope already", other.ID)
+				}
+			}
+		}
+		return doc.Replace(*exclusion)
+	})
+}
+
+// DeleteFPTunerExclusion removes an exclusion: the rules inspect the variable again.
+func DeleteFPTunerExclusion(c *gin.Context) {
+	changeFPTunerExclusion(c, "fp_tuner_exclusion_delete", func(doc wafexclusion.Document, exclusion *wafexclusion.Exclusion) (wafexclusion.Document, error) {
+		return doc.Remove(exclusion.ID)
+	})
+}
+
+func changeFPTunerExclusion(c *gin.Context, event string, change func(wafexclusion.Document, *wafexclusion.Exclusion) (wafexclusion.Document, error)) {
+	id, err := strconv.Atoi(c.Param("id"))
+	if err != nil {
+		c.JSON(http.StatusBadRequest, gin.H{"error": "the exclusion ID must be a number"})
+		return
+	}
+	store, current, ok := loadFPTunerExclusionsForChange(c)
+	if !ok {
+		return
+	}
+	exclusion, found := current.Document.Find(id)
+	if !found {
+		respondWAFExclusionError(c, store, wafexclusion.ErrNotFound)
+		return
+	}
+	if exclusion.Origin == wafexclusion.OriginCenter && centerManagesWAFExclusions() {
+		c.JSON(http.StatusConflict, gin.H{"error": "Center manages this exclusion; change it there"})
+		return
+	}
+	next, err := change(current.Document, &exclusion)
+	if err == nil {
+		err = waf.ValidateWithExclusions(wafExclusionRules(next))
+	}
+	if err != nil {
+		c.JSON(http.StatusUnprocessableEntity, gin.H{"ok": false, "error": err.Error()})
+		return
+	}
+	saved, err := store.saveWAFExclusions(current, next, configVersionSourceApply, fpTunerActor(c), strings.ReplaceAll(event, "_", " "))
+	if err != nil {
+		appendFPTunerExclusionAudit(c, event+"_error", exclusion, map[string]any{"error": err.Error()})
+		respondWAFExclusionError(c, store, err)
+		return
+	}
+	appendFPTunerExclusionAudit(c, event, exclusion, nil)
+	body := gin.H{"ok": true, "etag": saved.ETag, "hot_reloaded": true, "saved_at": saved.SavedAt}
+	if changed, found := saved.Document.Find(id); found {
+		body["exclusion"] = newFPTunerExclusionView(changed)
+	}
+	c.JSON(http.StatusOK, body)
+}
+
+func loadFPTunerExclusionsForChange(c *gin.Context) (*wafEventStore, wafExclusionState, bool) {
+	store, err := requireConfigDBStore()
+	if err != nil {
+		respondConfigDBStoreRequired(c)
+		return nil, wafExclusionState{}, false
+	}
+	current, err := store.loadWAFExclusions()
+	if err != nil {
+		c.JSON(http.StatusInternalServerError, gin.H{"error": err.Error()})
+		return nil, wafExclusionState{}, false
+	}
+	if ifMatch := c.GetHeader("If-Match"); ifMatch != "" && ifMatch != current.ETag {
+		c.JSON(http.StatusConflict, gin.H{"error": "conflict", "currentETag": current.ETag})
+		return nil, wafExclusionState{}, false
+	}
+	return store, current, true
+}
+
+// PostFPTunerExclusionsAdopt moves the exclusions that an earlier version left in a rule
+// file to the list, with the scope that they have.
+func PostFPTunerExclusionsAdopt(c *gin.Context) {
+	store, _, ok := loadFPTunerExclusionsForChange(c)
+	if !ok {
+		return
+	}
+	assets, rec, _, err := store.loadActiveWAFRuleAssets()
+	if err != nil {
+		c.JSON(http.StatusInternalServerError, gin.H{"error": err.Error()})
+		return
+	}
+	const reason = "move the exclusions of the rule files to the list of FP Tuner"
+	moved, err := store.moveExclusionsFromRuleFiles(assets, configVersionSourceApply, fpTunerActor(c), reason)
+	if err == nil && moved.Count > 0 {
+		err = store.writeRuleFilesWithoutExclusions(assets, rec, moved, fpTunerActor(c), reason)
+	}
+	if err != nil {
+		appendFPTunerAudit(c, "fp_tuner_exclusion_adopt_error", map[string]any{"error": err.Error()})
+		respondWAFExclusionError(c, store, err)
+		return
+	}
+	appendFPTunerAudit(c, "fp_tuner_exclusion_adopt", map[string]any{"count": moved.Count})
+	c.JSON(http.StatusOK, gin.H{"ok": true, "moved": moved.Count, "etag": moved.Current.ETag, "hot_reloaded": moved.Count > 0})
 }
 
 func GetFPTunerRecentWAFBlocks(c *gin.Context) {
@@ -454,6 +643,320 @@ func GetFPTunerRecentWAFBlocks(c *gin.Context) {
 	}
 
 	c.JSON(http.StatusOK, fpTunerRecentWAFBlocksResponse{Lines: lines})
+}
+
+// recentFPTunerBlockEvents returns the recent WAF blocks, the newest first.
+func recentFPTunerBlockEvents() ([]fpTunerEventInput, error) {
+	path, ok := logFiles["waf"]
+	if !ok {
+		return nil, errors.New("waf log source is not configured")
+	}
+	lines, err := readRecentFPTunerWAFBlockLines(resolveLogPath("waf", path), wafblocks.MaxRecords)
+	if err != nil && !errors.Is(err, os.ErrNotExist) {
+		return nil, err
+	}
+	events := make([]fpTunerEventInput, 0, len(lines))
+	for _, line := range lines {
+		if event, ok := fpTunerEventInputFromLogLine(line); ok {
+			events = append(events, event)
+		}
+	}
+	return events, nil
+}
+
+// fpTunerBlockReport groups the recent WAF blocks for Center.
+func fpTunerBlockReport() (wafblocks.Report, error) {
+	events, err := recentFPTunerBlockEvents()
+	if err != nil {
+		return wafblocks.Report{}, err
+	}
+	blocks := make([]wafblocks.Block, 0, len(events))
+	for _, event := range events {
+		blocks = append(blocks, newFPTunerBlock(event))
+	}
+	return wafblocks.Summarize(blocks), nil
+}
+
+// newestFPTunerBlock returns the newest event of a group, as it was observed.
+func newestFPTunerBlock(groupID string) (fpTunerEventInput, error) {
+	events, err := recentFPTunerBlockEvents()
+	if err != nil {
+		return fpTunerEventInput{}, err
+	}
+	for _, event := range events {
+		if newFPTunerBlock(event).GroupID() == groupID {
+			event = normalizeFPTunerEventInput(event)
+			if err := validateFPTunerResolvedEventInput("event", event); err != nil {
+				return event, fpTunerRefusal(err.Error())
+			}
+			return event, nil
+		}
+	}
+	return fpTunerEventInput{}, fpTunerRefusal(fmt.Sprintf("the block is no longer among the latest %d of the log", wafblocks.MaxRecords))
+}
+
+// newFPTunerBlock masks the event as for the provider. It leaves out the query, and the
+// value that no provider would get.
+func newFPTunerBlock(event fpTunerEventInput) wafblocks.Block {
+	normalized := normalizeFPTunerEventInput(event)
+	proposable := validateFPTunerResolvedEventInput("event", normalized) == nil
+	if proposable {
+		event = normalized
+	} else {
+		// A name that no exclusion can hold can be any text of the client.
+		event.MatchedVariable = maskSensitiveText(event.MatchedVariable)
+	}
+	masked := maskFPTunerProviderInput(event)
+	block := wafblocks.Block{
+		Scheme:     masked.Scheme,
+		Host:       masked.Host,
+		Path:       masked.Path,
+		Method:     masked.Method,
+		RuleID:     masked.RuleID,
+		Variable:   masked.MatchedVariable,
+		Value:      masked.MatchedValue,
+		Proposable: proposable,
+	}
+	// The name of a cookie seldom says that it holds a session.
+	if fpTunerCredentialVariable(masked.MatchedVariable) || strings.HasPrefix(masked.MatchedVariable, "REQUEST_COOKIES:") {
+		block.Value, block.ValueWithheld = "", true
+	}
+	block.At, _ = time.Parse(time.RFC3339Nano, event.ObservedAt) // zero for an unknown time
+	return block
+}
+
+// fpTunerCenterProposal is a proposal that an operator of Center asked for. It stays on the
+// Gateway: Center gets the texts to show them, and an approval names one of them.
+type fpTunerCenterProposal struct {
+	proposal fpTunerProposal
+	token    string
+	result   wafblocks.Result
+}
+
+// fpTunerCenterWork is the work for Center. A proposal waits for the model, so it runs
+// beside the loop that reports the status. There is one at a time.
+var fpTunerCenterWork struct {
+	mu       sync.Mutex
+	running  string // ID of the task
+	cancel   context.CancelFunc
+	done     chan struct{}
+	proposal *fpTunerCenterProposal
+	applied  wafblocks.Result
+}
+
+// runFPTunerCenterTask works on the task and returns its result, or false while there is
+// none yet. Center repeats a task until it has the result, so the last ones are kept.
+func runFPTunerCenterTask(task wafblocks.Task) (wafblocks.Result, bool) {
+	work := &fpTunerCenterWork
+	work.mu.Lock()
+	defer work.mu.Unlock()
+	if task.Action == wafblocks.ActionApply {
+		if work.applied.TaskID != task.ID {
+			work.applied = applyFPTunerForCenter(task, work.proposal)
+		}
+		return work.applied, true
+	}
+	if work.proposal != nil && work.proposal.result.TaskID == task.ID {
+		return work.proposal.result, true
+	}
+	if work.running != "" {
+		if work.running != task.ID {
+			work.cancel() // the operator does not wait for that one any more
+		}
+		return wafblocks.Result{}, false
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	done := make(chan struct{})
+	work.running, work.cancel, work.done, work.proposal = task.ID, cancel, done, nil
+	go func() {
+		defer close(done)
+		defer cancel()
+		proposal := proposeFPTunerForCenter(ctx, task)
+		work.mu.Lock()
+		work.running = ""
+		if ctx.Err() == nil {
+			work.proposal = proposal
+		}
+		work.mu.Unlock()
+		TriggerEdgeDeviceStatusRefresh()
+	}()
+	return wafblocks.Result{}, false
+}
+
+// stopFPTunerCenterWork ends a proposal and waits for it: it reads the DB.
+func stopFPTunerCenterWork() {
+	fpTunerCenterWork.mu.Lock()
+	cancel, done := fpTunerCenterWork.cancel, fpTunerCenterWork.done
+	fpTunerCenterWork.mu.Unlock()
+	if done != nil {
+		cancel()
+		<-done
+	}
+}
+
+func proposeFPTunerForCenter(ctx context.Context, task wafblocks.Task) *fpTunerCenterProposal {
+	out := &fpTunerCenterProposal{result: wafblocks.Result{TaskID: task.ID, Action: wafblocks.ActionPropose}}
+	audit := map[string]any{"actor": fpTunerCenterActor(task), "center_task": task.ID, "source": "center"}
+	event, err := newestFPTunerBlock(task.GroupID)
+	var built fpTunerProposeResult
+	var mode string
+	if err == nil {
+		audit["event_id"], audit["rule_id"] = event.EventID, event.RuleID
+		built, mode, err = buildFPTunerProposeResult(ctx, event, "", true)
+	}
+	if err != nil {
+		audit["mode"], audit["model"], audit["error"] = config.FPTunerProvider, fpTunerModel(), clampText(err.Error(), fpTunerMaxMatchedValueBytes)
+		appendFPTunerAudit(nil, "fp_tuner_propose_error", audit)
+		out.result.Outcome, out.result.Error = wafblocks.OutcomeFailed, fpTunerErrorForCenter(err)
+		return out
+	}
+	audit["mode"], audit["model"] = mode, fpTunerModelOfMode(mode)
+	audit["decisions"], audit["count"], audit["approval_required"] = []map[string]any{fpTunerDecisionAudit(event, built)}, 1, true
+	appendFPTunerAudit(nil, "fp_tuner_propose", audit)
+
+	out.result.Provider, out.result.Model, out.result.Check = mode, fpTunerModelOfMode(mode), fpTunerCheckForCenter(built.Check)
+	if built.Proposal == nil {
+		out.result.Outcome, out.result.Reason, out.result.Confidence = wafblocks.OutcomeNoProposal, built.NoProposal.Reason, built.NoProposal.Confidence
+		return out
+	}
+	out.proposal, out.token = *built.Proposal, built.Approval.Token
+	out.result.Outcome = wafblocks.OutcomeProposed
+	out.result.RuleLine, out.result.RuleLineSubtree = built.Proposal.RuleLine, built.Proposal.RuleLineSubtree
+	out.result.Title, out.result.Summary, out.result.Reason = built.Proposal.Title, built.Proposal.Summary, built.Proposal.Reason
+	out.result.Confidence = built.Proposal.Confidence
+	// The operator has the usual time. Center hands an approval out for TaskWait after that.
+	out.result.KeptUntil = time.Now().UTC().Add(fpTunerApprovalTTL()).Truncate(time.Second)
+	extendFPTunerApproval(out.token, wafblocks.TaskWait)
+	return out
+}
+
+// fpTunerRefusal is an error whose text is for the operator of Center.
+type fpTunerRefusal string
+
+func (e fpTunerRefusal) Error() string { return string(e) }
+
+const (
+	fpTunerInternalErrorForCenter = "The Gateway failed to do this. Its audit log or its log has the reason."
+	fpTunerProviderErrorForCenter = "The AI provider gave no usable answer. The audit log of the Gateway has the reason."
+)
+
+// fpTunerErrorForCenter returns the text of an error only when it is meant for the operator.
+// Others can hold paths, the address of the provider or text of the DB.
+func fpTunerErrorForCenter(err error) string {
+	var refusal fpTunerRefusal
+	var proposeErr *fpTunerProposeError
+	switch {
+	case errors.As(err, &refusal):
+		return refusal.Error()
+	case errors.Is(err, fptunercheck.ErrExclusionRejected):
+		return fptunercheck.ErrExclusionRejected.Error()
+	case errors.As(err, &proposeErr) && proposeErr.Status == http.StatusBadGateway:
+		return fpTunerProviderErrorForCenter
+	case errors.As(err, &proposeErr) && proposeErr.Status == http.StatusUnprocessableEntity:
+		return proposeErr.Message
+	default:
+		return fpTunerInternalErrorForCenter
+	}
+}
+
+// fpTunerCheckForCenter masks the name of a variable that no exclusion can hold: it can be
+// any text of the client.
+func fpTunerCheckForCenter(check *fptunercheck.Result) *fptunercheck.Result {
+	if check == nil || check.BlockedBy == nil || wafexclusion.NormalizeVariable(check.BlockedBy.Variable) != "" {
+		return check
+	}
+	out, blockedBy := *check, *check.BlockedBy
+	blockedBy.Variable = maskSensitiveText(blockedBy.Variable)
+	out.BlockedBy = &blockedBy
+	return &out
+}
+
+func fpTunerCenterActor(task wafblocks.Task) string {
+	return "center:" + task.Actor
+}
+
+// applyFPTunerForCenter applies the text of the proposal that the operator approved. Center
+// names it by its hash, so it cannot put another rule in its place.
+func applyFPTunerForCenter(task wafblocks.Task, kept *fpTunerCenterProposal) wafblocks.Result {
+	result := wafblocks.Result{TaskID: task.ID, Action: wafblocks.ActionApply}
+	audit := map[string]any{"actor": fpTunerCenterActor(task), "center_task": task.ID, "source": "center"}
+	added, duplicate, err := applyFPTunerCenterProposal(task, kept, audit)
+	if err != nil {
+		audit["error"] = err.Error()
+		appendFPTunerExclusionAudit(nil, "fp_tuner_apply_error", added, audit)
+		result.Outcome, result.Error = wafblocks.OutcomeFailed, fpTunerErrorForCenter(err)
+		return result
+	}
+	event := "fp_tuner_apply_success"
+	if duplicate {
+		event = "fp_tuner_apply_duplicate"
+	}
+	appendFPTunerExclusionAudit(nil, event, added, audit)
+	result.Outcome, result.ExclusionID, result.Duplicate = wafblocks.OutcomeApplied, added.ID, duplicate
+	return result
+}
+
+func applyFPTunerCenterProposal(task wafblocks.Task, kept *fpTunerCenterProposal, audit map[string]any) (wafexclusion.Exclusion, bool, error) {
+	store := getLogsStatsStore()
+	current, err := store.loadWAFExclusions()
+	if err != nil {
+		return wafexclusion.Exclusion{}, false, err
+	}
+	proposalID := "center-" + task.ID
+	for _, exclusion := range current.Document.Exclusions {
+		if exclusion.ProposalID == proposalID {
+			return exclusion, false, nil // applied before a restart that lost the result
+		}
+	}
+	if kept == nil || kept.result.TaskID != task.ID || kept.result.Outcome != wafblocks.OutcomeProposed {
+		return wafexclusion.Exclusion{}, false, fpTunerRefusal("the Gateway no longer has this proposal; ask for a new one")
+	}
+	approved := kept.proposal
+	if wafblocks.RuleHash(approved.RuleLine) != task.RuleHash {
+		approved.RuleLine = approved.RuleLineSubtree
+	}
+	if wafblocks.RuleHash(approved.RuleLine) != task.RuleHash {
+		return wafexclusion.Exclusion{}, false, fpTunerRefusal("the approved rule is not one of the proposal")
+	}
+	exclusion, err := parseFPTunerRuleLine(approved.RuleLine)
+	if err != nil {
+		return wafexclusion.Exclusion{}, false, err
+	}
+	now := time.Now().UTC()
+	exclusion.ExpiresAt, exclusion.CreatedAt, exclusion.CreatedBy, exclusion.ProposalID = task.ExpiresAt, now, fpTunerCenterActor(task), proposalID
+	if err := wafexclusion.CheckExpiry(exclusion.ExpiresAt, now); err != nil {
+		return exclusion, false, fpTunerRefusal(err.Error())
+	}
+	approval, err := consumeFPTunerApprovalToken(kept.token, approved)
+	if err != nil {
+		return exclusion, false, fpTunerRefusal("the approval came too late; ask for a new proposal")
+	}
+	exclusion.Provider, exclusion.Model, exclusion.Reason = approval.Provider, approval.Model, approval.Reason
+	audit["check"] = approval.CheckStatus
+
+	for attempt := 0; ; attempt++ {
+		next, added, duplicate, err := current.Document.Add(exclusion, now)
+		if errors.Is(err, wafexclusion.ErrTooMany) {
+			err = fpTunerRefusal(err.Error())
+		}
+		if err != nil || duplicate {
+			return added, duplicate, err
+		}
+		if err := waf.ValidateWithExclusions(wafExclusionRules(next)); err != nil {
+			return exclusion, false, err
+		}
+		_, err = store.saveWAFExclusions(current, next, configVersionSourceApply, fpTunerCenterActor(task), "fp tuner apply from center")
+		if err == nil {
+			audit["hot_reloaded"] = true
+			return added, false, nil
+		}
+		if !errors.Is(err, errConfigVersionConflict) || attempt == 3 {
+			return exclusion, false, err
+		}
+		if current, err = store.loadWAFExclusions(); err != nil {
+			return exclusion, false, err
+		}
+	}
 }
 
 func resolveFPTunerEventInput(in *fpTunerEventInput) (fpTunerEventInput, string, error) {
@@ -515,8 +1018,8 @@ func writeFPTunerProposeError(c *gin.Context, err error) {
 	c.JSON(http.StatusBadGateway, gin.H{"ok": false, "error": err.Error()})
 }
 
-func buildFPTunerProposeResult(ctx context.Context, event fpTunerEventInput, targetPath string) (fpTunerProposeResult, string, error) {
-	check, err := checkFPTunerExclusion(event, targetPath)
+func buildFPTunerProposeResult(ctx context.Context, event fpTunerEventInput, targetPath string, requireApproval bool) (fpTunerProposeResult, string, error) {
+	check, err := checkFPTunerExclusion(event)
 	if err != nil {
 		return fpTunerProposeResult{}, "", &fpTunerProposeError{
 			Status:  http.StatusUnprocessableEntity,
@@ -542,7 +1045,7 @@ func buildFPTunerProposeResult(ctx context.Context, event fpTunerEventInput, tar
 	}
 	providerReq := fpTunerProviderRequest{
 		Version:    "v1",
-		Model:      strings.TrimSpace(config.FPTunerModel),
+		Model:      fpTunerModel(),
 		Effort:     config.FPTunerEffort,
 		Input:      masked,
 		TargetPath: targetPath,
@@ -598,8 +1101,8 @@ func buildFPTunerProposeResult(ctx context.Context, event fpTunerEventInput, tar
 	}
 	// The provider has named the scope of the event. The Gateway writes the rule, which
 	// is the one that the check tried.
-	proposal.RuleLine = buildFPTunerRuleLine(event, check.Targets[1:]...)
-	if err := validateFPTunerRuleLine(proposal.RuleLine); err != nil {
+	exact := newFPTunerExclusion(event, wafexclusion.PathExact, check.Targets)
+	if err := exact.Validate(); err != nil {
 		return fpTunerProposeResult{}, "", &fpTunerProposeError{
 			Status:  http.StatusUnprocessableEntity,
 			Message: "the event cannot be written as an exclusion",
@@ -607,14 +1110,20 @@ func buildFPTunerProposeResult(ctx context.Context, event fpTunerEventInput, tar
 			Err:     err,
 		}
 	}
+	proposal.RuleLine = exact.RuleText()
+	proposal.RuleLineSubtree = newFPTunerExclusion(event, wafexclusion.PathSubtree, check.Targets).RuleText()
 	result := fpTunerProposeResult{
 		Input:    event,
 		Check:    &check,
 		Proposal: &proposal,
-		Approval: fpTunerApproval{Required: config.FPTunerRequireApproval},
+		Approval: fpTunerApproval{Required: requireApproval},
 	}
-	if config.FPTunerRequireApproval {
-		token, err := issueFPTunerApprovalToken(proposal)
+	if requireApproval {
+		token, err := issueFPTunerApprovalToken(proposal, fpApprovalEntry{
+			Provider:    mode,
+			Model:       clampText(providerReq.Model, 255),
+			CheckStatus: check.Status,
+		})
 		if err != nil {
 			return fpTunerProposeResult{}, "", &fpTunerProposeError{
 				Status:  http.StatusInternalServerError,
@@ -628,16 +1137,38 @@ func buildFPTunerProposeResult(ctx context.Context, event fpTunerEventInput, tar
 	return result, mode, nil
 }
 
+// newFPTunerExclusion returns the exclusion of the targets for the host and path of the
+// event.
+func newFPTunerExclusion(event fpTunerEventInput, pathMatch string, targets []fptunercheck.Target) wafexclusion.Exclusion {
+	host, scheme := wafexclusion.NormalizeHostScope(event.Host, event.Scheme)
+	exclusion := wafexclusion.Exclusion{
+		Origin:    wafexclusion.OriginLocal,
+		Host:      host,
+		Scheme:    scheme,
+		Path:      wafexclusion.NormalizePath(event.Path),
+		PathMatch: pathMatch,
+		// A provider may still answer with the rule form of v1.9.0.
+		LoadedLast: pathMatch == wafexclusion.PathPrefix,
+	}
+	for _, target := range targets {
+		exclusion.Targets = append(exclusion.Targets, wafexclusion.Target{RuleID: target.RuleID, Variable: target.Variable})
+	}
+	return exclusion
+}
+
 // checkFPTunerExclusion tries the exclusion on the current rules. It returns an error
 // when the exclusion cannot have an effect.
-func checkFPTunerExclusion(event fpTunerEventInput, targetPath string) (fptunercheck.Result, error) {
+func checkFPTunerExclusion(event fpTunerEventInput) (fptunercheck.Result, error) {
 	target := fptunercheck.Target{RuleID: event.RuleID, Variable: event.MatchedVariable}
 	unavailable := fptunercheck.Result{Status: fptunercheck.StatusUnavailable, Targets: []fptunercheck.Target{target}}
 	paths := requestpath.FromURL(&url.URL{Path: event.Path})
 	if bypassconf.Match(event.Host, paths, event.Scheme == "https").Action != bypassconf.ACTION_NONE {
 		return unavailable, fmt.Errorf("a bypass entry takes this path off the base rules, so an exclusion has no effect")
 	}
-	current, _, _, _, err := loadEditableWAFRuleAsset(targetPath)
+	current, err := getLogsStatsStore().loadWAFExclusions()
+	if errors.Is(err, wafexclusion.ErrUnknownSchema) {
+		return unavailable, err
+	}
 	if err != nil {
 		log.Printf("[FP_TUNER][WARN] the exclusion was not tried: %v", err)
 		return unavailable, nil
@@ -651,9 +1182,13 @@ func checkFPTunerExclusion(event fpTunerEventInput, targetPath string) (fptunerc
 		Target: target,
 	}, func(targets []fptunercheck.Target) (waf.Engine, error) {
 		if len(targets) == 0 {
-			return waf.NewTrialEngine(targetPath, current)
+			return waf.NewTrialEngine(wafExclusionRules(current.Document))
 		}
-		return waf.NewTrialEngine(targetPath, appendFPTunerRule(current, "check", buildFPTunerRuleLine(event, targets[1:]...)))
+		next, _, _, err := current.Document.Add(newFPTunerExclusion(event, wafexclusion.PathExact, targets), time.Now())
+		if err != nil {
+			return nil, err
+		}
+		return waf.NewTrialEngine(wafExclusionRules(next))
 	})
 	if errors.Is(err, fptunercheck.ErrExclusionRejected) {
 		return unavailable, err
@@ -663,16 +1198,9 @@ func checkFPTunerExclusion(event fpTunerEventInput, targetPath string) (fptunerc
 		return unavailable, nil
 	}
 	if by := result.BlockedBy; by != nil && by.RuleID == event.RuleID && by.Variable == event.MatchedVariable {
-		if by.Phase == fpTunerRequestHeadersPhase {
-			return result, fpTunerRequestHeadersPhaseError("event", event.RuleID)
-		}
 		return result, fmt.Errorf("rule %d still blocks the observed value with the exclusion", event.RuleID)
 	}
 	return result, nil
-}
-
-func fpTunerRequestHeadersPhaseError(field string, ruleID int) error {
-	return fmt.Errorf("%s.rule_id %d runs in the request header phase, before an exclusion takes effect; FP Tuner cannot exclude it", field, ruleID)
 }
 
 func latestWAFBlockEvent() (fpTunerEventInput, error) {
@@ -775,8 +1303,8 @@ func fpTunerEventInputFromLogLine(ln logLine) (fpTunerEventInput, bool) {
 }
 
 func normalizeFPTunerWAFEventInput(in fpTunerEventInput, ln logLine) fpTunerEventInput {
-	in.Scheme = normalizeFPTunerScheme(in.Scheme)
-	in.Host = normalizeFPTunerHost(in.Host)
+	in.Scheme = wafexclusion.NormalizeScheme(in.Scheme)
+	in.Host = wafexclusion.NormalizeHost(in.Host)
 	in.Query = normalizeFPTunerQuery(in.Query)
 	in.MatchedVariable = strings.TrimSpace(in.MatchedVariable)
 	in.MatchedValue = strings.TrimSpace(in.MatchedValue)
@@ -802,7 +1330,7 @@ func shouldFallbackToQueryScope(variable string, value string) bool {
 	if variable == "" {
 		return value == ""
 	}
-	return strings.HasPrefix(variable, "TX:") || normalizeFPTunerVariable(variable) == ""
+	return strings.HasPrefix(variable, "TX:") || wafexclusion.NormalizeVariable(variable) == ""
 }
 
 func decodeFPTunerQueryPayload(raw string) string {
@@ -866,12 +1394,12 @@ func normalizeFPTunerEventInput(in fpTunerEventInput) fpTunerEventInput {
 	if in.Method == "" {
 		in.Method = http.MethodGet
 	}
-	in.Scheme = normalizeFPTunerScheme(in.Scheme)
-	in.Host = normalizeFPTunerHost(in.Host)
+	in.Scheme = wafexclusion.NormalizeScheme(in.Scheme)
+	in.Host = wafexclusion.NormalizeHost(in.Host)
 	if in.Scheme == "" {
-		in.Scheme = inferFPTunerSchemeFromHost(in.Host)
+		in.Scheme = wafexclusion.InferScheme(in.Host)
 	}
-	in.Path = normalizeFPTunerPath(in.Path)
+	in.Path = wafexclusion.NormalizePath(in.Path)
 	in.Query = normalizeFPTunerQuery(in.Query)
 	in.Policy = strings.TrimSpace(in.Policy)
 	in.RulePhase = strings.TrimSpace(in.RulePhase)
@@ -883,7 +1411,7 @@ func normalizeFPTunerEventInput(in fpTunerEventInput) fpTunerEventInput {
 		in.Score = 0
 	}
 	in.Reason = clampText(strings.TrimSpace(in.Reason), fpTunerMaxMatchedValueBytes)
-	in.MatchedVariable = normalizeFPTunerVariable(in.MatchedVariable)
+	in.MatchedVariable = wafexclusion.NormalizeVariable(in.MatchedVariable)
 	in.MatchedValue = clampText(strings.TrimSpace(in.MatchedValue), fpTunerMaxMatchedValueBytes)
 	return in
 }
@@ -905,9 +1433,6 @@ func validateFPTunerResolvedEventInput(field string, in fpTunerEventInput) error
 	if wafmatch.IsAnomalyEvaluationRule(in.RuleID) {
 		return fmt.Errorf("%s.rule_id %d only evaluates the anomaly score; use the ID of the rule that detected the request", field, in.RuleID)
 	}
-	if in.RulePhase == fpTunerRequestHeadersPhase {
-		return fpTunerRequestHeadersPhaseError(field, in.RuleID)
-	}
 	if strings.TrimSpace(in.MatchedVariable) == "" {
 		return fmt.Errorf("%s.matched_variable is required", field)
 	}
@@ -924,104 +1449,8 @@ func firstNonEmptyString(values ...string) string {
 	return ""
 }
 
-func normalizeFPTunerPath(v string) string {
-	p := strings.TrimSpace(v)
-	if p == "" || !strings.HasPrefix(p, "/") {
-		return ""
-	}
-	// Coraza expands %{...} in the operand: "/%{tx.x}" would match every path. It reads
-	// a backslash as an escape. Text that is not UTF-8 is changed in the log, so a rule
-	// for it matches nothing.
-	if len(p) > fpTunerMaxPathBytes || strings.ContainsAny(p, "\n\r\"\\\uFFFD") || strings.Contains(p, "%{") || !utf8.ValidString(p) {
-		return ""
-	}
-	return p
-}
-
-func normalizeFPTunerHost(v string) string {
-	s := strings.TrimSpace(strings.ToLower(v))
-	if s == "" || len(s) > fpTunerMaxNameBytes {
-		return ""
-	}
-	if strings.Contains(s, "://") || strings.Contains(s, "/") || strings.ContainsAny(s, " \t\r\n") {
-		return ""
-	}
-	parsed, err := url.Parse("http://" + s)
-	if err != nil || parsed.Host == "" {
-		return ""
-	}
-	return strings.ToLower(parsed.Host)
-}
-
-func normalizeFPTunerScheme(v string) string {
-	switch strings.ToLower(strings.TrimSpace(v)) {
-	case "http":
-		return "http"
-	case "https":
-		return "https"
-	default:
-		return ""
-	}
-}
-
-func inferFPTunerSchemeFromHost(host string) string {
-	_, port := splitFPTunerHostPort(host)
-	switch port {
-	case "80":
-		return "http"
-	case "443":
-		return "https"
-	default:
-		return ""
-	}
-}
-
-func splitFPTunerHostPort(host string) (string, string) {
-	normalized := normalizeFPTunerHost(host)
-	if normalized == "" {
-		return "", ""
-	}
-	parsed, err := url.Parse("http://" + normalized)
-	if err != nil || parsed.Host == "" {
-		return normalized, ""
-	}
-	port := parsed.Port()
-	if port == "" {
-		return strings.ToLower(parsed.Host), ""
-	}
-	return strings.ToLower(strings.TrimSuffix(parsed.Host, ":"+port)), port
-}
-
 func normalizeFPTunerQuery(v string) string {
 	return clampText(strings.TrimSpace(strings.TrimPrefix(v, "?")), fpTunerMaxMatchedValueBytes)
-}
-
-func normalizeFPTunerVariable(v string) string {
-	s := strings.TrimSpace(v)
-	if s == "" {
-		return ""
-	}
-	if len(s) > fpTunerMaxNameBytes || !fpTunerVariableAllowed.MatchString(s) || !fpTunerOneTarget(s) {
-		return ""
-	}
-	return s
-}
-
-// fpTunerOneTarget reports whether the variable names one value. The name of a
-// collection without a key, as an argument with an empty name leaves it, would take all
-// of its values off the rule.
-func fpTunerOneTarget(variable string) bool {
-	name, key, _ := strings.Cut(variable, ":")
-	if key != "" {
-		return true
-	}
-	switch name {
-	case "REQUEST_URI", "REQUEST_URI_RAW", "REQUEST_FILENAME", "REQUEST_BASENAME", "REQUEST_LINE",
-		"REQUEST_METHOD", "REQUEST_PROTOCOL", "REQUEST_BODY", "QUERY_STRING":
-		return name == variable
-	default:
-		return false
-	}
 }
 
 // fpTunerCredentialVariable reports whether the name of the argument, cookie or header
@@ -1058,6 +1487,20 @@ func clampText(v string, max int) string {
 		cut--
 	}
 	return v[:cut]
+}
+
+// fpTunerModel returns the model that judges. It is empty when an external provider
+// chooses the model.
+func fpTunerModel() string {
+	return fptunerllm.ModelOrDefault(config.FPTunerProvider, config.FPTunerModel)
+}
+
+// fpTunerModelOfMode is empty for an event that was not sent to a model.
+func fpTunerModelOfMode(mode string) string {
+	if mode == fpTunerLocalMode {
+		return ""
+	}
+	return fpTunerModel()
 }
 
 func requestFPTunerProposal(ctx context.Context, req fpTunerProviderRequest) (fpTunerProviderDecision, string, error) {
@@ -1227,39 +1670,51 @@ func proposalHash(p fpTunerProposal) string {
 	return fmt.Sprintf("%x", h[:])
 }
 
-func issueFPTunerApprovalToken(proposal fpTunerProposal) (string, error) {
-	ttl := config.FPTunerApprovalTTL
-	if ttl <= 0 {
-		ttl = 10 * time.Minute
+func fpTunerApprovalTTL() time.Duration {
+	if ttl := config.FPTunerApprovalTTL; ttl > 0 {
+		return ttl
 	}
+	return 10 * time.Minute
+}
 
+func issueFPTunerApprovalToken(proposal fpTunerProposal, entry fpApprovalEntry) (string, error) {
 	buf := make([]byte, fpTunerApprovalTokenBytes)
 	if _, err := rand.Read(buf); err != nil {
 		return "", err
 	}
 	token := fmt.Sprintf("%x", buf)
-	digest := proposalHash(proposal)
-	expireAt := time.Now().UTC().Add(ttl)
+	entry.ProposalID = strings.TrimSpace(proposal.ID)
+	entry.RuleTexts = []string{strings.TrimSpace(proposal.RuleLine)}
+	if subtree := strings.TrimSpace(proposal.RuleLineSubtree); subtree != "" {
+		entry.RuleTexts = append(entry.RuleTexts, subtree)
+	}
+	entry.Reason = clampText(strings.TrimSpace(proposal.Reason), wafexclusion.MaxReasonBytes)
+	entry.ExpiresAt = time.Now().UTC().Add(fpTunerApprovalTTL())
 
 	fpApprovalMu.Lock()
 	defer fpApprovalMu.Unlock()
 	pruneExpiredFPTunerApprovals(time.Now().UTC())
-	fpApprovalStore[token] = fpApprovalEntry{
-		ProposalHash: digest,
-		ExpiresAt:    expireAt,
-	}
+	fpApprovalStore[token] = entry
 
 	return token, nil
 }
 
-func consumeFPTunerApprovalToken(token string, proposal fpTunerProposal) error {
+func extendFPTunerApproval(token string, by time.Duration) {
+	fpApprovalMu.Lock()
+	defer fpApprovalMu.Unlock()
+	if entry, ok := fpApprovalStore[token]; ok {
+		entry.ExpiresAt = entry.ExpiresAt.Add(by)
+		fpApprovalStore[token] = entry
+	}
+}
+
+func consumeFPTunerApprovalToken(token string, proposal fpTunerProposal) (fpApprovalEntry, error) {
 	token = strings.TrimSpace(token)
 	if token == "" {
-		return fmt.Errorf("missing approval_token")
+		return fpApprovalEntry{}, fmt.Errorf("missing approval_token")
 	}
 
 	now := time.Now().UTC()
-	digest := proposalHash(proposal)
 
 	fpApprovalMu.Lock()
 	defer fpApprovalMu.Unlock()
@@ -1267,17 +1722,14 @@ func consumeFPTunerApprovalToken(token string, proposal fpTunerProposal) error {
 
 	entry, ok := fpApprovalStore[token]
 	if !ok {
-		return fmt.Errorf("approval token is invalid or expired")
+		return fpApprovalEntry{}, fmt.Errorf("approval token is invalid or expired")
 	}
 	delete(fpApprovalStore, token)
 
-	if entry.ProposalHash != digest {
-		return fmt.Errorf("approval token does not match proposal")
+	if entry.ProposalID != strings.TrimSpace(proposal.ID) || !slices.Contains(entry.RuleTexts, strings.TrimSpace(proposal.RuleLine)) {
+		return fpApprovalEntry{}, fmt.Errorf("approval token does not match proposal")
 	}
-	if now.After(entry.ExpiresAt) {
-		return fmt.Errorf("approval token expired")
-	}
-	return nil
+	return entry, nil
 }
 
 func pruneExpiredFPTunerApprovals(now time.Time) {
@@ -1309,6 +1761,29 @@ func appendFPTunerAudit(c *gin.Context, event string, fields map[string]any) {
 	}
 	emitJSONLog(entry)
 	appendAdminAudit(path, "fp_tuner_audit_write_error", entry)
+}
+
+// appendFPTunerExclusionAudit adds what the exclusion covers to the fields.
+func appendFPTunerExclusionAudit(c *gin.Context, event string, exclusion wafexclusion.Exclusion, fields map[string]any) {
+	entry := map[string]any{
+		"host":       exclusion.Host,
+		"path":       exclusion.Path,
+		"path_match": exclusion.PathMatch,
+		"targets":    exclusion.Targets,
+	}
+	if exclusion.ID != 0 {
+		entry["exclusion_id"] = exclusion.ID
+	}
+	if !exclusion.ExpiresAt.IsZero() {
+		entry["expires_at"] = exclusion.ExpiresAt.UTC().Format(time.RFC3339)
+	}
+	for name, value := range map[string]string{"provider": exclusion.Provider, "model": exclusion.Model, "reason": exclusion.Reason} {
+		if value != "" {
+			entry[name] = value
+		}
+	}
+	maps.Copy(entry, fields)
+	appendFPTunerAudit(c, event, entry)
 }
 
 func fpTunerActor(c *gin.Context) string {
@@ -1356,12 +1831,37 @@ func maskSensitiveText(in string) string {
 	if out == "" {
 		return ""
 	}
+	out = fpTunerMaskURLUser.ReplaceAllString(out, "${1}[redacted]@")
 	out = fpTunerMaskBearerToken.ReplaceAllString(out, "Bearer [redacted-token]")
+	out = fpTunerMaskBasicAuth.ReplaceAllStringFunc(out, func(v string) string {
+		// "basic training" is ordinary text. A credential holds "user:password". The log
+		// can have cut it off, so a single character at the end is left out.
+		encoded := strings.TrimRight(v[strings.LastIndexAny(v, " \t\r\n")+1:], "=")
+		if len(encoded)%4 == 1 {
+			encoded = encoded[:len(encoded)-1]
+		}
+		if decoded, err := base64.RawStdEncoding.DecodeString(encoded); err != nil || !bytes.Contains(decoded, []byte(":")) {
+			return v
+		}
+		return "Basic [redacted-token]"
+	})
 	out = fpTunerMaskJWT.ReplaceAllString(out, "[redacted-jwt]")
 	out = fpTunerMaskEmail.ReplaceAllString(out, "[redacted-email]")
 	out = fpTunerMaskIPv4.ReplaceAllString(out, "[redacted-ip]")
+	out = fpTunerMaskIPv6.ReplaceAllStringFunc(out, func(v string) string {
+		address := strings.TrimRight(v, ":.")
+		// "a::b" is a name in many languages.
+		if parsed, err := netip.ParseAddr(address); err != nil || !parsed.Is6() || len(address) < len("fe80::") {
+			return v
+		}
+		return "[redacted-ip]" + v[len(address):]
+	})
 	out = fpTunerMaskSecretKV.ReplaceAllString(out, "$1=[redacted]")
+	out = fpTunerMaskSecretJSON.ReplaceAllString(out, `${1}"[redacted]"`)
+	out = fpTunerMaskSecretXML.ReplaceAllString(out, "${1}[redacted]")
+	out = fpTunerMaskSecretColon.ReplaceAllString(out, "${1}[redacted]")
 	out = fpTunerMaskLongNumber.ReplaceAllString(out, "[redacted-number]")
+	out = fpTunerMaskPhone.ReplaceAllString(out, "[redacted-number]")
 	out = fpTunerMaskLongToken.ReplaceAllStringFunc(out, func(v string) string {
 		if strings.Contains(v, "/") || strings.Contains(v, ".") {
 			return "[redacted-token]"
@@ -1378,14 +1878,14 @@ func maskSensitiveText(in string) string {
 }
 
 func fillFPTunerProposalDefaults(proposal fpTunerProposal, in fpTunerEventInput, targetPath string) fpTunerProposal {
-	if !fpTunerProposalIDAllowed.MatchString(proposal.ID) {
+	if !wafexclusion.ProposalIDAllowed(proposal.ID) {
 		proposal.ID = fmt.Sprintf("fp-%d", time.Now().UTC().Unix())
 	}
 	if strings.TrimSpace(proposal.Title) == "" {
 		proposal.Title = "Scoped false-positive tuning suggestion"
 	}
 	if strings.TrimSpace(proposal.Summary) == "" {
-		proposal.Summary = fmt.Sprintf("Exclude %s from rule %d only under host %s and path prefix %s.", in.MatchedVariable, in.RuleID, in.Host, in.Path)
+		proposal.Summary = fmt.Sprintf("Exclude %s from rule %d only on host %s and path %s.", in.MatchedVariable, in.RuleID, in.Host, in.Path)
 	}
 	if strings.TrimSpace(proposal.Reason) == "" {
 		proposal.Reason = "Generated by tukuyomi fp-tuner provider flow"
@@ -1420,70 +1920,13 @@ func normalizeFPTunerNoProposal(in fpTunerNoProposal) fpTunerNoProposal {
 	return in
 }
 
-func buildFPTunerRuleLine(in fpTunerEventInput, additional ...fptunercheck.Target) string {
-	ruleID := in.RuleID
-	if ruleID <= 0 {
-		ruleID = fpTunerDefaultRuleID
-	}
-	scope := buildFPTunerHostScope(in.Host, in.Scheme)
-	path := normalizeFPTunerPath(in.Path)
-	variable := normalizeFPTunerVariable(in.MatchedVariable)
-	targets := fmt.Sprintf("ctl:ruleRemoveTargetById=%d;%s", ruleID, variable)
-	more := ""
-	for _, target := range additional {
-		more += fmt.Sprintf(",ctl:ruleRemoveTargetById=%d;%s", target.RuleID, target.Variable)
-	}
-	generatedID := generateFPTunerRuleID(ruleID, scope.Operator, scope.Operand, path, variable, more)
-	msg := "tukuyomi fp_tuner scoped exclusion"
-	return fmt.Sprintf(
-		"SecRule REQUEST_HEADERS:Host \"@%s %s\" \"id:%d,phase:1,pass,nolog,t:lowercase,chain,msg:'%s'\"\nSecRule REQUEST_URI \"@beginsWith %s\" \"%s\"",
-		scope.Operator, scope.Operand, generatedID, msg, path, targets+more,
-	)
+// buildFPTunerRuleLine returns the exclusion in the form in which a provider names it.
+func buildFPTunerRuleLine(in fpTunerEventInput) string {
+	return newFPTunerExclusion(in, wafexclusion.PathPrefix, []fptunercheck.Target{{RuleID: in.RuleID, Variable: in.MatchedVariable}}).RuleText()
 }
 
-type fpTunerHostScope struct {
-	Operator string
-	Operand  string
-	Host     string
-}
-
-func buildFPTunerHostScope(host string, scheme string) fpTunerHostScope {
-	normalizedHost := normalizeFPTunerHost(host)
-	normalizedScheme := normalizeFPTunerScheme(scheme)
-	if normalizedScheme == "" {
-		normalizedScheme = inferFPTunerSchemeFromHost(normalizedHost)
-	}
-	hostOnly, port := splitFPTunerHostPort(normalizedHost)
-	switch {
-	case normalizedScheme == "http" && (port == "" || port == "80") && hostOnly != "":
-		return fpTunerHostScope{
-			Operator: "rx",
-			Operand:  "^" + regexp.QuoteMeta(hostOnly) + "(:80)?$",
-			Host:     hostOnly,
-		}
-	case normalizedScheme == "https" && (port == "" || port == "443") && hostOnly != "":
-		return fpTunerHostScope{
-			Operator: "rx",
-			Operand:  "^" + regexp.QuoteMeta(hostOnly) + "(:443)?$",
-			Host:     hostOnly,
-		}
-	default:
-		return fpTunerHostScope{
-			Operator: "streq",
-			Operand:  normalizedHost,
-			Host:     normalizedHost,
-		}
-	}
-}
-
-func generateFPTunerRuleID(ruleID int, hostOperator string, hostOperand string, path, variable, more string) int {
-	h := fnv.New32a()
-	_, _ = h.Write([]byte(strconv.Itoa(ruleID)))
-	_, _ = h.Write([]byte("|" + hostOperator + "|" + hostOperand + "|" + path + "|" + variable + more))
-	// Few enough digits for Coraza, and enough numbers that two exclusions hardly meet.
-	return 190000000 + int(h.Sum32()%9000000)
-}
-
+// selectFPTunerTargetPath returns the target_path of the API. It named the rule file that
+// took the exclusion before the exclusions had a place of their own, and has no effect.
 func selectFPTunerTargetPath(requested string) (string, error) {
 	if strings.TrimSpace(requested) != "" {
 		return ensureEditableRulePath(requested)
@@ -1497,202 +1940,36 @@ func selectFPTunerTargetPath(requested string) (string, error) {
 			return p, nil
 		}
 	}
-	files := configuredRuleFiles()
-	if len(files) == 0 {
-		return "", fmt.Errorf("no editable rule files configured")
-	}
-	return ensureEditableRulePath(files[0])
+	// The exclusions have a place of their own, so no rule file is needed.
+	return "", nil
 }
 
-func validateFPTunerRuleLine(line string) error {
-	_, err := parseFPTunerRuleLine(line)
-	return err
-}
-
-func parseFPTunerRuleLine(line string) (fpTunerParsedRuleLine, error) {
-	s := strings.TrimSpace(line)
-	parts := strings.Split(s, "\n")
-	if len(parts) != 2 {
-		return fpTunerParsedRuleLine{}, fmt.Errorf("proposal.rule_line must be a scoped Host + REQUEST_URI chain exclusion")
-	}
-	hostLine := strings.TrimSpace(parts[0])
-	pathLine := strings.TrimSpace(parts[1])
-	if !fpTunerHostRuleLinePattern.MatchString(hostLine) || !fpTunerPathRuleLinePattern.MatchString(pathLine) {
-		return fpTunerParsedRuleLine{}, fmt.Errorf("proposal.rule_line must be a scoped Host + REQUEST_URI chain exclusion")
-	}
-	hostParts := fpTunerHostRuleLineParts.FindStringSubmatch(hostLine)
-	pathParts := fpTunerPathRuleLineParts.FindStringSubmatch(pathLine)
-	if len(hostParts) != 5 || len(pathParts) != 3 {
-		return fpTunerParsedRuleLine{}, fmt.Errorf("proposal.rule_line must be a scoped Host + REQUEST_URI chain exclusion")
-	}
-	hostScope, err := parseFPTunerHostScope(hostParts[1], hostParts[2])
+func parseFPTunerRuleLine(line string) (wafexclusion.Exclusion, error) {
+	exclusion, err := wafexclusion.ParseRuleText(line)
 	if err != nil {
-		return fpTunerParsedRuleLine{}, fmt.Errorf("proposal.rule_line must be a scoped Host + REQUEST_URI chain exclusion")
+		return wafexclusion.Exclusion{}, fmt.Errorf("proposal.rule_line %w", err)
 	}
-	generatedID, err := strconv.Atoi(hostParts[3])
-	if err != nil {
-		return fpTunerParsedRuleLine{}, fmt.Errorf("proposal.rule_line has invalid generated rule id")
-	}
-	path := normalizeFPTunerPath(pathParts[1])
-	if path == "" {
-		return fpTunerParsedRuleLine{}, fmt.Errorf("proposal.rule_line has an invalid path")
-	}
-	targets, err := parseFPTunerTargets(pathParts[2])
-	if err != nil {
-		return fpTunerParsedRuleLine{}, err
-	}
-	return fpTunerParsedRuleLine{
-		HostOperator: hostScope.Operator,
-		HostOperand:  hostScope.Operand,
-		Host:         hostScope.Host,
-		Path:         path,
-		GeneratedID:  generatedID,
-		Targets:      targets,
-		Message:      hostParts[4],
-	}, nil
+	return exclusion, nil
 }
 
-func parseFPTunerTargets(actions string) ([]fptunercheck.Target, error) {
-	parts := strings.Split(actions, ",")
-	if len(parts) > fptunercheck.MaxTargets {
-		return nil, fmt.Errorf("proposal.rule_line must not target more than %d rules", fptunercheck.MaxTargets)
+func validateFPTunerProposalBinding(parsed wafexclusion.Exclusion, event fpTunerEventInput) error {
+	expected := newFPTunerExclusion(event, parsed.PathMatch, []fptunercheck.Target{{RuleID: event.RuleID, Variable: event.MatchedVariable}})
+	if err := expected.Validate(); err != nil {
+		return fmt.Errorf("observed fp tuner event is incomplete: %w", err)
 	}
-	targets := make([]fptunercheck.Target, 0, len(parts))
-	for _, part := range parts {
-		match := fpTunerTargetParts.FindStringSubmatch(part)
-		if match == nil {
-			return nil, fmt.Errorf("proposal.rule_line must be a scoped Host + REQUEST_URI chain exclusion")
-		}
-		ruleID, err := strconv.Atoi(match[1])
-		if err != nil {
-			return nil, fmt.Errorf("proposal.rule_line has invalid target rule id")
-		}
-		if wafmatch.IsAnomalyEvaluationRule(ruleID) {
-			return nil, fmt.Errorf("proposal.rule_line must not target rule %d, which only evaluates the anomaly score", ruleID)
-		}
-		if !fpTunerOneTarget(match[2]) {
-			return nil, fmt.Errorf("proposal.rule_line must not target the whole collection %s", match[2])
-		}
-		targets = append(targets, fptunercheck.Target{RuleID: ruleID, Variable: match[2]})
+	if parsed.Host != expected.Host || parsed.Scheme != expected.Scheme {
+		return fmt.Errorf("proposal.rule_line must stay on observed host scope %q", expected.Host)
 	}
-	return targets, nil
-}
-
-func parseFPTunerHostScope(operator string, operand string) (fpTunerHostScope, error) {
-	switch strings.TrimSpace(operator) {
-	case "streq":
-		host := normalizeFPTunerHost(operand)
-		if host == "" {
-			return fpTunerHostScope{}, fmt.Errorf("invalid host exact match")
-		}
-		return fpTunerHostScope{Operator: "streq", Operand: host, Host: host}, nil
-	case "rx":
-		host, defaultPort, err := parseFPTunerDefaultPortRegexOperand(operand)
-		if err != nil {
-			return fpTunerHostScope{}, err
-		}
-		return fpTunerHostScope{
-			Operator: "rx",
-			Operand:  "^" + regexp.QuoteMeta(host) + "(:%s)?$",
-			Host:     host,
-		}.withDefaultPort(defaultPort), nil
-	default:
-		return fpTunerHostScope{}, fmt.Errorf("unsupported host operator")
+	if parsed.Path != expected.Path {
+		return fmt.Errorf("proposal.rule_line must stay on observed path %q", expected.Path)
 	}
-}
-
-func (s fpTunerHostScope) withDefaultPort(defaultPort string) fpTunerHostScope {
-	if s.Operator == "rx" {
-		s.Operand = fmt.Sprintf(s.Operand, defaultPort)
-	}
-	return s
-}
-
-func parseFPTunerDefaultPortRegexOperand(operand string) (string, string, error) {
-	switch {
-	case strings.HasPrefix(operand, "^") && strings.HasSuffix(operand, "(:80)?$"):
-		host, err := unescapeFPTunerQuotedRegexLiteral(strings.TrimSuffix(strings.TrimPrefix(operand, "^"), "(:80)?$"))
-		return host, "80", err
-	case strings.HasPrefix(operand, "^") && strings.HasSuffix(operand, "(:443)?$"):
-		host, err := unescapeFPTunerQuotedRegexLiteral(strings.TrimSuffix(strings.TrimPrefix(operand, "^"), "(:443)?$"))
-		return host, "443", err
-	default:
-		return "", "", fmt.Errorf("unsupported host regex")
-	}
-}
-
-func unescapeFPTunerQuotedRegexLiteral(escaped string) (string, error) {
-	if strings.TrimSpace(escaped) == "" {
-		return "", fmt.Errorf("empty host literal")
-	}
-	var out strings.Builder
-	escapeNext := false
-	for _, r := range escaped {
-		if escapeNext {
-			out.WriteRune(r)
-			escapeNext = false
-			continue
-		}
-		if r == '\\' {
-			escapeNext = true
-			continue
-		}
-		if strings.ContainsRune(`.^$|?*+()[]{}\`, r) {
-			return "", fmt.Errorf("regex metacharacters must be escaped")
-		}
-		out.WriteRune(r)
-	}
-	if escapeNext {
-		return "", fmt.Errorf("trailing escape")
-	}
-	literal := out.String()
-	host := normalizeFPTunerHost(literal)
-	hostOnly, port := splitFPTunerHostPort(host)
-	if host == "" || hostOnly == "" || port != "" {
-		return "", fmt.Errorf("invalid host literal")
-	}
-	if regexp.QuoteMeta(hostOnly) != escaped {
-		return "", fmt.Errorf("host regex must be a quoted literal")
-	}
-	return hostOnly, nil
-}
-
-func validateFPTunerProposalBinding(parsed fpTunerParsedRuleLine, event fpTunerEventInput) error {
-	expectedHostScope := buildFPTunerHostScope(event.Host, event.Scheme)
-	expectedPath := normalizeFPTunerPath(event.Path)
-	expectedVariable := normalizeFPTunerVariable(event.MatchedVariable)
-	if expectedHostScope.Operand == "" || expectedPath == "" || expectedVariable == "" || event.RuleID <= 0 {
-		return fmt.Errorf("observed fp tuner event is incomplete")
-	}
-	if parsed.HostOperator != expectedHostScope.Operator || parsed.HostOperand != expectedHostScope.Operand {
-		return fmt.Errorf("proposal.rule_line must stay on observed host scope %q", expectedHostScope.Operand)
-	}
-	if parsed.Path != expectedPath {
-		return fmt.Errorf("proposal.rule_line must stay on observed path %q", expectedPath)
-	}
-	if len(parsed.Targets) != 1 {
+	if len(parsed.Targets) != 1 || parsed.Targets[0].RuleID != event.RuleID {
 		return fmt.Errorf("proposal.rule_line must target only the observed rule_id %d", event.RuleID)
 	}
-	if parsed.Targets[0].RuleID != event.RuleID {
-		return fmt.Errorf("proposal.rule_line must target observed rule_id %d", event.RuleID)
-	}
-	if parsed.Targets[0].Variable != expectedVariable {
-		return fmt.Errorf("proposal.rule_line must target observed matched_variable %q", expectedVariable)
+	if parsed.Targets[0].Variable != expected.Targets[0].Variable {
+		return fmt.Errorf("proposal.rule_line must target observed matched_variable %q", expected.Targets[0].Variable)
 	}
 	return nil
-}
-
-func appendFPTunerRule(cur []byte, proposalID, line string) []byte {
-	trimmed := strings.TrimRight(string(cur), "\n")
-	if !fpTunerProposalIDAllowed.MatchString(proposalID) {
-		proposalID = "manual"
-	}
-	stamp := time.Now().UTC().Format(time.RFC3339)
-	comment := fmt.Sprintf("# fp-tuner proposal=%s applied_at=%s", proposalID, stamp)
-	if trimmed == "" {
-		return []byte(comment + "\n" + line + "\n")
-	}
-	return []byte(trimmed + "\n\n" + comment + "\n" + line + "\n")
 }
 
 func anyToString(v any) string {
